@@ -466,9 +466,6 @@ impl Store {
             next_key_marker: None,
             next_upload_id_marker: None,
         };
-        if q.max_uploads == 0 {
-            return Ok(page);
-        }
         let delimiter = q.delimiter.clone().filter(|d| !d.is_empty());
         let mut lower = match &q.key_marker {
             Some(marker) => {
@@ -507,6 +504,9 @@ impl Store {
                 let upper = successor(prefix);
                 let tx = conn.transaction()?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
+                if q.max_uploads == 0 {
+                    return Ok(page);
+                }
                 let max = q.max_uploads as usize;
                 let mut emitted = 0usize;
                 let mut last: Option<(String, Option<String>)> = None;

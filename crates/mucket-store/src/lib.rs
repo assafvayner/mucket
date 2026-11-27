@@ -3,6 +3,7 @@ mod bucket;
 mod db;
 mod error;
 mod list;
+mod list_versions;
 mod multipart;
 mod object;
 mod open;
@@ -14,6 +15,7 @@ pub use blob::{BlobWriter, GcReport, PendingBlob};
 pub use bucket::{Bucket, Versioning};
 pub use error::StoreError;
 pub use list::{ListPage, ListQuery};
+pub use list_versions::{VersionListPage, VersionListQuery};
 pub use multipart::{
     Completion, NewPart, ObjectPartInfo, PartInfo, PartLocation, RetriedCompletion, Upload,
     UploadListPage, UploadListQuery,

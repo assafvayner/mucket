@@ -113,7 +113,7 @@ pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn row_key(row: &Row<'_>) -> rusqlite::Result<String> {
+pub(crate) fn row_key(row: &Row<'_>) -> rusqlite::Result<String> {
     let bytes: Vec<u8> = row.get(KEY_COLUMN)?;
     String::from_utf8(bytes)
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(KEY_COLUMN, Type::Blob, Box::new(e)))
@@ -222,11 +222,6 @@ impl Store {
             is_truncated: false,
             next_continuation: None,
         };
-        if q.max_keys == 0 {
-            self.inner.list_rows_fetched.store(0, Ordering::Relaxed);
-            return Ok(page);
-        }
-
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let (page, fetched) = self
@@ -242,6 +237,9 @@ impl Store {
                 }
                 let tx = conn.transaction()?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
+                if q.max_keys == 0 {
+                    return Ok((page, 0));
+                }
                 let mut scan = Scan {
                     conn: &tx,
                     bucket_id,
