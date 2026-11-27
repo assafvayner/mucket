@@ -22,6 +22,8 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [dev-dependencies]
+aws-credential-types = "1"
+aws-sigv4 = "1"
 aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }

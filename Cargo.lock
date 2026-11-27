@@ -612,7 +612,9 @@ name = "bucketd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-credential-types",
  "aws-sdk-s3",
+ "aws-sigv4",
  "base64 0.22.1",
  "bucketd-s3",
  "bucketd-store",
