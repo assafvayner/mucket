@@ -63,3 +63,24 @@ verified = false
 [head_missing_bucket_has_no_body]
 ops = ["HeadBucket"]
 verified = false
+
+[list_buckets_prefix_and_pagination]
+ops = ["ListBuckets"]
+verified = false
+
+[list_buckets_bad_max_buckets]
+ops = ["ListBuckets"]
+verified = false
+
+[list_buckets_bad_continuation_token]
+ops = ["ListBuckets"]
+verified = false
+
+[list_buckets_other_region_is_empty]
+ops = ["ListBuckets"]
+verified = false
+
+[expected_bucket_owner_is_not_supported]
+ops = ["GetBucketLocation"]
+verified = false
+deviation = "expected-bucket-owner: bucketd answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner"

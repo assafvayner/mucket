@@ -18,22 +18,16 @@ async fn create_head_delete() {
         );
     }
     let created = req.send().await.unwrap();
+    let head = t.client.head_bucket().bucket(&name).send().await;
+    t.client.delete_bucket().bucket(&name).send().await.unwrap();
+    let after = t.client.head_bucket().bucket(&name).send().await;
+
     if !t.is_aws {
         assert_eq!(created.location(), Some(format!("/{name}").as_str()));
     }
 
-    let head = t.client.head_bucket().bucket(&name).send().await.unwrap();
-    assert_eq!(head.bucket_region(), Some(t.region.as_str()));
-
-    t.client.delete_bucket().bucket(&name).send().await.unwrap();
-
-    let err = t
-        .client
-        .head_bucket()
-        .bucket(&name)
-        .send()
-        .await
-        .unwrap_err();
+    assert_eq!(head.unwrap().bucket_region(), Some(t.region.as_str()));
+    let err = after.unwrap_err();
     assert_eq!(
         err.raw_response().map(|r| r.status().as_u16()),
         Some(404),
@@ -49,7 +43,11 @@ async fn list_buckets_sorted_with_creation_date() {
         t.fresh_bucket().await,
         t.fresh_bucket().await,
     ];
-    let listed = t.client.list_buckets().send().await.unwrap();
+    let listed = t.client.list_buckets().send().await;
+    for name in &names {
+        t.client.delete_bucket().bucket(name).send().await.unwrap();
+    }
+    let listed = listed.unwrap();
     names.sort();
     let found: Vec<_> = listed
         .buckets()
@@ -65,9 +63,169 @@ async fn list_buckets_sorted_with_creation_date() {
         assert!(skew < Duration::from_secs(60), "CreationDate skew {skew:?}");
     }
     assert!(listed.owner().is_some_and(|o| o.id().is_some()));
-    for name in &names {
-        t.client.delete_bucket().bucket(name).send().await.unwrap();
+}
+
+async fn create_named(t: &conformance::Target, name: &str) {
+    let mut req = t.client.create_bucket().bucket(name);
+    if t.region != "us-east-1" {
+        req = req.create_bucket_configuration(
+            CreateBucketConfiguration::builder()
+                .location_constraint(BucketLocationConstraint::from(t.region.as_str()))
+                .build(),
+        );
     }
+    req.send().await.unwrap();
+}
+
+#[tokio::test]
+async fn list_buckets_prefix_and_pagination() {
+    let t = case("list_buckets_prefix_and_pagination").await;
+    let prefix = random_bucket_name();
+    let names: Vec<String> = (1..=3).map(|i| format!("{prefix}-{i}")).collect();
+    for n in &names {
+        create_named(&t, n).await;
+    }
+
+    let by_prefix = t.client.list_buckets().prefix(&prefix).send().await;
+    let mut pages = Vec::new();
+    let mut token: Option<String> = None;
+    let mut paging_error = None;
+    for _ in 0..5 {
+        let mut req = t.client.list_buckets().prefix(&prefix).max_buckets(1);
+        if let Some(tok) = &token {
+            req = req.continuation_token(tok);
+        }
+        match req.send().await {
+            Ok(page) => {
+                token = page.continuation_token().map(str::to_owned);
+                let done = token.is_none();
+                pages.push(page);
+                if done {
+                    break;
+                }
+            }
+            Err(e) => {
+                paging_error = Some(format!("{e:?}"));
+                break;
+            }
+        }
+    }
+    let other_prefix = t
+        .client
+        .list_buckets()
+        .prefix(format!("{prefix}-2"))
+        .send()
+        .await;
+
+    for n in &names {
+        t.client.delete_bucket().bucket(n).send().await.unwrap();
+    }
+
+    let by_prefix = by_prefix.unwrap();
+    let listed: Vec<_> = by_prefix
+        .buckets()
+        .iter()
+        .map(|b| b.name().unwrap().to_owned())
+        .collect();
+    assert_eq!(listed, names);
+    assert_eq!(by_prefix.prefix(), Some(prefix.as_str()));
+
+    assert_eq!(paging_error, None);
+    assert_eq!(pages.len(), 3);
+    let paged: Vec<_> = pages
+        .iter()
+        .flat_map(|p| p.buckets())
+        .map(|b| b.name().unwrap().to_owned())
+        .collect();
+    assert_eq!(paged, names);
+    assert!(pages.iter().all(|p| p.buckets().len() == 1));
+
+    let other_prefix = other_prefix.unwrap();
+    let listed: Vec<_> = other_prefix
+        .buckets()
+        .iter()
+        .map(|b| b.name().unwrap())
+        .collect();
+    assert_eq!(listed, [names[1].as_str()]);
+}
+
+#[tokio::test]
+async fn list_buckets_bad_max_buckets() {
+    let t = case("list_buckets_bad_max_buckets").await;
+    for bad in ["0", "10001", "-1"] {
+        let resp = t
+            .raw()
+            .request(Method::GET, &format!("/?max-buckets={bad}"))
+            .send()
+            .await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("InvalidArgument"),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn list_buckets_bad_continuation_token() {
+    let t = case("list_buckets_bad_continuation_token").await;
+    if t.is_aws {
+        return;
+    }
+    let resp = t
+        .raw()
+        .request(Method::GET, "/?continuation-token=%21%21not-base64")
+        .send()
+        .await;
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(resp.error_code().as_deref(), Some("InvalidArgument"));
+}
+
+#[tokio::test]
+async fn list_buckets_other_region_is_empty() {
+    let t = case("list_buckets_other_region_is_empty").await;
+    let bucket = t.fresh_bucket().await;
+    let other = if t.region == "eu-west-1" {
+        "eu-central-1"
+    } else {
+        "eu-west-1"
+    };
+    let listed = t.client.list_buckets().bucket_region(other).send().await;
+    t.client
+        .delete_bucket()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
+    let listed = listed.unwrap();
+    assert!(
+        !listed.buckets().iter().any(|b| b.name() == Some(&bucket)),
+        "{listed:?}"
+    );
+}
+
+#[tokio::test]
+async fn expected_bucket_owner_is_not_supported() {
+    let t = case("expected_bucket_owner_is_not_supported").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let resp = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}?location"))
+        .header("x-amz-expected-bucket-owner", "123456789012")
+        .send()
+        .await;
+    t.client
+        .delete_bucket()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.error_code().as_deref(), Some("NotImplemented"));
 }
 
 #[tokio::test]
@@ -77,24 +235,19 @@ async fn get_location_us_east_1_is_empty() {
         return;
     }
     let bucket = t.fresh_bucket().await;
-    let loc = t
-        .client
-        .get_bucket_location()
-        .bucket(&bucket)
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        loc.location_constraint()
-            .is_none_or(|l| l.as_str().is_empty()),
-        "{loc:?}"
-    );
+    let loc = t.client.get_bucket_location().bucket(&bucket).send().await;
     t.client
         .delete_bucket()
         .bucket(&bucket)
         .send()
         .await
         .unwrap();
+    let loc = loc.unwrap();
+    assert!(
+        loc.location_constraint()
+            .is_none_or(|l| l.as_str().is_empty()),
+        "{loc:?}"
+    );
 }
 
 #[tokio::test]
@@ -104,18 +257,14 @@ async fn recreate_own_bucket_in_us_east_1_succeeds() {
         return;
     }
     let bucket = t.fresh_bucket().await;
-    t.client
-        .create_bucket()
-        .bucket(&bucket)
-        .send()
-        .await
-        .unwrap();
+    let again = t.client.create_bucket().bucket(&bucket).send().await;
     t.client
         .delete_bucket()
         .bucket(&bucket)
         .send()
         .await
         .unwrap();
+    again.unwrap();
 }
 
 #[tokio::test]

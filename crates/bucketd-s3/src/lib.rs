@@ -3,6 +3,7 @@ mod auth;
 mod bucket_ops;
 mod error;
 mod op_table;
+mod unsupported;
 
 use bucketd_store::Store;
 use s3s::dto::{
