@@ -265,10 +265,16 @@ Operation → action mapping follows AWS's service authorization reference, incl
 | `MUCKET_FSYNC` | `on` | See §7 |
 | `MUCKET_TRUST_FORWARDED_PROTO` | `0` | See §8 |
 | `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK` | `on` | Block Public Access flags applied to new buckets |
+| `MUCKET_LOG_FORMAT` | `text` | `text` or `json` |
+| `MUCKET_CONFIG` | `/etc/mucket/mucket.toml` | Path of the TOML config file |
 
-Defaults above are the binary's and follow S3. **Container relaxations [call]:** the image sets `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off`, so a public bucket policy works without first calling `DeletePublicAccessBlock`. This is the only relaxation at design time; any added later goes in this paragraph and in `DEVIATIONS.md`.
+**Config file.** Every setting except `MUCKET_CONFIG` can also be given in a TOML file under its variable name without the `MUCKET_` prefix, lowercased (`root_access_key`, `data_dir`, `log_format`, …; `fsync` also accepts a TOML boolean). Precedence, highest first: environment variable (an empty value counts as unset) → config file → built-in default. The file is the one named by `MUCKET_CONFIG`, which must exist and be readable, or else `/etc/mucket/mucket.toml` if it exists. An unknown key, a wrong type or an invalid value in the file is a startup error (exit 2) naming the file and the key, even when the environment overrides that key. At startup the server logs which file it loaded and, per setting, whether the value came from env, file or default — never credential values.
 
-- Image: static musl binary on a minimal base, non-root user, `VOLUME /data`, `HEALTHCHECK` on `/-/health`.
+Defaults above are the binary's and follow S3. **Container relaxations [call]:** the image sets `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off` (once that setting exists, through its shipped config file), so a public bucket policy works without first calling `DeletePublicAccessBlock`. This is the only relaxation at design time; any added later goes in this paragraph and in `DEVIATIONS.md`.
+
+**No default credentials [call]:** neither the binary nor the image has built-in root credentials. The image's shipped `/etc/mucket/mucket.toml` sets only `data_dir = "/data"`, `api_addr = "0.0.0.0:9000"`, `region = "us-east-1"`, `fsync = "on"` and `log_format = "text"`; a container without credentials from env or a mounted config file exits 2 with a message naming `MUCKET_ROOT_ACCESS_KEY`. A well-known default key pair would make every forgotten deployment open.
+
+- Image: static musl binary on `scratch`, uid/gid `10001:10001`, `/data` owned by that user so a fresh named volume inherits it, `VOLUME /data`, `EXPOSE 9000`, `HEALTHCHECK` running `mucket healthcheck` (which loads the same config and probes `/-/health` on loopback with a 3 s timeout), shipped config at `/etc/mucket/mucket.toml`. Drain on SIGTERM takes up to 30 s, so containers need a stop timeout above Docker's default 10 s (`--stop-timeout 35`). `scripts/docker-build.sh`, `docker-export.sh` and `docker-smoke.sh` build, save and smoke-test it.
 - Logs: `tracing`, text or JSON. Every response carries `x-amz-request-id` and `x-amz-id-2`; the request id appears in logs and error bodies.
 - Graceful shutdown on SIGTERM: stop accepting, drain in-flight requests, checkpoint WAL.
 - Failures: metadata or disk errors → `500 InternalError`, logged with request id; a failed write never leaves a visible partial object.

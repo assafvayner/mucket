@@ -47,6 +47,52 @@ aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://demo
 aws --endpoint-url http://127.0.0.1:9000 s3 cp README.md s3://demo/readme
 ```
 
+## Docker
+
+The image is a statically linked (musl) `mucket` binary on `scratch`, running as uid/gid `10001:10001`, listening on port 9000, with its data in the `/data` volume. Build it for the host platform and load it into the local daemon:
+
+```bash
+scripts/docker-build.sh            # tag mucket:dev; pass another tag as the first argument
+```
+
+The image ships `/etc/mucket/mucket.toml` with `data_dir = "/data"`, `api_addr = "0.0.0.0:9000"`, `region = "us-east-1"`, `fsync = "on"` and `log_format = "text"`, and no credentials: the container exits with `MUCKET_ROOT_ACCESS_KEY must be set` until the root credentials are provided.
+
+Run with credentials from the environment and a named volume:
+
+```bash
+docker run -d --name mucket --stop-timeout 35 -p 9000:9000 -v mucket-data:/data \
+  -e MUCKET_ROOT_ACCESS_KEY=admin -e MUCKET_ROOT_SECRET_KEY=change-me mucket:dev
+```
+
+Or with a config file mounted over the shipped one (it replaces it, so repeat the keys you need; it must be readable by uid 10001), or mounted elsewhere and named by `MUCKET_CONFIG`:
+
+```bash
+docker run -d --name mucket --stop-timeout 35 -p 9000:9000 -v mucket-data:/data \
+  -v "$PWD/mucket.toml:/etc/mucket/mucket.toml:ro" mucket:dev
+```
+
+Environment variables still override the mounted file. A fresh named volume inherits `/data`'s ownership by uid 10001; a bind-mounted host directory must be writable by uid 10001.
+
+The image's `HEALTHCHECK` runs `mucket healthcheck`; `docker inspect --format '{{.State.Health.Status}}' mucket` reports `healthy` once the server answers.
+
+The server drains in-flight requests for up to 30 seconds on SIGTERM, longer than Docker's default 10-second stop timeout, so give it `--stop-timeout 35` on `docker run` (or `docker stop --time 35`), or in Compose:
+
+```yaml
+services:
+  mucket:
+    image: mucket:dev
+    stop_grace_period: 35s
+```
+
+Export the image to a tarball and import it elsewhere:
+
+```bash
+scripts/docker-export.sh           # writes dist/mucket-image.tar; args: [TAG] [OUT]
+docker load -i dist/mucket-image.tar
+```
+
+`scripts/docker-smoke.sh [TAG]` runs the image against the smoke client in `conformance/examples/smoke.rs`: put/get/list/delete, data surviving a restart, a second container reading the volume with credentials from a mounted config file, the no-credentials failure, and the uid. It removes every container and volume it creates.
+
 ## Testing
 
 ```bash
