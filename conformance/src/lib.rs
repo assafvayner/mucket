@@ -246,6 +246,10 @@ impl Target {
             }
             key_marker = page.next_key_marker().map(str::to_owned);
             id_marker = page.next_upload_id_marker().map(str::to_owned);
+            assert!(
+                key_marker.is_some() || id_marker.is_some(),
+                "ListMultipartUploads of {name} is truncated without next markers"
+            );
         }
         for (key, id) in open {
             self.client

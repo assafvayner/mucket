@@ -178,8 +178,9 @@ async fn declared_length_over_the_limit_is_rejected_immediately() {
     }
 }
 
-/// s3s demands a `Content-Length` for XML bodies before it reads any of them, so a chunked body
-/// of unbounded size is refused up front; with a declared length the limit above applies.
+/// With SigV4 header auth and an `UNSIGNED-PAYLOAD` or hex payload hash, s3s answers 411 for an
+/// XML body without `Content-Length` before reading any of it. Presigned, SigV2 and aws-chunked
+/// requests are read after auth up to the 20 MiB cap and then answered 411.
 #[tokio::test(flavor = "multi_thread")]
 async fn signed_chunked_xml_body_is_refused_without_reading_it() {
     let (addr, _dir) = start().await;

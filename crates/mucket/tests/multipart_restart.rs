@@ -519,6 +519,7 @@ async fn recopied_part_leaves_one_blob() {
             .unwrap();
     }
     assert_eq!(list_parts(&client, &id).await.len(), 1);
+    // The source object's blob plus the one surviving part blob.
     assert_eq!(blob_files(&settings.data_dir).len(), 2);
 }
 

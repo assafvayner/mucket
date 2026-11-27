@@ -1406,7 +1406,10 @@ async fn upload_part_copy_empty_source_and_replacement() {
         }
         Err(_) => None,
     };
-    let empty_body = get_body(&t, &bucket, "dest").await;
+    let empty_body = match &done_empty {
+        Some(Ok(_)) => Some(get_body(&t, &bucket, "dest").await),
+        _ => None,
+    };
 
     let id2 = create_upload(&t, &bucket, None).await;
     let source = copy_source(&bucket, "src");
@@ -1433,7 +1436,7 @@ async fn upload_part_copy_empty_source_and_replacement() {
 
     empty.unwrap();
     done_empty.unwrap().unwrap();
-    assert!(empty_body.is_empty());
+    assert!(empty_body.unwrap().is_empty());
     let first = first
         .copy_part_result()
         .unwrap()
