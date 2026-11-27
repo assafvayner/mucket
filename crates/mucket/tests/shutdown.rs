@@ -39,6 +39,9 @@ async fn start_with_drain_timeout(drain_timeout: Option<Duration>) -> Running {
         fsync: false,
         log_format: LogFormat::Text,
         socket_buffer: 1 << 20,
+        account_id: "123456789012".to_owned(),
+        trust_forwarded_proto: false,
+        default_public_access_block: true,
     })
     .await
     .unwrap();

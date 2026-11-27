@@ -2,6 +2,7 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
 use common::Mucket;
@@ -63,4 +64,65 @@ async fn env_overrides_the_config_file() {
     let region =
         reported_region(vec![("MUCKET_REGION", "us-west-2".to_owned())], "us-west-2").await;
     assert_eq!(region.as_deref(), Some("us-west-2"));
+}
+
+#[tokio::test]
+async fn iam_settings_come_from_the_file_and_the_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("mucket.toml");
+    fs::write(
+        &path,
+        format!(
+            "data_dir = {:?}\nfsync = false\nlog_format = \"json\"\n\
+             root_access_key = \"{ACCESS_KEY}\"\nroot_secret_key = \"{SECRET_KEY}\"\n\
+             account_id = \"111122223333\"\ntrust_forwarded_proto = 1\n\
+             default_public_access_block = \"off\"\n",
+            tmp.path().join("data").display().to_string(),
+        ),
+    )
+    .unwrap();
+    let mut server = Mucket::spawn(
+        tmp.path(),
+        "server",
+        vec![
+            ("MUCKET_CONFIG", path.display().to_string()),
+            ("MUCKET_ACCOUNT_ID", "123456789012".to_owned()),
+        ],
+    );
+    let line = server
+        .wait_for_log("configuration loaded", Duration::from_secs(30))
+        .await;
+    for field in [
+        r#""account_id":"env""#,
+        r#""trust_forwarded_proto":"file""#,
+        r#""default_public_access_block":"file""#,
+    ] {
+        assert!(line.contains(field), "{field}: {line}");
+    }
+    server.wait_healthy().await;
+}
+
+#[tokio::test]
+async fn bad_account_id_is_a_startup_error_naming_the_variable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = Mucket::spawn(
+        tmp.path(),
+        "server",
+        vec![
+            ("MUCKET_ROOT_ACCESS_KEY", ACCESS_KEY.to_owned()),
+            ("MUCKET_ROOT_SECRET_KEY", SECRET_KEY.to_owned()),
+            (
+                "MUCKET_DATA_DIR",
+                tmp.path().join("data").display().to_string(),
+            ),
+            ("MUCKET_ACCOUNT_ID", "12345".to_owned()),
+        ],
+    );
+    let status = server.wait_exit(Duration::from_secs(10)).await;
+    assert_eq!(status.code(), Some(2), "{}", server.stderr());
+    assert!(
+        server.stderr().contains("MUCKET_ACCOUNT_ID"),
+        "{}",
+        server.stderr()
+    );
 }

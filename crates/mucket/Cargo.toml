@@ -8,6 +8,7 @@ license.workspace = true
 anyhow = "1"
 base64.workspace = true
 bytes = "1"
+mucket-iam = { path = "../mucket-iam" }
 mucket-s3 = { path = "../mucket-s3" }
 mucket-store = { path = "../mucket-store" }
 percent-encoding = "2"

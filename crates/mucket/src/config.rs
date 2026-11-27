@@ -14,6 +14,7 @@ const DEFAULT_CONFIG_PATH: &str = "/etc/mucket/mucket.toml";
 const DEFAULT_DATA_DIR: &str = "/data";
 const DEFAULT_REGION: &str = "us-east-1";
 const DEFAULT_API_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9000);
+const DEFAULT_ACCOUNT_ID: &str = "000000000000";
 const DEFAULT_SOCKET_BUFFER: u32 = 256 * 1024;
 /// Below this the kernel's clamp leaves a buffer smaller than one loopback segment (64 KiB MSS).
 const MIN_SOCKET_BUFFER: u32 = 64 * 1024;
@@ -37,6 +38,11 @@ pub struct Config {
     pub log_format: LogFormat,
     /// `SO_RCVBUF` and `SO_SNDBUF` of API connections in bytes; 0 leaves kernel autotuning on.
     pub socket_buffer: u32,
+    pub account_id: String,
+    /// Whether `aws:SecureTransport` follows `X-Forwarded-Proto`.
+    pub trust_forwarded_proto: bool,
+    /// Whether new buckets get every Block Public Access flag.
+    pub default_public_access_block: bool,
 }
 
 impl fmt::Debug for Config {
@@ -51,6 +57,12 @@ impl fmt::Debug for Config {
             .field("fsync", &self.fsync)
             .field("log_format", &self.log_format)
             .field("socket_buffer", &self.socket_buffer)
+            .field("account_id", &self.account_id)
+            .field("trust_forwarded_proto", &self.trust_forwarded_proto)
+            .field(
+                "default_public_access_block",
+                &self.default_public_access_block,
+            )
             .finish()
     }
 }
@@ -86,6 +98,9 @@ pub struct Sources {
     pub fsync: Source,
     pub log_format: Source,
     pub socket_buffer: Source,
+    pub account_id: Source,
+    pub trust_forwarded_proto: Source,
+    pub default_public_access_block: Source,
 }
 
 impl Sources {
@@ -101,6 +116,9 @@ impl Sources {
             fsync = self.fsync.as_str(),
             log_format = self.log_format.as_str(),
             socket_buffer = self.socket_buffer.as_str(),
+            account_id = self.account_id.as_str(),
+            trust_forwarded_proto = self.trust_forwarded_proto.as_str(),
+            default_public_access_block = self.default_public_access_block.as_str(),
             "configuration loaded"
         );
     }
@@ -191,14 +209,7 @@ impl Config {
             })?,
             DEFAULT_API_ADDR,
         );
-        let (fsync, fsync_src) = or_default(
-            resolver.get(&FSYNC, "on or off", |raw| match raw {
-                Raw::Str("on") | Raw::Bool(true) => Some(true),
-                Raw::Str("off") | Raw::Bool(false) => Some(false),
-                Raw::Str(_) | Raw::Int(_) => None,
-            })?,
-            true,
-        );
+        let (fsync, fsync_src) = or_default(resolver.get(&FSYNC, "on or off", on_off)?, true);
         let (log_format, log_format_src) = or_default(
             resolver.get(&LOG_FORMAT, "text or json", |raw| match raw {
                 Raw::Str("text") => Some(LogFormat::Text),
@@ -214,6 +225,22 @@ impl Config {
                 socket_buffer,
             )?,
             DEFAULT_SOCKET_BUFFER,
+        );
+        let (account_id, account_id_src) = or_default(
+            resolver.get(&ACCOUNT_ID, "a 12-digit account id", account_id)?,
+            DEFAULT_ACCOUNT_ID.to_owned(),
+        );
+        let (trust_forwarded_proto, trust_forwarded_proto_src) = or_default(
+            resolver.get(&TRUST_FORWARDED_PROTO, "0 or 1", |raw| match raw {
+                Raw::Str("1") | Raw::Bool(true) | Raw::Int(1) => Some(true),
+                Raw::Str("0") | Raw::Bool(false) | Raw::Int(0) => Some(false),
+                Raw::Str(_) | Raw::Int(_) => None,
+            })?,
+            false,
+        );
+        let (default_public_access_block, default_public_access_block_src) = or_default(
+            resolver.get(&DEFAULT_PUBLIC_ACCESS_BLOCK, "on or off", on_off)?,
+            true,
         );
         let (root_access_key, root_access_key_src) =
             root_access_key.ok_or_else(|| ROOT_ACCESS_KEY.missing())?;
@@ -231,6 +258,9 @@ impl Config {
                 fsync,
                 log_format,
                 socket_buffer,
+                account_id,
+                trust_forwarded_proto,
+                default_public_access_block,
             },
             sources: Sources {
                 file: path,
@@ -243,6 +273,9 @@ impl Config {
                 fsync: fsync_src,
                 log_format: log_format_src,
                 socket_buffer: socket_buffer_src,
+                account_id: account_id_src,
+                trust_forwarded_proto: trust_forwarded_proto_src,
+                default_public_access_block: default_public_access_block_src,
             },
         })
     }
@@ -262,6 +295,9 @@ struct FileValues {
     fsync: Option<Value>,
     log_format: Option<Value>,
     socket_buffer: Option<Value>,
+    account_id: Option<Value>,
+    trust_forwarded_proto: Option<Value>,
+    default_public_access_block: Option<Value>,
 }
 
 /// One setting: its environment variable, its config-file key and where the file keeps it.
@@ -324,6 +360,22 @@ const SOCKET_BUFFER: Setting = Setting {
     var: "MUCKET_SOCKET_BUFFER",
     key: "socket_buffer",
     in_file: |f| f.socket_buffer.as_ref(),
+};
+
+const ACCOUNT_ID: Setting = Setting {
+    var: "MUCKET_ACCOUNT_ID",
+    key: "account_id",
+    in_file: |f| f.account_id.as_ref(),
+};
+const TRUST_FORWARDED_PROTO: Setting = Setting {
+    var: "MUCKET_TRUST_FORWARDED_PROTO",
+    key: "trust_forwarded_proto",
+    in_file: |f| f.trust_forwarded_proto.as_ref(),
+};
+const DEFAULT_PUBLIC_ACCESS_BLOCK: Setting = Setting {
+    var: "MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK",
+    key: "default_public_access_block",
+    in_file: |f| f.default_public_access_block.as_ref(),
 };
 
 /// A raw setting value: environment variables are strings, file values may also be booleans or integers.
@@ -428,6 +480,21 @@ fn domain(raw: Raw<'_>) -> Option<String> {
     Some(s)
 }
 
+fn on_off(raw: Raw<'_>) -> Option<bool> {
+    match raw {
+        Raw::Str("on") | Raw::Bool(true) => Some(true),
+        Raw::Str("off") | Raw::Bool(false) => Some(false),
+        Raw::Str(_) | Raw::Int(_) => None,
+    }
+}
+
+fn account_id(raw: Raw<'_>) -> Option<String> {
+    match raw {
+        Raw::Str(s) if s.len() == 12 && s.bytes().all(|b| b.is_ascii_digit()) => Some(s.to_owned()),
+        _ => None,
+    }
+}
+
 fn socket_buffer(raw: Raw<'_>) -> Option<u32> {
     let bytes = match raw {
         Raw::Str(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
@@ -507,6 +574,9 @@ mod tests {
                 fsync: Source::Default,
                 log_format: Source::Default,
                 socket_buffer: Source::Default,
+                account_id: Source::Default,
+                trust_forwarded_proto: Source::Default,
+                default_public_access_block: Source::Default,
             }
         );
     }
@@ -758,6 +828,167 @@ mod tests {
             let err = load(&vars, &[]).unwrap_err();
             assert!(err.to_string().contains(var), "{err}");
         }
+    }
+
+    #[test]
+    fn account_id_setting() {
+        let loaded = load(&KEYS, &[]).unwrap();
+        assert_eq!(loaded.config.account_id, "000000000000");
+        assert_eq!(loaded.sources.account_id, Source::Default);
+
+        let mut vars = KEYS.to_vec();
+        vars.push(("MUCKET_ACCOUNT_ID", "123456789012"));
+        let loaded = load(&vars, &[]).unwrap();
+        assert_eq!(loaded.config.account_id, "123456789012");
+        assert_eq!(loaded.sources.account_id, Source::Env);
+
+        let loaded = with_file(&KEYS, "account_id = \"111122223333\"").unwrap();
+        assert_eq!(loaded.config.account_id, "111122223333");
+        assert_eq!(loaded.sources.account_id, Source::File);
+
+        for bad in ["12345", "12345678901a", "1234567890123"] {
+            let mut vars = KEYS.to_vec();
+            vars.push(("MUCKET_ACCOUNT_ID", bad));
+            let err = load(&vars, &[]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        var: "MUCKET_ACCOUNT_ID",
+                        ..
+                    }
+                ),
+                "{bad}: {err:?}"
+            );
+            let err = with_file(&KEYS, &format!("account_id = \"{bad}\"")).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidKey {
+                        key: "account_id",
+                        ..
+                    }
+                ),
+                "{bad}: {err:?}"
+            );
+        }
+        let err = with_file(&KEYS, "account_id = 123456789012").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidKey {
+                    key: "account_id",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn trust_forwarded_proto_setting() {
+        let loaded = load(&KEYS, &[]).unwrap();
+        assert!(!loaded.config.trust_forwarded_proto);
+        assert_eq!(loaded.sources.trust_forwarded_proto, Source::Default);
+        for (value, expected) in [("1", true), ("0", false)] {
+            let mut vars = KEYS.to_vec();
+            vars.push(("MUCKET_TRUST_FORWARDED_PROTO", value));
+            let loaded = load(&vars, &[]).unwrap();
+            assert_eq!(loaded.config.trust_forwarded_proto, expected, "{value}");
+            assert_eq!(loaded.sources.trust_forwarded_proto, Source::Env);
+        }
+        let mut vars = KEYS.to_vec();
+        vars.push(("MUCKET_TRUST_FORWARDED_PROTO", "yes"));
+        let err = load(&vars, &[]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::Invalid {
+                    var: "MUCKET_TRUST_FORWARDED_PROTO",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        for toml in ["trust_forwarded_proto = true", "trust_forwarded_proto = 1"] {
+            let loaded = with_file(&KEYS, toml).unwrap();
+            assert!(loaded.config.trust_forwarded_proto, "{toml}");
+            assert_eq!(loaded.sources.trust_forwarded_proto, Source::File);
+        }
+        for toml in ["trust_forwarded_proto = false", "trust_forwarded_proto = 0"] {
+            assert!(
+                !with_file(&KEYS, toml).unwrap().config.trust_forwarded_proto,
+                "{toml}"
+            );
+        }
+        for toml in [
+            "trust_forwarded_proto = 2",
+            "trust_forwarded_proto = \"yes\"",
+        ] {
+            let err = with_file(&KEYS, toml).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidKey {
+                        key: "trust_forwarded_proto",
+                        ..
+                    }
+                ),
+                "{toml}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_public_access_block_setting() {
+        let loaded = load(&KEYS, &[]).unwrap();
+        assert!(loaded.config.default_public_access_block);
+        assert_eq!(loaded.sources.default_public_access_block, Source::Default);
+
+        let mut vars = KEYS.to_vec();
+        vars.push(("MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK", "off"));
+        let loaded = load(&vars, &[]).unwrap();
+        assert!(!loaded.config.default_public_access_block);
+        assert_eq!(loaded.sources.default_public_access_block, Source::Env);
+
+        let loaded = with_file(&KEYS, "default_public_access_block = false").unwrap();
+        assert!(!loaded.config.default_public_access_block);
+        assert_eq!(loaded.sources.default_public_access_block, Source::File);
+        let loaded = with_file(&KEYS, "default_public_access_block = \"on\"").unwrap();
+        assert!(loaded.config.default_public_access_block);
+
+        let mut vars = KEYS.to_vec();
+        vars.push(("MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK", "maybe"));
+        let err = load(&vars, &[]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::Invalid {
+                    var: "MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let err = with_file(&KEYS, "default_public_access_block = \"maybe\"").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidKey {
+                    key: "default_public_access_block",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn shipped_container_config_parses() {
+        let loaded = with_file(&KEYS, include_str!("../../../docker/mucket.toml")).unwrap();
+        assert!(!loaded.config.default_public_access_block);
+        assert_eq!(loaded.sources.default_public_access_block, Source::File);
+        assert_eq!(loaded.config.account_id, "000000000000");
     }
 
     #[derive(Clone, Default)]

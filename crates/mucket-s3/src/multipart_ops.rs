@@ -13,7 +13,7 @@ use s3s::dto::{
     CommonPrefix, CompleteMultipartUploadInput, CompleteMultipartUploadOutput,
     CreateMultipartUploadInput, CreateMultipartUploadOutput, ETag, Initiator,
     ListMultipartUploadsInput, ListMultipartUploadsOutput, ListPartsInput, ListPartsOutput,
-    MultipartUpload, Part, UploadPartInput, UploadPartOutput,
+    MultipartUpload, Owner, Part, UploadPartInput, UploadPartOutput,
 };
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
@@ -239,7 +239,7 @@ pub(crate) async fn list_parts(
         .map_err(to_s3_error)?;
     let algo = upload_algorithm(&upload)?;
     let next_marker = parts.last().map(|p| p.part_number as i32);
-    let owner = bucket_owner();
+    let owner = bucket_owner(s3);
     Ok(S3Response::new(ListPartsOutput {
         bucket: Some(input.bucket),
         key: Some(input.key),
@@ -269,8 +269,7 @@ pub(crate) async fn list_parts(
     }))
 }
 
-fn listed_upload(upload: Upload, encode: bool) -> MultipartUpload {
-    let owner = bucket_owner();
+fn listed_upload(upload: Upload, encode: bool, owner: Owner) -> MultipartUpload {
     MultipartUpload {
         checksum_algorithm: upload
             .checksum
@@ -342,7 +341,7 @@ pub(crate) async fn list_multipart_uploads(
         uploads: Some(
             page.uploads
                 .into_iter()
-                .map(|u| listed_upload(u, encode))
+                .map(|u| listed_upload(u, encode, bucket_owner(s3)))
                 .collect(),
         ),
         common_prefixes: Some(

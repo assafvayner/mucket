@@ -12,7 +12,7 @@ use crate::object_headers::last_modified;
 use crate::storage_class::listed_storage_class;
 use crate::unsupported::{check_list_object_versions, check_list_objects, check_list_objects_v2};
 use crate::versions::selector;
-use crate::{MucketS3, OWNER_DISPLAY_NAME, OWNER_ID};
+use crate::{MucketS3, OWNER_DISPLAY_NAME};
 
 const MAX_KEYS_LIMIT: i32 = 1000;
 
@@ -69,10 +69,10 @@ fn parse_max_keys(max_keys: Option<i32>) -> S3Result<i32> {
     }
 }
 
-pub(crate) fn bucket_owner() -> Owner {
+pub(crate) fn bucket_owner(s3: &MucketS3) -> Owner {
     Owner {
         display_name: Some(OWNER_DISPLAY_NAME.to_owned()),
-        id: Some(OWNER_ID.to_owned()),
+        id: Some(s3.owner_id.clone()),
     }
 }
 
@@ -107,7 +107,7 @@ pub(crate) async fn list_objects_v2(
         .await
         .map_err(to_s3_error)?;
 
-    let owner = input.fetch_owner.unwrap_or(false).then(bucket_owner);
+    let owner = input.fetch_owner.unwrap_or(false).then(|| bucket_owner(s3));
     let text = |s: String| if encode { url_encode(&s) } else { s };
     let key_count = page.objects.len() + page.common_prefixes.len();
     let contents: Vec<Object> = page
@@ -184,7 +184,7 @@ pub(crate) async fn list_objects(
                 .map(str::to_owned)
         })
         .flatten();
-    let owner = bucket_owner();
+    let owner = bucket_owner(s3);
     let contents: Vec<Object> = page
         .objects
         .into_iter()
@@ -295,7 +295,7 @@ pub(crate) async fn list_object_versions(
         .map_err(to_s3_error)?;
 
     let text = |s: String| if encode { url_encode(&s) } else { s };
-    let owner = bucket_owner();
+    let owner = bucket_owner(s3);
     let mut versions = Vec::new();
     let mut delete_markers = Vec::new();
     for version in page.versions {

@@ -1,26 +1,27 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::StatusCode;
-use mucket_store::{StoreError, Versioning};
+use mucket_store::{PublicAccessBlock, StoreError, Versioning};
 use s3s::dto::{
     Bucket, BucketCannedACL, BucketVersioningStatus, Buckets, CreateBucketInput,
     CreateBucketOutput, DeleteBucketInput, DeleteBucketOutput, DeleteBucketTaggingInput,
     DeleteBucketTaggingOutput, GetBucketLocationInput, GetBucketLocationOutput,
     GetBucketTaggingInput, GetBucketTaggingOutput, GetBucketVersioningInput,
     GetBucketVersioningOutput, HeadBucketInput, HeadBucketOutput, ListBucketsInput,
-    ListBucketsOutput, ObjectOwnership, Owner, PutBucketTaggingInput, PutBucketTaggingOutput,
+    ListBucketsOutput, ObjectOwnership, PutBucketTaggingInput, PutBucketTaggingOutput,
     PutBucketVersioningInput, PutBucketVersioningOutput, Timestamp,
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
+use crate::list_ops::bucket_owner;
 use crate::tagging::{TagSource, pairs, tag_set, validate_tags};
 use crate::unsupported::{
     check_delete_bucket_tagging, check_get_bucket_tagging, check_get_bucket_versioning,
     check_put_bucket_tagging, check_put_bucket_versioning, reject_expected_owner,
 };
-use crate::{MucketS3, OWNER_DISPLAY_NAME, OWNER_ID, StatusOverride};
+use crate::{MucketS3, StatusOverride};
 
 const DEFAULT_REGION: &str = "us-east-1";
 
@@ -103,7 +104,15 @@ pub(crate) async fn create_bucket(
     reject_unsupported(&req.input)?;
     check_location(&req.input, &s3.region)?;
     let name = req.input.bucket;
-    match s3.store.create_bucket(&name).await {
+    match s3
+        .store
+        .create_bucket_with(
+            &name,
+            s3.default_public_access_block
+                .then_some(PublicAccessBlock::ALL),
+        )
+        .await
+    {
         Ok(_) => {}
         Err(StoreError::BucketAlreadyExists) if s3.region == DEFAULT_REGION => {}
         Err(e) => return Err(to_s3_error(e)),
@@ -202,10 +211,7 @@ pub(crate) async fn list_buckets(
         buckets: Some(buckets),
         continuation_token,
         prefix: input.prefix.filter(|p| !p.is_empty()),
-        owner: Some(Owner {
-            id: Some(OWNER_ID.to_owned()),
-            display_name: Some(OWNER_DISPLAY_NAME.to_owned()),
-        }),
+        owner: Some(bucket_owner(s3)),
     }))
 }
 

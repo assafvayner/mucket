@@ -19,10 +19,16 @@
 # mounted config file.
 #
 # Other keys: root_access_key, root_secret_key, domain (base domain for
-# virtual-host addressing; unset means path-style only).
+# virtual-host addressing; unset means path-style only), account_id (account
+# id in ARNs and owner ids, default 000000000000), trust_forwarded_proto
+# (1 makes aws:SecureTransport follow X-Forwarded-Proto; default 0).
 
 data_dir = "/data"
 api_addr = "0.0.0.0:9000"
 region = "us-east-1"
 fsync = "on"
 log_format = "text"
+
+# New buckets are created without Block Public Access, so a public bucket policy works at once.
+# The binary's default is on, as on AWS.
+default_public_access_block = "off"

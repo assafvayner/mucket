@@ -27,6 +27,9 @@ cargo run --release -p mucket
 | `MUCKET_FSYNC` | `fsync` | `on` | `off` skips fsyncs, for throwaway test runs; the file also accepts `true`/`false` |
 | `MUCKET_LOG_FORMAT` | `log_format` | `text` | `text` or `json` |
 | `MUCKET_SOCKET_BUFFER` | `socket_buffer` | `262144` | `SO_RCVBUF` and `SO_SNDBUF` of API connections, in bytes: `0` or ≥ 65536 (whole number; the file also accepts a TOML integer); `0` leaves kernel autotuning on, smaller non-zero values are a startup error because the kernel would clamp them below one loopback segment; a value above `net.core.rmem_max` / `wmem_max` (212992 on stock kernels, below the default) is capped by the kernel and logged as a warning at startup |
+| `MUCKET_ACCOUNT_ID` | `account_id` | `000000000000` | Account id in ARNs and owner ids; a data directory keeps working under another value. Exactly 12 digits, given as a string |
+| `MUCKET_TRUST_FORWARDED_PROTO` | `trust_forwarded_proto` | `0` | `1` makes `aws:SecureTransport` follow `X-Forwarded-Proto`; set it only behind a proxy that overwrites the header. `0` or `1` (the file also accepts `true`/`false` and the integers `0`/`1`). `X-Forwarded-For` is never read: `aws:SourceIp` is always the TCP peer, so behind a reverse proxy it is the proxy's address |
+| `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK` | `default_public_access_block` | `on` | Block Public Access flags given to new buckets: `on` sets all four, as on AWS; `off` sets none; the file also accepts `true`/`false` |
 | `MUCKET_CONFIG` | | `/etc/mucket/mucket.toml` | Path of the TOML config file |
 | `RUST_LOG` | | `warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off` | Log filter; Mucket logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
 
@@ -64,7 +67,7 @@ The image is a statically linked (musl) `mucket` binary on `scratch`, running as
 scripts/docker-build.sh            # tag mucket:dev; pass another tag as the first argument
 ```
 
-The image ships `/etc/mucket/mucket.toml` with `data_dir = "/data"`, `api_addr = "0.0.0.0:9000"`, `region = "us-east-1"`, `fsync = "on"` and `log_format = "text"`, and no credentials: the container exits with `MUCKET_ROOT_ACCESS_KEY must be set` until the root credentials are provided.
+The image ships `/etc/mucket/mucket.toml` with `data_dir = "/data"`, `api_addr = "0.0.0.0:9000"`, `region = "us-east-1"`, `fsync = "on"`, `log_format = "text"` and `default_public_access_block = "off"`, and no credentials: the container exits with `MUCKET_ROOT_ACCESS_KEY must be set` until the root credentials are provided. `default_public_access_block = "off"` is the image's one relaxation of S3's defaults: new buckets are created without Block Public Access, so a public bucket policy works at once (the binary's default is `on`, as on AWS).
 
 Run with credentials from the environment and a named volume:
 

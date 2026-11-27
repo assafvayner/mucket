@@ -8,6 +8,7 @@ license.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 crc-fast = "=1.10.0"
+mucket-iam = { path = "../mucket-iam" }
 mucket-store = { path = "../mucket-store" }
 percent-encoding = "2"
 futures-util.workspace = true

@@ -1853,6 +1853,7 @@ dependencies = [
  "hyper-util",
  "md-5 0.10.6",
  "mime",
+ "mucket-iam",
  "mucket-s3",
  "mucket-store",
  "nix",
@@ -1891,6 +1892,7 @@ name = "mucket-iam"
 version = "0.1.0"
 dependencies = [
  "ipnet",
+ "s3s",
  "serde",
  "serde_json",
  "thiserror",
@@ -1905,6 +1907,7 @@ dependencies = [
  "crc-fast",
  "futures-util",
  "http 1.5.0",
+ "mucket-iam",
  "mucket-store",
  "percent-encoding",
  "s3s",

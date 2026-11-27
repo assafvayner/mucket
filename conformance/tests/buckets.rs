@@ -66,6 +66,64 @@ async fn list_buckets_sorted_with_creation_date() {
     assert!(listed.owner().is_some_and(|o| o.id().is_some()));
 }
 
+#[tokio::test]
+async fn owner_id_is_stable_and_canonical() {
+    let t = case("owner_id_is_stable_and_canonical").await;
+    let bucket = t.fresh_bucket().await;
+    let listed = t.client.list_buckets().send().await;
+    let put = t
+        .client
+        .put_object()
+        .bucket(&bucket)
+        .key("k")
+        .body(ByteStream::from_static(b"x"))
+        .send()
+        .await;
+    let objects = t.client.list_objects().bucket(&bucket).send().await;
+    let created = t
+        .client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key("mp")
+        .send()
+        .await;
+    let uploads = t
+        .client
+        .list_multipart_uploads()
+        .bucket(&bucket)
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    let owner_id = listed
+        .unwrap()
+        .owner()
+        .and_then(|o| o.id())
+        .unwrap()
+        .to_owned();
+    assert_eq!(owner_id.len(), 64, "{owner_id}");
+    assert!(
+        owner_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{owner_id}"
+    );
+    put.unwrap();
+    let objects = objects.unwrap();
+    assert_eq!(
+        objects.contents()[0].owner().and_then(|o| o.id()),
+        Some(owner_id.as_str())
+    );
+    created.unwrap();
+    let uploads = uploads.unwrap();
+    let upload = &uploads.uploads()[0];
+    assert_eq!(
+        upload.initiator().and_then(|i| i.id()),
+        Some(owner_id.as_str())
+    );
+    assert_eq!(upload.owner().and_then(|o| o.id()), Some(owner_id.as_str()));
+}
+
 async fn create_named(t: &conformance::Target, name: &str) {
     let mut req = t.client.create_bucket().bucket(name);
     if t.region != "us-east-1" {

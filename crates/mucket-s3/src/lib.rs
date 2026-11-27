@@ -15,6 +15,7 @@ mod tagging;
 mod unsupported;
 mod versions;
 
+use mucket_iam::owner_id;
 use mucket_store::Store;
 use s3s::dto::{
     AbortMultipartUploadInput, AbortMultipartUploadOutput, CompleteMultipartUploadInput,
@@ -42,7 +43,6 @@ pub use checksum::{BodyDigest, BodyDigestSlot, BodyHasher, digest_body};
 pub use error::to_s3_error;
 pub use op_table::{OP_TABLE, Support, support};
 
-pub const OWNER_ID: &str = "bd5a1c0e7f3b4d6892a0c1e3f5b7d9a1c3e5f7092b4d6f8a0c2e4a6c8e0b2d4f";
 pub const OWNER_DISPLAY_NAME: &str = "mucket";
 
 /// Response extension asking the HTTP layer to replace the status s3s serialized: s3s ignores
@@ -50,14 +50,34 @@ pub const OWNER_DISPLAY_NAME: &str = "mucket";
 #[derive(Clone, Copy, Debug)]
 pub struct StatusOverride(pub http::StatusCode);
 
+#[derive(Clone, Debug)]
+pub struct S3Settings {
+    pub region: String,
+    pub account_id: String,
+    pub default_public_access_block: bool,
+}
+
 pub struct MucketS3 {
     pub(crate) store: Store,
     pub(crate) region: String,
+    #[expect(
+        dead_code,
+        reason = "read by the bucket-policy handlers (plan 4, task 7)"
+    )]
+    pub(crate) account_id: String,
+    pub(crate) owner_id: String,
+    pub(crate) default_public_access_block: bool,
 }
 
 impl MucketS3 {
-    pub fn new(store: Store, region: String) -> Self {
-        Self { store, region }
+    pub fn new(store: Store, settings: S3Settings) -> Self {
+        Self {
+            store,
+            region: settings.region,
+            owner_id: owner_id(&settings.account_id),
+            account_id: settings.account_id,
+            default_public_access_block: settings.default_public_access_block,
+        }
     }
 }
 

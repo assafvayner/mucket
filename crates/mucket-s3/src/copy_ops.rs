@@ -424,6 +424,7 @@ mod tests {
     use mucket_store::{Completion, Deletion, NewPart, StoreOptions, VersionSelector};
 
     use super::*;
+    use crate::S3Settings;
 
     #[test]
     fn copy_source_parsing() {
@@ -579,7 +580,14 @@ mod tests {
     async fn copy_survives_concurrent_source_delete() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
-        let s3 = MucketS3::new(store.clone(), "us-east-1".to_owned());
+        let s3 = MucketS3::new(
+            store.clone(),
+            S3Settings {
+                region: "us-east-1".to_owned(),
+                account_id: "123456789012".to_owned(),
+                default_public_access_block: true,
+            },
+        );
         let src = store.create_bucket("src").await.unwrap();
         let dst = store.create_bucket("dst").await.unwrap();
         let bodies = vec![vec![0x01; 300_000], vec![0x02; 5], vec![0x03; 70_000]];

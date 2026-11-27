@@ -94,6 +94,11 @@ ops = ["GetBucketLocation"]
 verified = false
 deviation = "expected-bucket-owner: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner"
 
+# unverified: canonical-id shape; AWS's value is not derived from the account id
+[owner_id_is_stable_and_canonical]
+ops = ["ListBuckets", "ListObjects", "ListMultipartUploads", "PutObject"]
+verified = false
+
 [delete_non_empty_bucket]
 ops = ["PutObject", "DeleteBucket", "DeleteObject"]
 verified = false

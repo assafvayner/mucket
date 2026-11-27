@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +14,10 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1::Builder as ConnBuilder;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
-use mucket_s3::{Access, BodyDigestSlot, BodyHasher, MucketS3, RootAuth, StatusOverride};
+use mucket_iam::PeerInfo;
+use mucket_s3::{
+    Access, BodyDigestSlot, BodyHasher, MucketS3, RootAuth, S3Settings, StatusOverride,
+};
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
 use rand::Rng as _;
@@ -32,6 +35,7 @@ use crate::body_digest::DigestBody;
 use crate::config::Config;
 use crate::request_id::stamp_error_body;
 
+const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
 const HEALTH_PATH: &str = "/-/health";
 const REQUEST_ID_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -109,7 +113,14 @@ impl Server {
         )?;
 
         let region: Region = config.region.parse()?;
-        let mut builder = S3ServiceBuilder::new(MucketS3::new(store.clone(), config.region));
+        let mut builder = S3ServiceBuilder::new(MucketS3::new(
+            store.clone(),
+            S3Settings {
+                region: config.region,
+                account_id: config.account_id,
+                default_public_access_block: config.default_public_access_block,
+            },
+        ));
         builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(s3_config(
             region,
         )))));
@@ -128,6 +139,8 @@ impl Server {
         let service = HttpService {
             s3: builder.build(),
             host,
+            peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            trust_forwarded_proto: config.trust_forwarded_proto,
         };
 
         let (listener, socket_buffers) = bind_listener(config.api_addr, config.socket_buffer)
@@ -208,15 +221,21 @@ impl Server {
                 }
                 () = shutdown.as_mut() => break,
             };
-            let socket = match accepted {
-                Ok((socket, _)) => socket,
+            let (socket, peer) = match accepted {
+                Ok(accepted) => accepted,
                 Err(error) => {
                     tracing::error!(%error, "accepting connection");
                     tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 }
             };
-            let conn = http.serve_connection(TokioIo::new(socket), service.clone());
+            let conn = http.serve_connection(
+                TokioIo::new(socket),
+                HttpService {
+                    peer: peer.ip(),
+                    ..service.clone()
+                },
+            );
             let conn = graceful.watch(conn);
             connections.spawn(async move {
                 let _slot = slot;
@@ -333,6 +352,9 @@ struct HttpService {
     s3: S3Service,
     /// The same host parser s3s routes with, so the XML-body gate agrees with routing.
     host: Option<Arc<SingleDomain>>,
+    /// The connection's TCP peer; the template in `Server` holds a placeholder.
+    peer: IpAddr,
+    trust_forwarded_proto: bool,
 }
 
 type ResponseFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
@@ -342,7 +364,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
     type Error = HttpError;
     type Future = ResponseFuture;
 
-    fn call(&self, req: Request<Incoming>) -> Self::Future {
+    fn call(&self, mut req: Request<Incoming>) -> Self::Future {
         if req.uri().path() == HEALTH_PATH
             && (req.method() == Method::GET || req.method() == Method::HEAD)
         {
@@ -359,6 +381,8 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             method = %method,
             path = %path,
         );
+        let peer = peer_info(self.peer, req.headers(), self.trust_forwarded_proto);
+        req.extensions_mut().insert(peer);
         let s3 = self.s3.clone();
         let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers());
         Box::pin(async move {
@@ -559,6 +583,20 @@ fn new_id_2() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
     BASE64.encode(bytes)
+}
+
+/// `X-Forwarded-Proto` only decides `secure`, and only when trusted; the address is always the TCP peer's.
+fn peer_info(peer: IpAddr, headers: &HeaderMap, trust_forwarded_proto: bool) -> PeerInfo {
+    let secure = trust_forwarded_proto
+        && headers
+            .get(X_FORWARDED_PROTO)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
+    PeerInfo {
+        addr: peer.to_canonical(),
+        secure,
+    }
 }
 
 fn header_value(value: String) -> HeaderValue {
@@ -815,5 +853,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn peer_info_rules() {
+        let v4: IpAddr = "10.0.0.1".parse().unwrap();
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        let none = HeaderMap::new();
+        assert_eq!(peer_info(mapped, &none, false).addr, v4);
+        assert_eq!(peer_info(mapped, &none, true).addr, v4);
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(peer_info(v6, &none, false).addr, v6);
+
+        let proto = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-proto", HeaderValue::from_str(value).unwrap());
+            headers
+        };
+        assert_eq!(
+            peer_info(v4, &proto("https"), false),
+            PeerInfo {
+                addr: v4,
+                secure: false
+            }
+        );
+        assert!(peer_info(v4, &proto("https"), true).secure);
+        assert!(peer_info(v4, &proto("HTTPS, http"), true).secure);
+        assert!(peer_info(v4, &proto(" https "), true).secure);
+        assert!(!peer_info(v4, &proto("http"), true).secure);
+        assert!(!peer_info(v4, &proto("http, https"), true).secure);
+        assert!(!peer_info(v4, &none, true).secure);
+
+        let mut two = proto("http");
+        two.append("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(!peer_info(v4, &two, true).secure);
     }
 }

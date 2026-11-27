@@ -27,6 +27,7 @@ const CASES_TOML: &str = include_str!("../cases.toml");
 const TEST_ACCESS_KEY: &str = "muckettestkey";
 const TEST_SECRET_KEY: &str = "muckettestsecret";
 const TEST_REGION: &str = "us-east-1";
+const TEST_ACCOUNT_ID: &str = "123456789012";
 
 pub const MIB: usize = 1 << 20;
 
@@ -239,6 +240,8 @@ pub struct Target {
     pub access_key: String,
     pub secret_key: String,
     pub is_aws: bool,
+    /// The account the target's credentials belong to; empty on AWS until it is read from STS.
+    pub account_id: String,
     session_token: Option<String>,
 }
 
@@ -265,6 +268,7 @@ impl Target {
             access_key: TEST_ACCESS_KEY.to_owned(),
             secret_key: TEST_SECRET_KEY.to_owned(),
             is_aws: false,
+            account_id: TEST_ACCOUNT_ID.to_owned(),
             session_token: None,
         }
     }
@@ -288,6 +292,7 @@ impl Target {
             access_key: credentials.access_key_id().to_owned(),
             secret_key: credentials.secret_access_key().to_owned(),
             is_aws: true,
+            account_id: "".to_owned(),
             session_token: credentials.session_token().map(str::to_owned),
         }
     }
@@ -445,6 +450,9 @@ fn start_in_process_server() -> InProcess {
         fsync: false,
         log_format: LogFormat::Text,
         socket_buffer: 1 << 20,
+        account_id: TEST_ACCOUNT_ID.to_owned(),
+        trust_forwarded_proto: false,
+        default_public_access_block: true,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
