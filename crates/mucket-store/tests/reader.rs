@@ -88,7 +88,10 @@ async fn collect(reader: ObjectReader, range: Range<u64>, chunk: usize) -> Vec<u
 }
 
 async fn read_all(s: &Store, b: &Bucket, key: &str) -> Vec<u8> {
-    let (v, reader) = s.get_object(b, key).await.unwrap();
+    let (v, reader) = s
+        .get_object(b, key, &VersionSelector::Latest)
+        .await
+        .unwrap();
     collect(reader, 0..v.size, 64 << 10).await
 }
 
@@ -173,7 +176,10 @@ async fn ranges_across_parts_are_exact() {
     assert_eq!(v.parts_count, Some(5));
     for start in 0..14u64 {
         for end in start + 1..=14 {
-            let (_, reader) = s.get_object(&b, "k").await.unwrap();
+            let (_, reader) = s
+                .get_object(&b, "k", &VersionSelector::Latest)
+                .await
+                .unwrap();
             assert_eq!(
                 collect(reader, start..end, 2).await,
                 whole[start as usize..end as usize],
@@ -181,7 +187,10 @@ async fn ranges_across_parts_are_exact() {
             );
         }
     }
-    let (_, reader) = s.get_object(&b, "k").await.unwrap();
+    let (_, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     assert_eq!(reader.part_range(1), Some(0..3));
     assert_eq!(reader.part_range(3), Some(4..8));
     assert_eq!(reader.part_range(5), Some(9..14));
@@ -195,7 +204,10 @@ async fn multipart_reader_survives_overwrite_and_delete() {
     let b = s.create_bucket("a").await.unwrap();
     let bodies = vec![vec![0x01; MIB], vec![0x02; MIB], vec![0x03; MIB]];
     multipart(&s, &b, "k", &bodies).await;
-    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    let (v, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     put(&s, &b, "k", b"replacement").await;
     assert_eq!(
         s.delete_object(&b, "k", &VersionSelector::Latest)
@@ -205,7 +217,11 @@ async fn multipart_reader_survives_overwrite_and_delete() {
     );
     assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 3);
     assert_eq!(collect(reader, 0..v.size, 64 << 10).await, bodies.concat());
-    assert!(s.head_object(&b, "k").await.is_err());
+    assert!(
+        s.head_object(&b, "k", &VersionSelector::Latest)
+            .await
+            .is_err()
+    );
     assert_emptied(&bucket_dir(d.path(), &b)).await;
 }
 
@@ -234,7 +250,10 @@ async fn gc_skips_blobs_pinned_by_reader() {
     let bodies = vec![vec![1; 64 << 10], vec![2; 64 << 10], vec![3; 64 << 10]];
     multipart(&s, &b, "k", &bodies).await;
     age_all(&bucket_dir(d.path(), &b), 2 * GRACE);
-    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    let (v, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     assert_eq!(
         s.delete_object(&b, "k", &VersionSelector::Latest)
             .await
@@ -254,7 +273,10 @@ async fn deferred_unlink_lost_in_crash_is_collected() {
         let s = open_with_grace(d.path());
         let b = s.create_bucket("a").await.unwrap();
         multipart(&s, &b, "k", &[b"one".to_vec(), b"two".to_vec()]).await;
-        let (_, reader) = s.get_object(&b, "k").await.unwrap();
+        let (_, reader) = s
+            .get_object(&b, "k", &VersionSelector::Latest)
+            .await
+            .unwrap();
         assert_eq!(
             s.delete_object(&b, "k", &VersionSelector::Latest)
                 .await
@@ -266,7 +288,7 @@ async fn deferred_unlink_lost_in_crash_is_collected() {
     };
     let s = open_with_grace(d.path());
     assert!(matches!(
-        s.head_object(&b, "k").await,
+        s.head_object(&b, "k", &VersionSelector::Latest).await,
         Err(StoreError::NoSuchKey)
     ));
     let files = files_under(&bucket_dir(d.path(), &b));
@@ -313,7 +335,7 @@ async fn complete_rechecks_etags_in_transaction() {
     assert_eq!(listed.len(), 2);
     assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 2);
     assert!(matches!(
-        s.head_object(&b, "k").await,
+        s.head_object(&b, "k", &VersionSelector::Latest).await,
         Err(StoreError::NoSuchKey)
     ));
     s.complete_upload(&b, "k", &id, completion(&[&parts[0], &parts[1]]))
@@ -408,7 +430,10 @@ async fn ten_thousand_parts() {
     let v = multipart(&s, &b, "k", &bodies).await;
     assert_eq!(v.parts_count, Some(10_000));
     assert_eq!(v.size, 10_000);
-    let (got, reader) = s.get_object(&b, "k").await.unwrap();
+    let (got, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     assert_eq!(got.parts_count, Some(10_000));
     assert_eq!(reader.part_range(10_000), Some(9_999..10_000));
     assert_eq!(
@@ -461,7 +486,10 @@ async fn reader_survives_delete_bucket() {
     let b = s.create_bucket("a").await.unwrap();
     let bodies = vec![vec![0x01; MIB], vec![0x02; MIB], vec![0x03; MIB]];
     multipart(&s, &b, "k", &bodies).await;
-    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    let (v, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     assert_eq!(
         s.delete_object(&b, "k", &VersionSelector::Latest)
             .await
@@ -480,7 +508,10 @@ async fn single_blob_reader_survives_delete_bucket() {
     let b = s.create_bucket("a").await.unwrap();
     let body = vec![0x07; 3 * MIB];
     put(&s, &b, "k", &body).await;
-    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    let (v, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     assert_eq!(
         s.delete_object(&b, "k", &VersionSelector::Latest)
             .await
@@ -498,7 +529,10 @@ async fn delete_bucket_without_readers_removes_dir() {
     let s = open(d.path());
     let b = s.create_bucket("a").await.unwrap();
     multipart(&s, &b, "k", &[b"p1".to_vec(), b"p2".to_vec()]).await;
-    let (_, reader) = s.get_object(&b, "k").await.unwrap();
+    let (_, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     drop(reader);
     assert_eq!(
         s.delete_object(&b, "k", &VersionSelector::Latest)
@@ -517,7 +551,10 @@ async fn gc_keeps_pinned_orphan_bucket_dir_until_reader_drops() {
     let b = s.create_bucket("a").await.unwrap();
     let bodies = vec![vec![1; 64 << 10], vec![2; 64 << 10]];
     multipart(&s, &b, "k", &bodies).await;
-    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    let (v, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     assert_eq!(
         s.delete_object(&b, "k", &VersionSelector::Latest)
             .await
@@ -576,7 +613,10 @@ async fn truncated_part_file_is_a_stream_error() {
         .unwrap()
         .set_len(3)
         .unwrap();
-    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    let (v, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     let (read, failed) = stream_result(reader, v.size).await;
     assert!(failed, "stream ended cleanly after {read} bytes");
     assert!(read < 24);
@@ -590,7 +630,10 @@ async fn removed_part_file_is_a_stream_error() {
     let bodies = vec![b"first---".to_vec(), b"second--".to_vec()];
     multipart(&s, &b, "k", &bodies).await;
     fs::remove_file(part_file(&bucket_dir(d.path(), &b), b"second--")).unwrap();
-    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    let (v, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     let (read, failed) = stream_result(reader, v.size).await;
     assert!(failed, "stream ended cleanly after {read} bytes");
     assert_eq!(read, 8);
@@ -638,4 +681,41 @@ async fn retried_completion_must_list_the_completed_parts() {
             "{what}"
         );
     }
+}
+
+#[tokio::test]
+async fn reader_of_deleted_version_finishes() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open_with_grace(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    s.set_bucket_versioning(&b, true).await.unwrap();
+    let bodies = vec![vec![1; 64 << 10], vec![2; 64 << 10], vec![3; 64 << 10]];
+    let m1 = multipart(&s, &b, "k", &bodies).await;
+    let v2 = put(&s, &b, "k", b"second").await;
+    let m1_sel = VersionSelector::parse(Some(&m1.version_id)).unwrap();
+    let v2_sel = VersionSelector::parse(Some(&v2.version_id)).unwrap();
+    let (r1_version, r1) = s.get_object(&b, "k", &m1_sel).await.unwrap();
+    let (r2_version, r2) = s.get_object(&b, "k", &v2_sel).await.unwrap();
+    s.delete_object(&b, "k", &m1_sel).await.unwrap();
+    s.delete_object(&b, "k", &v2_sel).await.unwrap();
+    put(&s, &b, "k", b"third").await;
+    let dir = bucket_dir(d.path(), &b);
+    age_all(&dir, 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    assert_eq!(files_under(&dir).len(), 4);
+    assert_eq!(
+        collect(r1, 0..r1_version.size, 64 << 10).await,
+        bodies.concat()
+    );
+    assert_eq!(collect(r2, 0..r2_version.size, 64 << 10).await, b"second");
+    for _ in 0..500 {
+        if files_under(&dir).len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let left = files_under(&dir);
+    assert_eq!(left.len(), 1);
+    assert_eq!(fs::read(&left[0]).unwrap(), b"third");
+    assert_eq!(read_all(&s, &b, "k").await, b"third");
 }

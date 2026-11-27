@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -24,6 +25,12 @@ pub enum StoreError {
     InvalidVersionId,
     #[error("no such version")]
     NoSuchVersion,
+    #[error("the addressed version is a delete marker")]
+    DeleteMarker {
+        version_id: String,
+        last_modified: SystemTime,
+        explicit: bool,
+    },
     #[error("no such upload")]
     NoSuchUpload,
     #[error("a listed part was not uploaded or its ETag does not match")]

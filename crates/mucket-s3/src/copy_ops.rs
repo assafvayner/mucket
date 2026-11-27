@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use mucket_store::{
     Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoredChecksum,
-    WriteCondition,
+    VersionSelector, WriteCondition,
 };
 use s3s::dto::{
     CopyObjectInput, CopyObjectOutput, CopyObjectResult, CopyPartResult, CopySource, ETag,
@@ -86,7 +86,7 @@ pub(crate) async fn open_copy_source(
     let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
     let (version, reader) = s3
         .store
-        .get_object(&bucket, key)
+        .get_object(&bucket, key, &VersionSelector::Latest)
         .await
         .map_err(to_s3_error)?;
     conds.check(&version)?;
@@ -517,7 +517,10 @@ mod tests {
     }
 
     async fn read_all(store: &Store, bucket: &Bucket, key: &str) -> Vec<u8> {
-        let (version, reader) = store.get_object(bucket, key).await.unwrap();
+        let (version, reader) = store
+            .get_object(bucket, key, &VersionSelector::Latest)
+            .await
+            .unwrap();
         let chunks: Vec<_> = reader
             .into_stream(0..version.size, 7)
             .try_collect()

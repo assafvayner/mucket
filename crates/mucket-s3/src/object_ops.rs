@@ -333,7 +333,7 @@ pub(crate) async fn get_object(
         .map_err(to_s3_error)?;
     let (version, reader) = s3
         .store
-        .get_object(&bucket, &req.input.key)
+        .get_object(&bucket, &req.input.key, &VersionSelector::Latest)
         .await
         .map_err(to_s3_error)?;
     check_preconditions(
@@ -384,14 +384,14 @@ pub(crate) async fn head_object(
         Some(number) => {
             let (version, location) = s3
                 .store
-                .head_part(&bucket, &req.input.key, number)
+                .head_part(&bucket, &req.input.key, &VersionSelector::Latest, number)
                 .await
                 .map_err(to_s3_error)?;
             (version, Some(location.ok_or_else(invalid_part_number)?))
         }
         None => (
             s3.store
-                .head_object(&bucket, &req.input.key)
+                .head_object(&bucket, &req.input.key, &VersionSelector::Latest)
                 .await
                 .map_err(to_s3_error)?,
             None,
@@ -510,7 +510,7 @@ pub(crate) async fn get_object_tagging(
         .map_err(to_s3_error)?;
     let version = s3
         .store
-        .head_object(&bucket, &req.input.key)
+        .head_object(&bucket, &req.input.key, &VersionSelector::Latest)
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(GetObjectTaggingOutput {
@@ -535,7 +535,7 @@ pub(crate) async fn put_object_tagging(
         TagSource::ObjectBody,
     )?;
     s3.store
-        .set_object_tags(&bucket, &req.input.key, tags)
+        .set_object_tags(&bucket, &req.input.key, &VersionSelector::Latest, tags)
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(PutObjectTaggingOutput::default()))
@@ -552,7 +552,12 @@ pub(crate) async fn delete_object_tagging(
         .await
         .map_err(to_s3_error)?;
     s3.store
-        .set_object_tags(&bucket, &req.input.key, BTreeMap::new())
+        .set_object_tags(
+            &bucket,
+            &req.input.key,
+            &VersionSelector::Latest,
+            BTreeMap::new(),
+        )
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(DeleteObjectTaggingOutput::default()))

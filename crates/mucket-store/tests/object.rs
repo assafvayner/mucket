@@ -44,7 +44,10 @@ async fn read_all(reader: ObjectReader) -> Vec<u8> {
 }
 
 async fn get_bytes(store: &Store, bucket: &Bucket, key: &str) -> (ObjectVersion, Vec<u8>) {
-    let (v, reader) = store.get_object(bucket, key).await.unwrap();
+    let (v, reader) = store
+        .get_object(bucket, key, &VersionSelector::Latest)
+        .await
+        .unwrap();
     (v, read_all(reader).await)
 }
 
@@ -97,7 +100,10 @@ async fn put_get_round_trip() {
     assert_eq!(got.last_modified, v.last_modified);
     assert_eq!(got.meta, v.meta);
     assert_eq!(body, b"hello world");
-    let head = s.head_object(&b, "k").await.unwrap();
+    let head = s
+        .head_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     assert_eq!(head.etag, v.etag);
     assert_eq!(head.last_modified, v.last_modified);
 }
@@ -153,11 +159,11 @@ async fn delete_then_get_is_no_such_key() {
         Deletion::Plain { existed: true }
     );
     assert!(matches!(
-        s.get_object(&b, "k").await,
+        s.get_object(&b, "k", &VersionSelector::Latest).await,
         Err(StoreError::NoSuchKey)
     ));
     assert!(matches!(
-        s.head_object(&b, "k").await,
+        s.head_object(&b, "k", &VersionSelector::Latest).await,
         Err(StoreError::NoSuchKey)
     ));
     assert_eq!(
@@ -194,7 +200,10 @@ async fn open_reader_survives_overwrite_and_delete() {
     let s = open(d.path());
     let b = s.create_bucket("a").await.unwrap();
     put(&s, &b, "k", &vec![0x01; LEN]).await;
-    let (_, reader) = s.get_object(&b, "k").await.unwrap();
+    let (_, reader) = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     put(&s, &b, "k", &vec![0x02; LEN]).await;
     assert_eq!(
         s.delete_object(&b, "k", &VersionSelector::Latest)
@@ -258,7 +267,10 @@ async fn meta_round_trips() {
     };
     let s = open(d.path());
     let b = s.get_bucket("a").await.unwrap();
-    let v = s.head_object(&b, "k").await.unwrap();
+    let v = s
+        .head_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     assert_eq!(v.meta, meta);
     assert_eq!(v.last_modified, put_v.last_modified);
     assert_eq!(v.etag, put_v.etag);
@@ -374,7 +386,10 @@ async fn missing_blob_file_is_an_error_not_no_such_key() {
     for f in files_under(&bucket_dir(d.path(), &b)) {
         fs::remove_file(f).unwrap();
     }
-    let err = s.get_object(&b, "k").await.unwrap_err();
+    let err = s
+        .get_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap_err();
     assert!(!matches!(err, StoreError::NoSuchKey), "{err:?}");
 }
 
@@ -444,7 +459,7 @@ async fn get_during_overwrites_always_returns_a_whole_version() {
             let mut reads = 0u32;
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 let (v, reader) = s
-                    .get_object(&b, "k")
+                    .get_object(&b, "k", &VersionSelector::Latest)
                     .await
                     .unwrap_or_else(|e| panic!("get failed after {reads} reads: {e:?}"));
                 let buf = read_all(reader).await;
@@ -574,17 +589,29 @@ async fn set_object_tags_keeps_etag_and_last_modified() {
     let s = open(d.path());
     let b = s.create_bucket("a").await.unwrap();
     let before = put(&s, &b, "k", b"data").await;
-    s.set_object_tags(&b, "k", tags(&[("a", "1")]))
+    s.set_object_tags(&b, "k", &VersionSelector::Latest, tags(&[("a", "1")]))
         .await
         .unwrap();
-    let after = s.head_object(&b, "k").await.unwrap();
+    let after = s
+        .head_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     assert_eq!(after.etag, before.etag);
     assert_eq!(after.last_modified, before.last_modified);
     assert_eq!(after.meta.tags, tags(&[("a", "1")]));
-    s.set_object_tags(&b, "k", BTreeMap::new()).await.unwrap();
-    assert!(s.head_object(&b, "k").await.unwrap().meta.tags.is_empty());
+    s.set_object_tags(&b, "k", &VersionSelector::Latest, BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(
+        s.head_object(&b, "k", &VersionSelector::Latest)
+            .await
+            .unwrap()
+            .meta
+            .tags
+            .is_empty()
+    );
     let err = s
-        .set_object_tags(&b, "missing", BTreeMap::new())
+        .set_object_tags(&b, "missing", &VersionSelector::Latest, BTreeMap::new())
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::NoSuchKey), "{err:?}");
@@ -597,9 +624,14 @@ async fn tags_round_trip_and_survive_reopen() {
         let s = open(d.path());
         let b = s.create_bucket("a").await.unwrap();
         put(&s, &b, "k", b"data").await;
-        s.set_object_tags(&b, "k", tags(&[("a", "1"), ("b", "x y")]))
-            .await
-            .unwrap();
+        s.set_object_tags(
+            &b,
+            "k",
+            &VersionSelector::Latest,
+            tags(&[("a", "1"), ("b", "x y")]),
+        )
+        .await
+        .unwrap();
         put(&s, &b, "other", b"data").await;
     }
     let s = open(d.path());
@@ -607,7 +639,7 @@ async fn tags_round_trip_and_survive_reopen() {
     let (v, _) = get_bytes(&s, &b, "k").await;
     assert_eq!(v.meta.tags, tags(&[("a", "1"), ("b", "x y")]));
     assert!(
-        s.head_object(&b, "other")
+        s.head_object(&b, "other", &VersionSelector::Latest)
             .await
             .unwrap()
             .meta
@@ -615,5 +647,12 @@ async fn tags_round_trip_and_survive_reopen() {
             .is_empty()
     );
     put(&s, &b, "k", b"replaced").await;
-    assert!(s.head_object(&b, "k").await.unwrap().meta.tags.is_empty());
+    assert!(
+        s.head_object(&b, "k", &VersionSelector::Latest)
+            .await
+            .unwrap()
+            .meta
+            .tags
+            .is_empty()
+    );
 }

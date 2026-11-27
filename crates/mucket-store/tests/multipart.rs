@@ -5,7 +5,8 @@ use std::time::{Duration, SystemTime};
 use futures_util::TryStreamExt as _;
 use mucket_store::{
     Bucket, ChecksumKind, Completion, NewPart, ObjectMeta, ObjectVersion, PartInfo, Store,
-    StoreError, StoreOptions, StoredChecksum, Upload, UploadListQuery, WriteCondition,
+    StoreError, StoreOptions, StoredChecksum, Upload, UploadListQuery, VersionSelector,
+    WriteCondition,
 };
 
 const GRACE: Duration = Duration::from_secs(3600);
@@ -406,7 +407,10 @@ fn completion(listed: &[(u32, &str)], min_part_size: u64) -> Completion {
 }
 
 async fn read_all(s: &Store, b: &Bucket, key: &str) -> Vec<u8> {
-    let (v, reader) = s.get_object(b, key).await.unwrap();
+    let (v, reader) = s
+        .get_object(b, key, &VersionSelector::Latest)
+        .await
+        .unwrap();
     let chunks: Vec<_> = reader
         .into_stream(0..v.size, 64 << 10)
         .try_collect()
@@ -512,7 +516,10 @@ async fn completed_object_survives_reopen() {
         (b, up.upload_id.clone(), up, done, listed)
     };
     let s = open(d.path());
-    let v = s.head_object(&b, "k").await.unwrap();
+    let v = s
+        .head_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
     assert_eq!(v.etag, "combined-etag");
     assert_eq!(v.size, 12);
     assert_eq!(v.parts_count, Some(2));
@@ -615,7 +622,13 @@ async fn reopen_between_every_step_preserves_state() {
         Err(StoreError::NoSuchUpload)
     ));
     assert_eq!(read_all(&s, &b, "k").await, b"part-onepart-two-replaced");
-    assert_eq!(s.head_object(&b, "k").await.unwrap().etag, done.etag);
+    assert_eq!(
+        s.head_object(&b, "k", &VersionSelector::Latest)
+            .await
+            .unwrap()
+            .etag,
+        done.etag
+    );
     for f in files_under(&bucket_dir(d.path(), &b)) {
         age(&f, 2 * GRACE);
     }
@@ -860,7 +873,11 @@ async fn part_checksums_survive_reopen_into_manifest() {
 
     let s = reopen(s);
     assert_eq!(
-        s.head_object(&b, "k").await.unwrap().meta.checksum,
+        s.head_object(&b, "k", &VersionSelector::Latest)
+            .await
+            .unwrap()
+            .meta
+            .checksum,
         Some(object.clone())
     );
     let retried = s
@@ -916,13 +933,44 @@ async fn head_part_ranges() {
     let b = s.create_bucket("a").await.unwrap();
     complete_three(&s, &b, "k", [b"abc", b"d", b"efgh"]).await;
     let range = |loc: Option<mucket_store::PartLocation>| loc.map(|l| l.range);
-    assert_eq!(range(s.head_part(&b, "k", 1).await.unwrap().1), Some(0..3));
-    let (version, second) = s.head_part(&b, "k", 2).await.unwrap();
+    assert_eq!(
+        range(
+            s.head_part(&b, "k", &VersionSelector::Latest, 1)
+                .await
+                .unwrap()
+                .1
+        ),
+        Some(0..3)
+    );
+    let (version, second) = s
+        .head_part(&b, "k", &VersionSelector::Latest, 2)
+        .await
+        .unwrap();
     assert_eq!(version.parts_count, Some(3));
     assert_eq!(range(second), Some(3..4));
-    assert_eq!(range(s.head_part(&b, "k", 3).await.unwrap().1), Some(4..8));
-    assert!(s.head_part(&b, "k", 4).await.unwrap().1.is_none());
-    assert!(s.head_part(&b, "k", 0).await.unwrap().1.is_none());
+    assert_eq!(
+        range(
+            s.head_part(&b, "k", &VersionSelector::Latest, 3)
+                .await
+                .unwrap()
+                .1
+        ),
+        Some(4..8)
+    );
+    assert!(
+        s.head_part(&b, "k", &VersionSelector::Latest, 4)
+            .await
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert!(
+        s.head_part(&b, "k", &VersionSelector::Latest, 0)
+            .await
+            .unwrap()
+            .1
+            .is_none()
+    );
 
     let mut w = s.begin_blob().await.unwrap();
     w.write(b"hello").await.unwrap();
@@ -934,12 +982,22 @@ async fn head_part_ranges() {
     )
     .await
     .unwrap();
-    let (version, first) = s.head_part(&b, "single", 1).await.unwrap();
+    let (version, first) = s
+        .head_part(&b, "single", &VersionSelector::Latest, 1)
+        .await
+        .unwrap();
     assert_eq!(version.parts_count, None);
     assert_eq!(range(first), Some(0..5));
-    assert!(s.head_part(&b, "single", 2).await.unwrap().1.is_none());
+    assert!(
+        s.head_part(&b, "single", &VersionSelector::Latest, 2)
+            .await
+            .unwrap()
+            .1
+            .is_none()
+    );
     assert!(matches!(
-        s.head_part(&b, "missing", 1).await,
+        s.head_part(&b, "missing", &VersionSelector::Latest, 1)
+            .await,
         Err(StoreError::NoSuchKey)
     ));
 }
@@ -950,7 +1008,10 @@ async fn object_parts_pages() {
     let s = open(d.path());
     let b = s.create_bucket("a").await.unwrap();
     complete_three(&s, &b, "k", [b"abc", b"d", b"efgh"]).await;
-    let (_, first, truncated) = s.object_parts(&b, "k", 0, 2).await.unwrap();
+    let (_, first, truncated) = s
+        .object_parts(&b, "k", &VersionSelector::Latest, 0, 2)
+        .await
+        .unwrap();
     assert_eq!(
         first
             .iter()
@@ -959,7 +1020,10 @@ async fn object_parts_pages() {
         [(1, 3), (2, 1)]
     );
     assert!(truncated);
-    let (_, rest, truncated) = s.object_parts(&b, "k", 2, 2).await.unwrap();
+    let (_, rest, truncated) = s
+        .object_parts(&b, "k", &VersionSelector::Latest, 2, 2)
+        .await
+        .unwrap();
     assert_eq!(rest.iter().map(|p| p.part_number).collect::<Vec<_>>(), [3]);
     assert!(!truncated);
     assert!(rest[0].checksum.is_none());
@@ -974,7 +1038,10 @@ async fn object_parts_pages() {
     )
     .await
     .unwrap();
-    let (version, parts, truncated) = s.object_parts(&b, "single", 0, 1000).await.unwrap();
+    let (version, parts, truncated) = s
+        .object_parts(&b, "single", &VersionSelector::Latest, 0, 1000)
+        .await
+        .unwrap();
     assert_eq!(version.parts_count, None);
     assert!(parts.is_empty() && !truncated);
 }

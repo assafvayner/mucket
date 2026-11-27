@@ -1,4 +1,4 @@
-use mucket_store::ObjectPartInfo;
+use mucket_store::{ObjectPartInfo, VersionSelector};
 use s3s::dto::{
     Checksum, ETag, GetObjectAttributesInput, GetObjectAttributesOutput, GetObjectAttributesParts,
     ObjectAttributes, ObjectPart,
@@ -77,11 +77,17 @@ pub(crate) async fn get_object_attributes(
         .map_err(to_s3_error)?;
     let (version, parts, truncated) = if wanted.object_parts {
         s3.store
-            .object_parts(&bucket, &input.key, marker as u32, max_parts as u32)
+            .object_parts(
+                &bucket,
+                &input.key,
+                &VersionSelector::Latest,
+                marker as u32,
+                max_parts as u32,
+            )
             .await
     } else {
         s3.store
-            .head_object(&bucket, &input.key)
+            .head_object(&bucket, &input.key, &VersionSelector::Latest)
             .await
             .map(|version| (version, Vec::new(), false))
     }

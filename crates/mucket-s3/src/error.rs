@@ -4,7 +4,7 @@ use s3s::{S3Error, s3_error};
 pub fn to_s3_error(e: StoreError) -> S3Error {
     match e {
         StoreError::NoSuchBucket => s3_error!(NoSuchBucket),
-        StoreError::NoSuchKey => s3_error!(NoSuchKey),
+        StoreError::NoSuchKey | StoreError::DeleteMarker { .. } => s3_error!(NoSuchKey),
         StoreError::NoSuchUpload => s3_error!(NoSuchUpload),
         StoreError::InvalidVersionId => {
             s3_error!(InvalidArgument, "Invalid version id specified")

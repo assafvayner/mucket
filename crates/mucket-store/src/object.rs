@@ -220,16 +220,24 @@ pub(crate) fn find_version(
     }
 }
 
-/// The latest version of the key unless it is a delete marker.
-pub(crate) fn latest(
+/// The version `sel` names for a read: a missing row is `NoSuchKey` for the latest version and
+/// `NoSuchVersion` for an explicit one; a delete marker is `DeleteMarker`.
+pub(crate) fn resolve_object(
     conn: &Connection,
     bucket_id: i64,
     key: &str,
-) -> rusqlite::Result<Option<(ObjectVersion, Stored)>> {
-    Ok(
-        find_version(conn, bucket_id, key, &VersionSelector::Latest)?
-            .filter(|(version, _)| !version.is_delete_marker),
-    )
+    sel: &VersionSelector,
+) -> Result<(ObjectVersion, Stored), StoreError> {
+    match find_version(conn, bucket_id, key, sel)? {
+        Some((version, _)) if version.is_delete_marker => Err(StoreError::DeleteMarker {
+            version_id: version.version_id,
+            last_modified: version.last_modified,
+            explicit: sel.is_explicit(),
+        }),
+        Some(found) => Ok(found),
+        None if sel.is_explicit() => Err(StoreError::NoSuchVersion),
+        None => Err(StoreError::NoSuchKey),
+    }
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -672,18 +680,18 @@ impl Store {
         &self,
         bucket: &Bucket,
         key: &str,
+        sel: &VersionSelector,
     ) -> Result<ObjectVersion, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let key = key.to_owned();
+        let sel = sel.clone();
         self.inner
             .db
             .read(move |conn| {
                 let tx = conn.transaction()?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
-                latest(&tx, bucket_id, &key)?
-                    .map(|(v, _)| v)
-                    .ok_or(StoreError::NoSuchKey)
+                resolve_object(&tx, bucket_id, &key, &sel).map(|(v, _)| v)
             })
             .await
     }
@@ -692,10 +700,12 @@ impl Store {
         &self,
         bucket: &Bucket,
         key: &str,
+        sel: &VersionSelector,
     ) -> Result<(ObjectVersion, ObjectReader), StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let key = key.to_owned();
+        let sel = sel.clone();
         let data_dir = self.inner.data_dir.clone();
         let pins = self.inner.pins.clone();
         let (version, reader) = self
@@ -709,18 +719,15 @@ impl Store {
                     let found = {
                         let tx = conn.transaction()?;
                         ensure_bucket(&tx, bucket_id, &uuid)?;
-                        match latest(&tx, bucket_id, &key)? {
-                            Some((
-                                version,
-                                Stored {
-                                    blob_id: Some(id), ..
-                                },
-                            )) => Found::Single(version, id),
-                            Some((version, Stored { seq, blob_id: None })) => {
-                                let parts = manifest(&tx, seq)?;
-                                Found::Parts(version, seq, parts)
-                            }
-                            None => return Err(StoreError::NoSuchKey),
+                        let (version, stored) = resolve_object(&tx, bucket_id, &key, &sel)?;
+                        if version.parts_count.is_some() {
+                            let parts = manifest(&tx, stored.seq)?;
+                            Found::Parts(version, stored.seq, parts)
+                        } else {
+                            let blob_id = stored.blob_id.ok_or_else(|| {
+                                std::io::Error::other("single-blob version has no blob id")
+                            })?;
+                            Found::Single(version, blob_id)
                         }
                     };
                     match found {
@@ -787,31 +794,37 @@ impl Store {
         &self,
         bucket: &Bucket,
         key: &str,
+        sel: &VersionSelector,
         tags: BTreeMap<String, String>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<ObjectVersion, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
-        let key_bytes = key.as_bytes().to_vec();
-        let tags = to_json(&tags)?;
-        self.inner
+        let key = key.to_owned();
+        let sel = sel.clone();
+        let tags_json = to_json(&tags)?;
+        let version = self
+            .inner
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
-                let updated = tx.execute(
-                    "UPDATE versions SET tags = ?3 WHERE bucket_id = ?1 AND key = ?2 \
-                     AND is_latest = 1 AND is_delete_marker = 0",
-                    params![bucket_id, key_bytes, tags],
+                let (mut version, stored) = resolve_object(&tx, bucket_id, &key, &sel)?;
+                tx.execute(
+                    "UPDATE versions SET tags = ?4 WHERE bucket_id = ?1 AND key = ?2 AND seq = ?3",
+                    params![bucket_id, key.as_bytes(), stored.seq, tags_json],
                 )?;
-                if updated == 0 {
-                    return Err(StoreError::NoSuchKey);
-                }
                 tx.commit()?;
-                Ok(())
+                version.meta.tags = tags;
+                Ok(version)
             })
             .await?;
-        tracing::debug!(bucket = %bucket.name, key, "object tags set");
-        Ok(())
+        tracing::debug!(
+            bucket = %bucket.name,
+            key = version.key,
+            version_id = version.version_id,
+            "object tags set"
+        );
+        Ok(version)
     }
 
     pub async fn delete_object(

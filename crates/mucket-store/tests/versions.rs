@@ -1,11 +1,15 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use futures_util::TryStreamExt as _;
 use mucket_store::{
     Bucket, Deletion, ListQuery, ObjectMeta, ObjectVersion, Store, StoreError, StoreOptions,
     VersionSelector, Versioning, WriteCondition,
 };
+
+const GRACE: Duration = Duration::from_secs(3600);
 
 fn open(dir: &Path) -> Store {
     Store::open(
@@ -16,6 +20,32 @@ fn open(dir: &Path) -> Store {
         },
     )
     .unwrap()
+}
+
+fn open_with_grace(dir: &Path) -> Store {
+    Store::open(
+        dir,
+        StoreOptions {
+            fsync: false,
+            gc_grace: GRACE,
+        },
+    )
+    .unwrap()
+}
+
+fn age(path: &Path, by: Duration) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - by)
+        .unwrap();
+}
+
+fn age_all(dir: &Path, by: Duration) {
+    for f in files_under(dir) {
+        age(&f, by);
+    }
 }
 
 fn files_under(dir: &Path) -> Vec<PathBuf> {
@@ -77,8 +107,8 @@ async fn put(s: &Store, b: &Bucket, key: &str, bytes: &[u8]) -> ObjectVersion {
         .unwrap()
 }
 
-async fn get_bytes(s: &Store, b: &Bucket, key: &str) -> Vec<u8> {
-    let (_, reader) = s.get_object(b, key).await.unwrap();
+async fn get_bytes(s: &Store, b: &Bucket, key: &str, sel: &VersionSelector) -> Vec<u8> {
+    let (_, reader) = s.get_object(b, key, sel).await.unwrap();
     let chunks: Vec<_> = reader
         .into_stream(0..u64::MAX, 64 << 10)
         .try_collect()
@@ -173,7 +203,13 @@ async fn enabled_put_keeps_old_versions() {
         ]
     );
     assert_eq!(blob_files(d.path(), &b), 3);
-    assert_eq!(s.head_object(&b, "k").await.unwrap().etag, c.etag);
+    assert_eq!(
+        s.head_object(&b, "k", &VersionSelector::Latest)
+            .await
+            .unwrap()
+            .etag,
+        c.etag
+    );
     assert_invariant(&s).await;
 }
 
@@ -200,7 +236,10 @@ async fn suspended_put_replaces_noncurrent_null_version() {
     put(&s, &b, "k", b"n2").await;
     assert_eq!(rows(d.path(), "k").len(), 2);
     assert_eq!(blob_files(d.path(), &b), 2);
-    assert_eq!(get_bytes(&s, &b, "k").await, b"n2");
+    assert_eq!(
+        get_bytes(&s, &b, "k", &VersionSelector::Latest).await,
+        b"n2"
+    );
     assert_invariant(&s).await;
 }
 
@@ -218,8 +257,8 @@ async fn enabled_delete_inserts_marker() {
     );
     assert_eq!(blob_files(d.path(), &b), 1);
     assert!(matches!(
-        s.head_object(&b, "k").await,
-        Err(StoreError::NoSuchKey)
+        s.head_object(&b, "k", &VersionSelector::Latest).await,
+        Err(StoreError::DeleteMarker { .. })
     ));
     marker_id(delete(&s, &b, "k", &VersionSelector::Latest).await);
     assert_eq!(rows(d.path(), "k").len(), 3);
@@ -485,5 +524,245 @@ async fn list_objects_cost_ignores_noncurrent_versions_and_markers() {
     assert!(page.objects.is_empty());
     assert!(!page.is_truncated);
     assert_eq!(s.last_list_rows_fetched(), 0);
+    assert_invariant(&s).await;
+}
+
+fn assert_marker(r: Result<(), StoreError>, id: &str, want_explicit: bool) {
+    match r {
+        Err(StoreError::DeleteMarker {
+            version_id,
+            last_modified,
+            explicit,
+        }) => {
+            assert_eq!(version_id, id);
+            assert_eq!(explicit, want_explicit);
+            let age = SystemTime::now()
+                .duration_since(last_modified)
+                .unwrap_or_default();
+            assert!(age < Duration::from_secs(5), "{age:?}");
+        }
+        other => panic!("expected a delete marker, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn reads_address_versions() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = bucket(&s, Versioning::Enabled).await;
+    let v1 = put(&s, &b, "k", b"one").await;
+    let v2 = put(&s, &b, "k", b"second").await;
+    let latest = s
+        .head_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
+    assert_eq!(latest.version_id, v2.version_id);
+    assert!(latest.is_latest);
+    let old = s
+        .head_object(&b, "k", &by_id(&v1.version_id))
+        .await
+        .unwrap();
+    assert_eq!(old.size, 3);
+    assert_eq!(old.etag, v1.etag);
+    assert!(!old.is_latest);
+    assert_eq!(get_bytes(&s, &b, "k", &by_id(&v1.version_id)).await, b"one");
+    assert!(matches!(
+        s.head_object(&b, "k", &VersionSelector::Null).await,
+        Err(StoreError::NoSuchVersion)
+    ));
+    let other = put(&s, &b, "other", b"o").await;
+    assert!(matches!(
+        s.head_object(&b, "k", &by_id(&other.version_id)).await,
+        Err(StoreError::NoSuchVersion)
+    ));
+    assert!(matches!(
+        s.head_object(&b, "missing", &VersionSelector::Latest).await,
+        Err(StoreError::NoSuchKey)
+    ));
+    assert!(matches!(
+        s.head_object(&b, "missing", &VersionSelector::Null).await,
+        Err(StoreError::NoSuchVersion)
+    ));
+    assert_invariant(&s).await;
+}
+
+#[tokio::test]
+async fn null_version_addressable_in_every_state() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = bucket(&s, Versioning::Unversioned).await;
+    put(&s, &b, "k", b"first").await;
+    assert_eq!(
+        get_bytes(&s, &b, "k", &VersionSelector::Null).await,
+        b"first"
+    );
+    s.set_bucket_versioning(&b, true).await.unwrap();
+    put(&s, &b, "k", b"v1").await;
+    assert_eq!(
+        get_bytes(&s, &b, "k", &VersionSelector::Null).await,
+        b"first"
+    );
+    assert_eq!(
+        get_bytes(&s, &b, "k", &VersionSelector::Latest).await,
+        b"v1"
+    );
+    s.set_bucket_versioning(&b, false).await.unwrap();
+    assert_eq!(
+        get_bytes(&s, &b, "k", &VersionSelector::Null).await,
+        b"first"
+    );
+    assert_eq!(
+        get_bytes(&s, &b, "k", &VersionSelector::Latest).await,
+        b"v1"
+    );
+    assert_invariant(&s).await;
+}
+
+#[tokio::test]
+async fn delete_marker_reads() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = bucket(&s, Versioning::Enabled).await;
+    let v1 = put(&s, &b, "k", b"v1").await;
+    let m = marker_id(delete(&s, &b, "k", &VersionSelector::Latest).await);
+    for (sel, explicit) in [(VersionSelector::Latest, false), (by_id(&m), true)] {
+        assert_marker(s.head_object(&b, "k", &sel).await.map(drop), &m, explicit);
+        assert_marker(s.get_object(&b, "k", &sel).await.map(drop), &m, explicit);
+        assert_marker(
+            s.set_object_tags(&b, "k", &sel, BTreeMap::new())
+                .await
+                .map(drop),
+            &m,
+            explicit,
+        );
+        assert_marker(s.head_part(&b, "k", &sel, 1).await.map(drop), &m, explicit);
+        assert_marker(
+            s.object_parts(&b, "k", &sel, 0, 1000).await.map(drop),
+            &m,
+            explicit,
+        );
+    }
+    s.head_object(&b, "k", &by_id(&v1.version_id))
+        .await
+        .unwrap();
+    assert_invariant(&s).await;
+}
+
+#[tokio::test]
+async fn tags_are_per_version() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = bucket(&s, Versioning::Enabled).await;
+    let v1 = put(&s, &b, "k", b"v1").await;
+    put(&s, &b, "k", b"v2").await;
+    let tags = BTreeMap::from([("a".to_owned(), "1".to_owned())]);
+    let tagged = s
+        .set_object_tags(&b, "k", &by_id(&v1.version_id), tags.clone())
+        .await
+        .unwrap();
+    assert_eq!(tagged.version_id, v1.version_id);
+    assert_eq!(tagged.meta.tags, tags);
+    let latest = s
+        .head_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
+    assert!(latest.meta.tags.is_empty());
+    let old = s
+        .head_object(&b, "k", &by_id(&v1.version_id))
+        .await
+        .unwrap();
+    assert_eq!(old.meta.tags, tags);
+    assert_eq!(old.etag, v1.etag);
+    assert_eq!(old.last_modified, v1.last_modified);
+    assert_eq!(rows(d.path(), "k").len(), 2);
+    assert_invariant(&s).await;
+}
+
+#[tokio::test]
+async fn gc_keeps_aged_noncurrent_versions() {
+    let d = tempfile::tempdir().unwrap();
+    let bodies: [&[u8]; 3] = [b"one", b"two", b"three"];
+    let (b, ids) = {
+        let s = open_with_grace(d.path());
+        let b = bucket(&s, Versioning::Enabled).await;
+        let mut ids = Vec::new();
+        for body in bodies {
+            ids.push(put(&s, &b, "k", body).await.version_id);
+        }
+        delete(&s, &b, "k", &VersionSelector::Latest).await;
+        age_all(&bucket_dir(d.path(), &b), 2 * GRACE);
+        assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+        (b, ids)
+    };
+    let s = open_with_grace(d.path());
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    for (id, body) in ids.iter().zip(bodies) {
+        assert_eq!(get_bytes(&s, &b, "k", &by_id(id)).await, body);
+    }
+    assert_invariant(&s).await;
+}
+
+#[tokio::test]
+async fn crash_between_delete_commit_and_unlink_leaves_orphan_only() {
+    let d = tempfile::tempdir().unwrap();
+    let (b, v1, v2, path) = {
+        let s = open_with_grace(d.path());
+        let b = bucket(&s, Versioning::Enabled).await;
+        let v1 = put(&s, &b, "k", b"one").await;
+        let files = files_under(&bucket_dir(d.path(), &b));
+        assert_eq!(files.len(), 1);
+        let path = files[0].clone();
+        let v2 = put(&s, &b, "k", b"two").await;
+        let bytes = fs::read(&path).unwrap();
+        delete(&s, &b, "k", &by_id(&v1.version_id)).await;
+        assert!(!path.exists());
+        fs::write(&path, bytes).unwrap();
+        (b, v1, v2, path)
+    };
+    let s = open_with_grace(d.path());
+    assert!(matches!(
+        s.head_object(&b, "k", &by_id(&v1.version_id)).await,
+        Err(StoreError::NoSuchVersion)
+    ));
+    assert_invariant(&s).await;
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    age(&path, 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 1);
+    assert!(!path.exists());
+    assert_eq!(get_bytes(&s, &b, "k", &by_id(&v2.version_id)).await, b"two");
+}
+
+#[tokio::test]
+async fn crash_between_install_and_commit_adds_no_version() {
+    let d = tempfile::tempdir().unwrap();
+    let (b, v1) = {
+        let s = open_with_grace(d.path());
+        let b = bucket(&s, Versioning::Enabled).await;
+        let v1 = put(&s, &b, "k", b"v1").await;
+        let mut w = s.begin_blob().await.unwrap();
+        w.write(b"uncommitted").await.unwrap();
+        let pending = w.finish().await.unwrap();
+        let id = pending
+            .tmp_path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let prefix = bucket_dir(d.path(), &b).join(&id[..2]);
+        fs::create_dir_all(&prefix).unwrap();
+        fs::rename(pending.tmp_path(), prefix.join(&id)).unwrap();
+        drop(pending);
+        (b, v1)
+    };
+    let s = open_with_grace(d.path());
+    assert_eq!(rows(d.path(), "k"), [(v1.version_id.clone(), true, false)]);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    age_all(&bucket_dir(d.path(), &b), 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 1);
+    assert_eq!(
+        get_bytes(&s, &b, "k", &VersionSelector::Latest).await,
+        b"v1"
+    );
     assert_invariant(&s).await;
 }

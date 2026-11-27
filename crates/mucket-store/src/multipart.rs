@@ -10,8 +10,9 @@ use crate::bucket::{Bucket, bucket_state, ensure_bucket, now_ms};
 use crate::error::StoreError;
 use crate::list::{Cursor, find, start_after_cursor, successor};
 use crate::object::{
-    COLUMNS, ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, VersionRow, WriteCondition,
-    check_condition, from_ms, from_row, hex, json_map, latest, next_seq, push_version, to_json,
+    COLUMNS, ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, VersionRow, VersionSelector,
+    WriteCondition, check_condition, from_ms, from_row, hex, json_map, next_seq, push_version,
+    resolve_object, to_json,
 };
 use crate::open::Store;
 
@@ -618,24 +619,25 @@ impl Store {
             .await
     }
 
-    /// The latest version of `key` and where its part `part_number` lies; `None` if it has no such
+    /// The version `sel` names and where its part `part_number` lies; `None` if it has no such
     /// part. A single-blob object has one part, the whole object.
     pub async fn head_part(
         &self,
         bucket: &Bucket,
         key: &str,
+        sel: &VersionSelector,
         part_number: u32,
     ) -> Result<(ObjectVersion, Option<PartLocation>), StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let key = key.to_owned();
+        let sel = sel.clone();
         self.inner
             .db
             .read(move |conn| {
                 let tx = conn.transaction()?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
-                let (version, stored) =
-                    latest(&tx, bucket_id, &key)?.ok_or(StoreError::NoSuchKey)?;
+                let (version, stored) = resolve_object(&tx, bucket_id, &key, &sel)?;
                 if version.parts_count.is_none() {
                     let location = (part_number == 1).then_some(PartLocation {
                         range: 0..version.size,
@@ -663,25 +665,26 @@ impl Store {
             .await
     }
 
-    /// Up to `max` parts of the latest version of `key` numbered above `after`, in order; the
+    /// Up to `max` parts of the version `sel` names numbered above `after`, in order; the
     /// flag says whether more follow. Empty for a single-blob object.
     pub async fn object_parts(
         &self,
         bucket: &Bucket,
         key: &str,
+        sel: &VersionSelector,
         after: u32,
         max: u32,
     ) -> Result<(ObjectVersion, Vec<ObjectPartInfo>, bool), StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let key = key.to_owned();
+        let sel = sel.clone();
         self.inner
             .db
             .read(move |conn| {
                 let tx = conn.transaction()?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
-                let (version, stored) =
-                    latest(&tx, bucket_id, &key)?.ok_or(StoreError::NoSuchKey)?;
+                let (version, stored) = resolve_object(&tx, bucket_id, &key, &sel)?;
                 if version.parts_count.is_none() || max == 0 {
                     return Ok((version, Vec::new(), false));
                 }

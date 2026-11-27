@@ -163,9 +163,12 @@ async fn stale_bucket_handle_never_reaches_a_new_bucket() {
         let blob = w.finish().await.unwrap();
         let put = s.put_object(handle, "k", blob, ObjectMeta::default()).await;
         assert!(matches!(put, Err(StoreError::NoSuchBucket)), "{put:?}");
-        let get = s.get_object(handle, "k").await.map(|(v, _)| v);
+        let get = s
+            .get_object(handle, "k", &VersionSelector::Latest)
+            .await
+            .map(|(v, _)| v);
         assert!(matches!(get, Err(StoreError::NoSuchBucket)), "{get:?}");
-        let head = s.head_object(handle, "k").await;
+        let head = s.head_object(handle, "k", &VersionSelector::Latest).await;
         assert!(matches!(head, Err(StoreError::NoSuchBucket)), "{head:?}");
         let list = s
             .list_objects(
@@ -183,7 +186,13 @@ async fn stale_bucket_handle_never_reaches_a_new_bucket() {
             "{delete:?}"
         );
     }
-    assert_eq!(s.head_object(&new, "k").await.unwrap().size, 1);
+    assert_eq!(
+        s.head_object(&new, "k", &VersionSelector::Latest)
+            .await
+            .unwrap()
+            .size,
+        1
+    );
 }
 
 #[tokio::test]
