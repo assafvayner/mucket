@@ -112,24 +112,24 @@ Unchanged from the baseline. Small PUTs are bound by fsync on EBS (CPU 22 %). La
 
 ### Socket buffer cap (2026-11-27)
 
-Fix for defect 1 above: `SO_RCVBUF` / `SO_SNDBUF` set on the listening socket from the new setting `MUCKET_SOCKET_BUFFER` (default 1 MiB, Linux applies 2 MiB; `0` = autotuning, the previous behaviour). See [docs/notes.md](notes.md#socket-receive-buffers-can-oom-kill-a-256-mib-container).
+Fix for defect 1 above: `SO_RCVBUF` / `SO_SNDBUF` set on the listening socket from the new setting `MUCKET_SOCKET_BUFFER` (default 256 KiB, Linux applies 512 KiB; `0` = autotuning, the previous behaviour). 1 MiB was the first candidate default and was rejected on the c128 result below. See [docs/notes.md](notes.md#socket-receive-buffers-can-oom-kill-a-256-mib-container).
 
-> Same EBS caveat (every disk write and fsync is a network round trip) and **n = 1 for every cell**; within ~4 % is noise. **Loopback caveat:** client and server share the host, so RTT is ~0 and a fixed buffer costs nothing here. Over a real link one connection is capped at roughly buffer / RTT (1 MiB at 50 ms ≈ 20 MiB/s; 256 KiB ≈ 5 MiB/s).
+> Same EBS caveat (every disk write and fsync is a network round trip) and **n = 1 for every cell**; within ~4 % is noise. **Loopback caveat:** client and server share the host, so RTT is ~0 and a fixed buffer costs nothing here. Over a real link one connection is capped at roughly buffer / RTT (256 KiB default at 50 ms ≈ 5 MiB/s; 1 MiB ≈ 20 MiB/s).
 
 **Method.** Image `mucket:sockbuf` `sha256:f1a2a93f…`, 19,432,970 bytes, built from bb85524; `mucket-bench` from the same tree. `scripts/bench.sh` gained `PHASES=SOCKBUF` (size-mix writes, then 1 GB put/get c1 × 4, 5 MB put c32 and c128, MP at part concurrency 8), `SOCKET_BUFFER` (passed to every container as `MUCKET_SOCKET_BUFFER`), and `sock` plus `memory.current` in the 0.2 s samples (`sock_peak_mib`, `current_peak_mib` in `results.jsonl`). **Time box:** one 30-minute box, 19:35:26–20:05:26 UTC; measuring took 19:35:26–19:53:02 (17 min 36 s) in three script runs: the `SOCKBUF` preset (19:35–19:41), then, after the c128 kill, follow-up cells at 256 KiB and `0` (19:41:53–19:46:37 and 19:48:14–19:53:02). Nothing planned was skipped. Data: `dist/bench-sockbuf{,-f1…-f8}/`.
 
-| Cell (256 MiB / 1 CPU, fsync on) | After Plan 2 (autotuning) | 1 MiB (default) | 256 KiB | `0` (autotuning, this build) |
+| Cell (256 MiB / 1 CPU, fsync on) | After Plan 2 (autotuning) | **256 KiB (default)** | 1 MiB (rejected) | `0` (autotuning, this build) |
 | --- | --- | --- | --- | --- |
-| Size-mix writes c16, 500 keys, 180 s | OOM-killed ~101 s (`sock` 237 MiB) | **122.7 MiB/s, 0 errors**; `sock` peak 29.5 MiB | **122.3 MiB/s, 0 errors**; `sock` 7.9 MiB | OOM-killed ~104 s (`sock 246231040`) |
-| 1 GB PUT c1 (4 objects) | 128.2 MiB/s | 128.3 MiB/s | 128.2 MiB/s | |
+| Size-mix writes c16, 500 keys, 180 s | OOM-killed ~101 s (`sock` 237 MiB) | **122.3 MiB/s, 0 errors**; `sock` peak 7.9 MiB | 122.7 MiB/s, 0 errors; `sock` 29.5 MiB | OOM-killed ~104 s (`sock 246231040`) |
+| 1 GB PUT c1 (4 objects) | 128.2 MiB/s | 128.2 MiB/s | 128.3 MiB/s | |
 | 1 GB GET c1 (4 keys, from EBS) | 125.6 MiB/s | 125.6 MiB/s | 125.6 MiB/s | |
-| 5 MB PUT c32 | 118.1 MiB/s; unaccounted 26 MiB | 115.5 MiB/s (−2 %); `sock` 61.6 MiB | 116.7 MiB/s; `sock` 15.9 MiB | |
-| 5 MB PUT c128 | 109.1 MiB/s; unaccounted 39 MiB | **OOM-killed within 0.2 s** (`sock 257294336`) | 109.0 MiB/s; `sock` 63.4 MiB | 108.0 MiB/s; `sock` 31.0 MiB |
-| 1 GB multipart, 8 MiB parts, 8 in flight | 125.0 MiB/s (3rd object in its container) | 137.6 MiB/s (1st object) | 137.7 MiB/s (1st object) | |
-| GET of that multipart object | 127.8 MiB/s (pc1 object) | 126.5 MiB/s | 127.6 MiB/s | |
+| 5 MB PUT c32 | 118.1 MiB/s; unaccounted 26 MiB | 116.7 MiB/s; `sock` 15.9 MiB | 115.5 MiB/s (−2 %); `sock` 61.6 MiB | |
+| 5 MB PUT c128 | 109.1 MiB/s; unaccounted 39 MiB | 109.0 MiB/s; `sock` 63.4 MiB | **OOM-killed within 0.2 s** (`sock 257294336`) | 108.0 MiB/s; `sock` 31.0 MiB |
+| 1 GB multipart, 8 MiB parts, 8 in flight | 125.0 MiB/s (3rd object in its container) | 137.7 MiB/s (1st object) | 137.6 MiB/s (1st object) | |
+| GET of that multipart object | 127.8 MiB/s (pc1 object) | 127.6 MiB/s | 126.5 MiB/s | |
 
-- **Cell (a), the size mix:** fixed at both sizes: 0 errors, no kill, throughput as before Plan 2 (123 MiB/s). At 1 MiB: `memory.peak` 259.7 MiB, which is the page cache filling the limit (`file` peak 238.9 MiB, dirty + writeback 86 MiB), anon 8.2 MiB, anon + kernel 21.8 MiB, `sock` 29.5 MiB. The control with `0` was killed like the original, so the fix, not run-to-run luck, made the difference.
-- **New failure at 1 MiB: 5 MB PUT c128.** While EBS is the bottleneck every connection fills its whole buffer, so `sock` ≈ connections × 2 × `socket_buffer`: 61.6 MiB at c32 (32 × 2 MiB = 64), 63.4 MiB at c128 with 256 KiB (128 × 512 KiB = 64), and 128 × 2 MiB = 256 MiB at c128 with 1 MiB, the whole limit. Kernel report: `anon 8900608`, `file 540672`, `sock 257294336`. Autotuning keeps many short uploads small (31 MiB at c128) and lets few long ones grow large (the size mix), which is why the old behaviour failed the mix but passed c128.
+- **Cell (a), the size mix:** fixed at both sizes: 0 errors, no kill, throughput as before Plan 2 (123 MiB/s). Memory was measured in detail at 1 MiB: `memory.peak` 259.7 MiB, which is the page cache filling the limit (`file` peak 238.9 MiB, dirty + writeback 86 MiB), anon 8.2 MiB, anon + kernel 21.8 MiB, `sock` 29.5 MiB. The control with `0` was killed like the original, so the fix, not run-to-run luck, made the difference.
+- **Why 1 MiB was rejected: 5 MB PUT c128.** While EBS is the bottleneck every connection fills its whole buffer, so `sock` ≈ connections × 2 × `socket_buffer`: 61.6 MiB at c32 (32 × 2 MiB = 64), 63.4 MiB at c128 with 256 KiB (128 × 512 KiB = 64), and 128 × 2 MiB = 256 MiB at c128 with 1 MiB, the whole limit. Kernel report: `anon 8900608`, `file 540672`, `sock 257294336`. Autotuning keeps many short uploads small (31 MiB at c128) and lets few long ones grow large (the size mix), which is why the old behaviour failed the mix but passed c128.
 - **Throughput:** no cell moved beyond noise at 1 MiB or 256 KiB. The multipart pc8 rise (125 → 138 MiB/s) is the arrangement, not the fix: here it was the container's first 1 GB object, which partly fits in dirty page cache, as pc1 (139.9) was in the After-Plan-2 run.
 - **Not measured:** GET at high concurrency to slow readers (send buffers fill the same way); the size mix's read phase; anything over a non-loopback link; a repeat of any cell.
 

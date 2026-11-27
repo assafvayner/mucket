@@ -14,7 +14,7 @@ const DEFAULT_CONFIG_PATH: &str = "/etc/mucket/mucket.toml";
 const DEFAULT_DATA_DIR: &str = "/data";
 const DEFAULT_REGION: &str = "us-east-1";
 const DEFAULT_API_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9000);
-const DEFAULT_SOCKET_BUFFER: u32 = 1 << 20;
+const DEFAULT_SOCKET_BUFFER: u32 = 256 * 1024;
 const MAX_SOCKET_BUFFER: u32 = i32::MAX as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,7 +491,7 @@ mod tests {
         assert!(c.fsync);
         assert_eq!(c.domain, None);
         assert_eq!(c.log_format, LogFormat::Text);
-        assert_eq!(c.socket_buffer, 1_048_576);
+        assert_eq!(c.socket_buffer, 262_144);
         assert_eq!(
             loaded.sources,
             Sources {
