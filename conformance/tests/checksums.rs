@@ -1,6 +1,6 @@
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode};
-use conformance::{RawRequest, RawResponse, Target, case};
+use conformance::{RawRequest, RawResponse, Target, case, get_body, put};
 use http::{Method, StatusCode};
 
 const BODY: &[u8] = b"hello world";
@@ -24,53 +24,12 @@ fn checksum_headers(resp: &RawResponse) -> Vec<String> {
         .collect()
 }
 
-async fn put(t: &Target, bucket: &str, key: &str, body: &'static [u8]) {
-    t.client
-        .put_object()
-        .bucket(bucket)
-        .key(key)
-        .body(ByteStream::from_static(body))
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("putting {bucket}/{key}: {e:?}"));
-}
-
-async fn get_body(t: &Target, bucket: &str, key: &str) -> Vec<u8> {
-    let out = t
-        .client
-        .get_object()
-        .bucket(bucket)
-        .key(key)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("getting {bucket}/{key}: {e:?}"));
-    out.body.collect().await.unwrap().to_vec()
-}
-
 async fn head_status(t: &Target, bucket: &str, key: &str) -> StatusCode {
     t.raw()
         .request(Method::HEAD, &format!("/{bucket}/{key}"))
         .send()
         .await
         .status
-}
-
-async fn cleanup(t: &Target, bucket: &str, keys: &[&str]) {
-    for key in keys {
-        t.client
-            .delete_object()
-            .bucket(bucket)
-            .key(*key)
-            .send()
-            .await
-            .unwrap_or_else(|e| panic!("deleting {bucket}/{key}: {e:?}"));
-    }
-    t.client
-        .delete_bucket()
-        .bucket(bucket)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("deleting bucket {bucket}: {e:?}"));
 }
 
 fn raw_put(t: &Target, bucket: &str, key: &str) -> RawRequest {
@@ -144,7 +103,7 @@ async fn sdk_default_checksum_round_trips() {
         .header("range", "bytes=0-4")
         .send()
         .await;
-    cleanup(&t, &bucket, &["k"]).await;
+    t.destroy_bucket(&bucket).await;
 
     let put = put.unwrap();
     assert_eq!(put.checksum_crc32(), Some(CRC32));
@@ -198,12 +157,7 @@ async fn each_algorithm() {
             .await;
         results.push((key, expected, put, head));
     }
-    let stored: Vec<&str> = results
-        .iter()
-        .filter(|(_, _, put, _)| put.is_ok())
-        .map(|(key, ..)| *key)
-        .collect();
-    cleanup(&t, &bucket, &stored).await;
+    t.destroy_bucket(&bucket).await;
 
     for (key, expected, put, head) in results {
         let put = put.unwrap_or_else(|e| panic!("put {key}: {e:?}"));
@@ -233,7 +187,7 @@ async fn default_checksum_is_crc64nvme() {
         .header("x-amz-checksum-mode", "ENABLED")
         .send()
         .await;
-    cleanup(&t, &bucket, &["k"]).await;
+    t.destroy_bucket(&bucket).await;
 
     let expected = sdk_crc64nvme(BODY);
     assert_eq!(put.status, StatusCode::OK);
@@ -277,7 +231,7 @@ async fn header_checksum_mismatch() {
         .send()
         .await;
     let existing = get_body(&t, &bucket, "existing").await;
-    cleanup(&t, &bucket, &["existing", "good"]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(good.status, StatusCode::OK);
     assert_eq!(good.header("x-amz-checksum-crc32"), Some(CRC32));
@@ -318,7 +272,7 @@ async fn trailer_checksum_mismatch() {
         .await;
     let good_body = get_body(&t, &bucket, "good").await;
     let existing = get_body(&t, &bucket, "existing").await;
-    cleanup(&t, &bucket, &["existing", "good"]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(good.status, StatusCode::OK);
     assert_eq!(good.header("x-amz-checksum-crc32"), Some(CRC32));
@@ -341,7 +295,7 @@ async fn two_checksum_headers_are_rejected() {
         .send()
         .await;
     let head = head_status(&t, &bucket, "k").await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.status, StatusCode::BAD_REQUEST);
     assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
@@ -357,7 +311,7 @@ async fn algorithm_header_without_value_is_rejected() {
         .send()
         .await;
     let head = head_status(&t, &bucket, "k").await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.status, StatusCode::BAD_REQUEST);
     assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
@@ -387,7 +341,7 @@ async fn algorithm_header_disagreeing_with_value_is_rejected() {
         head_status(&t, &bucket, "header").await,
         head_status(&t, &bucket, "trailer").await,
     ];
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
 
     for resp in [&header, &trailer] {
         assert_eq!(resp.status, StatusCode::BAD_REQUEST);
@@ -421,7 +375,7 @@ async fn malformed_checksum_value_is_rejected() {
     .await;
     results.push(("trailer x-amz-checksum-crc32", "AAAA", trailer));
     let head = head_status(&t, &bucket, "k").await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
 
     for (name, value, put) in results {
         assert_eq!(put.status, StatusCode::BAD_REQUEST, "{name}: {value}");
@@ -442,7 +396,7 @@ async fn declared_trailer_missing_is_rejected() {
         .send()
         .await;
     let head = head_status(&t, &bucket, "k").await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.status, StatusCode::BAD_REQUEST);
     assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
@@ -463,7 +417,7 @@ async fn undeclared_trailer_is_rejected() {
     .send()
     .await;
     let head = head_status(&t, &bucket, "k").await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.status, StatusCode::BAD_REQUEST);
     assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
@@ -488,7 +442,7 @@ async fn unsupported_checksum_algorithms_are_501() {
         results.push((name, put));
     }
     let head = head_status(&t, &bucket, "k").await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
 
     for (name, put) in results {
         assert_eq!(put.status, StatusCode::NOT_IMPLEMENTED, "{name}");

@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::ProvideCredentials as _;
 use aws_sdk_s3::config::{BehaviorVersion, Region};
+use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
 use aws_sigv4::http_request::{
     PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
@@ -55,6 +56,29 @@ pub fn random_bucket_name() -> String {
         .map(|_| char::from_digit(rng.random_range(0..16), 16).expect("digit below 16"))
         .collect();
     format!("bkd-{suffix}")
+}
+
+pub async fn put(t: &Target, bucket: &str, key: &str, body: &'static [u8]) {
+    t.client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from_static(body))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("putting {bucket}/{key}: {e:?}"));
+}
+
+pub async fn get_body(t: &Target, bucket: &str, key: &str) -> Vec<u8> {
+    let out = t
+        .client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("getting {bucket}/{key}: {e:?}"));
+    out.body.collect().await.expect("reading body").to_vec()
 }
 
 pub struct Target {

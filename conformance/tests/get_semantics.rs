@@ -21,22 +21,6 @@ async fn bucket_with(t: &Target, key: &str, body: &'static [u8]) -> (String, Str
     (bucket, etag)
 }
 
-async fn cleanup(t: &Target, bucket: &str, key: &str) {
-    t.client
-        .delete_object()
-        .bucket(bucket)
-        .key(key)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("deleting {bucket}/{key}: {e:?}"));
-    t.client
-        .delete_bucket()
-        .bucket(bucket)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("deleting bucket {bucket}: {e:?}"));
-}
-
 async fn request(t: &Target, method: Method, path: &str, headers: &[(&str, &str)]) -> RawResponse {
     let mut req = t.raw().request(method, path);
     for (name, value) in headers {
@@ -68,7 +52,7 @@ async fn ranges() {
         ));
     }
     let head = request(&t, Method::HEAD, &path, &[("range", "bytes=0-4")]).await;
-    cleanup(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
 
     let mut gets = gets.into_iter();
     let mut next = |expected: &str| {
@@ -123,7 +107,7 @@ async fn unusable_ranges_are_ignored() {
             request(&t, Method::GET, &path, &[("range", range)]).await,
         ));
     }
-    cleanup(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
 
     for (unusable, r) in gets {
         assert_eq!(r.status, StatusCode::OK, "{unusable}");
@@ -149,7 +133,7 @@ async fn bucketd_get_statuses(
             request(&t, Method::GET, &path, &[(name, value)]).await,
         ));
     }
-    cleanup(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
     Some(out)
 }
 
@@ -213,7 +197,7 @@ async fn range_on_empty_object_is_416() {
         &[("range", "bytes=0-")],
     )
     .await;
-    cleanup(&t, &bucket, "empty").await;
+    t.destroy_bucket(&bucket).await;
     assert_eq!(resp.status, StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(resp.error_code().as_deref(), Some("InvalidRange"));
 }
@@ -255,7 +239,7 @@ async fn conditional_reads() {
     for (name, headers) in &cases {
         results.push((*name, request(&t, Method::GET, &path, headers).await));
     }
-    cleanup(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
 
     let expected = [
         StatusCode::OK,
@@ -298,7 +282,7 @@ async fn response_header_overrides() {
     let path = format!("/{bucket}/k?{query}");
     let get = request(&t, Method::GET, &path, &[]).await;
     let head = request(&t, Method::HEAD, &path, &[]).await;
-    cleanup(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(&get.body[..], BODY);
     assert!(head.body.is_empty());
@@ -330,7 +314,7 @@ async fn conditional_head() {
     let match_fails = request(&t, Method::HEAD, &path, &[("if-match", "\"nope\"")]).await;
     let match_any = request(&t, Method::HEAD, &path, &[("if-match", "*")]).await;
     let none_match_any = request(&t, Method::HEAD, &path, &[("if-none-match", "*")]).await;
-    cleanup(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(none_match.status, StatusCode::NOT_MODIFIED);
     assert_eq!(none_match.header("etag"), Some(etag.as_str()));

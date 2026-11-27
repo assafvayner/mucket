@@ -3,54 +3,13 @@ use std::time::{Duration, SystemTime};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
-use conformance::{RawResponse, Target, case};
+use conformance::{RawResponse, case, get_body, put};
 use http::{Method, StatusCode};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 const HELLO_ETAG: &str = "\"5eb63bbbe01eeed093cb22bb8f5acdc3\"";
 const EMPTY_ETAG: &str = "\"d41d8cd98f00b204e9800998ecf8427e\"";
-
-async fn put(t: &Target, bucket: &str, key: &str, body: &'static [u8]) {
-    t.client
-        .put_object()
-        .bucket(bucket)
-        .key(key)
-        .body(ByteStream::from_static(body))
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("putting {bucket}/{key}: {e:?}"));
-}
-
-async fn get_body(t: &Target, bucket: &str, key: &str) -> Vec<u8> {
-    let out = t
-        .client
-        .get_object()
-        .bucket(bucket)
-        .key(key)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("getting {bucket}/{key}: {e:?}"));
-    out.body.collect().await.unwrap().to_vec()
-}
-
-async fn cleanup(t: &Target, bucket: &str, keys: &[&str]) {
-    for key in keys {
-        t.client
-            .delete_object()
-            .bucket(bucket)
-            .key(*key)
-            .send()
-            .await
-            .unwrap_or_else(|e| panic!("deleting {bucket}/{key}: {e:?}"));
-    }
-    t.client
-        .delete_bucket()
-        .bucket(bucket)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("deleting bucket {bucket}: {e:?}"));
-}
 
 fn status<E: ProvideErrorMetadata>(err: &aws_sdk_s3::error::SdkError<E>) -> Option<u16> {
     err.raw_response().map(|r| r.status().as_u16())
@@ -80,7 +39,7 @@ async fn put_get_head_delete() {
         .send()
         .await;
     let after = t.client.get_object().bucket(&bucket).key("k").send().await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.unwrap().e_tag(), Some(HELLO_ETAG));
 
@@ -135,7 +94,7 @@ async fn default_content_type() {
         .request(Method::GET, &format!("/{bucket}/k"))
         .send()
         .await;
-    cleanup(&t, &bucket, &["k"]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.status, StatusCode::OK);
     assert_eq!(get.status, StatusCode::OK);
@@ -171,7 +130,7 @@ async fn system_and_user_metadata_round_trip() {
         .send()
         .await;
     let sdk_head = t.client.head_object().bucket(&bucket).key("k").send().await;
-    cleanup(&t, &bucket, &["k"]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.status, StatusCode::OK);
     for (what, resp) in [("get", &get), ("head", &head)] {
@@ -203,7 +162,7 @@ async fn delete_missing_key_is_204() {
         .request(Method::DELETE, &format!("/{bucket}/never-existed"))
         .send()
         .await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
     assert_eq!(resp.status, StatusCode::NO_CONTENT);
     assert!(resp.body.is_empty());
 }
@@ -232,7 +191,7 @@ async fn head_missing_key_has_no_body() {
         .request(Method::HEAD, &format!("/{bucket}/missing"))
         .send()
         .await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
     assert_eq!(resp.status, StatusCode::NOT_FOUND);
     assert!(resp.body.is_empty());
 }
@@ -257,7 +216,7 @@ async fn content_md5_is_checked() {
     };
     let wrong_head = head("wrong").await;
     let malformed_head = head("malformed").await;
-    cleanup(&t, &bucket, &["good"]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(correct.status, StatusCode::OK);
     assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
@@ -301,12 +260,7 @@ async fn awkward_keys_round_trip() {
         };
         results.push((key, body, put.map_err(|e| format!("{e:?}")), got));
     }
-    let stored: Vec<&str> = results
-        .iter()
-        .filter(|(_, _, put, _)| put.is_ok())
-        .map(|(key, ..)| *key)
-        .collect();
-    cleanup(&t, &bucket, &stored).await;
+    t.destroy_bucket(&bucket).await;
 
     for (key, body, put, got) in results {
         assert!(put.is_ok(), "put {key:?}: {put:?}");
@@ -327,7 +281,7 @@ async fn key_too_long() {
         .body(ByteStream::from_static(b"x"))
         .send()
         .await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
     let err = put.unwrap_err();
     assert_eq!(err.code(), Some("KeyTooLongError"), "{err:?}");
     assert_eq!(status(&err), Some(400));
@@ -350,7 +304,7 @@ async fn zero_byte_object() {
         .request(Method::GET, &format!("/{bucket}/empty"))
         .send()
         .await;
-    cleanup(&t, &bucket, &["empty"]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.unwrap().e_tag(), Some(EMPTY_ETAG));
     assert_eq!(get.status, StatusCode::OK);
@@ -392,7 +346,7 @@ async fn truncated_put_leaves_previous_object() {
     drop(socket);
 
     let body = get_body(&t, &bucket, "k").await;
-    cleanup(&t, &bucket, &["k"]).await;
+    t.destroy_bucket(&bucket).await;
     assert!(read.is_ok(), "server did not close the connection");
     let response = String::from_utf8_lossy(&response);
     let status_line = response.lines().next().unwrap_or_default();
@@ -440,7 +394,7 @@ async fn unsupported_headers_are_501() {
             .await;
         results.push((name, put, head));
     }
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
 
     for (name, put, head) in results {
         assert_eq!(put.status, StatusCode::NOT_IMPLEMENTED, "{name}");
@@ -476,8 +430,7 @@ async fn streaming_chunked_upload() {
         Ok(_) => Some(get_body(&t, &bucket, "big").await),
         Err(_) => None,
     };
-    let stored: &[&str] = if put.is_ok() { &["big"] } else { &[] };
-    cleanup(&t, &bucket, stored).await;
+    t.destroy_bucket(&bucket).await;
 
     put.unwrap();
     let got = got.unwrap();
@@ -536,8 +489,7 @@ async fn presigned_get_and_put() {
         body: expired.bytes().await.unwrap(),
     };
 
-    let stored: &[&str] = if put_status.is_success() { &["p"] } else { &[] };
-    cleanup(&t, &bucket, stored).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(put_status, StatusCode::OK, "{put_body}");
     assert_eq!(get_status, StatusCode::OK);
@@ -570,7 +522,7 @@ async fn repeated_meta_header_current_behavior() {
         .request(Method::HEAD, &format!("/{bucket}/k"))
         .send()
         .await;
-    cleanup(&t, &bucket, &[]).await;
+    t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.status, StatusCode::BAD_REQUEST);
     assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));

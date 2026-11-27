@@ -193,12 +193,7 @@ async fn list_buckets_other_region_is_empty() {
         "eu-west-1"
     };
     let listed = t.client.list_buckets().bucket_region(other).send().await;
-    t.client
-        .delete_bucket()
-        .bucket(&bucket)
-        .send()
-        .await
-        .unwrap();
+    t.destroy_bucket(&bucket).await;
     let listed = listed.unwrap();
     assert!(
         !listed.buckets().iter().any(|b| b.name() == Some(&bucket)),
@@ -219,12 +214,7 @@ async fn expected_bucket_owner_is_not_supported() {
         .header("x-amz-expected-bucket-owner", "123456789012")
         .send()
         .await;
-    t.client
-        .delete_bucket()
-        .bucket(&bucket)
-        .send()
-        .await
-        .unwrap();
+    t.destroy_bucket(&bucket).await;
     assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(resp.error_code().as_deref(), Some("NotImplemented"));
 }
@@ -237,12 +227,7 @@ async fn get_location_us_east_1_is_empty() {
     }
     let bucket = t.fresh_bucket().await;
     let loc = t.client.get_bucket_location().bucket(&bucket).send().await;
-    t.client
-        .delete_bucket()
-        .bucket(&bucket)
-        .send()
-        .await
-        .unwrap();
+    t.destroy_bucket(&bucket).await;
     let loc = loc.unwrap();
     assert!(
         loc.location_constraint()
@@ -259,12 +244,7 @@ async fn recreate_own_bucket_in_us_east_1_succeeds() {
     }
     let bucket = t.fresh_bucket().await;
     let again = t.client.create_bucket().bucket(&bucket).send().await;
-    t.client
-        .delete_bucket()
-        .bucket(&bucket)
-        .send()
-        .await
-        .unwrap();
+    t.destroy_bucket(&bucket).await;
     again.unwrap();
 }
 
@@ -367,12 +347,7 @@ async fn delete_non_empty_bucket() {
         .send()
         .await
         .unwrap();
-    t.client
-        .delete_bucket()
-        .bucket(&bucket)
-        .send()
-        .await
-        .unwrap();
+    t.destroy_bucket(&bucket).await;
     let err = refused.unwrap_err();
     assert_eq!(err.code(), Some("BucketNotEmpty"), "{err:?}");
     assert_eq!(err.raw_response().map(|r| r.status().as_u16()), Some(409));

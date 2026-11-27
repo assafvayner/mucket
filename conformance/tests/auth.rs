@@ -78,12 +78,7 @@ async fn unsupported_operation_is_501() {
         .request(Method::GET, &format!("/{bucket}?lifecycle"))
         .send()
         .await;
-    t.client
-        .delete_bucket()
-        .bucket(&bucket)
-        .send()
-        .await
-        .unwrap();
+    t.destroy_bucket(&bucket).await;
     assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(resp.error_code().as_deref(), Some("NotImplemented"));
 }
@@ -98,12 +93,7 @@ async fn unsigned_unsupported_operation_is_denied() {
         .unsigned()
         .send()
         .await;
-    t.client
-        .delete_bucket()
-        .bucket(&bucket)
-        .send()
-        .await
-        .unwrap();
+    t.destroy_bucket(&bucket).await;
     assert_eq!(resp.status, StatusCode::FORBIDDEN);
     assert_eq!(resp.error_code().as_deref(), Some("AccessDenied"));
 }
