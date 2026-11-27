@@ -8,7 +8,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::blob::{PendingBlob, blob_path, blocking};
-use crate::bucket::{Bucket, now_ms};
+use crate::bucket::{Bucket, ensure_bucket, now_ms};
 use crate::error::StoreError;
 use crate::open::Store;
 
@@ -116,6 +116,7 @@ impl Store {
         let user_meta = to_json(&meta.user_meta)?;
         let (algo, value) = meta.checksum.clone().unzip();
         let bucket_id = bucket.id;
+        let bucket_uuid = bucket.uuid.clone();
         let key_bytes = key.as_bytes().to_vec();
         let row_etag = etag.clone();
         let row_blob_id = blob_id.clone();
@@ -125,14 +126,7 @@ impl Store {
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let bucket_exists: bool = tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM buckets WHERE id = ?1)",
-                    [bucket_id],
-                    |r| r.get(0),
-                )?;
-                if !bucket_exists {
-                    return Err(StoreError::NoSuchBucket);
-                }
+                ensure_bucket(&tx, bucket_id, &bucket_uuid)?;
                 let seq: i64 = tx.query_row(
                     "UPDATE counters SET value = value + 1 WHERE name = 'seq' RETURNING value",
                     [],
@@ -198,11 +192,14 @@ impl Store {
         key: &str,
     ) -> Result<ObjectVersion, StoreError> {
         let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
         let key = key.to_owned();
         self.inner
             .db
             .read(move |conn| {
-                latest(conn, bucket_id, &key)?
+                let tx = conn.transaction()?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
+                latest(&tx, bucket_id, &key)?
                     .map(|(v, _)| v)
                     .ok_or(StoreError::NoSuchKey)
             })
@@ -222,7 +219,9 @@ impl Store {
             .inner
             .db
             .read(move |conn| {
-                let latest_blob = || match latest(conn, bucket_id, &key)? {
+                let tx = conn.transaction()?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
+                let latest_blob = || match latest(&tx, bucket_id, &key)? {
                     Some((version, Some(blob_id))) => Ok((version, blob_id)),
                     _ => Err(StoreError::NoSuchKey),
                 };
@@ -258,12 +257,14 @@ impl Store {
 
     pub async fn delete_object(&self, bucket: &Bucket, key: &str) -> Result<bool, StoreError> {
         let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
         let key_bytes = key.as_bytes().to_vec();
         let removed: Option<Option<String>> = self
             .inner
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
                 let removed = tx
                     .query_row(
                         "DELETE FROM versions WHERE bucket_id = ?1 AND key = ?2 AND is_latest = 1 \

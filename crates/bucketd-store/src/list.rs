@@ -6,7 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, ToSql};
 
-use crate::bucket::Bucket;
+use crate::bucket::{Bucket, ensure_bucket};
 use crate::error::StoreError;
 use crate::object::{COLUMNS, ObjectVersion, from_row};
 use crate::open::Store;
@@ -205,6 +205,7 @@ impl Store {
         }
 
         let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
         let (page, fetched) = self
             .inner
             .db
@@ -218,6 +219,7 @@ impl Store {
                 }
                 let delimiter = q.delimiter.as_deref().filter(|d| !d.is_empty());
                 let tx = conn.transaction()?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
                 let mut scan = Scan {
                     conn: &tx,
                     bucket_id,

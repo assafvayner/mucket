@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::blob::blocking;
 use crate::error::StoreError;
@@ -26,6 +26,23 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Bucket> {
         name: row.get(2)?,
         created: UNIX_EPOCH + Duration::from_millis(created_ms.max(0) as u64),
     })
+}
+
+/// Fails with `NoSuchBucket` unless the bucket a handle was read as still exists.
+/// Run it inside the transaction that uses the handle's id.
+pub(crate) fn ensure_bucket(
+    conn: &Connection,
+    bucket_id: i64,
+    uuid: &str,
+) -> Result<(), StoreError> {
+    let exists: bool = conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM buckets WHERE id = ?1 AND uuid = ?2)")?
+        .query_row(params![bucket_id, uuid], |r| r.get(0))?;
+    if exists {
+        Ok(())
+    } else {
+        Err(StoreError::NoSuchBucket)
+    }
 }
 
 pub(crate) fn now_ms() -> i64 {

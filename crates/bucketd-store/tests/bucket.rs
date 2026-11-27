@@ -1,4 +1,4 @@
-use bucketd_store::{Store, StoreError, StoreOptions};
+use bucketd_store::{ListQuery, ObjectMeta, Store, StoreError, StoreOptions};
 
 fn open(dir: &std::path::Path) -> Store {
     Store::open(dir, StoreOptions::default()).unwrap()
@@ -136,4 +136,50 @@ async fn new_bucket_has_all_prefix_dirs() {
     names.sort();
     let expected: Vec<String> = (0..=255u8).map(|i| format!("{i:02x}")).collect();
     assert_eq!(names, expected);
+}
+
+#[tokio::test]
+async fn stale_bucket_handle_never_reaches_a_new_bucket() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let stale = s.create_bucket("old").await.unwrap();
+    s.delete_bucket("old").await.unwrap();
+    let new = s.create_bucket("new").await.unwrap();
+    assert_ne!(new.id, stale.id, "bucket id reused");
+
+    let mut w = s.begin_blob().await.unwrap();
+    w.write(b"x").await.unwrap();
+    s.put_object(&new, "k", w.finish().await.unwrap(), ObjectMeta::default())
+        .await
+        .unwrap();
+    let mut impostor = new.clone();
+    impostor.uuid = stale.uuid.clone();
+
+    for handle in [&stale, &impostor] {
+        let mut w = s.begin_blob().await.unwrap();
+        w.write(b"y").await.unwrap();
+        let blob = w.finish().await.unwrap();
+        let put = s.put_object(handle, "k", blob, ObjectMeta::default()).await;
+        assert!(matches!(put, Err(StoreError::NoSuchBucket)), "{put:?}");
+        let get = s.get_object(handle, "k").await.map(|(v, _)| v);
+        assert!(matches!(get, Err(StoreError::NoSuchBucket)), "{get:?}");
+        let head = s.head_object(handle, "k").await;
+        assert!(matches!(head, Err(StoreError::NoSuchBucket)), "{head:?}");
+        let list = s
+            .list_objects(
+                handle,
+                ListQuery {
+                    max_keys: 1000,
+                    ..ListQuery::default()
+                },
+            )
+            .await;
+        assert!(matches!(list, Err(StoreError::NoSuchBucket)), "{list:?}");
+        let delete = s.delete_object(handle, "k").await;
+        assert!(
+            matches!(delete, Err(StoreError::NoSuchBucket)),
+            "{delete:?}"
+        );
+    }
+    assert_eq!(s.head_object(&new, "k").await.unwrap().size, 1);
 }

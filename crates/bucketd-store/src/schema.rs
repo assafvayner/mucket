@@ -2,7 +2,7 @@ pub const FORMAT_VERSION: i32 = 1;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE buckets (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   uuid TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL UNIQUE,
   created_ms INTEGER NOT NULL,
