@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use aws_sdk_s3::types::{BucketVersioningStatus, Tag, Tagging};
 use base64::Engine as _;
@@ -461,7 +460,7 @@ async fn tagging_addresses_a_version() {
     let before = all_versions(&t, &bucket).await;
     let v1_path = format!("/{bucket}/k?versionId={v1}");
     let head_before = t.raw().request(Method::HEAD, &v1_path).send().await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(t.next_second()).await;
     let tagging_v1 = format!("/{bucket}/k?tagging&versionId={v1}");
     let put = put_tagging(&t, &tagging_v1, &[("a", "1")]).await;
     let head_after = t.raw().request(Method::HEAD, &v1_path).send().await;
@@ -484,7 +483,11 @@ async fn tagging_addresses_a_version() {
     assert_eq!(latest, (BTreeSet::new(), Some(v2.clone())));
     assert_eq!(get_v1.header("x-amz-tagging-count"), Some("1"));
     assert_eq!(head_after.status, StatusCode::OK);
-    assert_eq!(head_after.header("x-amz-tagging-count"), None);
+    assert_eq!(
+        head_after.header("x-amz-tagging-count"),
+        None,
+        "HeadObject has no tag count"
+    );
     assert!(head_before.header("last-modified").is_some());
     assert_eq!(
         head_after.header("last-modified"),

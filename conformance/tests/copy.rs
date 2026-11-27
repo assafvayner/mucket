@@ -1493,7 +1493,7 @@ fn sorted(mut listed: Vec<Listed>) -> Vec<Listed> {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-// unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned; only a literal ?versionId= after the key selects a version, so bkt/k?x=1&versionId=V names the key k?x=1&versionId=V
+// unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned; only a literal ?versionId= after the key selects a version, so bkt/k?x=1&versionId=V names the key k?x=1&versionId=V (404 NoSuchKey when no such key exists)
 #[tokio::test]
 async fn copy_specific_source_version() {
     let t = case("copy_specific_source_version").await;
@@ -1506,6 +1506,7 @@ async fn copy_specific_source_version() {
     let old_body = get_body(&t, &dest, "old").await;
     let latest = copy_raw(&t, &dest, "latest", &source).await;
     let latest_body = get_body(&t, &dest, "latest").await;
+    let not_first = copy_raw(&t, &dest, "odd", &format!("{source}?x=1&versionId={v1}")).await;
     t.destroy_bucket(&src).await;
     t.destroy_bucket(&dest).await;
 
@@ -1523,6 +1524,12 @@ async fn copy_specific_source_version() {
     );
     assert_eq!(latest.header("x-amz-version-id"), None);
     assert_eq!(latest_body, b"second");
+    assert_error(
+        &not_first,
+        StatusCode::NOT_FOUND,
+        "NoSuchKey",
+        "versionId not first after the key",
+    );
 }
 
 // unverified: x-amz-copy-source-if-match is checked against the version named by the source versionId, not the latest

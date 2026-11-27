@@ -1,6 +1,6 @@
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{
@@ -1186,11 +1186,14 @@ async fn last_modified_is_initiation_time() {
     let t = case("last_modified_is_initiation_time").await;
     let bucket = t.fresh_bucket().await;
     let id = create(&t, &bucket, "k").await;
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let uploads = t
+        .client
+        .list_multipart_uploads()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
+    tokio::time::sleep(t.next_second()).await;
     let etag = upload_part(&t, &bucket, "k", &id, 1, b"x".to_vec()).await;
     complete_request(&t, &bucket, "k", &id, &[(1, &etag)])
         .send()
@@ -1204,12 +1207,21 @@ async fn last_modified_is_initiation_time() {
         .send()
         .await
         .unwrap();
+    let listed = t
+        .client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
     t.destroy_bucket(&bucket).await;
 
-    let last_modified = head.last_modified().expect("last-modified").secs();
-    assert!(
-        last_modified <= created as i64 + 1,
-        "Last-Modified {last_modified} is after initiation {created}"
+    let initiated = *uploads.uploads()[0].initiated().expect("Initiated");
+    let last_modified = *listed.contents()[0].last_modified().expect("LastModified");
+    assert_eq!(last_modified, initiated);
+    assert_eq!(
+        head.last_modified().expect("last-modified").secs(),
+        initiated.secs()
     );
 }
 
@@ -2023,6 +2035,15 @@ async fn retried_complete_in_versioned_bucket() {
     let body = get_body(&t, &bucket, "k").await;
     t.destroy_bucket(&bucket).await;
 
+    let unversioned = t.fresh_bucket().await;
+    let id = create(&t, &unversioned, "k").await;
+    let etag = upload_part(&t, &unversioned, "k", &id, 1, b"data".to_vec()).await;
+    let xml = complete_xml(&[(1, &etag)]);
+    let before_enable = complete_raw(&t, &unversioned, "k", &id, xml.clone()).await;
+    set_versioning(&t, &unversioned, BucketVersioningStatus::Enabled).await;
+    let after_enable = complete_raw(&t, &unversioned, "k", &id, xml).await;
+    t.destroy_bucket(&unversioned).await;
+
     let expected = multipart_etag(&[b"data"]);
     assert_eq!(first.status, StatusCode::OK);
     let m = first.header("x-amz-version-id").expect("version id");
@@ -2048,6 +2069,14 @@ async fn retried_complete_in_versioned_bucket() {
         ])
     );
     assert_eq!(body, b"plain");
+    assert_eq!(before_enable.status, StatusCode::OK);
+    assert_eq!(before_enable.header("x-amz-version-id"), None);
+    assert_eq!(after_enable.status, StatusCode::OK);
+    assert_eq!(
+        completed_etag(&after_enable),
+        completed_etag(&before_enable)
+    );
+    assert_eq!(after_enable.header("x-amz-version-id"), Some("null"));
 }
 
 // unverified: partNumber with versionId reads that part of that version

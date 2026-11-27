@@ -26,6 +26,8 @@ const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
 const BODY: usize = 64 * KIB;
 const CHURN_KEYS: [&str; 4] = ["c0", "c1", "c2", "c3"];
+/// Written only by one sequential PUT-only task, so the Suspended check always applies to it.
+const SOLO_KEY: &str = "solo";
 const CHURN_TASKS: usize = 8;
 const CHURN_ACKED_BEFORE_KILL: usize = 200;
 
@@ -781,6 +783,31 @@ async fn churn(
     }
 }
 
+/// PUTs `key` one at a time until the kill.
+async fn put_only(
+    client: Client,
+    bucket: &'static str,
+    key: &'static str,
+    killed: Arc<AtomicBool>,
+    log: Arc<Mutex<OpLog>>,
+) {
+    loop {
+        let i = OpLog::begin(&log, bucket, key, OpKind::Put, None);
+        let result = client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from(pattern(BODY, rand::random())))
+            .send()
+            .await;
+        match result {
+            Ok(out) => OpLog::ack(&log, i, out.version_id()),
+            Err(_) if killed.load(Ordering::SeqCst) => return,
+            Err(e) => panic!("{bucket}/{key} PUT failed before the kill: {e:?}"),
+        }
+    }
+}
+
 /// Enabled bucket: every acknowledged PUT and delete marker is listed unless a delete by version
 /// id (acknowledged or in flight) targeted it; no version acknowledged as deleted is listed.
 /// Returns the number of acknowledged writes checked.
@@ -825,7 +852,7 @@ fn assert_acked_enabled(log: &OpLog, bucket: &str, listed: &[Entry]) -> usize {
 /// of keys checked.
 fn assert_acked_suspended(log: &OpLog, bucket: &str, listed: &[Entry]) -> usize {
     let mut checked = 0;
-    for key in CHURN_KEYS {
+    for key in CHURN_KEYS.into_iter().chain([SOLO_KEY]) {
         let ops: Vec<&Op> = log
             .ops
             .iter()
@@ -919,12 +946,22 @@ async fn sigkill_during_version_churn_leaves_no_dangling_row() {
 
     let killed = Arc::new(AtomicBool::new(false));
     let log = Arc::new(Mutex::new(OpLog::default()));
+    let solo = OpLog::begin(&log, "churn-s", SOLO_KEY, OpKind::Put, None);
+    let id = put(&client, "churn-s", SOLO_KEY, &pattern(BODY, 0xa5)).await;
+    OpLog::ack(&log, solo, Some(&id));
     let mut tasks: Vec<_> = (0..CHURN_TASKS)
         .map(|i| {
             let bucket = if i % 2 == 0 { "churn-e" } else { "churn-s" };
             tokio::spawn(churn(client.clone(), bucket, killed.clone(), log.clone()))
         })
         .collect();
+    tasks.push(tokio::spawn(put_only(
+        client.clone(),
+        "churn-s",
+        SOLO_KEY,
+        killed.clone(),
+        log.clone(),
+    )));
     let deadline = Instant::now() + Duration::from_secs(60);
     while log.lock().unwrap().acked() < CHURN_ACKED_BEFORE_KILL {
         assert!(Instant::now() < deadline, "churn too slow");
@@ -959,7 +996,8 @@ async fn sigkill_during_version_churn_leaves_no_dangling_row() {
     let log = Arc::try_unwrap(log).unwrap().into_inner().unwrap();
     let checked = assert_acked_enabled(&log, "churn-e", &entries(&client, "churn-e").await);
     assert!(checked > 0, "no acknowledged churn-e operation checked");
-    assert_acked_suspended(&log, "churn-s", &entries(&client, "churn-s").await);
+    let checked = assert_acked_suspended(&log, "churn-s", &entries(&client, "churn-s").await);
+    assert!(checked > 0, "no churn-s key checked");
     assert_eq!(
         versioning(&client, "churn-s").await,
         Some(BucketVersioningStatus::Suspended)

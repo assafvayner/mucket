@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{LazyLock, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::ProvideCredentials as _;
@@ -290,6 +290,19 @@ impl Target {
             is_aws: true,
             session_token: credentials.session_token().map(str::to_owned),
         }
+    }
+
+    /// How long to wait so that a timestamp the target takes afterwards falls in a later whole
+    /// second than any taken before (S3 reports times at one-second precision). The in-process
+    /// server shares this clock, so waiting for its next second boundary is enough; AWS's clock
+    /// is not this one, so a full second.
+    pub fn next_second(&self) -> Duration {
+        if self.is_aws {
+            return Duration::from_secs(1);
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        Duration::from_secs(1) - Duration::from_nanos(u64::from(now.subsec_nanos()))
+            + Duration::from_millis(5)
     }
 
     pub async fn fresh_bucket(&self) -> String {

@@ -1195,7 +1195,7 @@ ops = ["PutObject", "PutBucketVersioning", "DeleteObject", "ListObjectVersions"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-# unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned; only a literal ?versionId= after the key selects a version, so bkt/k?x=1&versionId=V names the key k?x=1&versionId=V
+# unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned; only a literal ?versionId= after the key selects a version, so bkt/k?x=1&versionId=V names the key k?x=1&versionId=V (404 NoSuchKey when no such key exists)
 [copy_specific_source_version]
 ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning"]
 verified = false
