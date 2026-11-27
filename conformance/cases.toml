@@ -153,6 +153,27 @@ verified = false
 [unusable_ranges_are_ignored]
 ops = ["GetObject"]
 verified = false
+deviation = "range-unparseable: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object"
+
+[unusable_ranges_current_behavior]
+ops = ["GetObject"]
+verified = false
+deviation = "range-unparseable: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object"
+
+[invalid_conditional_date_current_behavior]
+ops = ["GetObject"]
+verified = false
+deviation = "conditional-date-invalid: bucketd answers 400 InvalidArgument for an If-Modified-Since or If-Unmodified-Since value that is not an HTTP date; S3 is believed to ignore the header and serve the object (S3 behavior unverified)"
+
+[unquoted_if_match_list_current_behavior]
+ops = ["GetObject"]
+verified = false
+deviation = "if-match-unquoted: bucketd answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified"
+
+[repeated_meta_header_current_behavior]
+ops = ["PutObject", "HeadObject"]
+verified = false
+deviation = "meta-repeated: bucketd answers 400 InvalidRequest when an x-amz-meta-* header appears more than once and stores nothing; S3 is believed to join the values with a comma (S3 behavior unverified)"
 
 [range_on_empty_object_is_416]
 ops = ["GetObject"]

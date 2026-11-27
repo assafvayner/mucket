@@ -109,10 +109,11 @@ async fn ranges() {
 }
 
 #[tokio::test]
-#[ignore = "s3s 0.17 rejects a Range header it cannot parse with 400 InvalidArgument before \
-            GetObject runs; needs a decision on how to bypass it"]
 async fn unusable_ranges_are_ignored() {
     let t = case("unusable_ranges_are_ignored").await;
+    if !t.is_aws {
+        return;
+    }
     let (bucket, _) = bucket_with(&t, "k", BODY).await;
     let path = format!("/{bucket}/k");
     let mut gets = Vec::new();
@@ -129,6 +130,76 @@ async fn unusable_ranges_are_ignored() {
         assert_eq!(&r.body[..], BODY, "{unusable}");
         assert_eq!(r.header("content-range"), None, "{unusable}");
     }
+}
+
+async fn bucketd_get_statuses(
+    case_name: &str,
+    requests: &[(&str, &str)],
+) -> Option<Vec<(String, RawResponse)>> {
+    let t = case(case_name).await;
+    if t.is_aws {
+        return None;
+    }
+    let (bucket, _) = bucket_with(&t, "k", BODY).await;
+    let path = format!("/{bucket}/k");
+    let mut out = Vec::new();
+    for (name, value) in requests {
+        out.push((
+            format!("{name}: {value}"),
+            request(&t, Method::GET, &path, &[(name, value)]).await,
+        ));
+    }
+    cleanup(&t, &bucket, "k").await;
+    Some(out)
+}
+
+fn assert_all_invalid_argument(results: Vec<(String, RawResponse)>) {
+    for (what, r) in results {
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(r.error_code().as_deref(), Some("InvalidArgument"), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn unusable_ranges_current_behavior() {
+    let Some(results) = bucketd_get_statuses(
+        "unusable_ranges_current_behavior",
+        &[("range", "bytes=0-1,3-4"), ("range", "garbage")],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_all_invalid_argument(results);
+}
+
+#[tokio::test]
+async fn invalid_conditional_date_current_behavior() {
+    let Some(results) = bucketd_get_statuses(
+        "invalid_conditional_date_current_behavior",
+        &[
+            ("if-modified-since", "not a date"),
+            ("if-unmodified-since", "not a date"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_all_invalid_argument(results);
+}
+
+#[tokio::test]
+async fn unquoted_if_match_list_current_behavior() {
+    let Some(results) = bucketd_get_statuses(
+        "unquoted_if_match_list_current_behavior",
+        &[("if-match", "5eb63bbbe01eeed093cb22bb8f5acdc3, abc")],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_all_invalid_argument(results);
 }
 
 #[tokio::test]

@@ -536,3 +536,30 @@ async fn presigned_get_and_put() {
     assert_eq!(expired.status, StatusCode::FORBIDDEN);
     assert_eq!(expired.error_code().as_deref(), Some("AccessDenied"));
 }
+
+#[tokio::test]
+async fn repeated_meta_header_current_behavior() {
+    let t = case("repeated_meta_header_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let put = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/k"))
+        .header("x-amz-meta-a", "1")
+        .header("x-amz-meta-a", "2")
+        .body("x")
+        .send()
+        .await;
+    let head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    cleanup(&t, &bucket, &[]).await;
+
+    assert_eq!(put.status, StatusCode::BAD_REQUEST);
+    assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+}
