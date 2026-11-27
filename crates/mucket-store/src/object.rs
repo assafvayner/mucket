@@ -49,6 +49,7 @@ pub struct ObjectMeta {
     pub user_meta: BTreeMap<String, String>,
     pub checksum: Option<StoredChecksum>,
     pub storage_class: Option<String>,
+    pub tags: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -65,7 +66,7 @@ const GET_ATTEMPTS: usize = 8;
 
 pub(crate) const COLUMNS: &str = "version_id, size, etag, blob_id, last_modified_ms, content_type, \
                        headers, user_meta, checksum_algo, checksum_value, checksum_type, \
-                       storage_class";
+                       storage_class, tags";
 
 pub(crate) const COLUMN_COUNT: usize = {
     let bytes = COLUMNS.as_bytes();
@@ -86,7 +87,7 @@ fn json_map(row: &Row<'_>, idx: usize) -> rusqlite::Result<BTreeMap<String, Stri
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(idx, Type::Text, Box::new(e)))
 }
 
-fn to_json(map: &BTreeMap<String, String>) -> Result<String, StoreError> {
+pub(crate) fn to_json(map: &BTreeMap<String, String>) -> Result<String, StoreError> {
     serde_json::to_string(map)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)).into())
 }
@@ -125,6 +126,7 @@ pub(crate) fn from_row(
             user_meta: json_map(row, 7)?,
             checksum,
             storage_class: row.get(11)?,
+            tags: json_map(row, 12)?,
         },
     };
     Ok((version, row.get(3)?))
@@ -206,6 +208,7 @@ impl Store {
             None => (None, None, None),
         };
         let storage_class = meta.storage_class.clone();
+        let tags = to_json(&meta.tags)?;
         let bucket_id = bucket.id;
         let bucket_uuid = bucket.uuid.clone();
         let key_bytes = key.as_bytes().to_vec();
@@ -256,8 +259,8 @@ impl Store {
                 tx.execute(
                     "INSERT INTO versions (bucket_id, key, seq, version_id, is_latest, size, etag, \
                      blob_id, last_modified_ms, content_type, headers, user_meta, checksum_algo, \
-                     checksum_value, checksum_type, storage_class) \
-                     VALUES (?1, ?2, ?3, 'null', 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     checksum_value, checksum_type, storage_class, tags) \
+                     VALUES (?1, ?2, ?3, 'null', 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     params![
                         bucket_id,
                         key_bytes,
@@ -273,6 +276,7 @@ impl Store {
                         value,
                         kind,
                         storage_class,
+                        tags,
                     ],
                 )?;
                 tx.commit()?;
@@ -367,6 +371,37 @@ impl Store {
             })
             .await?;
         Ok((version, tokio::fs::File::from_std(file)))
+    }
+
+    pub async fn set_object_tags(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        tags: BTreeMap<String, String>,
+    ) -> Result<(), StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let key_bytes = key.as_bytes().to_vec();
+        let tags = to_json(&tags)?;
+        self.inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
+                let updated = tx.execute(
+                    "UPDATE versions SET tags = ?3 WHERE bucket_id = ?1 AND key = ?2 \
+                     AND is_latest = 1 AND is_delete_marker = 0",
+                    params![bucket_id, key_bytes, tags],
+                )?;
+                if updated == 0 {
+                    return Err(StoreError::NoSuchKey);
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        tracing::debug!(bucket = %bucket.name, key, "object tags set");
+        Ok(())
     }
 
     pub async fn delete_object(&self, bucket: &Bucket, key: &str) -> Result<bool, StoreError> {

@@ -42,11 +42,11 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("DeleteBucketOwnershipControls", Support::NotImplemented),
     ("DeleteBucketPolicy", Support::NotImplemented),
     ("DeleteBucketReplication", Support::NotImplemented),
-    ("DeleteBucketTagging", Support::NotImplemented),
+    ("DeleteBucketTagging", Support::Implemented),
     ("DeleteBucketWebsite", Support::NotImplemented),
     ("DeleteObject", Support::Implemented),
     ("DeleteObjectAnnotation", Support::NotImplemented),
-    ("DeleteObjectTagging", Support::NotImplemented),
+    ("DeleteObjectTagging", Support::Implemented),
     ("DeleteObjects", Support::NotImplemented),
     ("DeletePublicAccessBlock", Support::NotImplemented),
     ("GetBucketAbac", Support::NotImplemented),
@@ -78,7 +78,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("GetBucketPolicyStatus", Support::NotImplemented),
     ("GetBucketReplication", Support::NotImplemented),
     ("GetBucketRequestPayment", Support::NotImplemented),
-    ("GetBucketTagging", Support::NotImplemented),
+    ("GetBucketTagging", Support::Implemented),
     ("GetBucketVersioning", Support::NotImplemented),
     ("GetBucketWebsite", Support::NotImplemented),
     ("GetObject", Support::Implemented),
@@ -88,7 +88,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("GetObjectLegalHold", Support::NotImplemented),
     ("GetObjectLockConfiguration", Support::NotImplemented),
     ("GetObjectRetention", Support::NotImplemented),
-    ("GetObjectTagging", Support::NotImplemented),
+    ("GetObjectTagging", Support::Implemented),
     ("GetObjectTorrent", Support::NotImplemented),
     ("GetPublicAccessBlock", Support::NotImplemented),
     ("HeadBucket", Support::Implemented),
@@ -132,7 +132,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("PutBucketPolicy", Support::NotImplemented),
     ("PutBucketReplication", Support::NotImplemented),
     ("PutBucketRequestPayment", Support::NotImplemented),
-    ("PutBucketTagging", Support::NotImplemented),
+    ("PutBucketTagging", Support::Implemented),
     ("PutBucketVersioning", Support::NotImplemented),
     ("PutBucketWebsite", Support::NotImplemented),
     ("PutObject", Support::Implemented),
@@ -141,7 +141,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("PutObjectLegalHold", Support::NotImplemented),
     ("PutObjectLockConfiguration", Support::NotImplemented),
     ("PutObjectRetention", Support::NotImplemented),
-    ("PutObjectTagging", Support::NotImplemented),
+    ("PutObjectTagging", Support::Implemented),
     ("PutPublicAccessBlock", Support::NotImplemented),
     ("RenameObject", Support::NotImplemented),
     ("RestoreObject", Support::NotImplemented),
@@ -211,5 +211,19 @@ mod tests {
             support("PutBucketLifecycleConfiguration"),
             Some(Support::NotImplemented)
         );
+    }
+
+    #[test]
+    fn plan_two_surface() {
+        for op in [
+            "GetObjectTagging",
+            "PutObjectTagging",
+            "DeleteObjectTagging",
+            "GetBucketTagging",
+            "PutBucketTagging",
+            "DeleteBucketTagging",
+        ] {
+            assert_eq!(support(op), Some(Support::Implemented), "{op}");
+        }
     }
 }

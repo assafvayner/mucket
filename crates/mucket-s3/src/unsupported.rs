@@ -1,6 +1,8 @@
+use http::HeaderMap;
 use s3s::dto::{
-    DeleteObjectInput, GetObjectInput, HeadObjectInput, ListObjectsV2Input, ObjectCannedACL,
-    PutObjectInput, ServerSideEncryption,
+    DeleteBucketTaggingInput, DeleteObjectInput, DeleteObjectTaggingInput, GetBucketTaggingInput,
+    GetObjectInput, GetObjectTaggingInput, HeadObjectInput, ListObjectsV2Input, ObjectCannedACL,
+    PutBucketTaggingInput, PutObjectInput, PutObjectTaggingInput, ServerSideEncryption,
 };
 use s3s::{S3Result, s3_error};
 
@@ -71,7 +73,6 @@ pub fn check_put_object(input: &PutObjectInput) -> S3Result<()> {
         input.object_lock_legal_hold_status.is_some(),
         "x-amz-object-lock-legal-hold",
     )?;
-    reject(input.tagging.is_some(), "x-amz-tagging")?;
     reject(
         input.website_redirect_location.is_some(),
         "x-amz-website-redirect-location",
@@ -135,4 +136,52 @@ pub fn check_list_objects_v2(input: &ListObjectsV2Input) -> S3Result<()> {
         "x-amz-optional-object-attributes",
     )?;
     Ok(())
+}
+
+fn check_object_tagging_input(owner: Option<&String>, version_id: Option<&String>) -> S3Result<()> {
+    reject_expected_owner(owner)?;
+    reject(version_id.is_some(), "versionId")
+}
+
+pub fn check_get_object_tagging(input: &GetObjectTaggingInput) -> S3Result<()> {
+    check_object_tagging_input(
+        input.expected_bucket_owner.as_ref(),
+        input.version_id.as_ref(),
+    )?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")
+}
+
+pub fn check_put_object_tagging(input: &PutObjectTaggingInput) -> S3Result<()> {
+    check_object_tagging_input(
+        input.expected_bucket_owner.as_ref(),
+        input.version_id.as_ref(),
+    )?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")
+}
+
+/// s3s drops `x-amz-request-payer` from the DeleteObjectTagging input, so it is read from the headers.
+pub fn check_delete_object_tagging(
+    input: &DeleteObjectTaggingInput,
+    headers: &HeaderMap,
+) -> S3Result<()> {
+    check_object_tagging_input(
+        input.expected_bucket_owner.as_ref(),
+        input.version_id.as_ref(),
+    )?;
+    reject(
+        headers.contains_key("x-amz-request-payer"),
+        "x-amz-request-payer",
+    )
+}
+
+pub fn check_get_bucket_tagging(input: &GetBucketTaggingInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())
+}
+
+pub fn check_delete_bucket_tagging(input: &DeleteBucketTaggingInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())
+}
+
+pub fn check_put_bucket_tagging(input: &PutBucketTaggingInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())
 }

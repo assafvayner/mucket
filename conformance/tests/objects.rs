@@ -458,7 +458,6 @@ async fn unsupported_headers_are_501() {
         ("x-amz-server-side-encryption", "aws:kms:dsse"),
         ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
         ("x-amz-object-lock-mode", "GOVERNANCE"),
-        ("x-amz-tagging", "a=b"),
         ("x-amz-acl", "public-read"),
     ] {
         let put = t

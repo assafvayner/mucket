@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::header::{CONNECTION, CONTENT_RANGE, CONTENT_TYPE};
-use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
+use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1::Builder as ConnBuilder;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
-use mucket_s3::{Access, MucketS3, RootAuth};
+use mucket_s3::{Access, MucketS3, RootAuth, StatusOverride, digest_body};
 use mucket_store::{Store, StoreError, StoreOptions};
 use rand::Rng as _;
 use s3s::config::{S3Config, StaticConfigProvider};
@@ -33,8 +34,14 @@ const REQUEST_ID_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const MULTIPART: &[u8] = b"multipart";
+const XML_BODY_LIMIT: usize = 20 * 1024 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 1024;
+const MAX_MESSAGE_LENGTH_EXCEEDED: &str = concat!(
+    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+    "<Error><Code>MaxMessageLengthExceeded</Code>",
+    "<Message>Your request was too big.</Message></Error>",
+);
 const POST_OBJECT_NOT_IMPLEMENTED: &str = concat!(
     r#"<?xml version="1.0" encoding="UTF-8"?>"#,
     "<Error><Code>NotImplemented</Code>",
@@ -229,6 +236,7 @@ fn s3_config(region: Region) -> S3Config {
     config.form_max_fields_size = 0;
     config.form_max_parts = 0;
     config.custom_route_max_body_size = Some(0);
+    config.xml_max_body_size = XML_BODY_LIMIT;
     config.expected_region = Some(region);
     config
 }
@@ -286,11 +294,27 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         Box::pin(async move {
             let started = Instant::now();
             let result = async {
-                let resp = if is_post_object(req.method(), req.headers()) {
+                let mut resp = if is_post_object(req.method(), req.headers()) {
                     post_object_not_implemented()
+                } else if needs_body_digest(req.method(), req.uri()) {
+                    let (parts, body) = req.into_parts();
+                    match Limited::new(body, XML_BODY_LIMIT).collect().await {
+                        Ok(collected) => {
+                            let bytes = collected.to_bytes();
+                            let mut req = Request::from_parts(parts, Body::from(bytes.clone()));
+                            let digest = digest_body(req.headers(), &bytes);
+                            req.extensions_mut().insert(digest);
+                            s3.call(req).await?
+                        }
+                        Err(error) if error.is::<LengthLimitError>() => message_too_large(),
+                        Err(error) => return Err(HttpError::from_std_error(error)),
+                    }
                 } else {
                     s3.call(req.map(Body::from)).await?
                 };
+                if let Some(StatusOverride(status)) = resp.extensions().get().copied() {
+                    *resp.status_mut() = status;
+                }
                 let mut resp = stamp_error_body(&method, resp, &request_id, &id_2).await?;
                 mark_partial_head(&method, &mut resp);
                 let headers = resp.headers_mut();
@@ -373,6 +397,31 @@ fn post_object_not_implemented() -> HttpResponse {
     resp
 }
 
+/// s3s drops the raw bytes of an XML body after parsing it, so `Content-MD5` and `x-amz-checksum-*`
+/// can only be checked against a digest computed here and handed over in the request extensions.
+fn needs_body_digest(method: &Method, uri: &Uri) -> bool {
+    let wanted = if *method == Method::PUT {
+        "tagging"
+    } else if *method == Method::POST {
+        "delete"
+    } else {
+        return false;
+    };
+    uri.query().is_some_and(|q| {
+        q.split('&')
+            .any(|pair| pair.split('=').next() == Some(wanted))
+    })
+}
+
+fn message_too_large() -> HttpResponse {
+    let mut resp = HttpResponse::new(Body::from(MAX_MESSAGE_LENGTH_EXCEEDED.to_owned()));
+    *resp.status_mut() = StatusCode::BAD_REQUEST;
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    resp
+}
+
 fn health() -> HttpResponse {
     let mut resp = HttpResponse::new(Body::from("ok".to_owned()));
     *resp.status_mut() = StatusCode::OK;
@@ -406,6 +455,26 @@ mod tests {
             headers.append(CONTENT_TYPE, HeaderValue::from_bytes(value).unwrap());
         }
         is_post_object(&Method::POST, &headers)
+    }
+
+    #[test]
+    fn body_digest_applies_to_xml_bodies_only() {
+        let uri = |s: &str| s.parse::<Uri>().unwrap();
+        assert!(needs_body_digest(&Method::PUT, &uri("/b?tagging")));
+        assert!(needs_body_digest(
+            &Method::PUT,
+            &uri("/b/k?versionId=1&tagging=")
+        ));
+        assert!(needs_body_digest(&Method::POST, &uri("/b?delete")));
+        assert!(!needs_body_digest(&Method::PUT, &uri("/b/k")));
+        assert!(!needs_body_digest(
+            &Method::PUT,
+            &uri("/b/k?x-id=PutObject")
+        ));
+        assert!(!needs_body_digest(&Method::GET, &uri("/b?tagging")));
+        assert!(!needs_body_digest(&Method::PUT, &uri("/b?delete")));
+        assert!(!needs_body_digest(&Method::POST, &uri("/b?tagging")));
+        assert!(!needs_body_digest(&Method::PUT, &uri("/b?taggingx")));
     }
 
     #[test]

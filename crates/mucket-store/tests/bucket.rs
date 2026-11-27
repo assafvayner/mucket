@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use mucket_store::{ListQuery, ObjectMeta, Store, StoreError, StoreOptions};
 
 fn open(dir: &std::path::Path) -> Store {
@@ -182,4 +184,31 @@ async fn stale_bucket_handle_never_reaches_a_new_bucket() {
         );
     }
     assert_eq!(s.head_object(&new, "k").await.unwrap().size, 1);
+}
+
+#[tokio::test]
+async fn bucket_tags_round_trip() {
+    let d = tempfile::tempdir().unwrap();
+    let want = BTreeMap::from([("a".to_owned(), "1".to_owned())]);
+    {
+        let s = open(d.path());
+        let b = s.create_bucket("a").await.unwrap();
+        assert_eq!(s.bucket_tags(&b).await.unwrap(), None);
+        s.set_bucket_tags(&b, Some(want.clone())).await.unwrap();
+        assert_eq!(s.bucket_tags(&b).await.unwrap(), Some(want.clone()));
+    }
+    let s = open(d.path());
+    let b = s.get_bucket("a").await.unwrap();
+    assert_eq!(s.bucket_tags(&b).await.unwrap(), Some(want));
+    s.set_bucket_tags(&b, None).await.unwrap();
+    assert_eq!(s.bucket_tags(&b).await.unwrap(), None);
+    s.delete_bucket("a").await.unwrap();
+    assert!(matches!(
+        s.bucket_tags(&b).await,
+        Err(StoreError::NoSuchBucket)
+    ));
+    assert!(matches!(
+        s.set_bucket_tags(&b, None).await,
+        Err(StoreError::NoSuchBucket)
+    ));
 }

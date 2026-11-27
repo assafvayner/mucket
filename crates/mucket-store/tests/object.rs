@@ -205,6 +205,7 @@ async fn meta_round_trips() {
             kind: ChecksumKind::FullObject,
         }),
         storage_class: Some("GLACIER".into()),
+        tags: BTreeMap::from([("env".into(), "prod".into())]),
     };
     let put_v = {
         let s = open(d.path());
@@ -520,4 +521,61 @@ async fn if_match_and_if_absent_succeed_when_satisfied() {
     let (_, body) = get_bytes(&s, &b, "k").await;
     assert_eq!(body, b"two");
     assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 1);
+}
+
+fn tags(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn set_object_tags_keeps_etag_and_last_modified() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let before = put(&s, &b, "k", b"data").await;
+    s.set_object_tags(&b, "k", tags(&[("a", "1")]))
+        .await
+        .unwrap();
+    let after = s.head_object(&b, "k").await.unwrap();
+    assert_eq!(after.etag, before.etag);
+    assert_eq!(after.last_modified, before.last_modified);
+    assert_eq!(after.meta.tags, tags(&[("a", "1")]));
+    s.set_object_tags(&b, "k", BTreeMap::new()).await.unwrap();
+    assert!(s.head_object(&b, "k").await.unwrap().meta.tags.is_empty());
+    let err = s
+        .set_object_tags(&b, "missing", BTreeMap::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NoSuchKey), "{err:?}");
+}
+
+#[tokio::test]
+async fn tags_round_trip_and_survive_reopen() {
+    let d = tempfile::tempdir().unwrap();
+    {
+        let s = open(d.path());
+        let b = s.create_bucket("a").await.unwrap();
+        put(&s, &b, "k", b"data").await;
+        s.set_object_tags(&b, "k", tags(&[("a", "1"), ("b", "x y")]))
+            .await
+            .unwrap();
+        put(&s, &b, "other", b"data").await;
+    }
+    let s = open(d.path());
+    let b = s.get_bucket("a").await.unwrap();
+    let (v, _) = get_bytes(&s, &b, "k").await;
+    assert_eq!(v.meta.tags, tags(&[("a", "1"), ("b", "x y")]));
+    assert!(
+        s.head_object(&b, "other")
+            .await
+            .unwrap()
+            .meta
+            .tags
+            .is_empty()
+    );
+    put(&s, &b, "k", b"replaced").await;
+    assert!(s.head_object(&b, "k").await.unwrap().meta.tags.is_empty());
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -6,6 +7,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavio
 
 use crate::blob::blocking;
 use crate::error::StoreError;
+use crate::object::to_json;
 use crate::open::Store;
 
 #[derive(Clone, Debug)]
@@ -119,6 +121,64 @@ impl Store {
                 .ok_or(StoreError::NoSuchBucket)
             })
             .await
+    }
+
+    pub async fn bucket_tags(
+        &self,
+        bucket: &Bucket,
+    ) -> Result<Option<BTreeMap<String, String>>, StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        self.inner
+            .db
+            .read(move |conn| {
+                let stored: Option<String> = conn
+                    .query_row(
+                        "SELECT tags FROM buckets WHERE id = ?1 AND uuid = ?2",
+                        params![bucket_id, uuid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or(StoreError::NoSuchBucket)?;
+                stored
+                    .map(|json| {
+                        serde_json::from_str(&json).map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                            .into()
+                        })
+                    })
+                    .transpose()
+            })
+            .await
+    }
+
+    pub async fn set_bucket_tags(
+        &self,
+        bucket: &Bucket,
+        tags: Option<BTreeMap<String, String>>,
+    ) -> Result<(), StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let tags = tags.as_ref().map(to_json).transpose()?;
+        self.inner
+            .db
+            .write(move |conn| {
+                let updated = conn.execute(
+                    "UPDATE buckets SET tags = ?3 WHERE id = ?1 AND uuid = ?2",
+                    params![bucket_id, uuid, tags],
+                )?;
+                if updated == 0 {
+                    return Err(StoreError::NoSuchBucket);
+                }
+                Ok(())
+            })
+            .await?;
+        tracing::debug!(bucket = %bucket.name, "bucket tags set");
+        Ok(())
     }
 
     pub async fn list_buckets(&self) -> Result<Vec<Bucket>, StoreError> {

@@ -145,7 +145,7 @@ verified = false
 [unsupported_headers_are_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, tagging, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
 [sse_s3_is_reported]
 ops = ["PutObject", "GetObject", "HeadObject"]
@@ -359,3 +359,38 @@ deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented
 [concurrent_if_none_match_has_one_winner]
 ops = ["PutObject", "GetObject"]
 verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html
+[put_get_delete_object_tagging]
+ops = ["PutObjectTagging", "GetObjectTagging", "DeleteObjectTagging", "GetObject", "HeadObject"]
+verified = false
+
+[tagging_header_on_put]
+ops = ["PutObject", "GetObjectTagging"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html
+[object_tag_limits]
+ops = ["PutObjectTagging"]
+verified = false
+
+[object_tagging_missing_key]
+ops = ["GetObjectTagging", "PutObjectTagging"]
+verified = false
+
+[object_tagging_bad_content_md5]
+ops = ["PutObjectTagging"]
+verified = false
+
+[put_get_delete_bucket_tagging]
+ops = ["PutBucketTagging", "GetBucketTagging", "DeleteBucketTagging"]
+verified = false
+
+[bucket_tagging_requires_content_md5]
+ops = ["PutBucketTagging"]
+verified = false
+
+[tagging_unsupported_inputs_are_501]
+ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "GetBucketTagging", "PutBucketTagging", "DeleteBucketTagging"]
+verified = false
+deviation = "tagging-unsupported-inputs: Mucket answers 501 NotImplemented for versionId and x-amz-request-payer on object tagging operations and x-amz-expected-bucket-owner on all tagging operations; AWS applies them"

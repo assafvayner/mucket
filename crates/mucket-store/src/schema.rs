@@ -13,7 +13,8 @@ CREATE TABLE buckets (
   uuid TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL UNIQUE,
   created_ms INTEGER NOT NULL,
-  versioning TEXT NOT NULL DEFAULT 'unversioned'
+  versioning TEXT NOT NULL DEFAULT 'unversioned',
+  tags TEXT
 );
 CREATE TABLE versions (
   bucket_id INTEGER NOT NULL REFERENCES buckets(id),
@@ -33,6 +34,7 @@ CREATE TABLE versions (
   checksum_value TEXT,
   checksum_type TEXT,
   storage_class TEXT,
+  tags TEXT NOT NULL DEFAULT '{}',
   PRIMARY KEY (bucket_id, key, seq)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX versions_latest ON versions (bucket_id, key) WHERE is_latest = 1;

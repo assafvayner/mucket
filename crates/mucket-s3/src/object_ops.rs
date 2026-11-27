@@ -7,8 +7,10 @@ use futures_util::StreamExt as _;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
 use mucket_store::{ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum};
 use s3s::dto::{
-    DeleteObjectInput, DeleteObjectOutput, ETag, GetObjectInput, GetObjectOutput, HeadObjectInput,
-    HeadObjectOutput, PutObjectInput, PutObjectOutput, StreamingBlob, Timestamp,
+    DeleteObjectInput, DeleteObjectOutput, DeleteObjectTaggingInput, DeleteObjectTaggingOutput,
+    ETag, GetObjectInput, GetObjectOutput, GetObjectTaggingInput, GetObjectTaggingOutput,
+    HeadObjectInput, HeadObjectOutput, PutObjectInput, PutObjectOutput, PutObjectTaggingInput,
+    PutObjectTaggingOutput, StreamingBlob, Timestamp,
 };
 use s3s::stream::aws_chunked_stream::AwsChunkedStreamError;
 use s3s::stream::upload_stream::UploadStreamError;
@@ -20,7 +22,7 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio_util::io::ReaderStream;
 
 use crate::MucketS3;
-use crate::checksum::{self, Algo, Hasher, set_output_checksum};
+use crate::checksum::{self, Algo, BodyDigest, Hasher, set_output_checksum, verify_body_digest};
 use crate::error::to_s3_error;
 use crate::object_headers::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, Conditionals, EXPIRES,
@@ -28,8 +30,10 @@ use crate::object_headers::{
     resolve_range, stored_content_encoding, write_condition,
 };
 use crate::storage_class::stored_storage_class;
+use crate::tagging::{TagSource, parse_tagging_header, tag_set, validate_tags};
 use crate::unsupported::{
-    check_delete_object, check_get_object, check_head_object, check_put_object,
+    check_delete_object, check_delete_object_tagging, check_get_object, check_get_object_tagging,
+    check_head_object, check_put_object, check_put_object_tagging,
 };
 
 const MAX_KEY_LEN: usize = 1024;
@@ -65,7 +69,11 @@ fn parse_content_md5(value: &str) -> S3Result<[u8; 16]> {
         .ok_or_else(|| s3_error!(InvalidDigest))
 }
 
-fn object_meta(input: &mut PutObjectInput, storage_class: Option<String>) -> ObjectMeta {
+fn object_meta(
+    input: &mut PutObjectInput,
+    storage_class: Option<String>,
+    tags: BTreeMap<String, String>,
+) -> ObjectMeta {
     let mut headers = BTreeMap::new();
     let mut keep = |name: &str, value: Option<String>| {
         if let Some(value) = value {
@@ -94,7 +102,16 @@ fn object_meta(input: &mut PutObjectInput, storage_class: Option<String>) -> Obj
             .collect(),
         checksum: None,
         storage_class,
+        tags,
     }
+}
+
+pub(crate) fn header_tags(value: Option<&str>) -> S3Result<BTreeMap<String, String>> {
+    let Some(value) = value else {
+        return Ok(BTreeMap::new());
+    };
+    let parsed = parse_tagging_header(value)?;
+    validate_tags(parsed.into_iter().collect(), TagSource::ObjectHeader)
 }
 
 pub(crate) async fn put_object(
@@ -105,6 +122,7 @@ pub(crate) async fn put_object(
     check_put_object(&input)?;
     let condition = write_condition(input.if_match.as_ref(), input.if_none_match.as_ref())?;
     let storage_class = stored_storage_class(input.storage_class.as_ref())?;
+    let tags = header_tags(input.tagging.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&input.bucket)
@@ -151,7 +169,7 @@ pub(crate) async fn put_object(
     let computed = hasher.finish_base64();
     checksum::verify(algo, claimed.as_deref(), &computed)?;
 
-    let mut meta = object_meta(&mut input, storage_class);
+    let mut meta = object_meta(&mut input, storage_class, tags);
     meta.checksum = Some(StoredChecksum {
         algo: algo.s3_name().to_owned(),
         value: computed.clone(),
@@ -281,4 +299,64 @@ pub(crate) async fn delete_object(
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(DeleteObjectOutput::default()))
+}
+
+pub(crate) async fn get_object_tagging(
+    s3: &MucketS3,
+    req: S3Request<GetObjectTaggingInput>,
+) -> S3Result<S3Response<GetObjectTaggingOutput>> {
+    check_get_object_tagging(&req.input)?;
+    let bucket = s3
+        .store
+        .get_bucket(&req.input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    let version = s3
+        .store
+        .head_object(&bucket, &req.input.key)
+        .await
+        .map_err(to_s3_error)?;
+    Ok(S3Response::new(GetObjectTaggingOutput {
+        tag_set: tag_set(&version.meta.tags),
+        version_id: None,
+    }))
+}
+
+pub(crate) async fn put_object_tagging(
+    s3: &MucketS3,
+    req: S3Request<PutObjectTaggingInput>,
+) -> S3Result<S3Response<PutObjectTaggingOutput>> {
+    check_put_object_tagging(&req.input)?;
+    let bucket = s3
+        .store
+        .get_bucket(&req.input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    verify_body_digest(&req.headers, req.extensions.get::<BodyDigest>(), false)?;
+    let tags = validate_tags(
+        crate::tagging::pairs(req.input.tagging.tag_set)?,
+        TagSource::ObjectBody,
+    )?;
+    s3.store
+        .set_object_tags(&bucket, &req.input.key, tags)
+        .await
+        .map_err(to_s3_error)?;
+    Ok(S3Response::new(PutObjectTaggingOutput::default()))
+}
+
+pub(crate) async fn delete_object_tagging(
+    s3: &MucketS3,
+    req: S3Request<DeleteObjectTaggingInput>,
+) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
+    check_delete_object_tagging(&req.input, &req.headers)?;
+    let bucket = s3
+        .store
+        .get_bucket(&req.input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    s3.store
+        .set_object_tags(&bucket, &req.input.key, BTreeMap::new())
+        .await
+        .map_err(to_s3_error)?;
+    Ok(S3Response::new(DeleteObjectTaggingOutput::default()))
 }

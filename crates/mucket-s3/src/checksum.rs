@@ -1,11 +1,12 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::{HeaderMap, HeaderName};
-use s3s::crypto::{Checksum as _, Crc32, Crc32c, Crc64Nvme, Sha1, Sha256};
+use s3s::crypto::{Checksum as _, Crc32, Crc32c, Crc64Nvme, Md5, Sha1, Sha256};
 use s3s::dto::PutObjectInput;
 use s3s::{S3Result, s3_error};
 
 const SDK_CHECKSUM_ALGORITHM: HeaderName = HeaderName::from_static("x-amz-sdk-checksum-algorithm");
+const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 const TRAILER: HeaderName = HeaderName::from_static("x-amz-trailer");
 
 /// Algorithms S3 defines that mucket does not implement: (header name, S3 name).
@@ -337,6 +338,94 @@ pub fn verify(algo: Algo, claimed: Option<&str>, computed: &str) -> S3Result<()>
     }
 }
 
+/// Digests of a request body that s3s consumes before a handler can see its bytes.
+#[derive(Clone, Debug)]
+pub struct BodyDigest {
+    pub md5: [u8; 16],
+    /// Checksum, in base64, of the algorithm the request headers name.
+    pub checksum: Option<(Algo, String)>,
+}
+
+fn named_algorithms(headers: &HeaderMap) -> impl Iterator<Item = Algo> + '_ {
+    Algo::ALL
+        .into_iter()
+        .filter(|a| headers.contains_key(a.header_name()))
+}
+
+pub fn digest_body(headers: &HeaderMap, body: &[u8]) -> BodyDigest {
+    let checksum = named_algorithms(headers).next().map(|algo| {
+        let mut hasher = Hasher::new(algo);
+        hasher.update(body);
+        (algo, hasher.finish_base64())
+    });
+    BodyDigest {
+        md5: Md5::checksum(body),
+        checksum,
+    }
+}
+
+/// Checks `Content-MD5` and `x-amz-checksum-*` of an XML-bodied request against the body digest
+/// computed by the server. With `required`, one of the two must be present.
+pub(crate) fn verify_body_digest(
+    headers: &HeaderMap,
+    digest: Option<&BodyDigest>,
+    required: bool,
+) -> S3Result<()> {
+    if let Some((header, _)) = UNSUPPORTED.iter().find(|(h, _)| headers.contains_key(*h)) {
+        return Err(s3_error!(NotImplemented, "{header} is not supported"));
+    }
+    let content_md5 = headers.get(CONTENT_MD5);
+    let mut algos = named_algorithms(headers);
+    let algo = algos.next();
+    if algos.next().is_some() {
+        return Err(multiple_checksums());
+    }
+    if content_md5.is_none() && algo.is_none() {
+        return if required {
+            Err(s3_error!(
+                InvalidRequest,
+                "Missing required header for this request: Content-MD5"
+            ))
+        } else {
+            Ok(())
+        };
+    }
+    let digest = digest.ok_or_else(|| {
+        s3s::S3Error::internal_error(std::io::Error::other("request body digest missing"))
+    })?;
+    if let Some(value) = content_md5 {
+        let expected = value
+            .to_str()
+            .ok()
+            .and_then(|v| BASE64.decode(v).ok())
+            .and_then(|d| <[u8; 16]>::try_from(d).ok())
+            .ok_or_else(|| s3_error!(InvalidDigest))?;
+        if expected != digest.md5 {
+            return Err(s3_error!(BadDigest));
+        }
+    }
+    if let Some(algo) = algo {
+        let claimed = headers
+            .get(algo.header_name())
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                s3_error!(
+                    InvalidRequest,
+                    "Value for {} header is invalid.",
+                    algo.header_name()
+                )
+            })
+            .and_then(|v| canonical_value(algo, v))?;
+        let computed = digest
+            .checksum
+            .as_ref()
+            .filter(|(a, _)| *a == algo)
+            .map(|(_, v)| v.as_str());
+        verify(algo, Some(&claimed), computed.unwrap_or_default())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use http::HeaderValue;
@@ -538,5 +627,52 @@ mod tests {
             code(verify(Algo::Crc32, Some("AAAAAA=="), "DUoRhQ==")),
             "BadDigest"
         );
+    }
+
+    #[test]
+    fn body_digest_gate() {
+        let body = b"<Tagging/>";
+        let md5 = BASE64.encode(Md5::checksum(body));
+        let plain = HeaderMap::new();
+        let d = digest_body(&plain, body);
+        assert!(d.checksum.is_none());
+        assert!(verify_body_digest(&plain, Some(&d), false).is_ok());
+        assert_eq!(
+            code(verify_body_digest(&plain, Some(&d), true)),
+            "InvalidRequest"
+        );
+
+        let ok = headers(&[]);
+        let mut with_md5 = ok.clone();
+        with_md5.insert("content-md5", HeaderValue::from_str(&md5).unwrap());
+        assert!(verify_body_digest(&with_md5, Some(&d), true).is_ok());
+
+        let mut wrong = ok.clone();
+        wrong.insert(
+            "content-md5",
+            HeaderValue::from_str(&BASE64.encode([0u8; 16])).unwrap(),
+        );
+        assert_eq!(
+            code(verify_body_digest(&wrong, Some(&d), true)),
+            "BadDigest"
+        );
+        let mut malformed = ok.clone();
+        malformed.insert("content-md5", HeaderValue::from_static("not base64!"));
+        assert_eq!(
+            code(verify_body_digest(&malformed, Some(&d), true)),
+            "InvalidDigest"
+        );
+
+        let mut crc = HeaderMap::new();
+        let mut hasher = Hasher::new(Algo::Crc32);
+        hasher.update(body);
+        crc.insert(
+            "x-amz-checksum-crc32",
+            HeaderValue::from_str(&hasher.finish_base64()).unwrap(),
+        );
+        let d = digest_body(&crc, body);
+        assert!(verify_body_digest(&crc, Some(&d), true).is_ok());
+        let d = digest_body(&crc, b"other");
+        assert_eq!(code(verify_body_digest(&crc, Some(&d), true)), "BadDigest");
     }
 }

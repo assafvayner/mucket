@@ -208,6 +208,7 @@ pub(crate) struct ObjectHeaders {
     metadata: Option<Metadata>,
     checksum: Option<(Algo, String, ChecksumKind)>,
     storage_class: Option<String>,
+    tag_count: usize,
 }
 
 /// The stored full-object checksum, returned only with `x-amz-checksum-mode: ENABLED` on a
@@ -280,6 +281,7 @@ impl ObjectHeaders {
             metadata: (!metadata.is_empty()).then_some(metadata),
             checksum: returned_checksum(version, range, checksum_mode)?,
             storage_class: version.meta.storage_class.clone(),
+            tag_count: version.meta.tags.len(),
         })
     }
 
@@ -305,6 +307,7 @@ impl ObjectHeaders {
             metadata: self.metadata,
             server_side_encryption: Some(Self::sse_s3()),
             storage_class: self.storage_class.map(StorageClass::from),
+            tag_count: i32::try_from(self.tag_count).ok().filter(|n| *n > 0),
             ..Default::default()
         };
         if let Some((algo, value, kind)) = self.checksum {

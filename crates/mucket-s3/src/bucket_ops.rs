@@ -1,16 +1,24 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http::StatusCode;
 use mucket_store::StoreError;
 use s3s::dto::{
     Bucket, BucketCannedACL, Buckets, CreateBucketInput, CreateBucketOutput, DeleteBucketInput,
-    DeleteBucketOutput, GetBucketLocationInput, GetBucketLocationOutput, HeadBucketInput,
-    HeadBucketOutput, ListBucketsInput, ListBucketsOutput, ObjectOwnership, Owner, Timestamp,
+    DeleteBucketOutput, DeleteBucketTaggingInput, DeleteBucketTaggingOutput,
+    GetBucketLocationInput, GetBucketLocationOutput, GetBucketTaggingInput, GetBucketTaggingOutput,
+    HeadBucketInput, HeadBucketOutput, ListBucketsInput, ListBucketsOutput, ObjectOwnership, Owner,
+    PutBucketTaggingInput, PutBucketTaggingOutput, Timestamp,
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
+use crate::checksum::{BodyDigest, verify_body_digest};
 use crate::error::to_s3_error;
-use crate::unsupported::reject_expected_owner;
-use crate::{MucketS3, OWNER_DISPLAY_NAME, OWNER_ID};
+use crate::tagging::{TagSource, pairs, tag_set, validate_tags};
+use crate::unsupported::{
+    check_delete_bucket_tagging, check_get_bucket_tagging, check_put_bucket_tagging,
+    reject_expected_owner,
+};
+use crate::{MucketS3, OWNER_DISPLAY_NAME, OWNER_ID, StatusOverride};
 
 const DEFAULT_REGION: &str = "us-east-1";
 
@@ -212,4 +220,68 @@ pub(crate) async fn get_bucket_location(
     Ok(S3Response::new(GetBucketLocationOutput {
         location_constraint,
     }))
+}
+
+pub(crate) async fn get_bucket_tagging(
+    s3: &MucketS3,
+    req: S3Request<GetBucketTaggingInput>,
+) -> S3Result<S3Response<GetBucketTaggingOutput>> {
+    check_get_bucket_tagging(&req.input)?;
+    let bucket = s3
+        .store
+        .get_bucket(&req.input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    let tags = s3
+        .store
+        .bucket_tags(&bucket)
+        .await
+        .map_err(to_s3_error)?
+        .ok_or_else(|| s3_error!(NoSuchTagSet, "The TagSet does not exist"))?;
+    Ok(S3Response::new(GetBucketTaggingOutput {
+        tag_set: tag_set(&tags),
+    }))
+}
+
+pub(crate) async fn put_bucket_tagging(
+    s3: &MucketS3,
+    req: S3Request<PutBucketTaggingInput>,
+) -> S3Result<S3Response<PutBucketTaggingOutput>> {
+    check_put_bucket_tagging(&req.input)?;
+    let bucket = s3
+        .store
+        .get_bucket(&req.input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    verify_body_digest(&req.headers, req.extensions.get::<BodyDigest>(), true)?;
+    let pairs = pairs(req.input.tagging.tag_set)?;
+    if pairs.is_empty() {
+        return Err(s3_error!(MalformedXML));
+    }
+    let tags = validate_tags(pairs, TagSource::BucketBody)?;
+    s3.store
+        .set_bucket_tags(&bucket, Some(tags))
+        .await
+        .map_err(to_s3_error)?;
+    let mut resp = S3Response::new(PutBucketTaggingOutput::default());
+    resp.extensions
+        .insert(StatusOverride(StatusCode::NO_CONTENT));
+    Ok(resp)
+}
+
+pub(crate) async fn delete_bucket_tagging(
+    s3: &MucketS3,
+    req: S3Request<DeleteBucketTaggingInput>,
+) -> S3Result<S3Response<DeleteBucketTaggingOutput>> {
+    check_delete_bucket_tagging(&req.input)?;
+    let bucket = s3
+        .store
+        .get_bucket(&req.input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    s3.store
+        .set_bucket_tags(&bucket, None)
+        .await
+        .map_err(to_s3_error)?;
+    Ok(S3Response::new(DeleteBucketTaggingOutput::default()))
 }
