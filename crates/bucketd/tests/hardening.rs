@@ -109,22 +109,20 @@ async fn head_health_is_ok_without_a_body() {
     assert!(raw.ends_with("\r\n\r\n"), "HEAD response has a body: {raw}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn multipart_post_is_rejected_without_reading_the_body() {
+/// Sends only the head of a chunked POST with the given raw `Content-Type`
+/// header lines and asserts an immediate 501 S3 error: the server must answer
+/// without waiting for any of the body.
+async fn assert_post_rejected_unread(content_types: &[&[u8]]) {
     let (addr, _data_dir) = start().await;
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let head = format!(
-        "POST /nosuchbucketxyz HTTP/1.1\r\nHost: {addr}\r\n\
-         Content-Type: multipart/form-data; boundary=b0und4ry\r\n\
-         Transfer-Encoding: chunked\r\n\r\n"
-    );
-    stream.write_all(head.as_bytes()).await.unwrap();
-    let prefix = vec![b'x'; 64 * 1024];
-    stream
-        .write_all(format!("{:x}\r\n", prefix.len()).as_bytes())
-        .await
-        .unwrap();
-    stream.write_all(&prefix).await.unwrap();
+    let mut head = format!("POST /nosuchbucketxyz HTTP/1.1\r\nHost: {addr}\r\n").into_bytes();
+    for value in content_types {
+        head.extend_from_slice(b"Content-Type: ");
+        head.extend_from_slice(value);
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+    stream.write_all(&head).await.unwrap();
 
     let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
     assert_eq!(resp.status_line, "HTTP/1.1 501 Not Implemented");
@@ -136,4 +134,39 @@ async fn multipart_post_is_rejected_without_reading_the_body() {
         body.contains(&format!("<RequestId>{request_id}</RequestId>")),
         "{body}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_is_rejected_without_reading_the_body() {
+    assert_post_rejected_unread(&[b"multipart/form-data; boundary=b0und4ry"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_mixed_case_is_rejected() {
+    assert_post_rejected_unread(&[b"Multipart/Form-Data; boundary=b0und4ry"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_with_space_before_semicolon_is_rejected() {
+    assert_post_rejected_unread(&[b"multipart/form-data ; boundary=b0und4ry"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_with_extra_parameters_is_rejected() {
+    assert_post_rejected_unread(&[b"multipart/form-data; charset=utf-8; boundary=b0und4ry; x=y"])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_with_non_ascii_parameter_is_rejected() {
+    assert_post_rejected_unread(&["multipart/form-data; boundary=b; x=\"é\"".as_bytes()]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_in_a_repeated_content_type_is_rejected() {
+    assert_post_rejected_unread(&[
+        b"application/xml",
+        b"multipart/form-data; boundary=b0und4ry",
+    ])
+    .await;
 }

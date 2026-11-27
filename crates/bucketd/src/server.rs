@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bucketd_s3::{Access, BucketdS3, RootAuth};
 use bucketd_store::{Store, StoreError, StoreOptions};
 use http::header::{CONNECTION, CONTENT_RANGE, CONTENT_TYPE};
-use http::{HeaderValue, Method, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use hyper::body::Incoming;
 use hyper::service::{Service as _, service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -242,6 +242,10 @@ impl Server {
 fn s3_config(region: Region) -> S3Config {
     let mut config = S3Config::default();
     config.post_object_max_file_size = 0;
+    config.form_max_field_size = 0;
+    config.form_max_fields_size = 0;
+    config.form_max_parts = 0;
+    config.custom_route_max_body_size = Some(0);
     config.expected_region = Some(region);
     config
 }
@@ -308,7 +312,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         Box::pin(async move {
             let started = Instant::now();
             let result = async {
-                let resp = if is_post_object(&req) {
+                let resp = if is_post_object(req.method(), req.headers()) {
                     post_object_not_implemented()
                 } else {
                     s3.call(req.map(Body::from)).await?
@@ -356,16 +360,31 @@ fn mark_partial_head(method: &Method, resp: &mut HttpResponse) {
     }
 }
 
-/// s3s buffers a chunked POST Object form in memory before authenticating it,
-/// so these requests are answered here without reading their body.
-fn is_post_object(req: &Request<Incoming>) -> bool {
-    req.method() == Method::POST
-        && req
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"))
+/// s3s parses a POST Object form (buffering parts of it in memory) before
+/// authenticating it, so these requests are answered here without reading
+/// their body. s3s treats a POST as a form when its single `Content-Type`
+/// value is UTF-8 and parses as `multipart/form-data`; this check is broader:
+/// any `Content-Type` value whose media type is `multipart/form-data` once
+/// split at `;` and trimmed, or any value that is not visible ASCII.
+fn is_post_object(method: &Method, headers: &HeaderMap) -> bool {
+    method == Method::POST
+        && headers
+            .get_all(CONTENT_TYPE)
+            .iter()
+            .any(|value| form_or_opaque(value.as_bytes()))
+}
+
+fn form_or_opaque(value: &[u8]) -> bool {
+    if !value
+        .iter()
+        .all(|&b| b.is_ascii_graphic() || b == b' ' || b == b'\t')
+    {
+        return true;
+    }
+    let media_type = value.split(|&b| b == b';').next().unwrap_or_default();
+    media_type
+        .trim_ascii()
+        .eq_ignore_ascii_case(b"multipart/form-data")
 }
 
 fn post_object_not_implemented() -> HttpResponse {
@@ -398,4 +417,52 @@ fn new_id_2() -> String {
 
 fn header_value(value: String) -> HeaderValue {
     HeaderValue::try_from(value).expect("request ids are visible ASCII")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post_with(content_types: &[&[u8]]) -> bool {
+        let mut headers = HeaderMap::new();
+        for value in content_types {
+            headers.append(CONTENT_TYPE, HeaderValue::from_bytes(value).unwrap());
+        }
+        is_post_object(&Method::POST, &headers)
+    }
+
+    #[test]
+    fn detects_every_form_spelling() {
+        for content_types in [
+            &[&b"multipart/form-data; boundary=b"[..]][..],
+            &[b"multipart/form-data"],
+            &[b"Multipart/Form-Data; boundary=b"],
+            &[b"multipart/form-data ; boundary=b"],
+            &[b"\tmultipart/form-data\t;boundary=b"],
+            &[b"multipart/form-data; charset=utf-8; boundary=b; x=y"],
+            &["multipart/form-data; boundary=b; x=\"\u{e9}\"".as_bytes()],
+            &[b"application/xml", b"multipart/form-data; boundary=b"],
+            &[b"text/plain; x=\"\xff\""],
+        ] {
+            assert!(post_with(content_types), "{content_types:?}");
+        }
+    }
+
+    #[test]
+    fn leaves_other_requests_alone() {
+        for content_types in [
+            &[&b"application/xml"[..]][..],
+            &[b"multipart/mixed; boundary=b"],
+            &[b"multipart/form-datax"],
+            &[],
+        ] {
+            assert!(!post_with(content_types), "{content_types:?}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=b"),
+        );
+        assert!(!is_post_object(&Method::PUT, &headers));
+    }
 }
