@@ -715,3 +715,66 @@ async fn reader_of_deleted_version_finishes() {
     assert_eq!(fs::read(&left[0]).unwrap(), b"third");
     assert_eq!(read_all(&s, &b, "k").await, b"third");
 }
+
+async fn read_version(s: &Store, b: &Bucket, key: &str, id: &str) -> Vec<u8> {
+    let sel = VersionSelector::parse(Some(id)).unwrap();
+    let (v, reader) = s.get_object(b, key, &sel).await.unwrap();
+    collect(reader, 0..v.size, 64 << 10).await
+}
+
+/// A pinned noncurrent multipart version deleted by id defers its unlinks to the reader; a crash
+/// before the reader drops loses only that in-memory deferral: after reopen the row stays
+/// deleted, the other versions read back, and GC removes exactly the version's part blobs once
+/// they are past grace.
+#[tokio::test]
+async fn pinned_noncurrent_version_deleted_before_crash_is_collected() {
+    let d = tempfile::tempdir().unwrap();
+    let (b, v1, m, v3, m_files) = {
+        let s = open_with_grace(d.path());
+        let b = s.create_bucket("a").await.unwrap();
+        s.set_bucket_versioning(&b, true).await.unwrap();
+        let v1 = put(&s, &b, "k", b"v1").await.version_id;
+        let before = files_under(&bucket_dir(d.path(), &b));
+        let m = multipart(&s, &b, "k", &[b"one".to_vec(), b"two".to_vec()])
+            .await
+            .version_id;
+        let m_files: Vec<PathBuf> = files_under(&bucket_dir(d.path(), &b))
+            .into_iter()
+            .filter(|f| !before.contains(f))
+            .collect();
+        assert_eq!(m_files.len(), 2);
+        let v3 = put(&s, &b, "k", b"v3").await.version_id;
+        let sel = VersionSelector::parse(Some(&m)).unwrap();
+        let (_, reader) = s.get_object(&b, "k", &sel).await.unwrap();
+        assert_eq!(
+            s.delete_object(&b, "k", &sel).await.unwrap(),
+            Deletion::VersionRemoved {
+                version_id: m.clone(),
+                found: true,
+                was_marker: false
+            }
+        );
+        assert!(m_files.iter().all(|f| f.exists()), "unlink not deferred");
+        std::mem::forget(reader);
+        (b, v1, m, v3, m_files)
+    };
+    let s = open_with_grace(d.path());
+    let sel = VersionSelector::parse(Some(&m)).unwrap();
+    assert!(matches!(
+        s.head_object(&b, "k", &sel).await,
+        Err(StoreError::NoSuchVersion)
+    ));
+    assert_eq!(read_version(&s, &b, "k", &v1).await, b"v1");
+    assert_eq!(read_version(&s, &b, "k", &v3).await, b"v3");
+    assert_eq!(read_all(&s, &b, "k").await, b"v3");
+    assert_eq!(s.version_invariant_violations().await.unwrap(), 0);
+    assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 4);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    age_all(&bucket_dir(d.path(), &b), 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 2);
+    assert!(m_files.iter().all(|f| !f.exists()));
+    assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 2);
+    assert_eq!(read_version(&s, &b, "k", &v1).await, b"v1");
+    assert_eq!(read_version(&s, &b, "k", &v3).await, b"v3");
+    assert_eq!(s.version_invariant_violations().await.unwrap(), 0);
+}

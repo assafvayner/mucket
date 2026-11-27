@@ -1,11 +1,11 @@
 mod common;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use aws_sdk_s3::Client;
@@ -27,7 +27,7 @@ const MIB: usize = 1 << 20;
 const BODY: usize = 64 * KIB;
 const CHURN_KEYS: [&str; 4] = ["c0", "c1", "c2", "c3"];
 const CHURN_TASKS: usize = 8;
-const CHURN_ACKED_BEFORE_KILL: u64 = 200;
+const CHURN_ACKED_BEFORE_KILL: usize = 200;
 
 struct Settings {
     data_dir: PathBuf,
@@ -136,6 +136,12 @@ async fn restart(
     let mut new = settings.start(logs, name);
     new.wait_healthy().await;
     new
+}
+
+async fn kill(mut server: Mucket) {
+    server.signal(Signal::SIGKILL);
+    let status = server.wait_exit(Duration::from_secs(10)).await;
+    assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
 }
 
 async fn shut_down(mut server: Mucket) {
@@ -617,19 +623,91 @@ async fn permanent_delete_survives_sigkill() {
     assert_eq!(violations(&settings.data_dir).await, 0);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpKind {
+    Put,
+    Delete,
+    DeleteVersion,
+}
+
+/// One churn request: `start` and `end` are ticks of the log's clock, taken just before the
+/// request is sent and just after its response was read. `end` is `None` for a request that never
+/// got a successful response (in flight at the kill).
+#[derive(Debug)]
+struct Op {
+    bucket: &'static str,
+    key: &'static str,
+    kind: OpKind,
+    target: Option<String>,
+    start: u64,
+    end: Option<u64>,
+    version_id: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct OpLog {
+    clock: u64,
+    ops: Vec<Op>,
+}
+
+impl OpLog {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn begin(
+        log: &Mutex<OpLog>,
+        bucket: &'static str,
+        key: &'static str,
+        kind: OpKind,
+        target: Option<String>,
+    ) -> usize {
+        let mut log = log.lock().unwrap();
+        let start = log.tick();
+        log.ops.push(Op {
+            bucket,
+            key,
+            kind,
+            target,
+            start,
+            end: None,
+            version_id: None,
+        });
+        log.ops.len() - 1
+    }
+
+    fn ack(log: &Mutex<OpLog>, i: usize, version_id: Option<&str>) {
+        let mut log = log.lock().unwrap();
+        let end = log.tick();
+        let op = &mut log.ops[i];
+        op.end = Some(end);
+        op.version_id = version_id.map(str::to_owned);
+    }
+
+    fn acked(&self) -> usize {
+        self.ops.iter().filter(|o| o.end.is_some()).count()
+    }
+}
+
 async fn churn(
     client: Client,
     bucket: &'static str,
     killed: Arc<AtomicBool>,
-    acked: Arc<AtomicU64>,
+    log: Arc<Mutex<OpLog>>,
 ) {
     let versioned = bucket == "churn-e";
     loop {
         let key = CHURN_KEYS[rand::random_range(0..CHURN_KEYS.len())];
-        let op = rand::random_range(0..if versioned { 3 } else { 2 });
-        let result = match op {
-            0 => {
+        let kind = match rand::random_range(0..if versioned { 3 } else { 2 }) {
+            0 => OpKind::Put,
+            1 => OpKind::Delete,
+            _ => OpKind::DeleteVersion,
+        };
+        let result = match kind {
+            OpKind::Put => {
                 let body = pattern(BODY, rand::random());
+                let i = OpLog::begin(&log, bucket, key, kind, None);
                 client
                     .put_object()
                     .bucket(bucket)
@@ -637,18 +715,21 @@ async fn churn(
                     .body(ByteStream::from(body))
                     .send()
                     .await
-                    .map(drop)
+                    .map(|out| OpLog::ack(&log, i, out.version_id()))
                     .map_err(|e| format!("{e:?}"))
             }
-            1 => client
-                .delete_object()
-                .bucket(bucket)
-                .key(key)
-                .send()
-                .await
-                .map(drop)
-                .map_err(|e| format!("{e:?}")),
-            _ => match client
+            OpKind::Delete => {
+                let i = OpLog::begin(&log, bucket, key, kind, None);
+                client
+                    .delete_object()
+                    .bucket(bucket)
+                    .key(key)
+                    .send()
+                    .await
+                    .map(|out| OpLog::ack(&log, i, out.version_id()))
+                    .map_err(|e| format!("{e:?}"))
+            }
+            OpKind::DeleteVersion => match client
                 .list_object_versions()
                 .bucket(bucket)
                 .prefix(key)
@@ -676,14 +757,16 @@ async fn churn(
                         } else {
                             rand::random_range(0..ids.len())
                         };
+                        let target = ids.swap_remove(pick).1;
+                        let i = OpLog::begin(&log, bucket, key, kind, Some(target.clone()));
                         client
                             .delete_object()
                             .bucket(bucket)
                             .key(key)
-                            .version_id(&ids[pick].1)
+                            .version_id(target)
                             .send()
                             .await
-                            .map(drop)
+                            .map(|out| OpLog::ack(&log, i, out.version_id()))
                             .map_err(|e| format!("{e:?}"))
                     }
                 }
@@ -691,13 +774,93 @@ async fn churn(
             },
         };
         match result {
-            Ok(()) => {
-                acked.fetch_add(1, Ordering::SeqCst);
-            }
+            Ok(()) => {}
             Err(_) if killed.load(Ordering::SeqCst) => return,
-            Err(e) => panic!("{bucket}/{key} op {op} failed before the kill: {e}"),
+            Err(e) => panic!("{bucket}/{key} {kind:?} failed before the kill: {e}"),
         }
     }
+}
+
+/// Enabled bucket: every acknowledged PUT and delete marker is listed unless a delete by version
+/// id (acknowledged or in flight) targeted it; no version acknowledged as deleted is listed.
+/// Returns the number of acknowledged writes checked.
+fn assert_acked_enabled(log: &OpLog, bucket: &str, listed: &[Entry]) -> usize {
+    let ops: Vec<&Op> = log.ops.iter().filter(|o| o.bucket == bucket).collect();
+    let listed: HashSet<(&str, &str)> = listed
+        .iter()
+        .map(|e| (e.key.as_str(), e.version_id.as_str()))
+        .collect();
+    let targeted: HashSet<&str> = ops.iter().filter_map(|o| o.target.as_deref()).collect();
+    let mut checked = 0;
+    for op in &ops {
+        let Some(_) = op.end else { continue };
+        match op.kind {
+            OpKind::Put | OpKind::Delete => {
+                let id = op.version_id.as_deref().unwrap();
+                if !targeted.contains(id) {
+                    assert!(
+                        listed.contains(&(op.key, id)),
+                        "acknowledged {op:?} not listed after restart"
+                    );
+                    checked += 1;
+                }
+            }
+            OpKind::DeleteVersion => {
+                let id = op.target.as_deref().unwrap();
+                assert!(
+                    !listed.contains(&(op.key, id)),
+                    "acknowledged {op:?} undone by restart"
+                );
+                checked += 1;
+            }
+        }
+    }
+    checked
+}
+
+/// Suspended bucket: an operation is superseded when an acknowledged operation on the same key
+/// started after it was acknowledged; the key's latest entry after restart comes from one of the
+/// operations that are not (acknowledged or in flight). When those all have the same kind, the
+/// latest entry is a `null` version (PUT) or a `null` delete marker (DELETE). Returns the number
+/// of keys checked.
+fn assert_acked_suspended(log: &OpLog, bucket: &str, listed: &[Entry]) -> usize {
+    let mut checked = 0;
+    for key in CHURN_KEYS {
+        let ops: Vec<&Op> = log
+            .ops
+            .iter()
+            .filter(|o| o.bucket == bucket && o.key == key)
+            .collect();
+        let superseded = |o: &Op| {
+            o.end
+                .is_some_and(|end| ops.iter().any(|a| a.end.is_some() && a.start > end))
+        };
+        let candidates: Vec<&&Op> = ops.iter().filter(|o| !superseded(o)).collect();
+        let Some(first) = candidates.first() else {
+            continue;
+        };
+        if candidates.iter().any(|o| o.kind != first.kind) {
+            continue;
+        }
+        let latest: Vec<&Entry> = listed
+            .iter()
+            .filter(|e| e.key == key && e.is_latest)
+            .collect();
+        assert_eq!(latest.len(), 1, "{bucket}/{key}: {listed:?}");
+        assert_eq!(
+            latest[0].version_id, "null",
+            "{candidates:?} {:?}",
+            latest[0]
+        );
+        assert_eq!(
+            latest[0].is_delete_marker,
+            first.kind == OpKind::Delete,
+            "last writers {candidates:?}, latest after restart {:?}",
+            latest[0]
+        );
+        checked += 1;
+    }
+    checked
 }
 
 /// Checks every listed version of `bucket` against its blob and the version invariant as the
@@ -755,24 +918,26 @@ async fn sigkill_during_version_churn_leaves_no_dangling_row() {
     suspend(&client, "churn-s").await;
 
     let killed = Arc::new(AtomicBool::new(false));
-    let acked = Arc::new(AtomicU64::new(0));
-    let tasks: Vec<_> = (0..CHURN_TASKS)
+    let log = Arc::new(Mutex::new(OpLog::default()));
+    let mut tasks: Vec<_> = (0..CHURN_TASKS)
         .map(|i| {
             let bucket = if i % 2 == 0 { "churn-e" } else { "churn-s" };
-            tokio::spawn(churn(client.clone(), bucket, killed.clone(), acked.clone()))
+            tokio::spawn(churn(client.clone(), bucket, killed.clone(), log.clone()))
         })
         .collect();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while acked.load(Ordering::SeqCst) < CHURN_ACKED_BEFORE_KILL {
+    while log.lock().unwrap().acked() < CHURN_ACKED_BEFORE_KILL {
         assert!(Instant::now() < deadline, "churn too slow");
-        assert!(
-            tasks.iter().all(|t| !t.is_finished()),
-            "a churn task ended before the kill"
-        );
+        if let Some(i) = tasks.iter().position(|t| t.is_finished()) {
+            match tasks.swap_remove(i).await {
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                other => panic!("a churn task ended before the kill: {other:?}"),
+            }
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     killed.store(true, Ordering::SeqCst);
-    let second = restart(&settings, first, Signal::SIGKILL, tmp.path(), "second").await;
+    kill(first).await;
     for task in tasks {
         task.abort();
         if let Err(e) = task.await
@@ -782,12 +947,19 @@ async fn sigkill_during_version_churn_leaves_no_dangling_row() {
         }
     }
     drop(client);
+    assert_eq!(violations(&settings.data_dir).await, 0);
 
+    let mut second = settings.start(tmp.path(), "second");
+    second.wait_healthy().await;
     let client = settings.client(&second);
     let mut objects = 0;
     for bucket in ["churn-e", "churn-s"] {
         objects += assert_consistent(&client, bucket).await;
     }
+    let log = Arc::try_unwrap(log).unwrap().into_inner().unwrap();
+    let checked = assert_acked_enabled(&log, "churn-e", &entries(&client, "churn-e").await);
+    assert!(checked > 0, "no acknowledged churn-e operation checked");
+    assert_acked_suspended(&log, "churn-s", &entries(&client, "churn-s").await);
     assert_eq!(
         versioning(&client, "churn-s").await,
         Some(BucketVersioningStatus::Suspended)
@@ -881,17 +1053,17 @@ async fn startup_gc_keeps_noncurrent_version_blobs() {
     assert_eq!(kept.len(), 5 + 2 + 1);
     drop(client);
 
-    first.signal(Signal::SIGKILL);
-    let status = first.wait_exit(Duration::from_secs(10)).await;
-    assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
-    drop(first);
+    kill(first).await;
+    assert_eq!(violations(&settings.data_dir).await, 0);
 
-    let orphan = kept[0]
-        .parent()
-        .unwrap()
-        .join("0123456789abcdef0123456789abcdef");
+    let prefix = kept[0].parent().unwrap();
+    let orphan = prefix.join("0123456789abcdef0123456789abcdef");
     fs::write(&orphan, b"never committed").unwrap();
     age_blobs(&settings.data_dir, Duration::from_secs(2 * 3600));
+    let fresh = prefix.join("fedcba9876543210fedcba9876543210");
+    fs::write(&fresh, b"written within grace").unwrap();
+    kept.push(fresh.clone());
+    kept.sort();
 
     let mut second = settings.start(tmp.path(), "second");
     second.wait_healthy().await;
@@ -900,6 +1072,7 @@ async fn startup_gc_keeps_noncurrent_version_blobs() {
         .await;
     assert!(gc.contains("blobs_removed=1"), "{gc}");
     assert!(!orphan.exists(), "orphan blob survived GC: {gc}");
+    assert!(fresh.exists(), "orphan within grace removed: {gc}");
     let mut remaining = blob_files(&settings.data_dir);
     remaining.sort();
     assert_eq!(remaining, kept, "{gc}");

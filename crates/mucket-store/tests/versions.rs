@@ -855,6 +855,11 @@ async fn reopen_between_every_versioned_step_preserves_state() {
     assert_eq!(blob_files(dir, &b), 2);
     assert_eq!(get_bytes(&s, &b, "k", &VersionSelector::Null).await, b"n1");
     assert_eq!(get_bytes(&s, &b, "k", &by_id(&v1)).await, b"v1");
+    age_all(&bucket_dir(dir, &b), 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    assert_eq!(blob_files(dir, &b), 2);
+    assert_eq!(get_bytes(&s, &b, "k", &VersionSelector::Null).await, b"n1");
+    assert_eq!(get_bytes(&s, &b, "k", &by_id(&v1)).await, b"v1");
 
     delete(&s, &b, "k", &VersionSelector::Latest).await;
     let (s, b) = reopen(s, dir).await;
@@ -870,10 +875,111 @@ async fn reopen_between_every_versioned_step_preserves_state() {
     assert_eq!(blob_files(dir, &b), 0);
 
     delete(&s, &b, "k", &VersionSelector::Null).await;
-    let (s, b) = reopen(s, dir).await;
+    let (_s, b) = reopen(s, dir).await;
     assert!(rows(dir, "k").is_empty());
     assert_eq!(blob_files(dir, &b), 0);
+}
 
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// The blob cannot be installed: its bucket directory is gone during the call.
+    Install,
+    /// The write transaction aborts at its `versions` insert, after any `null` row was removed.
+    Transaction,
+}
+
+async fn with_fault<T>(dir: &Path, b: &Bucket, fault: Fault, call: impl Future<Output = T>) -> T {
+    let conn = rusqlite::Connection::open(dir.join("meta.sqlite")).unwrap();
+    let aside = dir.join("bucket-aside");
+    match fault {
+        Fault::Install => fs::rename(bucket_dir(dir, b), &aside).unwrap(),
+        Fault::Transaction => conn
+            .execute_batch(
+                "CREATE TRIGGER inject_fault BEFORE INSERT ON versions \
+                 BEGIN SELECT RAISE(ABORT, 'injected fault'); END",
+            )
+            .unwrap(),
+    }
+    let out = call.await;
+    match fault {
+        Fault::Install => fs::rename(&aside, bucket_dir(dir, b)).unwrap(),
+        Fault::Transaction => conn.execute_batch("DROP TRIGGER inject_fault").unwrap(),
+    }
+    out
+}
+
+fn assert_fault<T: std::fmt::Debug>(fault: Fault, got: Result<T, StoreError>) {
+    match (fault, got) {
+        (Fault::Install, Err(StoreError::NoSuchBucket)) => {}
+        (Fault::Transaction, Err(e)) if e.to_string().contains("injected fault") => {}
+        (fault, other) => panic!("{fault:?}: {other:?}"),
+    }
+}
+
+fn sorted_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = files_under(dir);
+    files.sort();
+    files
+}
+
+/// `k` is still `[null "n" latest, v1 "v1"]` with exactly `files` on disk and an empty tmp/.
+async fn assert_unchanged(s: &Store, dir: &Path, b: &Bucket, v1: &str, files: &[PathBuf]) {
+    assert_eq!(
+        rows(dir, "k"),
+        [
+            ("null".to_owned(), true, false),
+            (v1.to_owned(), false, false)
+        ]
+    );
+    assert_eq!(get_bytes(s, b, "k", &VersionSelector::Latest).await, b"n");
+    assert_eq!(get_bytes(s, b, "k", &VersionSelector::Null).await, b"n");
+    assert_eq!(get_bytes(s, b, "k", &by_id(v1)).await, b"v1");
+    assert_eq!(sorted_files(&bucket_dir(dir, b)), files);
+    assert!(files_under(&dir.join("tmp")).is_empty());
+    assert_invariant(s).await;
+}
+
+/// A PUT or simple DELETE that fails after its blob was written (install failure) or inside its
+/// transaction (after the `null` row it replaces was deleted) returns an error and leaves no
+/// trace: no row, no blob, the previous versions latest and byte-exact, in both versioning
+/// states and after a reopen.
+#[tokio::test]
+async fn failed_write_leaves_previous_state() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let s = open_with_grace(dir);
+    let b = bucket(&s, Versioning::Enabled).await;
+    let v1 = put(&s, &b, "k", b"v1").await.version_id;
+    s.set_bucket_versioning(&b, false).await.unwrap();
+    put(&s, &b, "k", b"n").await;
+    let files = sorted_files(&bucket_dir(dir, &b));
+    assert_eq!(files.len(), 2);
+    assert_unchanged(&s, dir, &b, &v1, &files).await;
+
+    for enabled in [false, true] {
+        s.set_bucket_versioning(&b, enabled).await.unwrap();
+        for fault in [Fault::Install, Fault::Transaction] {
+            let put = with_fault(dir, &b, fault, async {
+                put_if(&s, &b, "k", b"new", WriteCondition::Always).await
+            })
+            .await;
+            assert_fault(fault, put);
+            assert_unchanged(&s, dir, &b, &v1, &files).await;
+        }
+        let deleted = with_fault(dir, &b, Fault::Transaction, async {
+            s.delete_object(&b, "k", &VersionSelector::Latest).await
+        })
+        .await;
+        assert_fault(Fault::Transaction, deleted);
+        assert_unchanged(&s, dir, &b, &v1, &files).await;
+    }
+
+    drop(s);
+    let s = open_with_grace(dir);
+    let b = s.get_bucket("b").await.unwrap();
+    assert_unchanged(&s, dir, &b, &v1, &files).await;
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
     age_all(&bucket_dir(dir, &b), 2 * GRACE);
     assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    assert_unchanged(&s, dir, &b, &v1, &files).await;
 }
