@@ -774,6 +774,10 @@ async fn put_returns_version_ids_per_state() {
     let plain_head = read_raw(&t, Method::HEAD, &plain, "k", "", &[]).await;
     let plain_get_null = read_raw(&t, Method::GET, &plain, "k", "?versionId=null", &[]).await;
     let plain_head_null = read_raw(&t, Method::HEAD, &plain, "k", "?versionId=null", &[]).await;
+    let x_etag = etag_of(b"x");
+    let not_modified = [("if-none-match", x_etag.as_str())];
+    let plain_get_304 = read_raw(&t, Method::GET, &plain, "k", "", &not_modified).await;
+    let plain_head_304 = read_raw(&t, Method::HEAD, &plain, "k", "", &not_modified).await;
     t.destroy_bucket(&plain).await;
 
     let enabled = versioned_bucket(&t).await;
@@ -809,6 +813,14 @@ async fn put_returns_version_ids_per_state() {
     for (name, resp) in [("GET", &plain_get_null), ("HEAD", &plain_head_null)] {
         assert_eq!(resp.status, StatusCode::OK, "{name} ?versionId=null");
         assert_eq!(resp.header("x-amz-version-id"), Some("null"), "{name}");
+    }
+    for (name, resp) in [("GET", &plain_get_304), ("HEAD", &plain_head_304)] {
+        assert_eq!(
+            resp.status,
+            StatusCode::NOT_MODIFIED,
+            "{name} If-None-Match"
+        );
+        assert_eq!(resp.header("x-amz-version-id"), None, "{name} 304");
     }
 
     assert_eq!(put1.status, StatusCode::OK);
