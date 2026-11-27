@@ -11,7 +11,7 @@ use s3s::dto::{
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
-use crate::checksum::{BodyDigest, verify_body_digest};
+use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
 use crate::tagging::{TagSource, pairs, tag_set, validate_tags};
 use crate::unsupported::{
@@ -253,7 +253,7 @@ pub(crate) async fn put_bucket_tagging(
         .get_bucket(&req.input.bucket)
         .await
         .map_err(to_s3_error)?;
-    verify_body_digest(&req.headers, req.extensions.get::<BodyDigest>(), true)?;
+    verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
     let pairs = pairs(req.input.tagging.tag_set)?;
     if pairs.is_empty() {
         return Err(s3_error!(MalformedXML));

@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use http::header::CONTENT_LENGTH;
 use http::header::{CONNECTION, CONTENT_RANGE, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
-use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1::Builder as ConnBuilder;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
-use mucket_s3::{Access, MucketS3, RootAuth, StatusOverride, digest_body};
+use mucket_s3::{Access, BodyDigestSlot, BodyHasher, MucketS3, RootAuth, StatusOverride};
 use mucket_store::{Store, StoreError, StoreOptions};
 use rand::Rng as _;
 use s3s::config::{S3Config, StaticConfigProvider};
@@ -26,6 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 use tracing::Instrument as _;
 
+use crate::body_digest::DigestBody;
 use crate::config::Config;
 use crate::request_id::stamp_error_body;
 
@@ -297,17 +298,16 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
                 let mut resp = if is_post_object(req.method(), req.headers()) {
                     post_object_not_implemented()
                 } else if needs_body_digest(req.method(), req.uri()) {
-                    let (parts, body) = req.into_parts();
-                    match Limited::new(body, XML_BODY_LIMIT).collect().await {
-                        Ok(collected) => {
-                            let bytes = collected.to_bytes();
-                            let mut req = Request::from_parts(parts, Body::from(bytes.clone()));
-                            let digest = digest_body(req.headers(), &bytes);
-                            req.extensions_mut().insert(digest);
-                            s3.call(req).await?
-                        }
-                        Err(error) if error.is::<LengthLimitError>() => message_too_large(),
-                        Err(error) => return Err(HttpError::from_std_error(error)),
+                    if declared_length(req.headers()).is_some_and(|len| len > XML_BODY_LIMIT as u64)
+                    {
+                        message_too_large()
+                    } else {
+                        let (mut parts, body) = req.into_parts();
+                        let slot = BodyDigestSlot::default();
+                        parts.extensions.insert(slot.clone());
+                        let hasher = BodyHasher::new(&parts.headers);
+                        let body = Body::http_body_unsync(DigestBody::new(body, hasher, slot));
+                        s3.call(Request::from_parts(parts, body)).await?
                     }
                 } else {
                     s3.call(req.map(Body::from)).await?
@@ -398,19 +398,26 @@ fn post_object_not_implemented() -> HttpResponse {
 }
 
 /// s3s drops the raw bytes of an XML body after parsing it, so `Content-MD5` and `x-amz-checksum-*`
-/// can only be checked against a digest computed here and handed over in the request extensions.
+/// can only be checked against a digest computed while s3s reads the body. The body is wrapped
+/// for every PUT or POST whose query, decoded the way s3s decodes it, names `tagging` or `delete`,
+/// so the wrapper cannot disagree with routing about percent-encoded keys.
 fn needs_body_digest(method: &Method, uri: &Uri) -> bool {
-    let wanted = if *method == Method::PUT {
-        "tagging"
-    } else if *method == Method::POST {
-        "delete"
-    } else {
+    if *method != Method::PUT && *method != Method::POST {
         return false;
-    };
-    uri.query().is_some_and(|q| {
-        q.split('&')
-            .any(|pair| pair.split('=').next() == Some(wanted))
-    })
+    }
+    uri.query()
+        .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())
+        .is_some_and(|pairs| pairs.iter().any(|(k, _)| k == "tagging" || k == "delete"))
+}
+
+fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn message_too_large() -> HttpResponse {
@@ -472,8 +479,8 @@ mod tests {
             &uri("/b/k?x-id=PutObject")
         ));
         assert!(!needs_body_digest(&Method::GET, &uri("/b?tagging")));
-        assert!(!needs_body_digest(&Method::PUT, &uri("/b?delete")));
-        assert!(!needs_body_digest(&Method::POST, &uri("/b?tagging")));
+        assert!(needs_body_digest(&Method::PUT, &uri("/b?%74agging")));
+        assert!(!needs_body_digest(&Method::POST, &uri("/b?%74aggingx")));
         assert!(!needs_body_digest(&Method::PUT, &uri("/b?taggingx")));
     }
 

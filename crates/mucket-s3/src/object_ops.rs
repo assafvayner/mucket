@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio_util::io::ReaderStream;
 
 use crate::MucketS3;
-use crate::checksum::{self, Algo, BodyDigest, Hasher, set_output_checksum, verify_body_digest};
+use crate::checksum::{self, Algo, Hasher, body_digest, set_output_checksum, verify_body_digest};
 use crate::error::to_s3_error;
 use crate::object_headers::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, Conditionals, EXPIRES,
@@ -313,7 +313,7 @@ pub(crate) async fn delete_objects(
         .get_bucket(&req.input.bucket)
         .await
         .map_err(to_s3_error)?;
-    verify_body_digest(&req.headers, req.extensions.get::<BodyDigest>(), true)?;
+    verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
     let delete = req.input.delete;
     if delete.objects.is_empty() || delete.objects.len() > MAX_DELETE_KEYS {
         return Err(s3_error!(MalformedXML));
@@ -391,7 +391,7 @@ pub(crate) async fn put_object_tagging(
         .get_bucket(&req.input.bucket)
         .await
         .map_err(to_s3_error)?;
-    verify_body_digest(&req.headers, req.extensions.get::<BodyDigest>(), false)?;
+    verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
     let tags = validate_tags(
         crate::tagging::pairs(req.input.tagging.tag_set)?,
         TagSource::ObjectBody,

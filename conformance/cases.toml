@@ -382,6 +382,7 @@ verified = false
 ops = ["PutObjectTagging"]
 verified = false
 
+# unverified: behaviour for an empty TagSet is assumed
 [put_get_delete_bucket_tagging]
 ops = ["PutBucketTagging", "GetBucketTagging", "DeleteBucketTagging"]
 verified = false

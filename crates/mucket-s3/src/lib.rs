@@ -27,7 +27,7 @@ use s3s::{S3Request, S3Response, S3Result};
 
 pub use access::Access;
 pub use auth::RootAuth;
-pub use checksum::{BodyDigest, digest_body};
+pub use checksum::{BodyDigest, BodyDigestSlot, BodyHasher, digest_body};
 pub use error::to_s3_error;
 pub use op_table::{OP_TABLE, Support, support};
 

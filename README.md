@@ -152,7 +152,9 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - HeadObject
 - ListBuckets
 - ListObjectsV2
+- PutBucketTagging
 - PutObject
+- PutObjectTagging
 
 Every other S3 operation answers `501 NotImplemented`.
 

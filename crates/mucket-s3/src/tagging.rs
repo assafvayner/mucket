@@ -51,7 +51,7 @@ pub(crate) fn parse_tagging_header(value: &str) -> S3Result<BTreeMap<String, Str
 }
 
 fn allowed(c: char) -> bool {
-    c.is_alphanumeric() || c.is_whitespace() || "_.:/=+-@".contains(c)
+    c.is_alphanumeric() || (c.is_whitespace() && !c.is_control()) || "_.:/=+-@".contains(c)
 }
 
 fn invalid_tag(detail: &str) -> S3Error {
@@ -187,6 +187,11 @@ mod tests {
         assert!(!ok("a*b", "v"));
         assert!(!ok("k", "a*b"));
         assert!(!ok("aws:x", "v"));
+        for control in ["a\tb", "a\nb", "a\rb", "a\u{85}b"] {
+            assert!(!ok(control, "v"), "key {control:?}");
+            assert!(!ok("k", control), "value {control:?}");
+        }
+        assert!(ok("a b\u{a0}c", "x y"));
         assert!(ok("a b_c.d:e/f=g+h-i@j", "v"));
         for bad in [
             validate_tags(one("a*b", "v"), TagSource::ObjectBody),

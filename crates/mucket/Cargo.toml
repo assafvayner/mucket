@@ -7,16 +7,17 @@ license.workspace = true
 [dependencies]
 anyhow = "1"
 base64.workspace = true
+bytes = "1"
 mucket-s3 = { path = "../mucket-s3" }
 mucket-store = { path = "../mucket-store" }
 http.workspace = true
 http-body = "1"
-http-body-util = "0.1"
 hyper.workspace = true
 hyper-util.workspace = true
 quick-xml = "0.42"
 rand.workspace = true
 s3s.workspace = true
+serde_urlencoded = "0.7"
 serde = { version = "1", features = ["derive"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "time", "signal", "sync"] }
@@ -28,8 +29,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 aws-credential-types = "1"
 aws-sigv4 = "1"
 aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
-bytes = "1"
 futures-util = { version = "0.3", default-features = false }
+http-body-util = "0.1"
 mime = "=0.3.18"
 nix = { version = "0.31", features = ["signal"] }
 tempfile.workspace = true

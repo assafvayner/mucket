@@ -1,3 +1,4 @@
+mod body_digest;
 mod config;
 mod healthcheck;
 mod request_id;

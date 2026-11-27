@@ -1,3 +1,5 @@
+use std::sync::{Arc, OnceLock};
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::{HeaderMap, HeaderName};
@@ -352,16 +354,59 @@ fn named_algorithms(headers: &HeaderMap) -> impl Iterator<Item = Algo> + '_ {
         .filter(|a| headers.contains_key(a.header_name()))
 }
 
-pub fn digest_body(headers: &HeaderMap, body: &[u8]) -> BodyDigest {
-    let checksum = named_algorithms(headers).next().map(|algo| {
-        let mut hasher = Hasher::new(algo);
-        hasher.update(body);
-        (algo, hasher.finish_base64())
-    });
-    BodyDigest {
-        md5: Md5::checksum(body),
-        checksum,
+/// Hashes a request body as it streams past: MD5 plus the checksum algorithm the headers name.
+pub struct BodyHasher {
+    md5: Md5,
+    checksum: Option<(Algo, Hasher)>,
+}
+
+impl BodyHasher {
+    pub fn new(headers: &HeaderMap) -> Self {
+        Self {
+            md5: Md5::new(),
+            checksum: named_algorithms(headers)
+                .next()
+                .map(|algo| (algo, Hasher::new(algo))),
+        }
     }
+
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.md5.update(chunk);
+        if let Some((_, hasher)) = &mut self.checksum {
+            hasher.update(chunk);
+        }
+    }
+
+    pub fn finish(self) -> BodyDigest {
+        BodyDigest {
+            md5: self.md5.finalize(),
+            checksum: self.checksum.map(|(algo, h)| (algo, h.finish_base64())),
+        }
+    }
+}
+
+pub fn digest_body(headers: &HeaderMap, body: &[u8]) -> BodyDigest {
+    let mut hasher = BodyHasher::new(headers);
+    hasher.update(body);
+    hasher.finish()
+}
+
+/// Request extension the server fills with the digest once s3s has read the whole body.
+#[derive(Clone, Debug, Default)]
+pub struct BodyDigestSlot(Arc<OnceLock<BodyDigest>>);
+
+impl BodyDigestSlot {
+    pub fn set(&self, digest: BodyDigest) {
+        let _ = self.0.set(digest);
+    }
+
+    pub fn get(&self) -> Option<&BodyDigest> {
+        self.0.get()
+    }
+}
+
+pub(crate) fn body_digest(extensions: &http::Extensions) -> Option<&BodyDigest> {
+    extensions.get::<BodyDigestSlot>()?.get()
 }
 
 /// Checks `Content-MD5` and `x-amz-checksum-*` of an XML-bodied request against the body digest
