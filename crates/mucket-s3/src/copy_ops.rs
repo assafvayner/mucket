@@ -16,7 +16,7 @@ use crate::checksum::{Algo, requested_algorithm, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::multipart_ops::{upload_algorithm, valid_part_number};
 use crate::object_headers::{
-    Conditionals, ObjectHeaders, Precondition, last_modified, stored_algo, whole_seconds,
+    Conditionals, ObjectHeaders, Precondition, known_algo, last_modified, whole_seconds,
 };
 use crate::object_ops::{
     Ingested, MAX_KEY_LEN, READ_CHUNK, header_tags, ingest_stream, object_meta,
@@ -66,9 +66,8 @@ pub(crate) struct CopySourceObject {
     pub reader: ObjectReader,
 }
 
-/// The bucket and key of `x-amz-copy-source`; a versionId or an ARN is 501.
+/// The bucket and key of `x-amz-copy-source`, already accepted by `check_copy_source`.
 pub(crate) fn copy_source_location(source: &CopySource) -> S3Result<(&str, &str)> {
-    check_copy_source(source)?;
     match source {
         CopySource::Bucket { bucket, key, .. } => Ok((bucket, key)),
         CopySource::AccessPoint { .. } | CopySource::Outpost { .. } => {
@@ -329,7 +328,7 @@ pub(crate) async fn copy_object(
             .meta
             .checksum
             .as_ref()
-            .map(stored_algo)
+            .map(|stored| known_algo(&stored.algo))
             .transpose()?
             .unwrap_or(Algo::Crc64Nvme),
     };
@@ -416,7 +415,7 @@ mod tests {
             "arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap/object/k",
         ] {
             let source = CopySource::parse(header).unwrap();
-            let err = copy_source_location(&source).unwrap_err();
+            let err = check_copy_source(&source).unwrap_err();
             assert_eq!(*err.code(), s3s::S3ErrorCode::NotImplemented, "{header}");
         }
     }

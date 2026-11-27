@@ -308,27 +308,32 @@ async fn complete_rechecks_etags_in_transaction() {
 }
 
 #[tokio::test]
-async fn completed_version_finds_the_upload() {
+async fn retried_completion_finds_the_upload() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path());
     let b = s.create_bucket("a").await.unwrap();
     let (id, parts) = upload_all(&s, &b, "k", &[b"p1".to_vec()]).await;
-    assert!(s.completed_version(&b, "k", &id).await.unwrap().is_none());
+    let listed = completion(&[&parts[0]]).parts;
+    let found = |key: &'static str| {
+        let (s, b, id, listed) = (&s, &b, &id, &listed);
+        async move {
+            s.retried_completion(b, key, id, listed)
+                .await
+                .unwrap()
+                .map(|r| r.version)
+        }
+    };
+    assert!(found("k").await.is_none());
     let v = s
         .complete_upload(&b, "k", &id, completion(&[&parts[0]]))
         .await
         .unwrap();
-    let found = s.completed_version(&b, "k", &id).await.unwrap().unwrap();
-    assert_eq!(found.etag, v.etag);
-    assert_eq!(found.parts_count, Some(1));
-    assert!(
-        s.completed_version(&b, "other", &id)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let completed = found("k").await.unwrap();
+    assert_eq!(completed.etag, v.etag);
+    assert_eq!(completed.parts_count, Some(1));
+    assert!(found("other").await.is_none());
     put(&s, &b, "k", b"plain").await;
-    assert!(s.completed_version(&b, "k", &id).await.unwrap().is_none());
+    assert!(found("k").await.is_none());
 }
 
 #[tokio::test]

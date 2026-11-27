@@ -291,11 +291,7 @@ impl Store {
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
-                let seq: i64 = tx.query_row(
-                    "UPDATE counters SET value = value + 1 WHERE name = 'seq' RETURNING value",
-                    [],
-                    |r| r.get(0),
-                )?;
+                let seq = next_seq(&tx)?;
                 let upload_id = format!("{seq:016x}{random:032x}");
                 tx.execute(
                     "INSERT INTO uploads (upload_id, bucket_id, key, initiated_ms, content_type, \
@@ -831,19 +827,6 @@ impl Store {
             "multipart upload completed"
         );
         Ok(version)
-    }
-
-    /// The latest version of `key` if upload `upload_id` produced it.
-    pub async fn completed_version(
-        &self,
-        bucket: &Bucket,
-        key: &str,
-        upload_id: &str,
-    ) -> Result<Option<ObjectVersion>, StoreError> {
-        Ok(self
-            .completed(bucket, key, upload_id)
-            .await?
-            .map(|(version, _)| version))
     }
 
     /// The version a previous Complete of `upload_id` produced, for a retried Complete listing

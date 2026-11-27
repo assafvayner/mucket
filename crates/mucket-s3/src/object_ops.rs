@@ -25,6 +25,7 @@ use crate::checksum::{
     self, Algo, Hasher, HeaderChecksums, body_digest, set_output_checksum, verify_body_digest,
 };
 use crate::error::to_s3_error;
+use crate::multipart_ops::valid_part_number;
 use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, ResponseOverrides, header_list, last_modified,
     not_modified, resolve_range, write_condition,
@@ -293,22 +294,12 @@ fn check_preconditions<T>(
     }
 }
 
-const MAX_PART_NUMBER: i32 = 10_000;
-
 /// The `partNumber` of a read, validated; it excludes `Range`.
 fn requested_part(part_number: Option<i32>, has_range: bool) -> S3Result<Option<u32>> {
     let Some(number) = part_number else {
         return Ok(None);
     };
-    let number = u32::try_from(number)
-        .ok()
-        .filter(|n| (1..=MAX_PART_NUMBER as u32).contains(n))
-        .ok_or_else(|| {
-            s3_error!(
-                InvalidArgument,
-                "Part number must be an integer between 1 and 10000, inclusive"
-            )
-        })?;
+    let number = valid_part_number(number)?;
     if has_range {
         return Err(s3_error!(
             InvalidRequest,

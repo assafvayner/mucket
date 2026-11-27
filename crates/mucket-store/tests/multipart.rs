@@ -492,7 +492,7 @@ async fn completed_object_survives_reopen() {
         value: "AAAAAAAAAAA=".to_owned(),
         kind: ChecksumKind::FullObject,
     };
-    let (b, id, up, done) = {
+    let (b, id, up, done, listed) = {
         let s = open(d.path());
         let b = s.create_bucket("a").await.unwrap();
         let mut meta = ObjectMeta {
@@ -508,7 +508,8 @@ async fn completed_object_survives_reopen() {
         let mut c = completion(&[(1, &p1.etag), (2, &p2.etag)], 0);
         c.checksum = Some(checksum.clone());
         let done = s.complete_upload(&b, "k", &up.upload_id, c).await.unwrap();
-        (b, up.upload_id.clone(), up, done)
+        let listed = [(1, p1.etag), (2, p2.etag)];
+        (b, up.upload_id.clone(), up, done, listed)
     };
     let s = open(d.path());
     let v = s.head_object(&b, "k").await.unwrap();
@@ -528,10 +529,10 @@ async fn completed_object_survives_reopen() {
         Err(StoreError::NoSuchUpload)
     ));
     assert_eq!(
-        s.completed_version(&b, "k", &id)
+        s.retried_completion(&b, "k", &id, &listed)
             .await
             .unwrap()
-            .map(|v| v.etag),
+            .map(|r| r.version.etag),
         Some("combined-etag".to_owned())
     );
     assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
@@ -589,7 +590,12 @@ async fn reopen_between_every_step_preserves_state() {
         .unwrap();
     let s = reopen(s);
     assert_eq!(read_all(&s, &b, "k").await, b"part-onepart-two-replaced");
-    let completed = s.completed_version(&b, "k", &id).await.unwrap().unwrap();
+    let completed = s
+        .retried_completion(&b, "k", &id, &[(1, p1.etag.clone()), (2, p2b.etag.clone())])
+        .await
+        .unwrap()
+        .unwrap()
+        .version;
     assert_eq!(completed.etag, done.etag);
     assert!(matches!(
         s.list_parts(&b, "k", &id, 0, 1000).await,

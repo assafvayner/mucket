@@ -26,6 +26,10 @@ pub(crate) fn listed_storage_class(stored: Option<&str>) -> ObjectStorageClass {
     ObjectStorageClass::from(stored.unwrap_or(StorageClass::STANDARD).to_owned())
 }
 
+pub(crate) fn reported_storage_class(stored: Option<&str>) -> StorageClass {
+    StorageClass::from(stored.unwrap_or(StorageClass::STANDARD).to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

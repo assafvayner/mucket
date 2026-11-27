@@ -13,7 +13,7 @@ use s3s::dto::{
     CommonPrefix, CompleteMultipartUploadInput, CompleteMultipartUploadOutput,
     CreateMultipartUploadInput, CreateMultipartUploadOutput, ETag, Initiator,
     ListMultipartUploadsInput, ListMultipartUploadsOutput, ListPartsInput, ListPartsOutput,
-    MultipartUpload, Part, StorageClass, UploadPartInput, UploadPartOutput,
+    MultipartUpload, Part, UploadPartInput, UploadPartOutput,
 };
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
@@ -21,9 +21,9 @@ use crate::MucketS3;
 use crate::checksum::{self, Algo, HeaderChecksums, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::list_ops::{bucket_owner, parse_encoding, url_encode};
-use crate::object_headers::{ObjectHeaders, whole_seconds, write_condition};
+use crate::object_headers::{ObjectHeaders, known_algo, whole_seconds, write_condition};
 use crate::object_ops::{Ingested, MAX_KEY_LEN, header_tags, ingest_body, object_meta};
-use crate::storage_class::stored_storage_class;
+use crate::storage_class::{reported_storage_class, stored_storage_class};
 use crate::unsupported::{
     check_abort_multipart_upload, check_complete_multipart_upload, check_create_multipart_upload,
     check_list_multipart_uploads, check_list_parts, check_upload_part,
@@ -189,20 +189,12 @@ pub(crate) fn non_negative(value: Option<i32>, default: i32, name: &str) -> S3Re
     }
 }
 
-fn known_algorithm(name: &str) -> S3Result<Algo> {
-    Algo::from_s3_name(name).ok_or_else(|| {
-        S3Error::internal_error(std::io::Error::other(format!(
-            "stored checksum algorithm {name:?} is unknown"
-        )))
-    })
-}
-
 /// The checksum algorithm the upload was created with.
 pub(crate) fn upload_algorithm(upload: &Upload) -> S3Result<Option<Algo>> {
     upload
         .checksum
         .as_ref()
-        .map(|(name, _)| known_algorithm(name))
+        .map(|(name, _)| known_algo(name))
         .transpose()
 }
 
@@ -265,12 +257,7 @@ pub(crate) async fn list_parts(
             id: owner.id.clone(),
         }),
         owner: Some(owner),
-        storage_class: Some(StorageClass::from(
-            upload
-                .meta
-                .storage_class
-                .unwrap_or_else(|| StorageClass::STANDARD.to_owned()),
-        )),
+        storage_class: Some(reported_storage_class(upload.meta.storage_class.as_deref())),
         parts: Some(
             parts
                 .into_iter()
@@ -303,12 +290,7 @@ fn listed_upload(upload: Upload, encode: bool) -> MultipartUpload {
             upload.key
         }),
         owner: Some(owner),
-        storage_class: Some(StorageClass::from(
-            upload
-                .meta
-                .storage_class
-                .unwrap_or_else(|| StorageClass::STANDARD.to_owned()),
-        )),
+        storage_class: Some(reported_storage_class(upload.meta.storage_class.as_deref())),
         upload_id: Some(upload.upload_id),
     }
 }
@@ -455,7 +437,7 @@ fn completed_output(
         ..Default::default()
     };
     if let Some(stored) = version.meta.checksum {
-        let algo = known_algorithm(&stored.algo)?;
+        let algo = known_algo(&stored.algo)?;
         set_output_checksum!(output, algo, stored.value, stored.kind);
     }
     Ok(output)
@@ -510,7 +492,7 @@ fn upload_from_manifest(
             "part manifest mixes parts with and without checksums",
         )));
     }
-    Ok(Some((known_algorithm(&object.algo)?, object.kind)))
+    Ok(Some((known_algo(&object.algo)?, object.kind)))
 }
 
 /// The checksum named among `fields`, if any; more than one is `InvalidRequest`.

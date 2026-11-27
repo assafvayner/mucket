@@ -2,7 +2,7 @@ use std::ops;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
-use mucket_store::{ChecksumKind, ObjectVersion, StoredChecksum, WriteCondition};
+use mucket_store::{ChecksumKind, ObjectVersion, WriteCondition};
 use s3s::dto::{
     ChecksumMode, ETag, ETagCondition, GetObjectInput, GetObjectOutput, HeadObjectInput,
     HeadObjectOutput, Metadata, Range, ServerSideEncryption, StorageClass, StreamingBlob,
@@ -220,11 +220,10 @@ fn checksum_enabled(mode: Option<&ChecksumMode>) -> bool {
     mode.is_some_and(|m| m.as_str() == ChecksumMode::ENABLED)
 }
 
-pub(crate) fn stored_algo(stored: &StoredChecksum) -> S3Result<Algo> {
-    Algo::from_s3_name(&stored.algo).ok_or_else(|| {
+pub(crate) fn known_algo(name: &str) -> S3Result<Algo> {
+    Algo::from_s3_name(name).ok_or_else(|| {
         S3Error::internal_error(std::io::Error::other(format!(
-            "stored checksum algorithm {:?} is unknown",
-            stored.algo
+            "stored checksum algorithm {name:?} is unknown"
         )))
     })
 }
@@ -234,7 +233,7 @@ fn stored_checksum(version: &ObjectVersion) -> S3Result<Option<(Algo, String, Ch
         .meta
         .checksum
         .as_ref()
-        .map(|stored| Ok((stored_algo(stored)?, stored.value.clone(), stored.kind)))
+        .map(|stored| Ok((known_algo(&stored.algo)?, stored.value.clone(), stored.kind)))
         .transpose()
 }
 
@@ -262,7 +261,7 @@ fn part_checksum(
     }
     match (&version.meta.checksum, part) {
         (Some(stored), Some(value)) if stored.kind == ChecksumKind::Composite => Ok(Some((
-            stored_algo(stored)?,
+            known_algo(&stored.algo)?,
             value.to_owned(),
             ChecksumKind::Composite,
         ))),

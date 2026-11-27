@@ -1,7 +1,7 @@
 use mucket_store::ObjectPartInfo;
 use s3s::dto::{
     Checksum, ETag, GetObjectAttributesInput, GetObjectAttributesOutput, GetObjectAttributesParts,
-    ObjectAttributes, ObjectPart, StorageClass,
+    ObjectAttributes, ObjectPart,
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
@@ -9,7 +9,8 @@ use crate::MucketS3;
 use crate::checksum::{Algo, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::multipart_ops::{MAX_PARTS, non_negative};
-use crate::object_headers::{last_modified, stored_algo};
+use crate::object_headers::{known_algo, last_modified};
+use crate::storage_class::reported_storage_class;
 use crate::unsupported::check_get_object_attributes;
 
 #[derive(Default)]
@@ -98,12 +99,8 @@ pub(crate) async fn get_object_attributes(
             Some(i64::try_from(version.size).map_err(s3s::S3Error::internal_error)?);
     }
     if wanted.storage_class {
-        output.storage_class = Some(StorageClass::from(
-            version
-                .meta
-                .storage_class
-                .clone()
-                .unwrap_or_else(|| StorageClass::STANDARD.to_owned()),
+        output.storage_class = Some(reported_storage_class(
+            version.meta.storage_class.as_deref(),
         ));
     }
     let stored_algo = if wanted.checksum || wanted.object_parts {
@@ -111,7 +108,7 @@ pub(crate) async fn get_object_attributes(
             .meta
             .checksum
             .as_ref()
-            .map(stored_algo)
+            .map(|stored| known_algo(&stored.algo))
             .transpose()?
     } else {
         None
