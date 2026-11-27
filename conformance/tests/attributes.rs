@@ -241,6 +241,41 @@ async fn attributes_object_parts() {
     assert!(checksum.checksum_crc32().is_some_and(|c| c.ends_with("-3")));
 }
 
+// unverified: x-amz-max-parts 0 answers an empty, untruncated page, as ListParts does here
+#[tokio::test]
+async fn attributes_zero_max_parts_and_marker_past_the_end() {
+    let t = case("attributes_zero_max_parts_and_marker_past_the_end").await;
+    let bucket = t.fresh_bucket().await;
+    upload_with(
+        &t,
+        &bucket,
+        "k",
+        Some(ChecksumAlgorithm::Crc32),
+        &[b"only part".to_vec()],
+    )
+    .await;
+    let page = |max: Option<i32>, marker: Option<&str>| {
+        t.client
+            .get_object_attributes()
+            .bucket(&bucket)
+            .key("k")
+            .object_attributes(ObjectAttributes::ObjectParts)
+            .set_max_parts(max)
+            .set_part_number_marker(marker.map(str::to_owned))
+            .send()
+    };
+    let zero = page(Some(0), None).await.unwrap();
+    let past_end = page(None, Some("1")).await.unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    for (what, out) in [("max-parts 0", &zero), ("marker 1", &past_end)] {
+        let parts = out.object_parts().expect("ObjectParts");
+        assert_eq!(parts.total_parts_count(), Some(1), "{what}");
+        assert_eq!(parts.is_truncated(), Some(false), "{what}");
+        assert!(parts.parts().is_empty(), "{what}");
+    }
+}
+
 // source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py
 #[tokio::test]
 async fn attributes_etag_is_unquoted() {

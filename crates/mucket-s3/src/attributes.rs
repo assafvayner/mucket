@@ -9,7 +9,7 @@ use crate::MucketS3;
 use crate::checksum::{Algo, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::multipart_ops::{MAX_PARTS, non_negative};
-use crate::object_headers::last_modified;
+use crate::object_headers::{last_modified, stored_algo};
 use crate::unsupported::check_get_object_attributes;
 
 #[derive(Default)]
@@ -106,19 +106,16 @@ pub(crate) async fn get_object_attributes(
                 .unwrap_or_else(|| StorageClass::STANDARD.to_owned()),
         ));
     }
-    let stored_algo = version
-        .meta
-        .checksum
-        .as_ref()
-        .map(|stored| {
-            Algo::from_s3_name(&stored.algo).ok_or_else(|| {
-                s3s::S3Error::internal_error(std::io::Error::other(format!(
-                    "stored checksum algorithm {:?} is unknown",
-                    stored.algo
-                )))
-            })
-        })
-        .transpose()?;
+    let stored_algo = if wanted.checksum || wanted.object_parts {
+        version
+            .meta
+            .checksum
+            .as_ref()
+            .map(stored_algo)
+            .transpose()?
+    } else {
+        None
+    };
     if let (true, Some(stored), Some(algo)) = (wanted.checksum, &version.meta.checksum, stored_algo)
     {
         let mut checksum = Checksum::default();

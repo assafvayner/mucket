@@ -948,8 +948,32 @@ async fn part_number_checksum_mode() {
             .unwrap();
         outputs.push((get(1).await.unwrap(), head));
     }
+    let single_body = b"single blob".to_vec();
+    t.client
+        .put_object()
+        .bucket(&bucket)
+        .key("single")
+        .checksum_algorithm(algo.clone())
+        .body(ByteStream::from(single_body.clone()))
+        .send()
+        .await
+        .unwrap();
+    let single = t
+        .client
+        .get_object()
+        .bucket(&bucket)
+        .key("single")
+        .part_number(1)
+        .checksum_mode(ChecksumMode::Enabled)
+        .send()
+        .await
+        .unwrap();
     t.destroy_bucket(&bucket).await;
 
+    assert_eq!(
+        single.checksum_crc32(),
+        Some(digest_of(&algo, &single_body).as_str())
+    );
     let (composite_get, composite_head) = &outputs[0];
     assert_eq!(
         composite_get.checksum_crc32(),

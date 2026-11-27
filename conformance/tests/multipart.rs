@@ -1642,3 +1642,79 @@ async fn get_and_head_unsupported_inputs_are_501() {
         assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED, "{what} {method}");
     }
 }
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+#[tokio::test]
+async fn part_number_with_conditionals() {
+    let t = case("part_number_with_conditionals").await;
+    let bucket = t.fresh_bucket().await;
+    let parts = [filled(5 * MIB, b'a'), b"b".to_vec()];
+    let etag = multipart_put(&t, &bucket, "k", &parts).await;
+    let mut results = Vec::new();
+    for method in [Method::GET, Method::HEAD] {
+        let send = |name: &str, value: &str| {
+            t.raw()
+                .request(method.clone(), &format!("/{bucket}/k?partNumber=2"))
+                .header(name, value)
+                .send()
+        };
+        let not_modified = send("if-none-match", &etag).await;
+        let failed = send("if-match", "\"0123456789abcdef0123456789abcdef\"").await;
+        results.push((method.clone(), not_modified, failed));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (method, not_modified, failed) in results {
+        assert_eq!(
+            not_modified.status,
+            StatusCode::NOT_MODIFIED,
+            "If-None-Match {method}"
+        );
+        assert_eq!(
+            failed.status,
+            StatusCode::PRECONDITION_FAILED,
+            "If-Match {method}"
+        );
+        if method == Method::GET {
+            assert_eq!(failed.error_code().as_deref(), Some("PreconditionFailed"));
+        }
+    }
+}
+
+// unverified: AWS answers partNumber=1 on an empty object with 200 and no Content-Range (assumed:
+// a 206 needs a satisfiable range)
+#[tokio::test]
+async fn part_number_on_empty_object() {
+    let t = case("part_number_on_empty_object").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"").await;
+    let get = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k?partNumber=1"))
+        .send()
+        .await;
+    let head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k?partNumber=1"))
+        .send()
+        .await;
+    let second = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k?partNumber=2"))
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    for (what, resp) in [("GET", &get), ("HEAD", &head)] {
+        assert_eq!(resp.status, StatusCode::OK, "{what}");
+        assert_eq!(resp.header("content-range"), None, "{what}");
+        assert_eq!(resp.header("content-length"), Some("0"), "{what}");
+    }
+    assert!(get.body.is_empty());
+    assert_error(
+        &second,
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "InvalidPartNumber",
+        "partNumber=2",
+    );
+}

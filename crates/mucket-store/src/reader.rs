@@ -208,27 +208,27 @@ impl ObjectReader {
         }
     }
 
+    fn part(&self, part_number: u32) -> Option<&ManifestPart> {
+        match &self.source {
+            Source::Single(_) => None,
+            Source::Parts { manifest, .. } => {
+                manifest.iter().find(|p| p.part_number == part_number)
+            }
+        }
+    }
+
     /// Byte range of part `part_number`; a single-blob object is part 1.
     pub fn part_range(&self, part_number: u32) -> Option<Range<u64>> {
         match &self.source {
             Source::Single(_) => (part_number == 1).then_some(0..self.size),
-            Source::Parts { manifest, .. } => manifest
-                .iter()
-                .find(|p| p.part_number == part_number)
-                .map(|p| p.offset..p.offset + p.size),
+            Source::Parts { .. } => self.part(part_number).map(|p| p.offset..p.offset + p.size),
         }
     }
 
     /// Checksum of part `part_number` in the upload's algorithm; `None` for a single-blob object
     /// and for uploads without an algorithm.
     pub fn part_checksum(&self, part_number: u32) -> Option<&str> {
-        match &self.source {
-            Source::Single(_) => None,
-            Source::Parts { manifest, .. } => manifest
-                .iter()
-                .find(|p| p.part_number == part_number)
-                .and_then(|p| p.checksum.as_deref()),
-        }
+        self.part(part_number).and_then(|p| p.checksum.as_deref())
     }
 
     /// Streams `range` (clamped to the object) in chunks of at most `chunk` bytes.

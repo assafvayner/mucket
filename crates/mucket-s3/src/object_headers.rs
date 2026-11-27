@@ -220,7 +220,7 @@ fn checksum_enabled(mode: Option<&ChecksumMode>) -> bool {
     mode.is_some_and(|m| m.as_str() == ChecksumMode::ENABLED)
 }
 
-fn stored_algo(stored: &StoredChecksum) -> S3Result<Algo> {
+pub(crate) fn stored_algo(stored: &StoredChecksum) -> S3Result<Algo> {
     Algo::from_s3_name(&stored.algo).ok_or_else(|| {
         S3Error::internal_error(std::io::Error::other(format!(
             "stored checksum algorithm {:?} is unknown",

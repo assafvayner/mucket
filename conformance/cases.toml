@@ -700,9 +700,19 @@ verified = false
 ops = ["PutObject", "GetObject", "HeadObject"]
 verified = false
 
-# unverified: the part's own checksum for a composite upload and none for a full-object one; sources are silent
+# unverified: the part's own checksum for a composite upload, none for a full-object one, and the object's checksum for partNumber=1 of a single-blob object; sources are silent
 [part_number_checksum_mode]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+[part_number_with_conditionals]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
+verified = false
+
+# unverified: assumed 200 without Content-Range for partNumber=1 on an empty object (a 206 needs a satisfiable range)
+[part_number_on_empty_object]
+ops = ["PutObject", "GetObject", "HeadObject"]
 verified = false
 
 [get_and_head_unsupported_inputs_are_501]
@@ -717,6 +727,11 @@ verified = false
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectAttributesParts.html
 [attributes_object_parts]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "PutObject", "GetObjectAttributes"]
+verified = false
+
+# unverified: x-amz-max-parts 0 answers an empty, untruncated page, as ListParts does here
+[attributes_zero_max_parts_and_marker_past_the_end]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObjectAttributes"]
 verified = false
 
 # source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py
