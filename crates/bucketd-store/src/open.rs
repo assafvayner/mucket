@@ -28,11 +28,9 @@ impl Default for StoreOptions {
 
 #[derive(Clone)]
 pub struct Store {
-    #[allow(dead_code)]
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
-#[allow(dead_code)]
 pub(crate) struct Inner {
     pub(crate) data_dir: PathBuf,
     pub(crate) opts: StoreOptions,

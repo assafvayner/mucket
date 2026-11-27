@@ -1,0 +1,94 @@
+use bucketd_store::{Store, StoreError, StoreOptions};
+
+fn open(dir: &std::path::Path) -> Store {
+    Store::open(dir, StoreOptions::default()).unwrap()
+}
+
+#[tokio::test]
+async fn create_then_get() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("photos").await.unwrap();
+    let got = s.get_bucket("photos").await.unwrap();
+    assert_eq!(got.id, b.id);
+    assert_eq!(got.uuid, b.uuid);
+    assert_eq!(got.name, "photos");
+    assert_eq!(got.created, b.created);
+    assert_eq!(b.uuid.len(), 36);
+    assert!(d.path().join("blobs").join(&b.uuid).is_dir());
+}
+
+#[tokio::test]
+async fn create_twice_is_already_exists() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    s.create_bucket("a").await.unwrap();
+    assert!(matches!(
+        s.create_bucket("a").await,
+        Err(StoreError::BucketAlreadyExists)
+    ));
+}
+
+#[tokio::test]
+async fn list_is_sorted_by_name() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    for n in ["b", "a", "c"] {
+        s.create_bucket(n).await.unwrap();
+    }
+    let names: Vec<_> = s
+        .list_buckets()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| b.name)
+        .collect();
+    assert_eq!(names, ["a", "b", "c"]);
+}
+
+#[tokio::test]
+async fn get_missing_is_no_such_bucket() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    assert!(matches!(
+        s.get_bucket("nope").await,
+        Err(StoreError::NoSuchBucket)
+    ));
+}
+
+#[tokio::test]
+async fn delete_missing_is_no_such_bucket() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    assert!(matches!(
+        s.delete_bucket("nope").await,
+        Err(StoreError::NoSuchBucket)
+    ));
+}
+
+#[tokio::test]
+async fn delete_removes_blob_dir() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let dir = d.path().join("blobs").join(&b.uuid);
+    assert!(dir.is_dir());
+    s.delete_bucket("a").await.unwrap();
+    assert!(!dir.exists());
+    assert!(matches!(
+        s.get_bucket("a").await,
+        Err(StoreError::NoSuchBucket)
+    ));
+}
+
+#[tokio::test]
+async fn buckets_survive_reopen() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    drop(s);
+    let s = open(d.path());
+    let got = s.get_bucket("a").await.unwrap();
+    assert_eq!(got.uuid, b.uuid);
+    assert_eq!(got.created, b.created);
+}

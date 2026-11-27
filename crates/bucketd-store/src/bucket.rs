@@ -1,0 +1,142 @@
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
+
+use crate::error::StoreError;
+use crate::open::Store;
+
+#[derive(Clone, Debug)]
+pub struct Bucket {
+    pub id: i64,
+    pub uuid: String,
+    pub name: String,
+    pub created: SystemTime,
+}
+
+const COLUMNS: &str = "id, uuid, name, created_ms";
+
+fn from_row(row: &Row<'_>) -> rusqlite::Result<Bucket> {
+    let created_ms: i64 = row.get(3)?;
+    Ok(Bucket {
+        id: row.get(0)?,
+        uuid: row.get(1)?,
+        name: row.get(2)?,
+        created: UNIX_EPOCH + Duration::from_millis(created_ms.max(0) as u64),
+    })
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Store {
+    pub async fn create_bucket(&self, name: &str) -> Result<Bucket, StoreError> {
+        let name = name.to_owned();
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let blobs = self.inner.data_dir.join("blobs");
+        let fsync = self.inner.opts.fsync;
+        let bucket = self
+            .inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let inserted = tx.execute(
+                    "INSERT INTO buckets (uuid, name, created_ms) VALUES (?1, ?2, ?3)",
+                    params![uuid, name, now_ms()],
+                );
+                match inserted {
+                    Err(rusqlite::Error::SqliteFailure(e, _))
+                        if e.code == ErrorCode::ConstraintViolation =>
+                    {
+                        return Err(StoreError::BucketAlreadyExists);
+                    }
+                    other => other?,
+                };
+                let bucket = tx.query_row(
+                    &format!("SELECT {COLUMNS} FROM buckets WHERE id = last_insert_rowid()"),
+                    [],
+                    from_row,
+                )?;
+                fs::create_dir(blobs.join(&bucket.uuid))?;
+                if fsync {
+                    File::open(&blobs)?.sync_all()?;
+                }
+                tx.commit().inspect_err(|_| {
+                    let _ = fs::remove_dir(blobs.join(&bucket.uuid));
+                })?;
+                Ok(bucket)
+            })
+            .await?;
+        tracing::info!(bucket = %bucket.name, uuid = %bucket.uuid, "bucket created");
+        Ok(bucket)
+    }
+
+    pub async fn get_bucket(&self, name: &str) -> Result<Bucket, StoreError> {
+        let name = name.to_owned();
+        self.inner
+            .db
+            .read(move |conn| {
+                conn.query_row(
+                    &format!("SELECT {COLUMNS} FROM buckets WHERE name = ?1"),
+                    [&name],
+                    from_row,
+                )
+                .optional()?
+                .ok_or(StoreError::NoSuchBucket)
+            })
+            .await
+    }
+
+    pub async fn list_buckets(&self) -> Result<Vec<Bucket>, StoreError> {
+        self.inner
+            .db
+            .read(|conn| {
+                let mut stmt =
+                    conn.prepare(&format!("SELECT {COLUMNS} FROM buckets ORDER BY name"))?;
+                let rows = stmt.query_map([], from_row)?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .await
+    }
+
+    pub async fn delete_bucket(&self, name: &str) -> Result<(), StoreError> {
+        let name = name.to_owned();
+        let bucket = self
+            .inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let bucket = tx
+                    .query_row(
+                        &format!("SELECT {COLUMNS} FROM buckets WHERE name = ?1"),
+                        [&name],
+                        from_row,
+                    )
+                    .optional()?
+                    .ok_or(StoreError::NoSuchBucket)?;
+                let has_versions: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM versions WHERE bucket_id = ?1)",
+                    [bucket.id],
+                    |r| r.get(0),
+                )?;
+                if has_versions {
+                    return Err(StoreError::BucketNotEmpty);
+                }
+                tx.execute("DELETE FROM buckets WHERE id = ?1", [bucket.id])?;
+                tx.commit()?;
+                Ok(bucket)
+            })
+            .await?;
+        let dir = self.inner.data_dir.join("blobs").join(&bucket.uuid);
+        match fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        tracing::info!(bucket = %bucket.name, uuid = %bucket.uuid, "bucket deleted");
+        Ok(())
+    }
+}
