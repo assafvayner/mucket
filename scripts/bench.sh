@@ -27,6 +27,10 @@
 #   MP  (opt-in) one 1 GB multipart PUT with MULTIPART_PART_SIZE parts per part concurrency in
 #       MULTIPART_PART_CONCURRENCIES, then one GET of the first; the server's POST log lines
 #       (CreateMultipartUpload, CompleteMultipartUpload with duration_ms) go to logs/MP-posts.log
+#   SOCKBUF  the socket-buffer check (~10 minutes), most valuable first: at MEM/CPUS, fsync on, the
+#       size mix writes only (MIX_DURATION default 180s, MIX_KEYS default 500); if that group is
+#       OOM-killed, the same again with SOCKET_BUFFER=SOCKBUF_FALLBACK (default 262144); 1 GB put
+#       and get c1 (4 objects); 5 MB put c32 and c128; MP at part concurrency 8
 #   custom  each of SPECS with FSYNC, SIZES, CONCURRENCIES, OPS, REPEATS as given
 #
 # Environment (all optional):
@@ -53,12 +57,13 @@
 #   MULTIPART_PART_SIZE   (default 8MiB); MULTIPART_PART_CONCURRENCIES (default "1 4 8")
 #   EVICT          1 evicts with `sudo -n` (posix_fadvise DONTNEED on the volume's files) before
 #                  cold reads, 0 only restarts; default 1 if passwordless sudo works
+#   SOCKET_BUFFER  MUCKET_SOCKET_BUFFER of every container (default: unset, the image's default)
 #   MIN_FREE_GB    stop when / has less free (default 15)
 #   OUT            output directory
 #   SUMMARIZE      an existing output directory: only rebuild its results.csv and summary.csv
 #
 # Server CPU seconds come from the container's cgroup cpu.stat, disk bytes from its io.stat, anon
-# memory and dirty pages from memory.stat sampled every 0.2 s; client CPU from /usr/bin/time around
+# memory, dirty pages and socket memory (sock) from memory.stat and memory.current sampled every 0.2 s; client CPU from /usr/bin/time around
 # mucket-bench. Every container and volume it creates is named mucket-bench-<random>-... and removed
 # on exit.
 set -euo pipefail
@@ -93,6 +98,8 @@ REPEATS="${REPEATS:-1}"
 MULTIPART_PART_SIZE="${MULTIPART_PART_SIZE:-8MiB}"
 MULTIPART_PART_CONCURRENCIES="${MULTIPART_PART_CONCURRENCIES:-1 4 8}"
 MIN_FREE_GB="${MIN_FREE_GB:-15}"
+SOCKET_BUFFER="${SOCKET_BUFFER:-}"
+SOCKBUF_FALLBACK="${SOCKBUF_FALLBACK:-262144}"
 OUT="${SUMMARIZE:-${OUT:-${ROOT}/dist/bench-$(date -u +%Y%m%dT%H%M%SZ)}}"
 PREFIX="mucket-bench-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 ACCESS_KEY=bench-key
@@ -228,7 +235,8 @@ group_begin() {
     fi
     docker volume create "${G_VOL}" >/dev/null
     VOLUMES+=("${G_VOL}")
-    start_container "${G_NAME}" "${G_VOL}" "${G_MEM}" "${G_CPUS}" --env MUCKET_FSYNC="${G_FSYNC}"
+    start_container "${G_NAME}" "${G_VOL}" "${G_MEM}" "${G_CPUS}" --env MUCKET_FSYNC="${G_FSYNC}" \
+        ${SOCKET_BUFFER:+--env MUCKET_SOCKET_BUFFER="${SOCKET_BUFFER}"}
     if ! container_up; then
         G_FAILED=1 G_NOTE="not healthy within 60 s"
         log "  FAIL: ${G_NOTE}"
@@ -325,7 +333,7 @@ run() {
     fi
     jq -c -n \
         --arg phase "${PHASE}" --argjson rep "${REP}" --argjson mem "${G_MEM}" --arg cpus "${G_CPUS}" \
-        --arg fsync "${G_FSYNC}" --arg size "${SIZE}" --argjson size_bytes "$(size_bytes "${SIZE}")" \
+        --arg fsync "${G_FSYNC}" --arg socket_buffer "${SOCKET_BUFFER}" --arg size "${SIZE}" --argjson size_bytes "$(size_bytes "${SIZE}")" \
         --arg op "${op}" --arg cache "${cache}" --argjson conc "${conc}" --argjson keys "${keys}" \
         --arg status "${status}" --argjson wall_ms "${wall_ms}" --argjson est "${est}" \
         --argjson cpu_usec "$((cpu1 - cpu0))" \
@@ -339,6 +347,7 @@ run() {
         | (($b.intervals // []) | map(.ok) | if length > 2 then .[1:-1] else . end) as $ps
         | ($ps | if length > 0 then add / length else 0 end) as $psmean
         | {file: $file, phase: $phase, rep: $rep, mem_mib: $mem, cpus: ($cpus | tonumber), fsync: $fsync,
+           socket_buffer: (if $socket_buffer == "" then null else ($socket_buffer | tonumber) end),
            size: $size, size_bytes: $size_bytes, size_mix: ($b.size_mix // null),
            multipart_part_size: ($b.multipart_part_size // null),
            op: $op, cache: $cache, concurrency: $conc,
@@ -358,6 +367,8 @@ run() {
            anon_first_mib: (($s[0][0] // 0) / 1048576), anon_last_mib: (($s[-1][0] // 0) / 1048576),
            anon_kernel_peak_mib: ([$s[] | .[0] + .[1]] | max // 0 | . / 1048576),
            dirty_peak_mib: ([$s[] | (.[7] // 0) + (.[8] // 0)] | max // 0 | . / 1048576),
+           sock_peak_mib: ([$s[][9] // 0] | max // 0 | . / 1048576),
+           current_peak_mib: ([$s[][3]] | max // 0 | . / 1048576),
            threads_peak: ([$s[][4]] | max // 0),
            memory_peak_mib: (($mempeak | tonumber) / 1048576),
            disk_read_mib: ($rbytes / 1048576), disk_write_mib: ($wbytes / 1048576),
@@ -450,7 +461,7 @@ size_mix() {
     PHASE=M REP=1 SIZE=mix
     local duration="$1" keys="$2"
     log "M: ${MEM} MiB, ${CPUS} CPU, size mix ${SIZE_MIX} over ${keys} keys, c16, ${duration}"
-    group_begin "M-${MEM}m-${CPUS//./_}c-mix" "${MEM}" "${CPUS}" on
+    group_begin "M-${MEM}m-${CPUS//./_}c-mix${SOCKET_BUFFER:+-sb${SOCKET_BUFFER}}" "${MEM}" "${CPUS}" on
     local est=$(($(seconds "${duration}") + 60))
     run put - 16 "${keys}" "${est}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" put \
         --size-mix "${SIZE_MIX}" -c 16 --keys "${keys}" --duration "${duration}"
@@ -485,6 +496,18 @@ multipart() {
         docker logs "${G_NAME}" 2>&1 | grep 'method=POST' >"${OUT}/logs/MP-posts.log" || true
     fi
     group_end
+}
+
+# sockbuf : the SOCKBUF preset (see PHASES).
+sockbuf() {
+    MIX_READS=0 size_mix "${MIX_DURATION:-180s}" "${MIX_KEYS:-500}"
+    if [[ "$(tail -n 1 "${GROUPS_LOG}" | jq -r '.oom_killed')" == true ]]; then
+        log "SOCKBUF: size mix OOM-killed; again with SOCKET_BUFFER=${SOCKBUF_FALLBACK}"
+        SOCKET_BUFFER="${SOCKBUF_FALLBACK}" MIX_READS=0 size_mix "${MIX_DURATION:-180s}" "${MIX_KEYS:-500}"
+    fi
+    matrix SB "${MEM}" "${CPUS}" on 1 1000000000 1 "put get"
+    matrix SB "${MEM}" "${CPUS}" on 1 5000000 "32 128" put
+    MULTIPART_PART_CONCURRENCIES=8 multipart
 }
 
 # rebench : the REBENCH preset (see PHASES).
@@ -559,6 +582,7 @@ ensure_image_and_bench
     echo "vm.dirty_ratio $(cat /proc/sys/vm/dirty_ratio), vm.dirty_background_ratio $(cat /proc/sys/vm/dirty_background_ratio)"
     echo "cold-read eviction: $( ((EVICT)) && echo "posix_fadvise DONTNEED via sudo" || echo "restart only")"
     echo "time box: ${MAX_MINUTES} minutes"
+    echo "socket buffer: ${SOCKET_BUFFER:-image default}"
     echo "phases: ${PHASES}; duration ${DURATION} after ${WARMUP} warm-up; sustained ${SUSTAIN}; working set ${WORKING_SET} bytes; repeats ${REPEATS}"
 } | tee "${OUT}/environment.txt"
 
@@ -606,6 +630,7 @@ for phase in ${PHASES}; do
             ;;
         MP) multipart ;;
         REBENCH) rebench ;;
+        SOCKBUF) sockbuf ;;
         *) echo "unknown phase ${phase}" >&2; exit 1 ;;
     esac
 done
