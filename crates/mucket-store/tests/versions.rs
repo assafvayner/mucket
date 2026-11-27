@@ -788,3 +788,92 @@ async fn crash_between_install_and_commit_adds_no_version() {
     );
     assert_invariant(&s).await;
 }
+
+/// Drops `s`, reopens the data dir with fsync on, and checks the version invariant.
+async fn reopen(s: Store, dir: &Path) -> (Store, Bucket) {
+    drop(s);
+    let s = Store::open(dir, StoreOptions::default()).unwrap();
+    assert_invariant(&s).await;
+    let b = s.get_bucket("b").await.unwrap();
+    (s, b)
+}
+
+#[tokio::test]
+async fn reopen_between_every_versioned_step_preserves_state() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let s = Store::open(dir, StoreOptions::default()).unwrap();
+    let b = s.create_bucket("b").await.unwrap();
+
+    put(&s, &b, "k", b"n0").await;
+    let n0_blob = files_under(&bucket_dir(dir, &b));
+    assert_eq!(n0_blob.len(), 1);
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(rows(dir, "k"), [("null".to_owned(), true, false)]);
+
+    s.set_bucket_versioning(&b, true).await.unwrap();
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(b.versioning, Versioning::Enabled);
+    assert_eq!(rows(dir, "k"), [("null".to_owned(), true, false)]);
+
+    let v1 = put(&s, &b, "k", b"v1").await.version_id;
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(
+        rows(dir, "k"),
+        [(v1.clone(), true, false), ("null".to_owned(), false, false)]
+    );
+
+    let m = marker_id(delete(&s, &b, "k", &VersionSelector::Latest).await);
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(
+        rows(dir, "k"),
+        [
+            (m.clone(), true, true),
+            (v1.clone(), false, false),
+            ("null".to_owned(), false, false)
+        ]
+    );
+
+    delete(&s, &b, "k", &by_id(&m)).await;
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(
+        rows(dir, "k"),
+        [(v1.clone(), true, false), ("null".to_owned(), false, false)]
+    );
+
+    s.set_bucket_versioning(&b, false).await.unwrap();
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(b.versioning, Versioning::Suspended);
+
+    put(&s, &b, "k", b"n1").await;
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(
+        rows(dir, "k"),
+        [("null".to_owned(), true, false), (v1.clone(), false, false)]
+    );
+    assert!(!n0_blob[0].exists(), "replaced null version's blob kept");
+    assert_eq!(blob_files(dir, &b), 2);
+    assert_eq!(get_bytes(&s, &b, "k", &VersionSelector::Null).await, b"n1");
+    assert_eq!(get_bytes(&s, &b, "k", &by_id(&v1)).await, b"v1");
+
+    delete(&s, &b, "k", &VersionSelector::Latest).await;
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(
+        rows(dir, "k"),
+        [("null".to_owned(), true, true), (v1.clone(), false, false)]
+    );
+    assert_eq!(blob_files(dir, &b), 1);
+
+    delete(&s, &b, "k", &by_id(&v1)).await;
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(rows(dir, "k"), [("null".to_owned(), true, true)]);
+    assert_eq!(blob_files(dir, &b), 0);
+
+    delete(&s, &b, "k", &VersionSelector::Null).await;
+    let (s, b) = reopen(s, dir).await;
+    assert!(rows(dir, "k").is_empty());
+    assert_eq!(blob_files(dir, &b), 0);
+
+    age_all(&bucket_dir(dir, &b), 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+}
