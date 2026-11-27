@@ -900,3 +900,29 @@ verified = false
 [three_part_8_mib_upload_round_trips]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
 verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketVersioning.html
+[versioning_state_machine]
+ops = ["PutBucketVersioning", "GetBucketVersioning"]
+verified = false
+
+# unverified: Suspended is accepted on a never-versioned bucket
+[suspend_never_versioned_bucket]
+ops = ["PutBucketVersioning", "GetBucketVersioning"]
+verified = false
+
+# unverified: IllegalVersioningConfigurationException for a missing Status, MalformedXML for an unknown one
+[versioning_invalid_configurations]
+ops = ["PutBucketVersioning", "GetBucketVersioning"]
+verified = false
+
+# unverified: 404 NoSuchBucket from PutBucketVersioning and GetBucketVersioning on a missing bucket
+[versioning_missing_bucket]
+ops = ["PutBucketVersioning", "GetBucketVersioning"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketVersioning.html
+[versioning_unsupported_inputs_are_501]
+ops = ["PutBucketVersioning", "GetBucketVersioning"]
+verified = false
+deviation = "versioning-unsupported-inputs: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented) and for x-amz-expected-bucket-owner on PutBucketVersioning and GetBucketVersioning; AWS applies them"

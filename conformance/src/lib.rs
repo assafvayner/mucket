@@ -8,7 +8,8 @@ use aws_credential_types::provider::ProvideCredentials as _;
 use aws_sdk_s3::config::{BehaviorVersion, Region};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
-    BucketLocationConstraint, CompletedMultipartUpload, CompletedPart, CreateBucketConfiguration,
+    BucketLocationConstraint, BucketVersioningStatus, CompletedMultipartUpload, CompletedPart,
+    CreateBucketConfiguration, VersioningConfiguration,
 };
 use aws_sigv4::http_request::{
     PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
@@ -141,6 +142,26 @@ pub async fn multipart_put(t: &Target, bucket: &str, key: &str, parts: &[Vec<u8>
         .e_tag()
         .expect("object etag")
         .to_owned()
+}
+
+pub async fn set_versioning(t: &Target, bucket: &str, status: BucketVersioningStatus) {
+    t.client
+        .put_bucket_versioning()
+        .bucket(bucket)
+        .versioning_configuration(
+            VersioningConfiguration::builder()
+                .status(status.clone())
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("setting versioning of {bucket} to {status:?}: {e:?}"));
+}
+
+pub async fn versioned_bucket(t: &Target) -> String {
+    let bucket = t.fresh_bucket().await;
+    set_versioning(t, &bucket, BucketVersioningStatus::Enabled).await;
+    bucket
 }
 
 pub struct Target {

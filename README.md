@@ -153,6 +153,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - DeleteObjects
 - GetBucketLocation
 - GetBucketTagging
+- GetBucketVersioning
 - GetObject
 - GetObjectAttributes
 - GetObjectTagging
@@ -164,6 +165,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - ListObjectsV2
 - ListParts
 - PutBucketTagging
+- PutBucketVersioning
 - PutObject
 - PutObjectTagging
 - UploadPart
@@ -191,6 +193,7 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `checksum-extra-algorithms`: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified
 - `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjects and ListObjectsV2; S3 honors them
 - `tagging-unsupported-inputs`: Mucket answers 501 NotImplemented for versionId and x-amz-request-payer on object tagging operations and x-amz-expected-bucket-owner on all tagging operations; AWS applies them
+- `versioning-unsupported-inputs`: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented) and for x-amz-expected-bucket-owner on PutBucketVersioning and GetBucketVersioning; AWS applies them
 - `delete-objects-unsupported-inputs`: Mucket answers 501 NotImplemented for DeleteObjects entries with VersionId, ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention, x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them
 - `multipart-unsupported-inputs`: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them
 - `complete-if-none-match-after-delete`: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted

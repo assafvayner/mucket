@@ -442,17 +442,18 @@ fn post_object_not_implemented() -> HttpResponse {
 
 /// s3s drops the raw bytes of an XML body after parsing it, so `Content-MD5` and `x-amz-checksum-*`
 /// can only be checked against a digest computed while s3s reads the body. The body is wrapped
-/// for every PUT whose query, decoded the way s3s decodes it, names `tagging` and every POST whose
-/// query names `delete`, so the wrapper cannot disagree with routing about percent-encoded keys.
+/// for every PUT whose query, decoded the way s3s decodes it, names `tagging` or `versioning` and
+/// every POST whose query names `delete`, so the wrapper cannot disagree with routing about
+/// percent-encoded keys.
 fn needs_body_digest(method: &Method, uri: &Uri) -> bool {
-    let key = match *method {
-        Method::PUT => "tagging",
-        Method::POST => "delete",
+    let keys: &[&str] = match *method {
+        Method::PUT => &["tagging", "versioning"],
+        Method::POST => &["delete"],
         _ => return false,
     };
     uri.query()
         .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())
-        .is_some_and(|pairs| pairs.iter().any(|(k, _)| k == key))
+        .is_some_and(|pairs| pairs.iter().any(|(k, _)| keys.contains(&k.as_str())))
 }
 
 fn declared_length(headers: &HeaderMap) -> Option<u64> {
@@ -583,6 +584,9 @@ mod tests {
         assert!(!needs_body_digest(&Method::PUT, &uri("/b/k?delete")));
         assert!(!needs_body_digest(&Method::POST, &uri("/b/k?tagging")));
         assert!(needs_body_digest(&Method::POST, &uri("/b?%64elete")));
+        assert!(needs_body_digest(&Method::PUT, &uri("/b?versioning")));
+        assert!(!needs_body_digest(&Method::GET, &uri("/b?versioning")));
+        assert!(!needs_body_digest(&Method::PUT, &uri("/b/k?versionId=1")));
     }
 
     #[test]

@@ -1,13 +1,15 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::StatusCode;
-use mucket_store::StoreError;
+use mucket_store::{StoreError, Versioning};
 use s3s::dto::{
-    Bucket, BucketCannedACL, Buckets, CreateBucketInput, CreateBucketOutput, DeleteBucketInput,
-    DeleteBucketOutput, DeleteBucketTaggingInput, DeleteBucketTaggingOutput,
-    GetBucketLocationInput, GetBucketLocationOutput, GetBucketTaggingInput, GetBucketTaggingOutput,
-    HeadBucketInput, HeadBucketOutput, ListBucketsInput, ListBucketsOutput, ObjectOwnership, Owner,
-    PutBucketTaggingInput, PutBucketTaggingOutput, Timestamp,
+    Bucket, BucketCannedACL, BucketVersioningStatus, Buckets, CreateBucketInput,
+    CreateBucketOutput, DeleteBucketInput, DeleteBucketOutput, DeleteBucketTaggingInput,
+    DeleteBucketTaggingOutput, GetBucketLocationInput, GetBucketLocationOutput,
+    GetBucketTaggingInput, GetBucketTaggingOutput, GetBucketVersioningInput,
+    GetBucketVersioningOutput, HeadBucketInput, HeadBucketOutput, ListBucketsInput,
+    ListBucketsOutput, ObjectOwnership, Owner, PutBucketTaggingInput, PutBucketTaggingOutput,
+    PutBucketVersioningInput, PutBucketVersioningOutput, Timestamp,
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
@@ -15,8 +17,8 @@ use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
 use crate::tagging::{TagSource, pairs, tag_set, validate_tags};
 use crate::unsupported::{
-    check_delete_bucket_tagging, check_get_bucket_tagging, check_put_bucket_tagging,
-    reject_expected_owner,
+    check_delete_bucket_tagging, check_get_bucket_tagging, check_get_bucket_versioning,
+    check_put_bucket_tagging, check_put_bucket_versioning, reject_expected_owner,
 };
 use crate::{MucketS3, OWNER_DISPLAY_NAME, OWNER_ID, StatusOverride};
 
@@ -284,4 +286,54 @@ pub(crate) async fn delete_bucket_tagging(
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(DeleteBucketTaggingOutput::default()))
+}
+
+pub(crate) async fn put_bucket_versioning(
+    s3: &MucketS3,
+    req: S3Request<PutBucketVersioningInput>,
+) -> S3Result<S3Response<PutBucketVersioningOutput>> {
+    check_put_bucket_versioning(&req.input)?;
+    let bucket = s3
+        .store
+        .get_bucket(&req.input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
+    let enabled = match req.input.versioning_configuration.status.as_ref() {
+        None => {
+            return Err(s3_error!(
+                IllegalVersioningConfigurationException,
+                "The Versioning element must be specified"
+            ));
+        }
+        Some(s) if s.as_str() == BucketVersioningStatus::ENABLED => true,
+        Some(s) if s.as_str() == BucketVersioningStatus::SUSPENDED => false,
+        Some(_) => return Err(s3_error!(MalformedXML)),
+    };
+    s3.store
+        .set_bucket_versioning(&bucket, enabled)
+        .await
+        .map_err(to_s3_error)?;
+    Ok(S3Response::new(PutBucketVersioningOutput::default()))
+}
+
+pub(crate) async fn get_bucket_versioning(
+    s3: &MucketS3,
+    req: S3Request<GetBucketVersioningInput>,
+) -> S3Result<S3Response<GetBucketVersioningOutput>> {
+    check_get_bucket_versioning(&req.input)?;
+    let bucket = s3
+        .store
+        .get_bucket(&req.input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    let status = match bucket.versioning {
+        Versioning::Unversioned => None,
+        Versioning::Enabled => Some(BucketVersioningStatus::ENABLED),
+        Versioning::Suspended => Some(BucketVersioningStatus::SUSPENDED),
+    };
+    Ok(S3Response::new(GetBucketVersioningOutput {
+        status: status.map(BucketVersioningStatus::from_static),
+        mfa_delete: None,
+    }))
 }

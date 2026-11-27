@@ -2,11 +2,11 @@ use http::HeaderMap;
 use s3s::dto::{
     AbortMultipartUploadInput, AnnotationDirective, CompleteMultipartUploadInput, CopyObjectInput,
     CopySource, CreateMultipartUploadInput, DeleteBucketTaggingInput, DeleteObjectInput,
-    DeleteObjectTaggingInput, DeleteObjectsInput, GetBucketTaggingInput, GetObjectAttributesInput,
-    GetObjectInput, GetObjectTaggingInput, HeadObjectInput, ListMultipartUploadsInput,
-    ListObjectsInput, ListObjectsV2Input, ListPartsInput, ObjectCannedACL, PutBucketTaggingInput,
-    PutObjectInput, PutObjectTaggingInput, ServerSideEncryption, UploadPartCopyInput,
-    UploadPartInput,
+    DeleteObjectTaggingInput, DeleteObjectsInput, GetBucketTaggingInput, GetBucketVersioningInput,
+    GetObjectAttributesInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
+    ListMultipartUploadsInput, ListObjectsInput, ListObjectsV2Input, ListPartsInput,
+    ObjectCannedACL, PutBucketTaggingInput, PutBucketVersioningInput, PutObjectInput,
+    PutObjectTaggingInput, ServerSideEncryption, UploadPartCopyInput, UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
 
@@ -350,5 +350,18 @@ pub fn check_delete_bucket_tagging(input: &DeleteBucketTaggingInput) -> S3Result
 }
 
 pub fn check_put_bucket_tagging(input: &PutBucketTaggingInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())
+}
+
+pub fn check_put_bucket_versioning(input: &PutBucketVersioningInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+    reject(input.mfa.is_some(), "x-amz-mfa")?;
+    reject(
+        input.versioning_configuration.mfa_delete.is_some(),
+        "MfaDelete",
+    )
+}
+
+pub fn check_get_bucket_versioning(input: &GetBucketVersioningInput) -> S3Result<()> {
     reject_expected_owner(input.expected_bucket_owner.as_ref())
 }
