@@ -18,7 +18,8 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
         | StoreError::Db(_)
         | StoreError::NotWritable(..)
         | StoreError::Locked
-        | StoreError::UnknownFormat { .. }) => {
+        | StoreError::UnknownFormat { .. }
+        | StoreError::StaleSchema) => {
             tracing::error!(error = %e, "store error");
             s3_error!(InternalError)
         }

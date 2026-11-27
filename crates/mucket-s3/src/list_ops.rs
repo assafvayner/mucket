@@ -1,12 +1,13 @@
 use mucket_store::{ListQuery, ObjectVersion};
 use s3s::dto::{
     ChecksumAlgorithm, ChecksumType, CommonPrefix, ETag, EncodingType, ListObjectsV2Input,
-    ListObjectsV2Output, Object, ObjectStorageClass, Owner,
+    ListObjectsV2Output, Object, Owner,
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
 use crate::error::to_s3_error;
 use crate::object_headers::last_modified;
+use crate::storage_class::listed_storage_class;
 use crate::unsupported::check_list_objects_v2;
 use crate::{MucketS3, OWNER_DISPLAY_NAME, OWNER_ID};
 
@@ -27,8 +28,8 @@ fn url_encode(s: &str) -> String {
 fn list_object(version: ObjectVersion, owner: Option<&Owner>, encode: bool) -> Object {
     let checksum = version.meta.checksum.as_ref();
     Object {
-        checksum_algorithm: checksum.map(|(algo, _)| vec![ChecksumAlgorithm::from(algo.clone())]),
-        checksum_type: checksum.map(|_| ChecksumType::from_static(ChecksumType::FULL_OBJECT)),
+        checksum_algorithm: checksum.map(|c| vec![ChecksumAlgorithm::from(c.algo.clone())]),
+        checksum_type: checksum.map(|c| ChecksumType::from(c.kind.as_str().to_owned())),
         e_tag: Some(ETag::Strong(version.etag.clone())),
         key: Some(if encode {
             url_encode(&version.key)
@@ -38,9 +39,7 @@ fn list_object(version: ObjectVersion, owner: Option<&Owner>, encode: bool) -> O
         last_modified: Some(last_modified(&version)),
         owner: owner.cloned(),
         size: i64::try_from(version.size).ok(),
-        storage_class: Some(ObjectStorageClass::from_static(
-            ObjectStorageClass::STANDARD,
-        )),
+        storage_class: Some(listed_storage_class(version.meta.storage_class.as_deref())),
         ..Default::default()
     }
 }

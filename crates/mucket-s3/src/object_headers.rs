@@ -2,10 +2,10 @@ use std::ops;
 use std::time::{Duration, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
-use mucket_store::ObjectVersion;
+use mucket_store::{ChecksumKind, ObjectVersion};
 use s3s::dto::{
     ChecksumMode, ETag, GetObjectInput, GetObjectOutput, HeadObjectInput, HeadObjectOutput,
-    Metadata, Range, ServerSideEncryption, StreamingBlob, Timestamp, TimestampFormat,
+    Metadata, Range, ServerSideEncryption, StorageClass, StreamingBlob, Timestamp, TimestampFormat,
 };
 use s3s::{S3Error, S3Result, s3_error};
 
@@ -181,7 +181,8 @@ pub(crate) struct ObjectHeaders {
     expires: Option<String>,
     last_modified: Timestamp,
     metadata: Option<Metadata>,
-    checksum: Option<(Algo, String)>,
+    checksum: Option<(Algo, String, ChecksumKind)>,
+    storage_class: Option<String>,
 }
 
 /// The stored full-object checksum, returned only with `x-amz-checksum-mode: ENABLED` on a
@@ -190,7 +191,7 @@ fn returned_checksum(
     version: &ObjectVersion,
     range: Option<&ops::Range<u64>>,
     mode: Option<&ChecksumMode>,
-) -> S3Result<Option<(Algo, String)>> {
+) -> S3Result<Option<(Algo, String, ChecksumKind)>> {
     let enabled = mode.is_some_and(|m| m.as_str() == ChecksumMode::ENABLED);
     if !enabled || range.is_some() {
         return Ok(None);
@@ -199,13 +200,14 @@ fn returned_checksum(
         .meta
         .checksum
         .as_ref()
-        .map(|(name, value)| {
+        .map(|stored| {
+            let name = &stored.algo;
             let algo = Algo::from_s3_name(name).ok_or_else(|| {
                 S3Error::internal_error(std::io::Error::other(format!(
                     "stored checksum algorithm {name:?} is unknown"
                 )))
             })?;
-            Ok((algo, value.clone()))
+            Ok((algo, stored.value.clone(), stored.kind))
         })
         .transpose()
 }
@@ -252,6 +254,7 @@ impl ObjectHeaders {
             last_modified: last_modified(version),
             metadata: (!metadata.is_empty()).then_some(metadata),
             checksum: returned_checksum(version, range, checksum_mode)?,
+            storage_class: version.meta.storage_class.clone(),
         })
     }
 
@@ -276,10 +279,11 @@ impl ObjectHeaders {
             last_modified: Some(self.last_modified),
             metadata: self.metadata,
             server_side_encryption: Some(Self::sse_s3()),
+            storage_class: self.storage_class.map(StorageClass::from),
             ..Default::default()
         };
-        if let Some((algo, value)) = self.checksum {
-            set_output_checksum!(output, algo, value);
+        if let Some((algo, value, kind)) = self.checksum {
+            set_output_checksum!(output, algo, value, kind);
         }
         output
     }
@@ -299,10 +303,11 @@ impl ObjectHeaders {
             last_modified: Some(self.last_modified),
             metadata: self.metadata,
             server_side_encryption: Some(Self::sse_s3()),
+            storage_class: self.storage_class.map(StorageClass::from),
             ..Default::default()
         };
-        if let Some((algo, value)) = self.checksum {
-            set_output_checksum!(output, algo, value);
+        if let Some((algo, value, kind)) = self.checksum {
+            set_output_checksum!(output, algo, value, kind);
         }
         output
     }

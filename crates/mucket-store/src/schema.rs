@@ -1,4 +1,11 @@
+use md5::{Digest, Md5};
+
 pub const FORMAT_VERSION: i32 = 1;
+
+pub(crate) fn schema_id() -> i32 {
+    let digest = Md5::digest(SCHEMA.as_bytes());
+    i32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE buckets (
@@ -24,6 +31,8 @@ CREATE TABLE versions (
   user_meta TEXT NOT NULL,
   checksum_algo TEXT,
   checksum_value TEXT,
+  checksum_type TEXT,
+  storage_class TEXT,
   PRIMARY KEY (bucket_id, key, seq)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX versions_latest ON versions (bucket_id, key) WHERE is_latest = 1;

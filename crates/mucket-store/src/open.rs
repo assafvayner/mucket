@@ -10,7 +10,7 @@ use rusqlite::Connection;
 
 use crate::db::Db;
 use crate::error::StoreError;
-use crate::schema::{FORMAT_VERSION, SCHEMA};
+use crate::schema::{FORMAT_VERSION, SCHEMA, schema_id};
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
@@ -116,13 +116,22 @@ fn init_db(conn: &Connection, opts: &StoreOptions) -> Result<(), StoreError> {
         });
     }
 
+    if !fresh {
+        let id: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        if id != schema_id() {
+            return Err(StoreError::StaleSchema);
+        }
+    }
+
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", if opts.fsync { "FULL" } else { "OFF" })?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
 
     if fresh {
         conn.execute_batch(&format!(
-            "BEGIN;\n{SCHEMA}\nPRAGMA user_version = {FORMAT_VERSION};\nCOMMIT;"
+            "BEGIN;\n{SCHEMA}\nPRAGMA user_version = {FORMAT_VERSION};\n\
+             PRAGMA application_id = {};\nCOMMIT;",
+            schema_id()
         ))?;
     }
     Ok(())

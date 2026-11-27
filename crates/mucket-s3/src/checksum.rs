@@ -128,9 +128,9 @@ impl Hasher {
     }
 }
 
-/// Sets the checksum of a single-PUT object on a PutObject, GetObject or HeadObject output.
+/// Sets the checksum and its type on a PutObject, GetObject or HeadObject output.
 macro_rules! set_output_checksum {
-    ($out:expr, $algo:expr, $value:expr) => {{
+    ($out:expr, $algo:expr, $value:expr, $kind:expr) => {{
         let value = Some($value);
         match $algo {
             $crate::checksum::Algo::Crc32 => $out.checksum_crc32 = value,
@@ -139,9 +139,7 @@ macro_rules! set_output_checksum {
             $crate::checksum::Algo::Sha1 => $out.checksum_sha1 = value,
             $crate::checksum::Algo::Sha256 => $out.checksum_sha256 = value,
         }
-        $out.checksum_type = Some(::s3s::dto::ChecksumType::from_static(
-            ::s3s::dto::ChecksumType::FULL_OBJECT,
-        ));
+        $out.checksum_type = Some(::s3s::dto::ChecksumType::from($kind.as_str().to_owned()));
     }};
 }
 pub(crate) use set_output_checksum;

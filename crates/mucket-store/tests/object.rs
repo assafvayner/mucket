@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use mucket_store::{
-    Bucket, ObjectMeta, ObjectVersion, PendingBlob, Store, StoreError, StoreOptions,
+    Bucket, ChecksumKind, ObjectMeta, ObjectVersion, PendingBlob, Store, StoreError, StoreOptions,
+    StoredChecksum,
 };
 use tokio::io::AsyncReadExt;
 
@@ -198,7 +199,12 @@ async fn meta_round_trips() {
             ("color".into(), "blue".into()),
             ("shape".into(), "round".into()),
         ]),
-        checksum: Some(("CRC32".into(), "DUoRhQ==".into())),
+        checksum: Some(StoredChecksum {
+            algo: "CRC32".into(),
+            value: "DUoRhQ==".into(),
+            kind: ChecksumKind::FullObject,
+        }),
+        storage_class: Some("GLACIER".into()),
     };
     let put_v = {
         let s = open(d.path());

@@ -1,6 +1,6 @@
 use s3s::dto::{
     DeleteObjectInput, GetObjectInput, HeadObjectInput, ListObjectsV2Input, ObjectCannedACL,
-    PutObjectInput, ServerSideEncryption, StorageClass,
+    PutObjectInput, ServerSideEncryption,
 };
 use s3s::{S3Result, s3_error};
 
@@ -72,13 +72,6 @@ pub fn check_put_object(input: &PutObjectInput) -> S3Result<()> {
         "x-amz-object-lock-legal-hold",
     )?;
     reject(input.tagging.is_some(), "x-amz-tagging")?;
-    reject(
-        input
-            .storage_class
-            .as_ref()
-            .is_some_and(|c| c.as_str() != StorageClass::STANDARD),
-        "x-amz-storage-class",
-    )?;
     reject(
         input.website_redirect_location.is_some(),
         "x-amz-website-redirect-location",

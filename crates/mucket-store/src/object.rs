@@ -12,12 +12,43 @@ use crate::bucket::{Bucket, ensure_bucket, now_ms};
 use crate::error::StoreError;
 use crate::open::Store;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChecksumKind {
+    FullObject,
+    Composite,
+}
+
+impl ChecksumKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullObject => "FULL_OBJECT",
+            Self::Composite => "COMPOSITE",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "FULL_OBJECT" => Some(Self::FullObject),
+            "COMPOSITE" => Some(Self::Composite),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredChecksum {
+    pub algo: String,
+    pub value: String,
+    pub kind: ChecksumKind,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ObjectMeta {
     pub content_type: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub user_meta: BTreeMap<String, String>,
-    pub checksum: Option<(String, String)>,
+    pub checksum: Option<StoredChecksum>,
+    pub storage_class: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -33,7 +64,21 @@ pub struct ObjectVersion {
 const GET_ATTEMPTS: usize = 8;
 
 pub(crate) const COLUMNS: &str = "version_id, size, etag, blob_id, last_modified_ms, content_type, \
-                       headers, user_meta, checksum_algo, checksum_value";
+                       headers, user_meta, checksum_algo, checksum_value, checksum_type, \
+                       storage_class";
+
+pub(crate) const COLUMN_COUNT: usize = {
+    let bytes = COLUMNS.as_bytes();
+    let mut commas = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b',' {
+            commas += 1;
+        }
+        i += 1;
+    }
+    commas + 1
+};
 
 fn json_map(row: &Row<'_>, idx: usize) -> rusqlite::Result<BTreeMap<String, String>> {
     let s: String = row.get(idx)?;
@@ -54,6 +99,20 @@ pub(crate) fn from_row(
     let last_modified_ms: i64 = row.get(4)?;
     let algo: Option<String> = row.get(8)?;
     let value: Option<String> = row.get(9)?;
+    let kind: Option<String> = row.get(10)?;
+    let checksum = match (algo, value, kind) {
+        (Some(algo), Some(value), Some(kind)) => {
+            let kind = ChecksumKind::parse(&kind).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    10,
+                    Type::Text,
+                    format!("unknown checksum type {kind:?}").into(),
+                )
+            })?;
+            Some(StoredChecksum { algo, value, kind })
+        }
+        _ => None,
+    };
     let version = ObjectVersion {
         key: key.to_owned(),
         version_id: row.get(0)?,
@@ -64,7 +123,8 @@ pub(crate) fn from_row(
             content_type: row.get(5)?,
             headers: json_map(row, 6)?,
             user_meta: json_map(row, 7)?,
-            checksum: algo.zip(value),
+            checksum,
+            storage_class: row.get(11)?,
         },
     };
     Ok((version, row.get(3)?))
@@ -116,7 +176,15 @@ impl Store {
         let last_modified_ms = now_ms();
         let headers = to_json(&meta.headers)?;
         let user_meta = to_json(&meta.user_meta)?;
-        let (algo, value) = meta.checksum.clone().unzip();
+        let (algo, value, kind) = match &meta.checksum {
+            Some(c) => (
+                Some(c.algo.clone()),
+                Some(c.value.clone()),
+                Some(c.kind.as_str()),
+            ),
+            None => (None, None, None),
+        };
+        let storage_class = meta.storage_class.clone();
         let bucket_id = bucket.id;
         let bucket_uuid = bucket.uuid.clone();
         let key_bytes = key.as_bytes().to_vec();
@@ -145,8 +213,8 @@ impl Store {
                 tx.execute(
                     "INSERT INTO versions (bucket_id, key, seq, version_id, is_latest, size, etag, \
                      blob_id, last_modified_ms, content_type, headers, user_meta, checksum_algo, \
-                     checksum_value) \
-                     VALUES (?1, ?2, ?3, 'null', 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     checksum_value, checksum_type, storage_class) \
+                     VALUES (?1, ?2, ?3, 'null', 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         bucket_id,
                         key_bytes,
@@ -160,6 +228,8 @@ impl Store {
                         user_meta,
                         algo,
                         value,
+                        kind,
+                        storage_class,
                     ],
                 )?;
                 tx.commit()?;

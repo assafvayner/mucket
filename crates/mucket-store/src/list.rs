@@ -8,13 +8,13 @@ use rusqlite::{Connection, Row, ToSql};
 
 use crate::bucket::{Bucket, ensure_bucket};
 use crate::error::StoreError;
-use crate::object::{COLUMNS, ObjectVersion, from_row};
+use crate::object::{COLUMN_COUNT, COLUMNS, ObjectVersion, from_row};
 use crate::open::Store;
 
 const TOKEN_VERSION: &str = "1.";
 const AFTER_KEY: u8 = 0;
 const AT_OR_AFTER: u8 = 1;
-const KEY_COLUMN: usize = 10;
+const KEY_COLUMN: usize = COLUMN_COUNT;
 const FIRST_BATCH: usize = 2;
 const MAX_BATCH: usize = 256;
 

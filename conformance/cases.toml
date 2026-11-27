@@ -145,7 +145,7 @@ verified = false
 [unsupported_headers_are_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, tagging, non-STANDARD storage-class, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers and If-Match or If-None-Match on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, tagging, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers and If-Match or If-None-Match on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
 [sse_s3_is_reported]
 ops = ["PutObject", "GetObject", "HeadObject"]
@@ -315,3 +315,22 @@ verified = false
 ops = ["ListObjectsV2"]
 verified = false
 deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjectsV2; S3 honors them"
+
+[storage_class_round_trips]
+ops = ["PutObject", "GetObject", "HeadObject", "ListObjectsV2"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+[invalid_storage_class]
+ops = ["PutObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+[archive_class_read_is_invalid_object_state]
+ops = ["PutObject", "GetObject", "HeadObject"]
+verified = false
+
+[archive_class_read_current_behavior]
+ops = ["GetObject", "RestoreObject"]
+verified = false
+deviation = "storage-class-archive-readable: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first"

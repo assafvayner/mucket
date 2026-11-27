@@ -27,6 +27,8 @@ cargo run --release -p mucket
 | `MUCKET_CONFIG` | | `/etc/mucket/mucket.toml` | Path of the TOML config file |
 | `RUST_LOG` | | `warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off` | Log filter; Mucket logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
 
+A data directory created by a build before the storage-class change is refused at startup with the stale-schema message (`data directory was created by an older pre-release build with a different schema; remove it and start empty`) and must be emptied.
+
 Each setting comes from its environment variable if that is set and non-empty, otherwise from the config file, otherwise from the default. The config file is the one named by `MUCKET_CONFIG` (it must exist and be readable), or else `/etc/mucket/mucket.toml` if that file exists. An unknown key, a value of the wrong type or an invalid value in the file is a startup error naming the file and the key, even when the environment overrides that key. At startup Mucket logs which config file it loaded and, for each setting, whether it came from `env`, `file` or `default` (never the values of the credentials).
 
 ```toml
@@ -157,7 +159,8 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `unsupported-operations`: Mucket answers 501 NotImplemented for operations it does not implement
 - `create-bucket-unsupported-inputs`: Mucket answers 501 NotImplemented for CreateBucket with a non-private ACL or any grant header, x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them
 - `expected-bucket-owner`: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner
-- `unsupported-object-headers`: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, tagging, non-STANDARD storage-class, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers and If-Match or If-None-Match on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them
+- `unsupported-object-headers`: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, tagging, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers and If-Match or If-None-Match on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them
+- `storage-class-archive-readable`: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first
 - `sse-s3-label`: SSE-S3 is reported but data is not encrypted at rest; S3 encrypts
 - `post-object-unsupported`: POST Object (browser form upload) answers 501 until implemented; S3 supports it
 - `range-unparseable`: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object

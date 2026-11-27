@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::StreamExt as _;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
-use mucket_store::{ObjectMeta, ObjectVersion};
+use mucket_store::{ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum};
 use s3s::dto::{
     DeleteObjectInput, DeleteObjectOutput, ETag, GetObjectInput, GetObjectOutput, HeadObjectInput,
     HeadObjectOutput, PutObjectInput, PutObjectOutput, StreamingBlob, Timestamp,
@@ -27,6 +27,7 @@ use crate::object_headers::{
     ObjectHeaders, Precondition, ResponseOverrides, header_list, last_modified, not_modified,
     resolve_range, stored_content_encoding,
 };
+use crate::storage_class::stored_storage_class;
 use crate::unsupported::{
     check_delete_object, check_get_object, check_head_object, check_put_object,
 };
@@ -64,7 +65,7 @@ fn parse_content_md5(value: &str) -> S3Result<[u8; 16]> {
         .ok_or_else(|| s3_error!(InvalidDigest))
 }
 
-fn object_meta(input: &mut PutObjectInput) -> ObjectMeta {
+fn object_meta(input: &mut PutObjectInput, storage_class: Option<String>) -> ObjectMeta {
     let mut headers = BTreeMap::new();
     let mut keep = |name: &str, value: Option<String>| {
         if let Some(value) = value {
@@ -92,6 +93,7 @@ fn object_meta(input: &mut PutObjectInput) -> ObjectMeta {
             .into_iter()
             .collect(),
         checksum: None,
+        storage_class,
     }
 }
 
@@ -101,6 +103,7 @@ pub(crate) async fn put_object(
 ) -> S3Result<S3Response<PutObjectOutput>> {
     let mut input = req.input;
     check_put_object(&input)?;
+    let storage_class = stored_storage_class(input.storage_class.as_ref())?;
     let bucket = s3
         .store
         .get_bucket(&input.bucket)
@@ -147,8 +150,12 @@ pub(crate) async fn put_object(
     let computed = hasher.finish_base64();
     checksum::verify(algo, claimed.as_deref(), &computed)?;
 
-    let mut meta = object_meta(&mut input);
-    meta.checksum = Some((algo.s3_name().to_owned(), computed.clone()));
+    let mut meta = object_meta(&mut input, storage_class);
+    meta.checksum = Some(StoredChecksum {
+        algo: algo.s3_name().to_owned(),
+        value: computed.clone(),
+        kind: ChecksumKind::FullObject,
+    });
     let version = s3
         .store
         .put_object(&bucket, &input.key, blob, meta)
@@ -159,7 +166,7 @@ pub(crate) async fn put_object(
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
         ..Default::default()
     };
-    set_output_checksum!(output, algo, computed);
+    set_output_checksum!(output, algo, computed, ChecksumKind::FullObject);
     Ok(S3Response::new(output))
 }
 

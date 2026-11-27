@@ -7,6 +7,7 @@ mod list_ops;
 mod object_headers;
 mod object_ops;
 mod op_table;
+mod storage_class;
 mod unsupported;
 
 use mucket_store::Store;

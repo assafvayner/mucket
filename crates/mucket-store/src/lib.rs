@@ -11,6 +11,6 @@ pub use blob::{BlobWriter, GcReport, PendingBlob};
 pub use bucket::Bucket;
 pub use error::StoreError;
 pub use list::{ListPage, ListQuery};
-pub use object::{ObjectMeta, ObjectVersion};
+pub use object::{ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum};
 pub use open::{Store, StoreOptions};
 pub use schema::FORMAT_VERSION;

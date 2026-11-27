@@ -8,6 +8,10 @@ pub enum StoreError {
     Locked,
     #[error("data format version {found} is not supported (this build supports {supported})")]
     UnknownFormat { found: i32, supported: i32 },
+    #[error(
+        "data directory was created by an older pre-release build with a different schema; remove it and start empty"
+    )]
+    StaleSchema,
     #[error("no such bucket")]
     NoSuchBucket,
     #[error("bucket already exists")]

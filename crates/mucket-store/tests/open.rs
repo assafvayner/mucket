@@ -53,6 +53,33 @@ fn newer_format_is_refused_and_untouched() {
 }
 
 #[test]
+fn fresh_store_records_schema_id() {
+    let d = tempfile::tempdir().unwrap();
+    drop(Store::open(d.path(), StoreOptions::default()).unwrap());
+    let id: i32 = rusqlite::Connection::open(d.path().join("meta.sqlite"))
+        .unwrap()
+        .query_row("PRAGMA application_id", [], |r| r.get(0))
+        .unwrap();
+    assert_ne!(id, 0);
+    Store::open(d.path(), StoreOptions::default()).unwrap();
+}
+
+#[test]
+fn stale_schema_is_refused_and_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    drop(Store::open(d.path(), StoreOptions::default()).unwrap());
+    let db = d.path().join("meta.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "application_id", 0).unwrap();
+    }
+    let before = fs::read(&db).unwrap();
+    let res = Store::open(d.path(), StoreOptions::default());
+    assert!(matches!(res, Err(StoreError::StaleSchema)));
+    assert_eq!(fs::read(&db).unwrap(), before);
+}
+
+#[test]
 fn read_only_dir_reports_not_writable() {
     let d = tempfile::tempdir().unwrap();
     fs::set_permissions(d.path(), fs::Permissions::from_mode(0o555)).unwrap();
