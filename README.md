@@ -77,6 +77,7 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 
 - `health-endpoint`: bucketd answers GET and HEAD /-/health without authentication; AWS has no such endpoint
 - `unsupported-operations`: bucketd answers 501 NotImplemented for operations it does not implement
+- `create-bucket-unsupported-inputs`: bucketd answers 501 NotImplemented for CreateBucket with a non-private ACL or any grant header, x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them
 - `expected-bucket-owner`: bucketd answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner
 - `unsupported-object-headers`: bucketd answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, tagging, non-STANDARD storage-class, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers and If-Match or If-None-Match on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them
 - `sse-s3-label`: SSE-S3 is reported but data is not encrypted at rest; S3 encrypts

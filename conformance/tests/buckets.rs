@@ -202,6 +202,70 @@ async fn list_buckets_other_region_is_empty() {
 }
 
 #[tokio::test]
+async fn create_bucket_unsupported_inputs_are_501() {
+    let t = case("create_bucket_unsupported_inputs_are_501").await;
+    if t.is_aws {
+        return;
+    }
+    let config = |inner: &str| {
+        format!(
+            "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             {inner}</CreateBucketConfiguration>"
+        )
+    };
+    let mut requests = Vec::new();
+    for (header, value) in [
+        ("x-amz-acl", "public-read"),
+        ("x-amz-grant-full-control", "id=abc"),
+        ("x-amz-grant-read", "id=abc"),
+        ("x-amz-grant-read-acp", "id=abc"),
+        ("x-amz-grant-write", "id=abc"),
+        ("x-amz-grant-write-acp", "id=abc"),
+        ("x-amz-bucket-object-lock-enabled", "true"),
+        ("x-amz-object-ownership", "ObjectWriter"),
+        ("x-amz-bucket-namespace", "account-regional"),
+    ] {
+        let name = random_bucket_name();
+        let req = t
+            .raw()
+            .request(Method::PUT, &format!("/{name}"))
+            .header(header, value);
+        requests.push((header.to_owned(), name, req));
+    }
+    for inner in [
+        "<Bucket><Type>Directory</Type><DataRedundancy>SingleAvailabilityZone</DataRedundancy></Bucket>",
+        "<Location><Type>AvailabilityZone</Type><Name>use1-az4</Name></Location>",
+        "<Tags><Tag><Key>a</Key><Value>b</Value></Tag></Tags>",
+    ] {
+        let name = random_bucket_name();
+        let req = t
+            .raw()
+            .request(Method::PUT, &format!("/{name}"))
+            .body(config(inner));
+        requests.push((inner.to_owned(), name, req));
+    }
+    for (what, name, req) in requests {
+        let resp = req.send().await;
+        let head = t
+            .raw()
+            .request(Method::HEAD, &format!("/{name}"))
+            .send()
+            .await;
+        assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED, "{what}");
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("NotImplemented"),
+            "{what}"
+        );
+        assert_eq!(
+            head.status,
+            StatusCode::NOT_FOUND,
+            "{what}: bucket was created"
+        );
+    }
+}
+
+#[tokio::test]
 async fn expected_bucket_owner_is_not_supported() {
     let t = case("expected_bucket_owner_is_not_supported").await;
     if t.is_aws {

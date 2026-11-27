@@ -84,6 +84,11 @@ verified = false
 ops = ["ListBuckets"]
 verified = false
 
+[create_bucket_unsupported_inputs_are_501]
+ops = ["CreateBucket"]
+verified = false
+deviation = "create-bucket-unsupported-inputs: bucketd answers 501 NotImplemented for CreateBucket with a non-private ACL or any grant header, x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them"
+
 [expected_bucket_owner_is_not_supported]
 ops = ["GetBucketLocation"]
 verified = false
