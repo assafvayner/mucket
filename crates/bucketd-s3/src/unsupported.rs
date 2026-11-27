@@ -1,6 +1,6 @@
 use s3s::dto::{
-    DeleteObjectInput, GetObjectInput, HeadObjectInput, ObjectCannedACL, PutObjectInput,
-    StorageClass,
+    DeleteObjectInput, GetObjectInput, HeadObjectInput, ListObjectsV2Input, ObjectCannedACL,
+    PutObjectInput, StorageClass,
 };
 use s3s::{S3Result, s3_error};
 
@@ -130,5 +130,15 @@ pub fn check_delete_object(input: &DeleteObjectInput) -> S3Result<()> {
     )?;
     reject(input.if_match_size.is_some(), "x-amz-if-match-size")?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")?;
+    Ok(())
+}
+
+pub fn check_list_objects_v2(input: &ListObjectsV2Input) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")?;
+    reject(
+        input.optional_object_attributes.is_some(),
+        "x-amz-optional-object-attributes",
+    )?;
     Ok(())
 }

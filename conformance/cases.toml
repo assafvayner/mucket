@@ -239,3 +239,60 @@ verified = false
 ops = ["PutObject"]
 verified = false
 deviation = "checksum-extra-algorithms: bucketd answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer or x-amz-sdk-checksum-algorithm); S3 support for them unverified"
+
+[response_shape]
+ops = ["ListObjectsV2"]
+verified = false
+
+[delimiter_and_prefix]
+ops = ["ListObjectsV2"]
+verified = false
+
+[pagination_with_tokens]
+ops = ["ListObjectsV2"]
+verified = false
+
+[start_after_is_echoed_and_applied]
+ops = ["ListObjectsV2"]
+verified = false
+
+[max_keys_above_limit_is_capped]
+ops = ["ListObjectsV2"]
+verified = false
+
+[max_keys_zero]
+ops = ["ListObjectsV2"]
+verified = false
+
+[negative_or_garbage_max_keys]
+ops = ["ListObjectsV2"]
+verified = false
+
+[bad_continuation_token]
+ops = ["ListObjectsV2"]
+verified = false
+
+[encoding_type_url]
+ops = ["ListObjectsV2"]
+verified = false
+
+[encoding_type_url_keeps_continuation_token_verbatim]
+ops = ["ListObjectsV2"]
+verified = false
+
+[list_awkward_keys]
+ops = ["ListObjectsV2"]
+verified = false
+
+[list_missing_bucket]
+ops = ["ListObjectsV2"]
+verified = false
+
+[fetch_owner]
+ops = ["ListObjectsV2"]
+verified = false
+
+[unsupported_list_inputs_are_501]
+ops = ["ListObjectsV2"]
+verified = false
+deviation = "list-unsupported-inputs: bucketd answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjectsV2; S3 honors them"
