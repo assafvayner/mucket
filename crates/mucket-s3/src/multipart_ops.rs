@@ -89,13 +89,8 @@ pub(crate) async fn create_multipart_upload(
     }))
 }
 
-pub(crate) async fn upload_part(
-    s3: &MucketS3,
-    req: S3Request<UploadPartInput>,
-) -> S3Result<S3Response<UploadPartOutput>> {
-    let mut input = req.input;
-    check_upload_part(&input)?;
-    let part_number = u32::try_from(input.part_number)
+pub(crate) fn valid_part_number(n: i32) -> S3Result<u32> {
+    u32::try_from(n)
         .ok()
         .filter(|n| (1..=MAX_PART_NUMBER).contains(n))
         .ok_or_else(|| {
@@ -103,7 +98,16 @@ pub(crate) async fn upload_part(
                 InvalidArgument,
                 "Part number must be an integer between 1 and 10000, inclusive"
             )
-        })?;
+        })
+}
+
+pub(crate) async fn upload_part(
+    s3: &MucketS3,
+    req: S3Request<UploadPartInput>,
+) -> S3Result<S3Response<UploadPartOutput>> {
+    let mut input = req.input;
+    check_upload_part(&input)?;
+    let part_number = valid_part_number(input.part_number)?;
     let bucket = s3
         .store
         .get_bucket(&input.bucket)
@@ -194,7 +198,7 @@ fn known_algorithm(name: &str) -> S3Result<Algo> {
 }
 
 /// The checksum algorithm the upload was created with.
-fn upload_algorithm(upload: &Upload) -> S3Result<Option<Algo>> {
+pub(crate) fn upload_algorithm(upload: &Upload) -> S3Result<Option<Algo>> {
     upload
         .checksum
         .as_ref()

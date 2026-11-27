@@ -160,7 +160,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ),
     ("UpdateObjectEncryption", Support::NotImplemented),
     ("UploadPart", Support::Implemented),
-    ("UploadPartCopy", Support::NotImplemented),
+    ("UploadPartCopy", Support::Implemented),
     ("WriteGetObjectResponse", Support::NotImplemented),
 ];
 
@@ -232,6 +232,7 @@ mod tests {
             "CompleteMultipartUpload",
             "GetObjectAttributes",
             "CopyObject",
+            "UploadPartCopy",
         ] {
             assert_eq!(support(op), Some(Support::Implemented), "{op}");
         }

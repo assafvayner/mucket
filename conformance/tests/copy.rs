@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{
-    ChecksumAlgorithm, ChecksumType, MetadataDirective, ServerSideEncryption, StorageClass,
-    TaggingDirective,
+    ChecksumAlgorithm, ChecksumType, CompletedMultipartUpload, CompletedPart, MetadataDirective,
+    ServerSideEncryption, StorageClass, TaggingDirective,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -733,4 +733,521 @@ async fn copy_unsupported_inputs_are_501() {
         assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", what);
     }
     assert_eq!(head.status, StatusCode::NOT_FOUND);
+}
+
+fn part_pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+async fn put_bytes(t: &Target, bucket: &str, key: &str, body: Vec<u8>) -> String {
+    t.client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from(body))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("putting {bucket}/{key}: {e:?}"))
+        .e_tag()
+        .expect("etag")
+        .to_owned()
+}
+
+async fn create_upload(t: &Target, bucket: &str, algo: Option<ChecksumAlgorithm>) -> String {
+    t.client
+        .create_multipart_upload()
+        .bucket(bucket)
+        .key("dest")
+        .set_checksum_algorithm(algo)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("creating upload: {e:?}"))
+        .upload_id()
+        .expect("upload id")
+        .to_owned()
+}
+
+fn part_copy(
+    t: &Target,
+    bucket: &str,
+    id: &str,
+    n: i32,
+    source: &str,
+) -> aws_sdk_s3::operation::upload_part_copy::builders::UploadPartCopyFluentBuilder {
+    t.client
+        .upload_part_copy()
+        .bucket(bucket)
+        .key("dest")
+        .upload_id(id)
+        .part_number(n)
+        .copy_source(source)
+}
+
+async fn complete_parts(
+    t: &Target,
+    bucket: &str,
+    id: &str,
+    parts: Vec<CompletedPart>,
+) -> Result<aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadOutput, String>
+{
+    t.client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key("dest")
+        .upload_id(id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(parts))
+                .build(),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("{:?}", failure(&Err::<(), _>(e))))
+}
+
+fn completed(n: i32, etag: &str) -> CompletedPart {
+    CompletedPart::builder().part_number(n).e_tag(etag).build()
+}
+
+#[tokio::test]
+async fn upload_part_copy_whole_and_ranges() {
+    let t = case("upload_part_copy_whole_and_ranges").await;
+    let bucket = t.fresh_bucket().await;
+    let src = part_pattern(6 * MIB, 9);
+    put_bytes(&t, &bucket, "src", src.clone()).await;
+    let source = copy_source(&bucket, "src");
+    let id = create_upload(&t, &bucket, None).await;
+    let first_5_mib = format!("bytes=0-{}", 5 * MIB - 1);
+    let last_mib = format!("bytes={}-{}", 5 * MIB, 6 * MIB - 1);
+    let whole = part_copy(&t, &bucket, &id, 1, &source).send().await;
+    let head = part_copy(&t, &bucket, &id, 2, &source)
+        .copy_source_range(&first_5_mib)
+        .send()
+        .await;
+    let tail = part_copy(&t, &bucket, &id, 3, &source)
+        .copy_source_range(&last_mib)
+        .send()
+        .await;
+    let (whole, head, tail) = (whole.unwrap(), head.unwrap(), tail.unwrap());
+    let results = [
+        (whole.copy_part_result().unwrap(), &src[..]),
+        (head.copy_part_result().unwrap(), &src[..5 * MIB]),
+        (tail.copy_part_result().unwrap(), &src[5 * MIB..]),
+    ];
+    for (result, bytes) in &results {
+        assert_eq!(result.e_tag(), Some(etag_of(bytes).as_str()));
+        assert!(result.last_modified().is_some());
+    }
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("dest")
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    let sizes: Vec<_> = listed.parts().iter().map(|p| p.size().unwrap()).collect();
+    let etags: Vec<_> = listed.parts().iter().map(|p| p.e_tag().unwrap()).collect();
+    let parts = results
+        .iter()
+        .zip(1..)
+        .map(|((result, _), n)| completed(n, result.e_tag().unwrap()))
+        .collect();
+    let done = complete_parts(&t, &bucket, &id, parts).await;
+    let body = get_body(&t, &bucket, "dest").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(sizes, [6 * MIB as i64, 5 * MIB as i64, MIB as i64]);
+    assert_eq!(
+        etags,
+        results
+            .iter()
+            .map(|(r, _)| r.e_tag().unwrap())
+            .collect::<Vec<_>>()
+    );
+    done.unwrap();
+    let expected = [&src[..], &src[..5 * MIB], &src[5 * MIB..]].concat();
+    assert_eq!(body.len(), expected.len());
+    assert!(body == expected, "completed object differs from the copies");
+}
+
+#[tokio::test]
+async fn upload_part_copy_bad_ranges() {
+    let t = case("upload_part_copy_bad_ranges").await;
+    let bucket = t.fresh_bucket().await;
+    put_body(&t, &bucket, "src", BODY).await;
+    let source = copy_source(&bucket, "src");
+    let id = create_upload(&t, &bucket, None).await;
+    let size = BODY.len();
+    let ranges = [
+        "bytes=5-".to_owned(),
+        "bytes=-5".to_owned(),
+        "0-4".to_owned(),
+        "bytes=4-3".to_owned(),
+        "bytes=0-1,3-4".to_owned(),
+        "bytes=a-b".to_owned(),
+        "bytes=+1-2".to_owned(),
+        "bytes= 1-2".to_owned(),
+        format!("bytes=0-{size}"),
+        format!("bytes={size}-{size}"),
+        format!("bytes={}-{}", size + 5, size + 9),
+    ];
+    let mut results = Vec::new();
+    for range in &ranges {
+        results.push((
+            range,
+            part_copy(&t, &bucket, &id, 1, &source)
+                .copy_source_range(range)
+                .send()
+                .await,
+        ));
+    }
+    let last_byte = part_copy(&t, &bucket, &id, 2, &source)
+        .copy_source_range(format!("bytes={}-{}", size - 1, size - 1))
+        .send()
+        .await;
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("dest")
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    for (range, result) in &results {
+        assert_eq!(
+            failure(result),
+            (Some(400), Some("InvalidArgument".to_owned())),
+            "range {range:?}"
+        );
+    }
+    assert_eq!(
+        last_byte.unwrap().copy_part_result().unwrap().e_tag(),
+        Some(etag_of(&BODY[size - 1..]).as_str())
+    );
+    assert_eq!(listed.parts().len(), 1);
+}
+
+#[tokio::test]
+async fn upload_part_copy_conditionals() {
+    let t = case("upload_part_copy_conditionals").await;
+    let bucket = t.fresh_bucket().await;
+    let etag = put_body(&t, &bucket, "src", BODY).await;
+    let hour_ago = DateTime::from(SystemTime::now() - Duration::from_secs(3600));
+    let hour_ahead = DateTime::from(SystemTime::now() + Duration::from_secs(3600));
+    let source = copy_source(&bucket, "src");
+    let id = create_upload(&t, &bucket, None).await;
+    let copy = |n: i32| part_copy(&t, &bucket, &id, n, &source);
+    let results = vec![
+        (
+            "if-match wrong",
+            copy(1).copy_source_if_match("\"0123\"").send().await,
+            412,
+        ),
+        (
+            "if-none-match etag",
+            copy(2).copy_source_if_none_match(&etag).send().await,
+            412,
+        ),
+        (
+            "if-modified-since future",
+            copy(3)
+                .copy_source_if_modified_since(hour_ahead)
+                .send()
+                .await,
+            412,
+        ),
+        (
+            "if-unmodified-since past",
+            copy(4)
+                .copy_source_if_unmodified_since(hour_ago)
+                .send()
+                .await,
+            412,
+        ),
+        (
+            "if-match right",
+            copy(5).copy_source_if_match(&etag).send().await,
+            200,
+        ),
+        (
+            "if-none-match other",
+            copy(6).copy_source_if_none_match("\"0123\"").send().await,
+            200,
+        ),
+    ];
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("dest")
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    for (what, result, status) in &results {
+        let expected = (*status == 412).then(|| "PreconditionFailed".to_owned());
+        assert_eq!(failure(result), (Some(*status), expected), "{what}");
+    }
+    let numbers: Vec<_> = listed.parts().iter().map(|p| p.part_number()).collect();
+    assert_eq!(numbers, [Some(5), Some(6)]);
+}
+
+#[tokio::test]
+async fn upload_part_copy_from_multipart_source() {
+    // unverified: ranges of a multipart source address its concatenated bytes
+    let t = case("upload_part_copy_from_multipart_source").await;
+    let bucket = t.fresh_bucket().await;
+    let parts = vec![filled(5 * MIB, 0x31), filled(5 * MIB + 1, 0x7a)];
+    let whole = parts.concat();
+    multipart_put(&t, &bucket, "mp", &parts).await;
+    let source = copy_source(&bucket, "mp");
+    let id = create_upload(&t, &bucket, None).await;
+    let (first, last) = (5 * MIB - 100, 5 * MIB + 99);
+    let copy = part_copy(&t, &bucket, &id, 1, &source)
+        .copy_source_range(format!("bytes={first}-{last}"))
+        .send()
+        .await;
+    let etag = copy
+        .unwrap()
+        .copy_part_result()
+        .unwrap()
+        .e_tag()
+        .unwrap()
+        .to_owned();
+    let done = complete_parts(&t, &bucket, &id, vec![completed(1, &etag)]).await;
+    let body = get_body(&t, &bucket, "dest").await;
+    t.destroy_bucket(&bucket).await;
+
+    done.unwrap();
+    assert_eq!(body, &whole[first..=last]);
+    assert_eq!(etag, etag_of(&whole[first..=last]));
+}
+
+#[tokio::test]
+async fn upload_part_copy_errors() {
+    // unverified: NoSuchUpload, NoSuchKey and NoSuchBucket for the destination upload and the source; part number outside 1..=10000 is 400 InvalidArgument
+    let t = case("upload_part_copy_errors").await;
+    let bucket = t.fresh_bucket().await;
+    put_body(&t, &bucket, "src", BODY).await;
+    let source = copy_source(&bucket, "src");
+    let id = create_upload(&t, &bucket, None).await;
+    let unknown_upload = part_copy(&t, &bucket, "no-such-upload", 1, &source)
+        .send()
+        .await;
+    let missing_key = part_copy(&t, &bucket, &id, 1, &copy_source(&bucket, "nokey"))
+        .send()
+        .await;
+    let missing_bucket = part_copy(
+        &t,
+        &bucket,
+        &id,
+        1,
+        &copy_source(&conformance::random_bucket_name(), "src"),
+    )
+    .send()
+    .await;
+    let part_zero = part_copy(&t, &bucket, &id, 0, &source).send().await;
+    let part_too_big = part_copy(&t, &bucket, &id, 10_001, &source).send().await;
+    let malformed = t
+        .raw()
+        .request(
+            Method::PUT,
+            &format!("/{bucket}/dest?partNumber=1&uploadId={id}"),
+        )
+        .header("x-amz-copy-source", "nobucket")
+        .send()
+        .await;
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("dest")
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    let err = |status: u16, code: &str| (Some(status), Some(code.to_owned()));
+    assert_eq!(failure(&unknown_upload), err(404, "NoSuchUpload"));
+    assert_eq!(failure(&missing_key), err(404, "NoSuchKey"));
+    assert_eq!(failure(&missing_bucket), err(404, "NoSuchBucket"));
+    assert_eq!(failure(&part_zero), err(400, "InvalidArgument"));
+    assert_eq!(failure(&part_too_big), err(400, "InvalidArgument"));
+    assert_error(
+        &malformed,
+        StatusCode::BAD_REQUEST,
+        "InvalidArgument",
+        "x-amz-copy-source: nobucket",
+    );
+    assert!(listed.parts().is_empty());
+}
+
+#[tokio::test]
+async fn upload_part_copy_with_checksum_algorithm() {
+    // unverified: a part copied into an upload with a checksum algorithm carries a checksum in it, returned in CopyPartResult and by ListParts
+    let t = case("upload_part_copy_with_checksum_algorithm").await;
+    let bucket = t.fresh_bucket().await;
+    let part1 = part_pattern(5 * MIB, 3);
+    let src = part_pattern(700, 8);
+    put_bytes(&t, &bucket, "src", src.clone()).await;
+    let id = create_upload(&t, &bucket, Some(ChecksumAlgorithm::Crc32)).await;
+    let uploaded = t
+        .client
+        .upload_part()
+        .bucket(&bucket)
+        .key("dest")
+        .upload_id(&id)
+        .part_number(1)
+        .checksum_algorithm(ChecksumAlgorithm::Crc32)
+        .body(ByteStream::from(part1.clone()))
+        .send()
+        .await
+        .unwrap();
+    let range = &src[100..600];
+    let copied = part_copy(&t, &bucket, &id, 2, &copy_source(&bucket, "src"))
+        .copy_source_range("bytes=100-599")
+        .send()
+        .await
+        .unwrap();
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("dest")
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    let crc32 = |bytes: &[u8]| digest_of(aws_smithy_checksums::ChecksumAlgorithm::Crc32, bytes);
+    let (c1, c2) = (crc32(&part1), crc32(range));
+    let parts = vec![
+        CompletedPart::builder()
+            .part_number(1)
+            .e_tag(uploaded.e_tag().unwrap())
+            .checksum_crc32(&c1)
+            .build(),
+        CompletedPart::builder()
+            .part_number(2)
+            .e_tag(copied.copy_part_result().unwrap().e_tag().unwrap())
+            .checksum_crc32(&c2)
+            .build(),
+    ];
+    let done = complete_parts(&t, &bucket, &id, parts).await;
+    let body = get_body(&t, &bucket, "dest").await;
+    t.destroy_bucket(&bucket).await;
+
+    let result = copied.copy_part_result().unwrap();
+    assert_eq!(result.checksum_crc32(), Some(c2.as_str()));
+    let listed_crc: Vec<_> = listed.parts().iter().map(|p| p.checksum_crc32()).collect();
+    assert_eq!(listed_crc, [Some(c1.as_str()), Some(c2.as_str())]);
+    let mut concat = BASE64.decode(&c1).unwrap();
+    concat.extend(BASE64.decode(&c2).unwrap());
+    let expected = format!("{}-2", crc32(&concat));
+    let done = done.unwrap();
+    assert_eq!(done.checksum_crc32(), Some(expected.as_str()));
+    assert_eq!(done.checksum_type(), Some(&ChecksumType::Composite));
+    assert_eq!(body, [part1.as_slice(), range].concat());
+}
+
+#[tokio::test]
+async fn upload_part_copy_unsupported_inputs_are_501() {
+    let t = case("upload_part_copy_unsupported_inputs_are_501").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    put_body(&t, &bucket, "src", BODY).await;
+    let source = copy_source(&bucket, "src");
+    let id = create_upload(&t, &bucket, None).await;
+    let sse_key = BASE64.encode([7u8; 32]);
+    let sse_key_md5 = BASE64.encode(Md5::digest([7u8; 32]));
+    let sse_c = |prefix: &str| -> Headers {
+        vec![
+            (
+                format!("{prefix}-server-side-encryption-customer-algorithm"),
+                "AES256".to_owned(),
+            ),
+            (
+                format!("{prefix}-server-side-encryption-customer-key"),
+                sse_key.clone(),
+            ),
+            (
+                format!("{prefix}-server-side-encryption-customer-key-md5"),
+                sse_key_md5.clone(),
+            ),
+        ]
+    };
+    let one = |name: &str, value: &str| vec![(name.to_owned(), value.to_owned())];
+    let versioned = format!("{source}?versionId=null");
+    let cases: Vec<(&str, Option<&str>, Headers)> = vec![
+        ("source versionId", Some(versioned.as_str()), vec![]),
+        (
+            "access point source",
+            Some("arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap/object/src"),
+            vec![],
+        ),
+        (
+            "outposts source",
+            Some(
+                "arn:aws:s3-outposts:us-east-1:123456789012:outpost/op-01234567890123456/object/src",
+            ),
+            vec![],
+        ),
+        ("SSE-C", None, sse_c("x-amz")),
+        ("copy-source SSE-C", None, sse_c("x-amz-copy-source")),
+        (
+            "expected bucket owner",
+            None,
+            one("x-amz-expected-bucket-owner", "123456789012"),
+        ),
+        (
+            "source expected bucket owner",
+            None,
+            one("x-amz-source-expected-bucket-owner", "123456789012"),
+        ),
+        (
+            "request payer",
+            None,
+            one("x-amz-request-payer", "requester"),
+        ),
+    ];
+    let mut results = Vec::new();
+    for (what, copy_source_value, headers) in cases {
+        let mut req = t
+            .raw()
+            .request(
+                Method::PUT,
+                &format!("/{bucket}/dest?partNumber=1&uploadId={id}"),
+            )
+            .header("x-amz-copy-source", copy_source_value.unwrap_or(&source));
+        for (name, value) in &headers {
+            req = req.header(name, value);
+        }
+        results.push((what, req.send().await));
+    }
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("dest")
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    for (what, resp) in results {
+        assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", what);
+    }
+    assert!(listed.parts().is_empty());
 }

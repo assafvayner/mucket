@@ -164,6 +164,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - PutObject
 - PutObjectTagging
 - UploadPart
+- UploadPartCopy
 
 Every other S3 operation answers `501 NotImplemented`.
 
@@ -192,4 +193,4 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `complete-if-none-match-after-delete`: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted
 - `composite-checksum-nonconsecutive-parts`: Mucket completes a composite-checksum multipart upload whose part numbers are not consecutive from 1; S3 fails it with HTTP 500
 - `object-attributes-unsupported-inputs`: Mucket answers 501 NotImplemented for versionId, SSE-C, x-amz-request-payer and x-amz-expected-bucket-owner on GetObjectAttributes; AWS applies them
-- `copy-unsupported-inputs`: Mucket answers 501 NotImplemented on CopyObject for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), SSE-C and copy-source SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner, x-amz-request-payer, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them
+- `copy-unsupported-inputs`: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), SSE-C and copy-source SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner, x-amz-request-payer, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them

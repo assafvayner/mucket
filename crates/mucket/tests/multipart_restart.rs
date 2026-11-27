@@ -431,6 +431,60 @@ async fn replaced_part_after_restart_wins() {
 }
 
 #[tokio::test]
+async fn copied_part_survives_sigkill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = Settings::new(tmp.path().join("data"));
+    let (p1, src) = (pattern(5 * MIB, 1), pattern(3 * MIB, 6));
+    let copied = &src[MIB..2 * MIB];
+
+    let mut first = settings.start(tmp.path(), "first");
+    first.wait_healthy().await;
+    let client = settings.client(&first);
+    let id = create_upload(&client).await;
+    client
+        .put_object()
+        .bucket(BUCKET)
+        .key("src")
+        .body(ByteStream::from(src.clone()))
+        .send()
+        .await
+        .unwrap();
+    let e1 = upload_part(&client, BUCKET, KEY, &id, 1, &p1).await;
+    let e2 = client
+        .upload_part_copy()
+        .bucket(BUCKET)
+        .key(KEY)
+        .upload_id(&id)
+        .part_number(2)
+        .copy_source(format!("{BUCKET}/src"))
+        .copy_source_range(format!("bytes={}-{}", MIB, 2 * MIB - 1))
+        .send()
+        .await
+        .unwrap()
+        .copy_part_result()
+        .unwrap()
+        .e_tag()
+        .unwrap()
+        .to_owned();
+    assert_eq!(e2, format!("\"{}\"", md5_hex(&[copied])));
+    let before = list_parts(&client, &id).await;
+    drop(client);
+
+    let second = restart(&settings, first, Signal::SIGKILL, tmp.path(), "second").await;
+    let client = settings.client(&second);
+    let after = list_parts(&client, &id).await;
+    assert_eq!(summary(&after), [(1, e1.as_str()), (2, e2.as_str())]);
+    assert_eq!(after, before);
+
+    let etag = complete(&client, &id, &[(1, &e1), (2, &e2)]).await.unwrap();
+    assert_eq!(etag, multipart_etag(&[&p1, copied]));
+    assert_eq!(
+        get(&client).await,
+        ((5 * MIB + MIB) as i64, etag, md5_hex(&[&p1, copied]))
+    );
+}
+
+#[tokio::test]
 async fn completed_upload_survives_sigkill() {
     let tmp = tempfile::tempdir().unwrap();
     let settings = Settings::new(tmp.path().join("data"));

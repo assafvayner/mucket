@@ -5,7 +5,8 @@ use s3s::dto::{
     DeleteObjectTaggingInput, DeleteObjectsInput, GetBucketTaggingInput, GetObjectAttributesInput,
     GetObjectInput, GetObjectTaggingInput, HeadObjectInput, ListMultipartUploadsInput,
     ListObjectsInput, ListObjectsV2Input, ListPartsInput, ObjectCannedACL, PutBucketTaggingInput,
-    PutObjectInput, PutObjectTaggingInput, ServerSideEncryption, UploadPartInput,
+    PutObjectInput, PutObjectTaggingInput, ServerSideEncryption, UploadPartCopyInput,
+    UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
 
@@ -151,6 +152,19 @@ macro_rules! reject_sse_c {
 pub fn check_upload_part(input: &UploadPartInput) -> S3Result<()> {
     reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject_sse_c!(input)?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")
+}
+
+pub fn check_upload_part_copy(input: &UploadPartCopyInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+    reject_expected_owner(input.expected_source_bucket_owner.as_ref())?;
+    reject_sse_c!(input)?;
+    reject(
+        input.copy_source_sse_customer_algorithm.is_some()
+            || input.copy_source_sse_customer_key.is_some()
+            || input.copy_source_sse_customer_key_md5.is_some(),
+        "x-amz-copy-source-server-side-encryption-customer-*",
+    )?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 

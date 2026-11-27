@@ -1,18 +1,20 @@
 use std::ops::Range;
 
 use mucket_store::{
-    Bucket, ChecksumKind, ObjectMeta, ObjectReader, ObjectVersion, Store, StoredChecksum,
+    Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoredChecksum,
     WriteCondition,
 };
 use s3s::dto::{
-    CopyObjectInput, CopyObjectOutput, CopyObjectResult, CopySource, ETag, ETagCondition,
-    MetadataDirective, TaggingDirective, Timestamp,
+    CopyObjectInput, CopyObjectOutput, CopyObjectResult, CopyPartResult, CopySource, ETag,
+    ETagCondition, MetadataDirective, TaggingDirective, Timestamp, UploadPartCopyInput,
+    UploadPartCopyOutput,
 };
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
 use crate::checksum::{Algo, requested_algorithm, set_output_checksum};
 use crate::error::to_s3_error;
+use crate::multipart_ops::{upload_algorithm, valid_part_number};
 use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, last_modified, stored_algo, whole_seconds,
 };
@@ -20,7 +22,7 @@ use crate::object_ops::{
     Ingested, MAX_KEY_LEN, READ_CHUNK, header_tags, ingest_stream, object_meta,
 };
 use crate::storage_class::stored_storage_class;
-use crate::unsupported::{check_copy_object, check_copy_source};
+use crate::unsupported::{check_copy_object, check_copy_source, check_upload_part_copy};
 
 pub(crate) const MAX_COPY_SOURCE_SIZE: u64 = 5 * 1024 * 1024 * 1024;
 
@@ -121,6 +123,114 @@ pub(crate) async fn ingest_copy(
         S3Error::internal_error,
     )
     .await
+}
+
+const RANGE_FORM: &str = "The x-amz-copy-source-range value must be of the form bytes=first-last where first and last are the zero-based offsets of the first and last bytes to copy";
+
+fn range_offset(digits: &str) -> S3Result<u64> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(s3_error!(InvalidArgument, "{RANGE_FORM}"));
+    }
+    digits
+        .parse()
+        .map_err(|_| s3_error!(InvalidArgument, "{RANGE_FORM}"))
+}
+
+/// The bytes named by `x-amz-copy-source-range`: only `bytes=<first>-<last>` with
+/// `first <= last < size`.
+pub(crate) fn parse_copy_source_range(value: &str, size: u64) -> S3Result<Range<u64>> {
+    let (first, last) = value
+        .strip_prefix("bytes=")
+        .and_then(|spec| spec.split_once('-'))
+        .ok_or_else(|| s3_error!(InvalidArgument, "{RANGE_FORM}"))?;
+    let (first, last) = (range_offset(first)?, range_offset(last)?);
+    if first > last {
+        return Err(s3_error!(InvalidArgument, "{RANGE_FORM}"));
+    }
+    if last >= size {
+        return Err(s3_error!(
+            InvalidArgument,
+            "Range specified is not valid for source object of size: {size}"
+        ));
+    }
+    Ok(first..last + 1)
+}
+
+pub(crate) async fn upload_part_copy(
+    s3: &MucketS3,
+    req: S3Request<UploadPartCopyInput>,
+) -> S3Result<S3Response<UploadPartCopyOutput>> {
+    let input = req.input;
+    check_upload_part_copy(&input)?;
+    check_copy_source(&input.copy_source)?;
+    let part_number = valid_part_number(input.part_number)?;
+    let bucket = s3
+        .store
+        .get_bucket(&input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    let (upload, _, _) = s3
+        .store
+        .list_parts(&bucket, &input.key, &input.upload_id, 0, 0)
+        .await
+        .map_err(to_s3_error)?;
+    let upload_algo = upload_algorithm(&upload)?;
+
+    let source = open_copy_source(
+        s3,
+        &input.copy_source,
+        CopySourceConditions {
+            if_match: input.copy_source_if_match.as_ref(),
+            if_none_match: input.copy_source_if_none_match.as_ref(),
+            if_modified_since: input.copy_source_if_modified_since.as_ref(),
+            if_unmodified_since: input.copy_source_if_unmodified_since.as_ref(),
+        },
+    )
+    .await?;
+    let range = match input.copy_source_range.as_deref() {
+        Some(value) => parse_copy_source_range(value, source.version.size)?,
+        None => 0..source.version.size,
+    };
+    let size = range.end - range.start;
+    check_copy_source_size(size)?;
+    let Ingested {
+        blob,
+        checksum,
+        crc64nvme,
+    } = ingest_copy(&s3.store, source.reader, range, upload_algo).await?;
+    let part = NewPart {
+        blob,
+        checksum: upload_algo.and(checksum.as_ref().map(|(_, value)| value.clone())),
+        crc64nvme,
+    };
+    let info = s3
+        .store
+        .upload_part(&bucket, &input.key, &input.upload_id, part_number, part)
+        .await
+        .map_err(to_s3_error)?;
+    tracing::debug!(
+        source_bucket = %source.bucket.name,
+        source_key = %source.version.key,
+        bucket = %input.bucket,
+        key = %input.key,
+        part_number,
+        size,
+        "part copied"
+    );
+
+    let mut result = CopyPartResult {
+        e_tag: Some(ETag::Strong(info.etag)),
+        last_modified: Some(whole_seconds(info.last_modified)),
+        ..Default::default()
+    };
+    if let Some((algo, value)) = checksum {
+        set_output_checksum!(result, algo, value);
+    }
+    Ok(S3Response::new(UploadPartCopyOutput {
+        copy_part_result: Some(result),
+        server_side_encryption: Some(ObjectHeaders::sse_s3()),
+        ..Default::default()
+    }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -287,6 +397,33 @@ mod tests {
                 "The specified copy source is larger than the maximum allowable size for a copy source: 5368709120"
             )
         );
+    }
+
+    #[test]
+    fn copy_source_ranges() {
+        assert_eq!(parse_copy_source_range("bytes=0-4", 11).unwrap(), 0..5);
+        assert_eq!(parse_copy_source_range("bytes=10-10", 11).unwrap(), 10..11);
+        for form in [
+            "bytes=5-",
+            "0-4",
+            "bytes=4-3",
+            "bytes=-5",
+            "bytes=0-1,3-4",
+            "bytes=+1-2",
+            "",
+        ] {
+            let err = parse_copy_source_range(form, 11).unwrap_err();
+            assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidArgument, "{form}");
+            assert_eq!(err.message(), Some(RANGE_FORM), "{form}");
+        }
+        for past in ["bytes=0-11", "bytes=11-12"] {
+            let err = parse_copy_source_range(past, 11).unwrap_err();
+            assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidArgument, "{past}");
+            assert_eq!(
+                err.message(),
+                Some("Range specified is not valid for source object of size: 11")
+            );
+        }
     }
 
     async fn blob(store: &Store, bytes: &[u8]) -> mucket_store::PendingBlob {

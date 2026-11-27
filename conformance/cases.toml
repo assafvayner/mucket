@@ -827,7 +827,7 @@ verified = false
 [copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
-deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), SSE-C and copy-source SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner, x-amz-request-payer, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), SSE-C and copy-source SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner, x-amz-request-payer, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 [copy_from_archive_class_is_invalid_object_state]
@@ -839,3 +839,38 @@ deviation = "storage-class-archive-readable: Mucket stores storage classes as la
 ops = ["PutObject", "CopyObject", "GetObject", "HeadObject"]
 verified = false
 deviation = "storage-class-archive-readable: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first"
+
+# unverified: a source range with first <= last < size copies those bytes; no range copies the whole source; each copied part's ETag is the MD5 of its bytes
+[upload_part_copy_whole_and_ranges]
+ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts", "CompleteMultipartUpload", "GetObject"]
+verified = false
+
+# unverified: InvalidArgument for a suffix, open-ended, multi-range or malformed x-amz-copy-source-range and for a range past the end of the source (s3-tests and RGW expect InvalidRange there)
+[upload_part_copy_bad_ranges]
+ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
+verified = false
+
+# unverified: x-amz-copy-source-if-* conditions behave as on CopyObject; a failed one is 412 PreconditionFailed and stores no part
+[upload_part_copy_conditionals]
+ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
+verified = false
+
+# unverified: ranges of a multipart source address its concatenated bytes
+[upload_part_copy_from_multipart_source]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "UploadPartCopy", "GetObject"]
+verified = false
+
+# unverified: NoSuchUpload for an unknown upload, NoSuchKey and NoSuchBucket for a missing source, InvalidArgument for a part number outside 1..=10000 or a malformed x-amz-copy-source
+[upload_part_copy_errors]
+ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
+verified = false
+
+# unverified: a part copied into an upload with a checksum algorithm carries a checksum in it, returned in CopyPartResult and by ListParts, and composite Complete works with it
+[upload_part_copy_with_checksum_algorithm]
+ops = ["PutObject", "CreateMultipartUpload", "UploadPart", "UploadPartCopy", "ListParts", "CompleteMultipartUpload", "GetObject"]
+verified = false
+
+[upload_part_copy_unsupported_inputs_are_501]
+ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
+verified = false
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), SSE-C and copy-source SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner, x-amz-request-payer, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
