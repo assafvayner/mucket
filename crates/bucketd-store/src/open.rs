@@ -3,6 +3,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -35,6 +36,7 @@ pub(crate) struct Inner {
     pub(crate) data_dir: PathBuf,
     pub(crate) opts: StoreOptions,
     pub(crate) db: Db,
+    pub(crate) list_rows_fetched: AtomicU64,
     _lock: File,
 }
 
@@ -72,6 +74,7 @@ impl Store {
                 data_dir: data_dir.to_path_buf(),
                 opts,
                 db,
+                list_rows_fetched: AtomicU64::new(0),
                 _lock: lock,
             }),
         })

@@ -30,7 +30,7 @@ pub struct ObjectVersion {
     pub meta: ObjectMeta,
 }
 
-const COLUMNS: &str = "version_id, size, etag, blob_id, last_modified_ms, content_type, \
+pub(crate) const COLUMNS: &str = "version_id, size, etag, blob_id, last_modified_ms, content_type, \
                        headers, user_meta, checksum_algo, checksum_value";
 
 fn json_map(row: &Row<'_>, idx: usize) -> rusqlite::Result<BTreeMap<String, String>> {
@@ -44,7 +44,10 @@ fn to_json(map: &BTreeMap<String, String>) -> Result<String, StoreError> {
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)).into())
 }
 
-fn from_row(key: &str, row: &Row<'_>) -> rusqlite::Result<(ObjectVersion, Option<String>)> {
+pub(crate) fn from_row(
+    key: &str,
+    row: &Row<'_>,
+) -> rusqlite::Result<(ObjectVersion, Option<String>)> {
     let size: i64 = row.get(1)?;
     let last_modified_ms: i64 = row.get(4)?;
     let algo: Option<String> = row.get(8)?;
