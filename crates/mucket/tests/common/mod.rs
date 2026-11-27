@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use aws_sdk_s3::presigning::PresigningConfig;
+use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
 use mucket::{Config, LogFormat, Server};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -41,6 +41,36 @@ pub async fn begin_upload(
         .presigned(PresigningConfig::expires_in(Duration::from_secs(300)).unwrap())
         .await
         .unwrap();
+    send_presigned_head(addr, &presigned, len).await
+}
+
+/// Sends the head of a presigned `UploadPart` declaring `len` body bytes; the caller writes the body.
+pub async fn begin_upload_part(
+    client: &Client,
+    addr: SocketAddr,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    part_number: i32,
+    len: usize,
+) -> TcpStream {
+    let presigned = client
+        .upload_part()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .part_number(part_number)
+        .presigned(PresigningConfig::expires_in(Duration::from_secs(300)).unwrap())
+        .await
+        .unwrap();
+    send_presigned_head(addr, &presigned, len).await
+}
+
+async fn send_presigned_head(
+    addr: SocketAddr,
+    presigned: &PresignedRequest,
+    len: usize,
+) -> TcpStream {
     let uri: http::Uri = presigned.uri().parse().unwrap();
     let mut head = format!(
         "PUT {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {len}\r\n",

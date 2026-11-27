@@ -31,6 +31,7 @@ aws-sigv4 = "1"
 aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
 futures-util = { version = "0.3", default-features = false }
 http-body-util = "0.1"
+md-5.workspace = true
 mime = "=0.3.18"
 nix = { version = "0.31", features = ["signal"] }
 tempfile.workspace = true

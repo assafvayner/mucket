@@ -1849,6 +1849,7 @@ dependencies = [
  "http-body-util",
  "hyper 1.13.0",
  "hyper-util",
+ "md-5 0.10.6",
  "mime",
  "mucket-s3",
  "mucket-store",
