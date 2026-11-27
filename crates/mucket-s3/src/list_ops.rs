@@ -1,14 +1,17 @@
-use mucket_store::{ListQuery, ObjectVersion};
+use mucket_store::{ListQuery, ObjectVersion, VersionListQuery};
 use s3s::dto::{
-    ChecksumAlgorithm, ChecksumType, CommonPrefix, ETag, EncodingType, ListObjectsInput,
-    ListObjectsOutput, ListObjectsV2Input, ListObjectsV2Output, Object, Owner,
+    ChecksumAlgorithm, ChecksumType, CommonPrefix, DeleteMarkerEntry, ETag, EncodingType,
+    ListObjectVersionsInput, ListObjectVersionsOutput, ListObjectsInput, ListObjectsOutput,
+    ListObjectsV2Input, ListObjectsV2Output, Object, ObjectVersion as ListedVersion,
+    ObjectVersionStorageClass, Owner,
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
 use crate::error::to_s3_error;
 use crate::object_headers::last_modified;
 use crate::storage_class::listed_storage_class;
-use crate::unsupported::{check_list_objects, check_list_objects_v2};
+use crate::unsupported::{check_list_object_versions, check_list_objects, check_list_objects_v2};
+use crate::versions::selector;
 use crate::{MucketS3, OWNER_DISPLAY_NAME, OWNER_ID};
 
 const MAX_KEYS_LIMIT: i32 = 1000;
@@ -202,6 +205,123 @@ pub(crate) async fn list_objects(
         is_truncated: Some(page.is_truncated),
         next_marker: next_marker.map(text),
         contents: Some(contents),
+        common_prefixes: Some(common_prefixes),
+        delimiter: delimiter.map(text),
+        encoding_type: input.encoding_type,
+        ..Default::default()
+    };
+    Ok(S3Response::new(output))
+}
+
+fn list_version(version: ObjectVersion, owner: &Owner, encode: bool) -> ListedVersion {
+    let checksum = version.meta.checksum.as_ref();
+    let storage_class = listed_storage_class(version.meta.storage_class.as_deref());
+    ListedVersion {
+        checksum_algorithm: checksum.map(|c| vec![ChecksumAlgorithm::from(c.algo.clone())]),
+        checksum_type: checksum.map(|c| ChecksumType::from(c.kind.as_str().to_owned())),
+        e_tag: Some(ETag::Strong(version.etag.clone())),
+        is_latest: Some(version.is_latest),
+        last_modified: Some(last_modified(&version)),
+        owner: Some(owner.clone()),
+        size: i64::try_from(version.size).ok(),
+        storage_class: Some(ObjectVersionStorageClass::from(
+            storage_class.as_str().to_owned(),
+        )),
+        key: Some(if encode {
+            url_encode(&version.key)
+        } else {
+            version.key
+        }),
+        version_id: Some(version.version_id),
+        ..Default::default()
+    }
+}
+
+fn list_delete_marker(version: ObjectVersion, owner: &Owner, encode: bool) -> DeleteMarkerEntry {
+    DeleteMarkerEntry {
+        is_latest: Some(version.is_latest),
+        last_modified: Some(last_modified(&version)),
+        owner: Some(owner.clone()),
+        key: Some(if encode {
+            url_encode(&version.key)
+        } else {
+            version.key
+        }),
+        version_id: Some(version.version_id),
+    }
+}
+
+pub(crate) async fn list_object_versions(
+    s3: &MucketS3,
+    req: S3Request<ListObjectVersionsInput>,
+) -> S3Result<S3Response<ListObjectVersionsOutput>> {
+    let input = req.input;
+    check_list_object_versions(&input)?;
+    let encode = parse_encoding(input.encoding_type.as_ref())?;
+    let max_keys = parse_max_keys(input.max_keys)?;
+    let key_marker = input.key_marker.filter(|m| !m.is_empty());
+    let version_id_marker = input.version_id_marker.filter(|m| !m.is_empty());
+    if let Some(marker) = &version_id_marker {
+        if key_marker.is_none() {
+            return Err(s3_error!(
+                InvalidArgument,
+                "A version-id marker cannot be specified without a key marker."
+            ));
+        }
+        selector(Some(marker))?;
+    }
+    let bucket = s3
+        .store
+        .get_bucket(&input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+
+    let prefix = input.prefix.unwrap_or_default();
+    let delimiter = input.delimiter.filter(|d| !d.is_empty());
+    let page = s3
+        .store
+        .list_versions(
+            &bucket,
+            VersionListQuery {
+                prefix: prefix.clone(),
+                delimiter: delimiter.clone(),
+                key_marker: key_marker.clone(),
+                version_id_marker: version_id_marker.clone(),
+                max_keys: u32::try_from(max_keys).unwrap_or_default(),
+            },
+        )
+        .await
+        .map_err(to_s3_error)?;
+
+    let text = |s: String| if encode { url_encode(&s) } else { s };
+    let owner = bucket_owner();
+    let mut versions = Vec::new();
+    let mut delete_markers = Vec::new();
+    for version in page.versions {
+        if version.is_delete_marker {
+            delete_markers.push(list_delete_marker(version, &owner, encode));
+        } else {
+            versions.push(list_version(version, &owner, encode));
+        }
+    }
+    let common_prefixes: Vec<CommonPrefix> = page
+        .common_prefixes
+        .into_iter()
+        .map(|p| CommonPrefix {
+            prefix: Some(text(p)),
+        })
+        .collect();
+    let output = ListObjectVersionsOutput {
+        name: Some(input.bucket),
+        prefix: Some(text(prefix)),
+        key_marker: Some(text(key_marker.unwrap_or_default())),
+        version_id_marker: Some(version_id_marker.unwrap_or_default()),
+        max_keys: Some(max_keys),
+        is_truncated: Some(page.is_truncated),
+        next_key_marker: page.next_key_marker.map(text),
+        next_version_id_marker: page.next_version_id_marker,
+        versions: Some(versions),
+        delete_markers: Some(delete_markers),
         common_prefixes: Some(common_prefixes),
         delimiter: delimiter.map(text),
         encoding_type: input.encoding_type,

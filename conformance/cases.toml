@@ -145,7 +145,7 @@ verified = false
 [unsupported_headers_are_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId and SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
 [sse_s3_is_reported]
 ops = ["PutObject", "GetObject", "HeadObject"]
@@ -314,7 +314,7 @@ verified = false
 [unsupported_list_inputs_are_501]
 ops = ["ListObjects", "ListObjectsV2"]
 verified = false
-deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjects and ListObjectsV2; S3 honors them"
+deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them"
 
 [list_v1_response_shape]
 ops = ["ListObjects"]
@@ -724,7 +724,7 @@ verified = false
 [get_and_head_unsupported_inputs_are_501]
 ops = ["GetObject", "HeadObject"]
 verified = false
-deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId and SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
 [attributes_of_single_part_object]
 ops = ["PutObject", "GetObjectAttributes"]
@@ -926,3 +926,96 @@ verified = false
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
 deviation = "versioning-unsupported-inputs: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented) and for x-amz-expected-bucket-owner on PutBucketVersioning and GetBucketVersioning; AWS applies them"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+[list_versions_shape_and_order]
+ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
+verified = false
+
+# unverified: next markers name the last returned entry; a null version-id marker carries no sequence number, so if the key's null version is replaced or deleted between pages the next page repeats (never skips) that key's entries
+[list_versions_pagination]
+ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+[list_versions_key_marker_alone]
+ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+[list_versions_prefix_and_delimiter]
+ops = ["PutBucketVersioning", "PutObject", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+[list_versions_encoding_type_url]
+ops = ["PutBucketVersioning", "PutObject", "ListObjectVersions"]
+verified = false
+
+# unverified: max-keys above 1000 is capped to 1000 and a negative max-keys is 400 InvalidArgument, as in ListObjectsV2
+[list_versions_max_keys]
+ops = ["PutBucketVersioning", "PutObject", "ListObjectVersions"]
+verified = false
+
+# unverified: 400 InvalidArgument for a version-id-marker without a key-marker and for a malformed version-id-marker, also when the key-marker lies inside a common prefix
+[list_versions_marker_errors]
+ops = ["PutBucketVersioning", "PutObject", "ListObjectVersions"]
+verified = false
+
+# unverified: a never-versioned bucket lists each object once with VersionId null and IsLatest true
+[list_versions_unversioned_bucket]
+ops = ["PutObject", "ListObjectVersions"]
+verified = false
+
+# unverified: 404 NoSuchBucket from ListObjectVersions on a missing bucket
+[list_versions_missing_bucket]
+ops = ["ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+[list_versions_interleaves_markers_and_versions]
+ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
+verified = false
+deviation = "list-versions-xml-order: s3s serializes every DeleteMarker element before every Version element in ListObjectVersions; S3 interleaves them in key order, newest first (SDK clients parse them into separate lists and see no difference)"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+[list_versions_xml_order_current_behavior]
+ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
+verified = false
+deviation = "list-versions-xml-order: s3s serializes every DeleteMarker element before every Version element in ListObjectVersions; S3 interleaves them in key order, newest first (SDK clients parse them into separate lists and see no difference)"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+[list_versions_unsupported_inputs_are_501]
+ops = ["ListObjectVersions"]
+verified = false
+deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them"
+
+# unverified: a listing resumes exactly after next markers that name versions deleted since the previous page
+[delete_everything_page_by_page]
+ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions", "DeleteBucket"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
+[simple_delete_in_each_state]
+ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
+[delete_marker_by_version_id_restores_object]
+ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions", "ListObjectsV2"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
+[delete_latest_version_promotes_previous]
+ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions", "ListObjectsV2"]
+verified = false
+
+# unverified: a malformed or empty versionId is 400 InvalidArgument; a well-formed versionId that names no version of the key (here another key's) is 204 with x-amz-version-id echoed and deletes nothing
+[delete_version_id_errors]
+ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
+verified = false
+
+# unverified: versionId=null deletes the null version of a never-versioned bucket and echoes x-amz-version-id: null
+[delete_null_version_in_unversioned_bucket]
+ops = ["PutObject", "DeleteObject", "ListObjectVersions"]
+verified = false

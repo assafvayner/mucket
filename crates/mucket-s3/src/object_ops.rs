@@ -6,7 +6,7 @@ use futures_util::{Stream, StreamExt as _, stream};
 use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
 use mucket_store::{
-    ChecksumKind, ObjectVersion, PendingBlob, Store, StoredChecksum, VersionSelector,
+    ChecksumKind, Deletion, ObjectVersion, PendingBlob, Store, StoredChecksum, VersionSelector,
 };
 use s3s::dto::{
     DeleteObjectInput, DeleteObjectOutput, DeleteObjectTaggingInput, DeleteObjectTaggingOutput,
@@ -38,6 +38,7 @@ use crate::unsupported::{
     check_delete_object, check_delete_object_tagging, check_delete_objects, check_get_object,
     check_get_object_tagging, check_head_object, check_put_object, check_put_object_tagging,
 };
+use crate::versions::{selector, version_header};
 
 pub(crate) const MAX_KEY_LEN: usize = 1024;
 const MAX_DELETE_KEYS: usize = 1000;
@@ -429,16 +430,35 @@ pub(crate) async fn delete_object(
     req: S3Request<DeleteObjectInput>,
 ) -> S3Result<S3Response<DeleteObjectOutput>> {
     check_delete_object(&req.input)?;
+    let sel = selector(req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
         .await
         .map_err(to_s3_error)?;
-    s3.store
-        .delete_object(&bucket, &req.input.key, &VersionSelector::Latest)
+    let deletion = s3
+        .store
+        .delete_object(&bucket, &req.input.key, &sel)
         .await
         .map_err(to_s3_error)?;
-    Ok(S3Response::new(DeleteObjectOutput::default()))
+    let output = match deletion {
+        Deletion::Plain { .. } => DeleteObjectOutput::default(),
+        Deletion::MarkerCreated { version_id } => DeleteObjectOutput {
+            delete_marker: Some(true),
+            version_id: Some(version_id),
+            ..Default::default()
+        },
+        Deletion::VersionRemoved {
+            version_id,
+            was_marker,
+            ..
+        } => DeleteObjectOutput {
+            delete_marker: was_marker.then_some(true),
+            version_id: version_header(&bucket, &version_id, true),
+            ..Default::default()
+        },
+    };
+    Ok(S3Response::new(output))
 }
 
 pub(crate) async fn delete_objects(

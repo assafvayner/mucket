@@ -4,9 +4,10 @@ use s3s::dto::{
     CopySource, CreateMultipartUploadInput, DeleteBucketTaggingInput, DeleteObjectInput,
     DeleteObjectTaggingInput, DeleteObjectsInput, GetBucketTaggingInput, GetBucketVersioningInput,
     GetObjectAttributesInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
-    ListMultipartUploadsInput, ListObjectsInput, ListObjectsV2Input, ListPartsInput,
-    ObjectCannedACL, PutBucketTaggingInput, PutBucketVersioningInput, PutObjectInput,
-    PutObjectTaggingInput, ServerSideEncryption, UploadPartCopyInput, UploadPartInput,
+    ListMultipartUploadsInput, ListObjectVersionsInput, ListObjectsInput, ListObjectsV2Input,
+    ListPartsInput, ObjectCannedACL, PutBucketTaggingInput, PutBucketVersioningInput,
+    PutObjectInput, PutObjectTaggingInput, ServerSideEncryption, UploadPartCopyInput,
+    UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
 
@@ -252,7 +253,6 @@ pub fn check_get_object_attributes(input: &GetObjectAttributesInput) -> S3Result
 
 pub fn check_delete_object(input: &DeleteObjectInput) -> S3Result<()> {
     reject_expected_owner(input.expected_bucket_owner.as_ref())?;
-    reject(input.version_id.is_some(), "versionId")?;
     reject(input.mfa.is_some(), "x-amz-mfa")?;
     reject(
         input.bypass_governance_retention.is_some(),
@@ -296,6 +296,16 @@ pub fn check_list_objects(input: &ListObjectsInput) -> S3Result<()> {
 }
 
 pub fn check_list_objects_v2(input: &ListObjectsV2Input) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")?;
+    reject(
+        input.optional_object_attributes.is_some(),
+        "x-amz-optional-object-attributes",
+    )?;
+    Ok(())
+}
+
+pub fn check_list_object_versions(input: &ListObjectVersionsInput) -> S3Result<()> {
     reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")?;
     reject(

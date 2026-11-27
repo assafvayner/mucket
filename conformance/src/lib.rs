@@ -164,6 +164,60 @@ pub async fn versioned_bucket(t: &Target) -> String {
     bucket
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub key: String,
+    pub version_id: String,
+    pub is_latest: bool,
+    pub is_delete_marker: bool,
+    pub etag: Option<String>,
+}
+
+/// Every version and delete marker of `bucket`, page by page; within a page the versions, then the
+/// delete markers, each in response order.
+pub async fn all_versions(t: &Target, bucket: &str) -> Vec<Listed> {
+    let mut listed = Vec::new();
+    let (mut key_marker, mut version_id_marker): (Option<String>, Option<String>) = (None, None);
+    loop {
+        let page = t
+            .client
+            .list_object_versions()
+            .bucket(bucket)
+            .set_key_marker(key_marker.take())
+            .set_version_id_marker(version_id_marker.take())
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("listing versions of {bucket}: {e:?}"));
+        for v in page.versions() {
+            listed.push(Listed {
+                key: v.key().expect("listed version has a key").to_owned(),
+                version_id: v.version_id().expect("listed version has an id").to_owned(),
+                is_latest: v.is_latest().expect("listed version has IsLatest"),
+                is_delete_marker: false,
+                etag: v.e_tag().map(str::to_owned),
+            });
+        }
+        for m in page.delete_markers() {
+            listed.push(Listed {
+                key: m.key().expect("listed marker has a key").to_owned(),
+                version_id: m.version_id().expect("listed marker has an id").to_owned(),
+                is_latest: m.is_latest().expect("listed marker has IsLatest"),
+                is_delete_marker: true,
+                etag: None,
+            });
+        }
+        if page.is_truncated() != Some(true) {
+            return listed;
+        }
+        key_marker = page.next_key_marker().map(str::to_owned);
+        version_id_marker = page.next_version_id_marker().map(str::to_owned);
+        assert!(
+            key_marker.is_some() || version_id_marker.is_some(),
+            "ListObjectVersions of {bucket} is truncated without next markers"
+        );
+    }
+}
+
 pub struct Target {
     pub client: aws_sdk_s3::Client,
     pub endpoint: String,
@@ -282,24 +336,44 @@ impl Target {
                 .await
                 .unwrap_or_else(|e| panic!("aborting upload of {name}/{key}: {e:?}"));
         }
-        let mut pages = self
-            .client
-            .list_objects_v2()
-            .bucket(name)
-            .into_paginator()
-            .send();
-        while let Some(page) = pages.next().await {
-            let page = page.unwrap_or_else(|e| panic!("listing bucket {name}: {e:?}"));
-            for object in page.contents() {
-                let key = object.key().expect("listed object has a key");
+        let (mut key_marker, mut version_id_marker): (Option<String>, Option<String>) =
+            (None, None);
+        loop {
+            let page = self
+                .client
+                .list_object_versions()
+                .bucket(name)
+                .set_key_marker(key_marker.take())
+                .set_version_id_marker(version_id_marker.take())
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("listing versions of {name}: {e:?}"));
+            let versions = page.versions().iter().map(|v| (v.key(), v.version_id()));
+            let markers = page
+                .delete_markers()
+                .iter()
+                .map(|m| (m.key(), m.version_id()));
+            for (key, version_id) in versions.chain(markers) {
+                let key = key.expect("listed entry has a key");
+                let version_id = version_id.expect("listed entry has a version id");
                 self.client
                     .delete_object()
                     .bucket(name)
                     .key(key)
+                    .version_id(version_id)
                     .send()
                     .await
-                    .unwrap_or_else(|e| panic!("deleting {name}/{key}: {e:?}"));
+                    .unwrap_or_else(|e| panic!("deleting {name}/{key} {version_id}: {e:?}"));
             }
+            if page.is_truncated() != Some(true) {
+                break;
+            }
+            key_marker = page.next_key_marker().map(str::to_owned);
+            version_id_marker = page.next_version_id_marker().map(str::to_owned);
+            assert!(
+                key_marker.is_some() || version_id_marker.is_some(),
+                "ListObjectVersions of {name} is truncated without next markers"
+            );
         }
         self.client
             .delete_bucket()

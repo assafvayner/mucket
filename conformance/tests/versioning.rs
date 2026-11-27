@@ -2,8 +2,12 @@ use aws_sdk_s3::operation::get_bucket_versioning::GetBucketVersioningOutput;
 use aws_sdk_s3::types::BucketVersioningStatus;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use conformance::{RawResponse, Target, case, random_bucket_name, set_versioning};
+use conformance::{
+    Listed, RawResponse, Target, all_versions, case, put, random_bucket_name, set_versioning,
+    versioned_bucket,
+};
 use http::{HeaderMap, Method, StatusCode};
+use md5::{Digest as _, Md5};
 use mucket_s3::digest_body;
 
 fn versioning_xml(inner: &str) -> String {
@@ -34,6 +38,33 @@ async fn get_versioning(t: &Target, bucket: &str) -> GetBucketVersioningOutput {
         .send()
         .await
         .unwrap_or_else(|e| panic!("getting versioning of {bucket}: {e:?}"))
+}
+
+async fn delete_raw(t: &Target, bucket: &str, key: &str, query: &str) -> RawResponse {
+    t.raw()
+        .request(Method::DELETE, &format!("/{bucket}/{key}{query}"))
+        .send()
+        .await
+}
+
+async fn listed_keys(t: &Target, bucket: &str) -> Vec<String> {
+    t.client
+        .list_objects_v2()
+        .bucket(bucket)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("listing {bucket}: {e:?}"))
+        .contents()
+        .iter()
+        .filter_map(|o| o.key().map(str::to_owned))
+        .collect()
+}
+
+fn latest_marker(listed: &[Listed], key: &str) -> Option<String> {
+    listed
+        .iter()
+        .find(|l| l.key == key && l.is_latest && l.is_delete_marker)
+        .map(|l| l.version_id.clone())
 }
 
 fn assert_error(resp: &RawResponse, status: StatusCode, code: &str, name: &str) {
@@ -233,4 +264,220 @@ async fn versioning_unsupported_inputs_are_501() {
         assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", name);
     }
     assert_eq!(state.status(), None);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
+#[tokio::test]
+async fn simple_delete_in_each_state() {
+    let t = case("simple_delete_in_each_state").await;
+
+    let plain = t.fresh_bucket().await;
+    put(&t, &plain, "k", b"x").await;
+    let plain_delete = delete_raw(&t, &plain, "k", "").await;
+    let plain_left = all_versions(&t, &plain).await;
+    t.destroy_bucket(&plain).await;
+
+    let enabled = versioned_bucket(&t).await;
+    put(&t, &enabled, "k", b"x").await;
+    let first = delete_raw(&t, &enabled, "k", "").await;
+    let after_first = all_versions(&t, &enabled).await;
+    let second = delete_raw(&t, &enabled, "k", "").await;
+    let after_second = all_versions(&t, &enabled).await;
+    let never = delete_raw(&t, &enabled, "never-written", "").await;
+    let after_never = all_versions(&t, &enabled).await;
+    t.destroy_bucket(&enabled).await;
+
+    let suspended = versioned_bucket(&t).await;
+    put(&t, &suspended, "k", b"v").await;
+    set_versioning(&t, &suspended, BucketVersioningStatus::Suspended).await;
+    put(&t, &suspended, "k", b"null").await;
+    let before_suspended = all_versions(&t, &suspended).await;
+    let suspended_first = delete_raw(&t, &suspended, "k", "").await;
+    let after_suspended_first = all_versions(&t, &suspended).await;
+    let suspended_second = delete_raw(&t, &suspended, "k", "").await;
+    let after_suspended_second = all_versions(&t, &suspended).await;
+    t.destroy_bucket(&suspended).await;
+
+    assert_eq!(plain_delete.status, StatusCode::NO_CONTENT);
+    assert_eq!(plain_delete.header("x-amz-version-id"), None);
+    assert_eq!(plain_delete.header("x-amz-delete-marker"), None);
+    assert!(plain_left.is_empty(), "{plain_left:?}");
+
+    assert_eq!(first.status, StatusCode::NO_CONTENT);
+    assert_eq!(first.header("x-amz-delete-marker"), Some("true"));
+    let first_marker = latest_marker(&after_first, "k").expect("a latest marker");
+    assert_eq!(
+        first.header("x-amz-version-id"),
+        Some(first_marker.as_str())
+    );
+    assert_eq!(after_first.len(), 2, "{after_first:?}");
+    assert!(
+        after_first
+            .iter()
+            .any(|l| !l.is_delete_marker && !l.is_latest),
+        "{after_first:?}"
+    );
+    assert_eq!(second.status, StatusCode::NO_CONTENT);
+    assert_eq!(second.header("x-amz-delete-marker"), Some("true"));
+    let second_marker = latest_marker(&after_second, "k").expect("a latest marker");
+    assert_eq!(
+        second.header("x-amz-version-id"),
+        Some(second_marker.as_str())
+    );
+    assert_ne!(second_marker, first_marker);
+    assert_eq!(after_second.len(), 3, "{after_second:?}");
+    assert_eq!(never.status, StatusCode::NO_CONTENT);
+    assert_eq!(never.header("x-amz-delete-marker"), Some("true"));
+    let never_entries: Vec<&Listed> = after_never
+        .iter()
+        .filter(|l| l.key == "never-written")
+        .collect();
+    assert_eq!(never_entries.len(), 1, "{after_never:?}");
+    assert!(never_entries[0].is_delete_marker && never_entries[0].is_latest);
+    assert_eq!(
+        never.header("x-amz-version-id"),
+        Some(never_entries[0].version_id.as_str())
+    );
+
+    let v = before_suspended
+        .iter()
+        .find(|l| l.version_id != "null")
+        .expect("the id-version")
+        .clone();
+    assert_eq!(before_suspended.len(), 2, "{before_suspended:?}");
+    for resp in [&suspended_first, &suspended_second] {
+        assert_eq!(resp.status, StatusCode::NO_CONTENT);
+        assert_eq!(resp.header("x-amz-delete-marker"), Some("true"));
+        assert_eq!(resp.header("x-amz-version-id"), Some("null"));
+    }
+    let null_marker = Listed {
+        key: "k".to_owned(),
+        version_id: "null".to_owned(),
+        is_latest: true,
+        is_delete_marker: true,
+        etag: None,
+    };
+    let want = vec![
+        Listed {
+            is_latest: false,
+            ..v
+        },
+        null_marker,
+    ];
+    assert_eq!(after_suspended_first, want);
+    assert_eq!(after_suspended_second, want);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
+#[tokio::test]
+async fn delete_marker_by_version_id_restores_object() {
+    let t = case("delete_marker_by_version_id_restores_object").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"v1").await;
+    let marker = delete_raw(&t, &bucket, "k", "").await;
+    let marker_id = marker
+        .header("x-amz-version-id")
+        .unwrap_or_default()
+        .to_owned();
+    let removed = delete_raw(&t, &bucket, "k", &format!("?versionId={marker_id}")).await;
+    let left = all_versions(&t, &bucket).await;
+    let keys = listed_keys(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(marker.header("x-amz-delete-marker"), Some("true"));
+    assert!(!marker_id.is_empty());
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert_eq!(removed.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(removed.header("x-amz-version-id"), Some(marker_id.as_str()));
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].is_latest && !left[0].is_delete_marker, "{left:?}");
+    let v1_etag = format!("\"{:x}\"", Md5::digest(b"v1"));
+    assert_eq!(left[0].etag.as_deref(), Some(v1_etag.as_str()));
+    assert_eq!(keys, ["k"]);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
+#[tokio::test]
+async fn delete_latest_version_promotes_previous() {
+    let t = case("delete_latest_version_promotes_previous").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"1").await;
+    put(&t, &bucket, "k", b"22").await;
+    let listed = all_versions(&t, &bucket).await;
+    let (v2, v1) = (listed[0].version_id.clone(), listed[1].version_id.clone());
+    let remove_v2 = delete_raw(&t, &bucket, "k", &format!("?versionId={v2}")).await;
+    let after_v2 = all_versions(&t, &bucket).await;
+    let remove_v1 = delete_raw(&t, &bucket, "k", &format!("?versionId={v1}")).await;
+    let after_v1 = all_versions(&t, &bucket).await;
+    let keys = listed_keys(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed[0].is_latest && !listed[1].is_latest, "{listed:?}");
+    assert_eq!(remove_v2.status, StatusCode::NO_CONTENT);
+    assert_eq!(remove_v2.header("x-amz-version-id"), Some(v2.as_str()));
+    assert_eq!(remove_v2.header("x-amz-delete-marker"), None);
+    assert_eq!(
+        after_v2,
+        [Listed {
+            is_latest: true,
+            ..listed[1].clone()
+        }]
+    );
+    assert_eq!(remove_v1.status, StatusCode::NO_CONTENT);
+    assert_eq!(remove_v1.header("x-amz-version-id"), Some(v1.as_str()));
+    assert!(after_v1.is_empty(), "{after_v1:?}");
+    assert!(keys.is_empty(), "{keys:?}");
+}
+
+// unverified: a malformed or empty versionId is 400 InvalidArgument; a well-formed versionId that names no version of the key (here another key's) is 204 with x-amz-version-id echoed and deletes nothing
+#[tokio::test]
+async fn delete_version_id_errors() {
+    let t = case("delete_version_id_errors").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"x").await;
+    put(&t, &bucket, "other", b"x").await;
+    let before = all_versions(&t, &bucket).await;
+    let other_id = before
+        .iter()
+        .find(|l| l.key == "other")
+        .expect("other is listed")
+        .version_id
+        .clone();
+    let malformed = delete_raw(&t, &bucket, "k", "?versionId=abc").await;
+    let empty = delete_raw(&t, &bucket, "k", "?versionId=").await;
+    let foreign = delete_raw(&t, &bucket, "k", &format!("?versionId={other_id}")).await;
+    let after = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_error(
+        &malformed,
+        StatusCode::BAD_REQUEST,
+        "InvalidArgument",
+        "versionId=abc",
+    );
+    assert_error(
+        &empty,
+        StatusCode::BAD_REQUEST,
+        "InvalidArgument",
+        "versionId=",
+    );
+    assert_eq!(foreign.status, StatusCode::NO_CONTENT);
+    assert_eq!(foreign.header("x-amz-version-id"), Some(other_id.as_str()));
+    assert_eq!(after, before);
+}
+
+// unverified: versionId=null deletes the null version of a never-versioned bucket and echoes x-amz-version-id: null
+#[tokio::test]
+async fn delete_null_version_in_unversioned_bucket() {
+    let t = case("delete_null_version_in_unversioned_bucket").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"x").await;
+    let resp = delete_raw(&t, &bucket, "k", "?versionId=null").await;
+    let left = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(resp.status, StatusCode::NO_CONTENT);
+    assert_eq!(resp.header("x-amz-version-id"), Some("null"));
+    assert!(left.is_empty(), "{left:?}");
 }

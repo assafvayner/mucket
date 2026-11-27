@@ -104,7 +104,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("ListDirectoryBuckets", Support::NotImplemented),
     ("ListMultipartUploads", Support::Implemented),
     ("ListObjectAnnotations", Support::NotImplemented),
-    ("ListObjectVersions", Support::NotImplemented),
+    ("ListObjectVersions", Support::Implemented),
     ("ListObjects", Support::Implemented),
     ("ListObjectsV2", Support::Implemented),
     ("ListParts", Support::Implemented),

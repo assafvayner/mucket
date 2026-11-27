@@ -161,6 +161,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - HeadObject
 - ListBuckets
 - ListMultipartUploads
+- ListObjectVersions
 - ListObjects
 - ListObjectsV2
 - ListParts
@@ -181,7 +182,7 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `unsupported-operations`: Mucket answers 501 NotImplemented for operations it does not implement
 - `create-bucket-unsupported-inputs`: Mucket answers 501 NotImplemented for CreateBucket with a non-private ACL or any grant header, x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them
 - `expected-bucket-owner`: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner
-- `unsupported-object-headers`: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them
+- `unsupported-object-headers`: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId and SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them
 - `storage-class-archive-readable`: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first
 - `sse-s3-label`: SSE-S3 is reported but data is not encrypted at rest; S3 encrypts
 - `post-object-unsupported`: POST Object (browser form upload) answers 501 until implemented; S3 supports it
@@ -191,9 +192,10 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `conditional-put-etag-unsupported`: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified
 - `meta-repeated`: Mucket answers 400 InvalidRequest when an x-amz-meta-* header appears more than once and stores nothing; S3 is believed to join the values with a comma (S3 behavior unverified)
 - `checksum-extra-algorithms`: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified
-- `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjects and ListObjectsV2; S3 honors them
+- `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them
 - `tagging-unsupported-inputs`: Mucket answers 501 NotImplemented for versionId and x-amz-request-payer on object tagging operations and x-amz-expected-bucket-owner on all tagging operations; AWS applies them
 - `versioning-unsupported-inputs`: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented) and for x-amz-expected-bucket-owner on PutBucketVersioning and GetBucketVersioning; AWS applies them
+- `list-versions-xml-order`: s3s serializes every DeleteMarker element before every Version element in ListObjectVersions; S3 interleaves them in key order, newest first (SDK clients parse them into separate lists and see no difference)
 - `delete-objects-unsupported-inputs`: Mucket answers 501 NotImplemented for DeleteObjects entries with VersionId, ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention, x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them
 - `multipart-unsupported-inputs`: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them
 - `complete-if-none-match-after-delete`: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted
