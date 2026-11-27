@@ -439,12 +439,13 @@ async fn completed_upload_survives_sigkill() {
     let mut first = settings.start(tmp.path(), "first");
     first.wait_healthy().await;
     let client = settings.client(&first);
-    let id = create_upload(&client).await;
-    let e1 = upload_part(&client, BUCKET, KEY, &id, 1, &p1).await;
-    let e2 = upload_part(&client, BUCKET, KEY, &id, 2, &p2).await;
-    let e3 = upload_part(&client, BUCKET, KEY, &id, 3, &p3).await;
-    let listed = [(1, e1.as_str()), (2, e2.as_str()), (3, e3.as_str())];
-    let etag = complete(&client, &id, &listed).await.unwrap();
+    let id = create_upload_with(&client, Some(ChecksumAlgorithm::Crc32)).await;
+    let (e1, c1) = upload_part_crc32(&client, &id, 1, &p1).await;
+    let (e2, c2) = upload_part_crc32(&client, &id, 2, &p2).await;
+    let (e3, c3) = upload_part_crc32(&client, &id, 3, &p3).await;
+    let listed = [(1, e1.as_str(), c1.as_str()), (2, &e2, &c2), (3, &e3, &c3)];
+    let (etag, checksum) = complete_crc32(&client, &id, &listed).await.unwrap();
+    assert_eq!(checksum, Some(composite_crc32(&[&p1, &p2, &p3])));
     drop(client);
 
     let second = restart(&settings, first, Signal::SIGKILL, tmp.path(), "second").await;
@@ -479,7 +480,10 @@ async fn completed_upload_survives_sigkill() {
         .await
         .unwrap_err();
     assert_eq!(code(&gone), Some("NoSuchUpload"), "{gone:?}");
-    assert_eq!(complete(&client, &id, &listed).await.unwrap(), etag);
+    assert_eq!(
+        complete_crc32(&client, &id, &listed).await.unwrap(),
+        (etag, checksum)
+    );
 }
 
 #[tokio::test]

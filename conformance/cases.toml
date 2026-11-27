@@ -257,7 +257,7 @@ verified = false
 [unsupported_checksum_algorithms_are_501]
 ops = ["PutObject"]
 verified = false
-deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer or x-amz-sdk-checksum-algorithm); S3 support for them unverified"
+deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
 [response_shape]
 ops = ["ListObjectsV2"]
@@ -656,10 +656,12 @@ verified = false
 ops = ["CreateMultipartUpload", "ListMultipartUploads"]
 verified = false
 
+# unverified: InvalidRequest for a part checksum in another algorithm than the upload's, and a server-computed checksum for a part sent without one
 [part_checksum_algorithm_mismatch]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts"]
 verified = false
 
+# source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py (test_multipart_checksum_sha256: a wrong composite header is BadDigest)
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
 [complete_checks_checksums]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
@@ -685,7 +687,7 @@ deviation = "composite-checksum-nonconsecutive-parts: Mucket completes a composi
 [multipart_extra_checksum_algorithms_are_501]
 ops = ["CreateMultipartUpload", "CompleteMultipartUpload"]
 verified = false
-deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer or x-amz-sdk-checksum-algorithm); S3 support for them unverified"
+deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
 # unverified: the status and message of partNumber combined with Range, and of partNumber=0
@@ -735,3 +737,29 @@ verified = false
 ops = ["PutObject", "GetObjectAttributes"]
 verified = false
 deviation = "object-attributes-unsupported-inputs: Mucket answers 501 NotImplemented for versionId, SSE-C, x-amz-request-payer and x-amz-expected-bucket-owner on GetObjectAttributes; AWS applies them"
+
+# unverified: InvalidPart for a wrong part checksum; InvalidRequest for a missing part checksum in a COMPOSITE upload; InvalidRequest "expected checksum Type: null" for a part checksum in an upload created without an algorithm
+[complete_part_checksum_claims]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
+verified = false
+
+# unverified: a retried Complete answers InvalidPart for a wrong part checksum, InvalidRequest for a missing one or an object checksum in another algorithm, and 200 with the same checksum fields for identical claims
+[complete_retry_checks_checksums]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
+verified = false
+
+[upload_part_wrong_checksum_is_bad_digest]
+ops = ["CreateMultipartUpload", "UploadPart", "ListParts"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+[complete_extra_checksum_headers_without_algorithm_are_invalid]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
+verified = false
+deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+[complete_extra_checksum_headers_without_algorithm_current_behavior]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "AbortMultipartUpload"]
+verified = false
+deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"

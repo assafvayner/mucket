@@ -129,9 +129,9 @@ pub(crate) struct Ingested {
 }
 
 /// Streams `body` into a new blob in bounded chunks while computing its size, MD5, CRC64NVME and
-/// the `requested` algorithm (or `default_algo` when nothing is requested), then checks the declared `content_length`, `content_md5` and the
-/// claimed checksum (from the headers or `trailing_headers`). The blob is not installed; on any
-/// error its tmp file is removed.
+/// the `requested` algorithm (or `default_algo` when nothing is requested), then checks the
+/// declared `content_length`, `content_md5` and the claimed checksum (from the headers or
+/// `trailing_headers`). The blob is not installed; on any error its tmp file is removed.
 pub(crate) async fn ingest_body(
     store: &Store,
     body: Option<StreamingBlob>,

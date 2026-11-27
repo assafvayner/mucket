@@ -10,7 +10,7 @@ use aws_sdk_s3::types::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use conformance::{MIB, Target, case, filled};
+use conformance::{MIB, RawResponse, Target, case, filled};
 use http::{Method, StatusCode};
 
 fn smithy(algo: &ChecksumAlgorithm) -> aws_smithy_checksums::ChecksumAlgorithm {
@@ -449,17 +449,6 @@ async fn complete_checks_checksums() {
     )
     .await;
     let value = value.unwrap();
-    let wrong_part = complete(
-        &t,
-        &bucket,
-        &composite,
-        vec![completed(1, &etag, Some((&crc32, "AAAAAA==")))],
-    )
-    .send()
-    .await;
-    let missing_part = complete(&t, &bucket, &composite, vec![completed(1, &etag, None)])
-        .send()
-        .await;
     let wrong_type = complete(
         &t,
         &bucket,
@@ -498,6 +487,49 @@ async fn complete_checks_checksums() {
         .checksum_sha256(&expected)
         .send()
         .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(failure(&wrong_type), bad("BadDigest"), "checksum type");
+    assert_eq!(failure(&wrong_full), bad("BadDigest"), "full-object header");
+    assert_eq!(
+        failure(&wrong_composite),
+        bad("BadDigest"),
+        "composite header"
+    );
+    let right = right_composite.unwrap();
+    assert!(expected.ends_with("-1"), "{expected}");
+    assert_eq!(right.checksum_sha256(), Some(expected.as_str()));
+    assert_eq!(right.checksum_type(), Some(&ChecksumType::Composite));
+}
+
+// unverified: InvalidPart for a wrong part checksum, InvalidRequest for a missing one in a
+// COMPOSITE upload and for a part checksum in an upload created without an algorithm
+#[tokio::test]
+async fn complete_part_checksum_claims() {
+    let t = case("complete_part_checksum_claims").await;
+    let bucket = t.fresh_bucket().await;
+    let crc32 = ChecksumAlgorithm::Crc32;
+    let composite = create_id(&t, &bucket, Some(crc32.clone()), None).await;
+    let (etag, _) = upload_part(
+        &t,
+        &bucket,
+        &composite,
+        1,
+        b"x".to_vec(),
+        Some(crc32.clone()),
+    )
+    .await;
+    let wrong_part = complete(
+        &t,
+        &bucket,
+        &composite,
+        vec![completed(1, &etag, Some((&crc32, "AAAAAA==")))],
+    )
+    .send()
+    .await;
+    let missing_part = complete(&t, &bucket, &composite, vec![completed(1, &etag, None)])
+        .send()
+        .await;
 
     let plain = create_id(&t, &bucket, None, None).await;
     let (plain_etag, _) = upload_part(&t, &bucket, &plain, 1, b"w".to_vec(), None).await;
@@ -525,22 +557,97 @@ async fn complete_checks_checksums() {
         bad("InvalidRequest"),
         "composite part without checksum"
     );
-    assert_eq!(failure(&wrong_type), bad("BadDigest"), "checksum type");
-    assert_eq!(failure(&wrong_full), bad("BadDigest"), "full-object header");
-    assert_eq!(
-        failure(&wrong_composite),
-        bad("BadDigest"),
-        "composite header"
-    );
-    let right = right_composite.unwrap();
-    assert!(expected.ends_with("-1"), "{expected}");
-    assert_eq!(right.checksum_sha256(), Some(expected.as_str()));
-    assert_eq!(right.checksum_type(), Some(&ChecksumType::Composite));
     assert_eq!(
         failure(&plain_with_part_checksum),
         bad("InvalidRequest"),
         "part checksum without upload algorithm"
     );
+}
+
+// unverified: a retried Complete is held to the same checksum claims as the first one
+#[tokio::test]
+async fn complete_retry_checks_checksums() {
+    let t = case("complete_retry_checks_checksums").await;
+    let bucket = t.fresh_bucket().await;
+    let crc32 = ChecksumAlgorithm::Crc32;
+    let id = create_id(&t, &bucket, Some(crc32.clone()), None).await;
+    let (etag, value) = upload_part(&t, &bucket, &id, 1, b"x".to_vec(), Some(crc32.clone())).await;
+    let value = value.unwrap();
+    let right = || vec![completed(1, &etag, Some((&crc32, value.as_str())))];
+    let first = complete(&t, &bucket, &id, right()).send().await.unwrap();
+    let wrong_part = complete(
+        &t,
+        &bucket,
+        &id,
+        vec![completed(1, &etag, Some((&crc32, "AAAAAA==")))],
+    )
+    .send()
+    .await;
+    let missing_part = complete(&t, &bucket, &id, vec![completed(1, &etag, None)])
+        .send()
+        .await;
+    let foreign_header = complete(&t, &bucket, &id, right())
+        .checksum_sha256(digest_of(&ChecksumAlgorithm::Sha256, b"x"))
+        .send()
+        .await;
+    let same = complete(&t, &bucket, &id, right()).send().await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        failure(&wrong_part),
+        bad("InvalidPart"),
+        "wrong part checksum"
+    );
+    assert_eq!(
+        failure(&missing_part),
+        bad("InvalidRequest"),
+        "composite part without checksum"
+    );
+    assert_eq!(
+        failure(&foreign_header),
+        bad("InvalidRequest"),
+        "object checksum in another algorithm"
+    );
+    let same = same.unwrap();
+    let expected = composite_of(&crc32, &[&value]);
+    assert_eq!(first.checksum_crc32(), Some(expected.as_str()));
+    assert_eq!(same.checksum_crc32(), first.checksum_crc32());
+    assert_eq!(same.checksum_type(), first.checksum_type());
+    assert_eq!(same.e_tag(), first.e_tag());
+}
+
+#[tokio::test]
+async fn upload_part_wrong_checksum_is_bad_digest() {
+    let t = case("upload_part_wrong_checksum_is_bad_digest").await;
+    let bucket = t.fresh_bucket().await;
+    let id = create_id(&t, &bucket, Some(ChecksumAlgorithm::Crc32), None).await;
+    let wrong = t
+        .raw()
+        .request(
+            Method::PUT,
+            &format!("/{bucket}/k?partNumber=1&uploadId={id}"),
+        )
+        .header(
+            "x-amz-checksum-crc32",
+            &digest_of(&ChecksumAlgorithm::Crc32, b"not x"),
+        )
+        .body("x")
+        .send()
+        .await;
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("k")
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+    assert_eq!(wrong.error_code().as_deref(), Some("BadDigest"));
+    assert!(listed.parts().is_empty());
 }
 
 #[tokio::test]
@@ -667,14 +774,6 @@ async fn multipart_extra_checksum_algorithms_are_501() {
              {extra}</Part></CompleteMultipartUpload>"
         )
     };
-    let header = t
-        .raw()
-        .request(Method::POST, &path)
-        .header("x-amz-checksum-sha512", &BASE64.encode([0u8; 64]))
-        .body(part(""))
-        .send()
-        .await;
-    results.push(("complete x-amz-checksum-sha512".to_owned(), header));
     let in_part = t
         .raw()
         .request(Method::POST, &path)
@@ -697,6 +796,75 @@ async fn multipart_extra_checksum_algorithms_are_501() {
         assert_eq!(r.error_code().as_deref(), Some("NotImplemented"), "{what}");
     }
     assert_eq!(listed.unwrap().parts().len(), 1);
+}
+
+/// Completes an upload created without an algorithm once per extra-algorithm checksum header;
+/// the responses, by header name.
+async fn complete_with_extra_headers(t: &Target, bucket: &str) -> Vec<(String, RawResponse)> {
+    let id = create_id(t, bucket, None, None).await;
+    let (etag, _) = upload_part(t, bucket, &id, 1, b"x".to_vec(), None).await;
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part>\
+         </CompleteMultipartUpload>"
+    );
+    let mut results = Vec::new();
+    for (name, len) in [
+        ("x-amz-checksum-md5", 16),
+        ("x-amz-checksum-sha512", 64),
+        ("x-amz-checksum-xxhash64", 8),
+        ("x-amz-checksum-xxhash3", 8),
+        ("x-amz-checksum-xxhash128", 16),
+    ] {
+        let r = t
+            .raw()
+            .request(Method::POST, &format!("/{bucket}/k?uploadId={id}"))
+            .header(name, &BASE64.encode(vec![0u8; len]))
+            .body(xml.clone())
+            .send()
+            .await;
+        results.push((name.to_owned(), r));
+    }
+    let _ = t
+        .client
+        .abort_multipart_upload()
+        .bucket(bucket)
+        .key("k")
+        .upload_id(&id)
+        .send()
+        .await;
+    results
+}
+
+#[tokio::test]
+async fn complete_extra_checksum_headers_without_algorithm_are_invalid() {
+    let t = case("complete_extra_checksum_headers_without_algorithm_are_invalid").await;
+    if !t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let results = complete_with_extra_headers(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    for (what, r) in &results {
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(r.error_code().as_deref(), Some("InvalidRequest"), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn complete_extra_checksum_headers_without_algorithm_current_behavior() {
+    let t = case("complete_extra_checksum_headers_without_algorithm_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let results = complete_with_extra_headers(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    for (what, r) in &results {
+        assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "{what}");
+        assert_eq!(r.error_code().as_deref(), Some("NotImplemented"), "{what}");
+    }
 }
 
 // unverified: AWS returns the part's own checksum for a composite upload and none for a

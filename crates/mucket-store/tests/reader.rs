@@ -573,7 +573,8 @@ async fn retried_completion_must_list_the_completed_parts() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(same.etag, done.etag);
+    assert_eq!(same.version.etag, done.etag);
+    assert_eq!(same.part_checksums, [None, None]);
     let mut wrong_etag = listed.clone();
     wrong_etag[1].1 = "0".repeat(32);
     for (what, parts) in [

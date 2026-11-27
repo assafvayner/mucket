@@ -867,7 +867,11 @@ async fn part_checksums_survive_reopen_into_manifest() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(retried.meta.checksum, Some(object));
+    assert_eq!(retried.version.meta.checksum, Some(object));
+    assert_eq!(
+        retried.part_checksums,
+        [Some("AAAAAQ==".to_owned()), Some("AAAAAg==".to_owned())]
+    );
     let conn = rusqlite::Connection::open(d.path().join("meta.sqlite")).unwrap();
     let manifest: Vec<(u32, Option<String>)> = conn
         .prepare("SELECT part_number, checksum_value FROM version_parts ORDER BY part_number")

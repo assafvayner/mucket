@@ -214,7 +214,7 @@ pub fn composite(algo: Algo, part_values: &[&str]) -> S3Result<String> {
 }
 
 /// The checksum value in canonical base64, or `InvalidRequest` if it cannot be one for `algo`.
-fn canonical_value(algo: Algo, value: &str) -> S3Result<String> {
+pub(crate) fn canonical_value(algo: Algo, value: &str) -> S3Result<String> {
     BASE64
         .decode(value)
         .ok()

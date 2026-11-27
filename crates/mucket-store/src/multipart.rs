@@ -139,6 +139,14 @@ fn fetch_uploads(
     Ok(out)
 }
 
+/// What a retried Complete answers from: the version the upload produced and its manifest's
+/// part checksum values (the upload's algorithm; `None` when it had none), in part order.
+#[derive(Clone, Debug)]
+pub struct RetriedCompletion {
+    pub version: ObjectVersion,
+    pub part_checksums: Vec<Option<String>>,
+}
+
 pub struct NewPart {
     pub blob: PendingBlob,
     pub checksum: Option<String>,
@@ -847,23 +855,32 @@ impl Store {
         key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
-    ) -> Result<Option<ObjectVersion>, StoreError> {
+    ) -> Result<Option<RetriedCompletion>, StoreError> {
         let Some((version, completed)) = self.completed(bucket, key, upload_id).await? else {
             return Ok(None);
         };
-        if completed != parts {
+        if completed.len() != parts.len()
+            || completed
+                .iter()
+                .zip(parts)
+                .any(|((n, etag, _), (listed_n, listed_etag))| n != listed_n || etag != listed_etag)
+        {
             return Err(StoreError::InvalidPart);
         }
-        Ok(Some(version))
+        Ok(Some(RetriedCompletion {
+            version,
+            part_checksums: completed.into_iter().map(|(_, _, c)| c).collect(),
+        }))
     }
 
-    /// The latest version of `key` produced by `upload_id`, with its `(part number, ETag)` list.
+    /// The latest version of `key` produced by `upload_id`, with its manifest's
+    /// `(part number, ETag, checksum value)` list.
     async fn completed(
         &self,
         bucket: &Bucket,
         key: &str,
         upload_id: &str,
-    ) -> Result<Option<(ObjectVersion, Vec<(u32, String)>)>, StoreError> {
+    ) -> Result<Option<(ObjectVersion, Vec<(u32, String, Option<String>)>)>, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let key = key.to_owned();
@@ -887,10 +904,10 @@ impl Store {
                 };
                 let parts = tx
                     .prepare_cached(
-                        "SELECT part_number, etag FROM version_parts WHERE seq = ?1 \
-                         ORDER BY part_number",
+                        "SELECT part_number, etag, checksum_value FROM version_parts \
+                         WHERE seq = ?1 ORDER BY part_number",
                     )?
-                    .query_map([stored.seq], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map([stored.seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Some((version, parts)))
             })

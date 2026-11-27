@@ -14,8 +14,8 @@ pub use bucket::Bucket;
 pub use error::StoreError;
 pub use list::{ListPage, ListQuery};
 pub use multipart::{
-    Completion, NewPart, ObjectPartInfo, PartInfo, PartLocation, Upload, UploadListPage,
-    UploadListQuery,
+    Completion, NewPart, ObjectPartInfo, PartInfo, PartLocation, RetriedCompletion, Upload,
+    UploadListPage, UploadListQuery,
 };
 pub use object::{ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, WriteCondition};
 pub use open::{Store, StoreOptions};
