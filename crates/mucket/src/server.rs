@@ -14,10 +14,8 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1::Builder as ConnBuilder;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
-use mucket_iam::PeerInfo;
-use mucket_s3::{
-    Access, BodyDigestSlot, BodyHasher, MucketS3, RootAuth, S3Settings, StatusOverride,
-};
+use mucket_iam::{Auth, Identities, PeerInfo};
+use mucket_s3::{Access, BodyDigestSlot, BodyHasher, MucketS3, S3Settings, StatusOverride};
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
 use rand::Rng as _;
@@ -113,6 +111,12 @@ impl Server {
         )?;
 
         let region: Region = config.region.parse()?;
+        let identities = Arc::new(Identities::new(
+            store.clone(),
+            config.root_access_key,
+            config.root_secret_key,
+            config.account_id.clone(),
+        ));
         let mut builder = S3ServiceBuilder::new(MucketS3::new(
             store.clone(),
             S3Settings {
@@ -124,10 +128,7 @@ impl Server {
         builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(s3_config(
             region,
         )))));
-        builder.set_auth(RootAuth::new(
-            config.root_access_key,
-            config.root_secret_key,
-        ));
+        builder.set_auth(Auth(identities.clone()));
         builder.set_access(Access);
         let host = match &config.domain {
             Some(domain) => {

@@ -1891,11 +1891,21 @@ dependencies = [
 name = "mucket-iam"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "http 1.5.0",
  "ipnet",
+ "mucket-store",
+ "rand 0.9.5",
  "s3s",
  "serde",
  "serde_json",
+ "serde_urlencoded",
+ "subtle",
+ "tempfile",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

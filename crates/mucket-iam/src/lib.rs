@@ -1,3 +1,4 @@
+pub mod credentials;
 pub mod eval;
 pub mod identity;
 mod json;
@@ -7,7 +8,9 @@ pub mod public;
 mod s3_actions;
 
 pub use eval::{Access, Caller, Context, Decision, ROOT_EXEMPT_ACTIONS, authorize, may_assume};
-pub use identity::{PeerInfo, owner_id, role_arn, root_arn, session_arn, user_arn};
+pub use identity::{
+    Auth, Identities, PeerInfo, owner_id, role_arn, root_arn, session_arn, user_arn,
+};
 pub use pattern::{wildcard_match, wildcard_match_ignore_ascii_case};
 pub use policy::{
     ACCOUNT_PLACEHOLDER, Condition, ConditionKey, Effect, MAX_BUCKET_POLICY_BYTES,

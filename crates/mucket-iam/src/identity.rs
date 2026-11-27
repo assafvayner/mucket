@@ -1,7 +1,20 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::SystemTime;
 
+use http::{HeaderMap, Uri};
+use mucket_store::{Credential, CredentialOwner, Store};
+use s3s::auth::{Credentials, S3Auth, SecretKey};
 use s3s::crypto::{Checksum as _, Sha256};
+use s3s::{S3Result, s3_error};
+use subtle::ConstantTimeEq as _;
+
+use crate::credentials::token_sha256;
+use crate::{ACCOUNT_PLACEHOLDER, Caller, Policy, PolicyKind};
+
+const TOKEN_HEADER: &str = "x-amz-security-token";
+const TOKEN_QUERY: &str = "X-Amz-Security-Token";
 
 /// The caller's network facts, inserted into the request extensions by the HTTP layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +47,185 @@ pub fn owner_id(account_id: &str) -> String {
             let _ = write!(hex, "{b:02x}");
             hex
         })
+}
+
+/// Resolves access keys to secrets for s3s and verified credentials to a `Caller`.
+pub struct Identities {
+    store: Store,
+    root_access_key: String,
+    root_secret_key: SecretKey,
+    account_id: String,
+}
+
+impl fmt::Debug for Identities {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Identities")
+            .field("root_access_key", &self.root_access_key)
+            .field("root_secret_key", &"<redacted>")
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Identities {
+    pub fn new(
+        store: Store,
+        root_access_key: String,
+        root_secret_key: String,
+        account_id: String,
+    ) -> Self {
+        Self {
+            store,
+            root_access_key,
+            root_secret_key: SecretKey::from(root_secret_key),
+            account_id,
+        }
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    fn is_root_key(&self, access_key: &str) -> bool {
+        bool::from(access_key.as_bytes().ct_eq(self.root_access_key.as_bytes()))
+    }
+
+    /// The caller behind credentials s3s has verified; `None` is an unsigned request.
+    pub async fn caller(
+        &self,
+        credentials: Option<&Credentials>,
+        headers: &HeaderMap,
+        uri: &Uri,
+        now: SystemTime,
+    ) -> S3Result<Caller> {
+        let Some(credentials) = credentials else {
+            return Ok(Caller::Anonymous);
+        };
+        let token = presented_token(headers, uri)?;
+        let access_key = credentials.access_key.as_str();
+        if self.is_root_key(access_key) {
+            return match token {
+                Some(_) => Err(s3_error!(InvalidToken)),
+                None => Ok(Caller::Root),
+            };
+        }
+        let credential = match self.store.credential(access_key).await {
+            Ok(Some(credential)) => credential,
+            Ok(None) => return Err(s3_error!(InvalidAccessKeyId)),
+            Err(e) => {
+                tracing::error!(access_key_id = %access_key, error = %e, "loading credential");
+                return Err(s3_error!(InternalError));
+            }
+        };
+        let Credential { session, owner } = credential;
+        match (&session, token) {
+            (None, None) => {}
+            (None, Some(_)) | (Some(_), None) => return Err(s3_error!(InvalidToken)),
+            (Some(session), Some(token)) => {
+                if !bool::from(token_sha256(&token).ct_eq(&session.token_sha256)) {
+                    return Err(s3_error!(InvalidToken));
+                }
+                if now >= session.expires {
+                    return Err(s3_error!(ExpiredToken));
+                }
+            }
+        }
+        let temporary = session.is_some();
+        match owner {
+            CredentialOwner::User { user, policies } => Ok(Caller::User {
+                policies: parse_all(&policies, PolicyKind::Identity, &user.name)?,
+                name: user.name,
+                unique_id: user.unique_id,
+                temporary,
+            }),
+            CredentialOwner::Role {
+                role,
+                session_name,
+                policies,
+                session_policy,
+            } => {
+                if !temporary {
+                    tracing::error!(access_key_id = %access_key, role = %role.name, "role credential without a session");
+                    return Err(s3_error!(InternalError));
+                }
+                let session_policy = session_policy
+                    .map(|doc| parse_one(&doc, PolicyKind::Session, &role.name))
+                    .transpose()?;
+                Ok(Caller::Role {
+                    policies: parse_all(&policies, PolicyKind::Identity, &role.name)?,
+                    role: role.name,
+                    role_unique_id: role.unique_id,
+                    session: session_name,
+                    session_policy,
+                })
+            }
+        }
+    }
+}
+
+/// The session token of the request: header, else query parameter. Several values that are not
+/// all the same (header vs query, or repeated) count as a mismatch.
+fn presented_token(headers: &HeaderMap, uri: &Uri) -> S3Result<Option<String>> {
+    let mut token: Option<String> = None;
+    let mut offer = |value: String| match &token {
+        Some(seen) if !bool::from(seen.as_bytes().ct_eq(value.as_bytes())) => {
+            Err(s3_error!(InvalidToken))
+        }
+        Some(_) => Ok(()),
+        None => {
+            token = Some(value);
+            Ok(())
+        }
+    };
+    for value in headers.get_all(TOKEN_HEADER) {
+        let value = value.to_str().map_err(|_| s3_error!(InvalidToken))?;
+        offer(value.to_owned())?;
+    }
+    if let Some(query) = uri.query() {
+        let pairs: Vec<(String, String)> =
+            serde_urlencoded::from_str(query).map_err(|_| s3_error!(InvalidToken))?;
+        for (name, value) in pairs {
+            if name == TOKEN_QUERY {
+                offer(value)?;
+            }
+        }
+    }
+    Ok(token)
+}
+
+fn parse_one(doc: &str, kind: PolicyKind<'_>, owner: &str) -> S3Result<Policy> {
+    Policy::parse(doc, kind, ACCOUNT_PLACEHOLDER).map_err(|_| {
+        tracing::error!(owner, "stored policy does not parse");
+        s3_error!(InternalError)
+    })
+}
+
+fn parse_all(docs: &[String], kind: PolicyKind<'_>, owner: &str) -> S3Result<Vec<Policy>> {
+    docs.iter().map(|doc| parse_one(doc, kind, owner)).collect()
+}
+
+#[derive(Clone)]
+pub struct Auth(pub Arc<Identities>);
+
+#[async_trait::async_trait]
+impl S3Auth for Auth {
+    async fn get_secret_key(&self, access_key: &str) -> S3Result<SecretKey> {
+        if self.0.is_root_key(access_key) {
+            return Ok(self.0.root_secret_key.clone());
+        }
+        match self.0.store.secret_key(access_key).await {
+            Ok(Some(secret)) => Ok(SecretKey::from(secret)),
+            Ok(None) => Err(s3_error!(InvalidAccessKeyId)),
+            Err(e) => {
+                tracing::error!(access_key_id = %access_key, error = %e, "loading secret key");
+                Err(s3_error!(InternalError))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
