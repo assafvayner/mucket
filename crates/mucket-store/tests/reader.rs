@@ -61,14 +61,17 @@ fn age_all(dir: &Path, by: Duration) {
 }
 
 /// A reader's deferred unlink runs on the blocking pool after its last pin drops.
-async fn assert_emptied(dir: &Path) {
+async fn assert_files_left(dir: &Path, expected: usize) -> Vec<PathBuf> {
     for _ in 0..500 {
-        if files_under(dir).is_empty() {
-            return;
+        let files = files_under(dir);
+        if files.len() == expected {
+            return files;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(files_under(dir), Vec::<PathBuf>::new());
+    let files = files_under(dir);
+    assert_eq!(files.len(), expected, "{files:?}");
+    files
 }
 
 fn count_rows(root: &Path, table: &str) -> i64 {
@@ -222,7 +225,7 @@ async fn multipart_reader_survives_overwrite_and_delete() {
             .await
             .is_err()
     );
-    assert_emptied(&bucket_dir(d.path(), &b)).await;
+    assert_files_left(&bucket_dir(d.path(), &b), 0).await;
 }
 
 #[tokio::test]
@@ -263,7 +266,7 @@ async fn gc_skips_blobs_pinned_by_reader() {
     assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
     assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 3);
     assert_eq!(collect(reader, 0..v.size, 64 << 10).await, bodies.concat());
-    assert_emptied(&bucket_dir(d.path(), &b)).await;
+    assert_files_left(&bucket_dir(d.path(), &b), 0).await;
 }
 
 #[tokio::test]
@@ -498,7 +501,7 @@ async fn reader_survives_delete_bucket() {
     );
     s.delete_bucket("a").await.unwrap();
     assert_eq!(collect(reader, 0..v.size, 64 << 10).await, bodies.concat());
-    assert_emptied(&bucket_dir(d.path(), &b)).await;
+    assert_files_left(&bucket_dir(d.path(), &b), 0).await;
 }
 
 #[tokio::test]
@@ -569,7 +572,7 @@ async fn gc_keeps_pinned_orphan_bucket_dir_until_reader_drops() {
     assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
     assert!(dir.exists());
     assert_eq!(collect(reader, 0..v.size, 64 << 10).await, bodies.concat());
-    assert_emptied(&dir).await;
+    assert_files_left(&dir, 0).await;
     age_dir(&dir, 2 * GRACE);
     s.gc().await.unwrap();
     assert!(!dir.exists());
@@ -708,14 +711,7 @@ async fn reader_of_deleted_version_finishes() {
         bodies.concat()
     );
     assert_eq!(collect(r2, 0..r2_version.size, 64 << 10).await, b"second");
-    for _ in 0..500 {
-        if files_under(&dir).len() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let left = files_under(&dir);
-    assert_eq!(left.len(), 1);
+    let left = assert_files_left(&dir, 1).await;
     assert_eq!(fs::read(&left[0]).unwrap(), b"third");
     assert_eq!(read_all(&s, &b, "k").await, b"third");
 }

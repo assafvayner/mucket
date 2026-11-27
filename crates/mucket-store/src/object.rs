@@ -564,7 +564,7 @@ fn manifest(conn: &Connection, seq: i64) -> Result<Vec<ManifestPart>, StoreError
 }
 
 enum Found {
-    Single(ObjectVersion, String),
+    Single(ObjectVersion, i64, String),
     Parts(ObjectVersion, i64, Vec<ManifestPart>),
 }
 
@@ -714,7 +714,7 @@ impl Store {
             .read(move |conn| {
                 // A concurrent overwrite or delete may free the bytes between reading the row
                 // and opening them; each retry reads the row in a fresh snapshot.
-                let mut missing: Option<String> = None;
+                let mut missing: Option<(String, i64, String)> = None;
                 for _ in 0..GET_ATTEMPTS {
                     let found = {
                         let tx = conn.transaction()?;
@@ -727,12 +727,15 @@ impl Store {
                             let blob_id = stored.blob_id.ok_or_else(|| {
                                 std::io::Error::other("single-blob version has no blob id")
                             })?;
-                            Found::Single(version, blob_id)
+                            Found::Single(version, stored.seq, blob_id)
                         }
                     };
                     match found {
-                        Found::Single(version, blob_id) => {
-                            if missing.as_deref() == Some(blob_id.as_str()) {
+                        Found::Single(version, seq, blob_id) => {
+                            if missing
+                                .as_ref()
+                                .is_some_and(|(missed, ..)| *missed == blob_id)
+                            {
                                 break;
                             }
                             match fs::File::open(blob_path(&data_dir, &uuid, &blob_id)) {
@@ -744,7 +747,7 @@ impl Store {
                                     return Ok((version, reader));
                                 }
                                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                                    missing = Some(blob_id)
+                                    missing = Some((blob_id, seq, version.version_id))
                                 }
                                 Err(e) => return Err(e.into()),
                             }
@@ -771,11 +774,13 @@ impl Store {
                     }
                 }
                 match missing {
-                    Some(blob_id) => {
+                    Some((blob_id, seq, version_id)) => {
                         tracing::error!(
                             bucket_id,
                             bucket_uuid = %uuid,
                             key,
+                            seq,
+                            version_id,
                             blob_id,
                             "referenced blob file is missing"
                         );

@@ -41,7 +41,7 @@ pub enum StoreError {
     EntityTooSmall,
     #[error("precondition failed")]
     PreconditionFailed,
-    #[error("blob file {blob_id} of the latest version is missing")]
+    #[error("blob file {blob_id} of the addressed version is missing")]
     MissingBlob { blob_id: String },
     #[error("invalid continuation token")]
     InvalidContinuationToken,
