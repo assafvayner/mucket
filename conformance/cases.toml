@@ -1103,6 +1103,11 @@ verified = false
 ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning"]
 verified = false
 
+# unverified: AWS's order of validation vs bucket lookup is not documented
+[version_validation_precedes_bucket_lookup]
+ops = ["ListObjectVersions", "DeleteObject", "GetObject", "HeadObject"]
+verified = false
+
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
 [metadata_is_per_version]
 ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning"]

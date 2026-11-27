@@ -216,12 +216,13 @@ pub(crate) async fn list_objects(
 fn list_version(version: ObjectVersion, owner: &Owner, encode: bool) -> ListedVersion {
     let checksum = version.meta.checksum.as_ref();
     let storage_class = listed_storage_class(version.meta.storage_class.as_deref());
+    let modified = last_modified(&version);
     ListedVersion {
         checksum_algorithm: checksum.map(|c| vec![ChecksumAlgorithm::from(c.algo.clone())]),
         checksum_type: checksum.map(|c| ChecksumType::from(c.kind.as_str().to_owned())),
-        e_tag: Some(ETag::Strong(version.etag.clone())),
+        e_tag: Some(ETag::Strong(version.etag)),
         is_latest: Some(version.is_latest),
-        last_modified: Some(last_modified(&version)),
+        last_modified: Some(modified),
         owner: Some(owner.clone()),
         size: i64::try_from(version.size).ok(),
         storage_class: Some(ObjectVersionStorageClass::from(

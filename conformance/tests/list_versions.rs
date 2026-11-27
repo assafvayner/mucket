@@ -292,10 +292,11 @@ async fn list_versions_encoding_type_url() {
     let bucket = versioned_bucket(&t).await;
     put_bytes(&t, &bucket, "sp ace/ü+", b"1").await;
     put_bytes(&t, &bucket, "sp ace/ü+", b"22").await;
+    put_bytes(&t, &bucket, "sp ace/a b", b"3").await;
     let first = list_raw(
         &t,
         &bucket,
-        "&encoding-type=url&prefix=sp%20ace%2F&delimiter=%20&max-keys=1",
+        "&encoding-type=url&prefix=sp%20ace%2F&delimiter=%20&max-keys=2",
     )
     .await;
     let next_id = xml_texts(&first, &["NextVersionIdMarker"]);
@@ -305,7 +306,7 @@ async fn list_versions_encoding_type_url() {
                 &t,
                 &bucket,
                 &format!(
-                    "&encoding-type=url&prefix=sp%20ace%2F&delimiter=%20&max-keys=1\
+                    "&encoding-type=url&prefix=sp%20ace%2F&delimiter=%20&max-keys=2\
                      &key-marker=sp%20ace%2F%C3%BC%2B&version-id-marker={id}"
                 ),
             )
@@ -322,6 +323,10 @@ async fn list_versions_encoding_type_url() {
     assert_eq!(xml_texts(&first, &["Delimiter"]), ["%20"]);
     assert_eq!(xml_texts(&first, &["KeyMarker"]), [""]);
     assert_eq!(xml_texts(&first, &["Version", "Key"]), [encoded]);
+    assert_eq!(
+        xml_texts(&first, &["CommonPrefixes", "Prefix"]),
+        ["sp%20ace/a%20"]
+    );
     assert_eq!(xml_texts(&first, &["IsTruncated"]), ["true"]);
     assert_eq!(xml_texts(&first, &["NextKeyMarker"]), [encoded]);
     let first_id = xml_texts(&first, &["Version", "VersionId"]);
@@ -332,6 +337,7 @@ async fn list_versions_encoding_type_url() {
     assert_eq!(xml_texts(&second, &["KeyMarker"]), [encoded]);
     assert_eq!(xml_texts(&second, &["VersionIdMarker"]), next_id);
     assert_eq!(xml_texts(&second, &["Version", "Key"]), [encoded]);
+    assert!(xml_texts(&second, &["CommonPrefixes", "Prefix"]).is_empty());
     let second_id = xml_texts(&second, &["Version", "VersionId"]);
     assert_eq!(second_id.len(), 1);
     assert_ne!(second_id, first_id);

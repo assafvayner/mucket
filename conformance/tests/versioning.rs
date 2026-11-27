@@ -678,6 +678,7 @@ async fn delete_version_id_errors() {
     );
     assert_eq!(foreign.status, StatusCode::NO_CONTENT);
     assert_eq!(foreign.header("x-amz-version-id"), Some(other_id.as_str()));
+    assert_eq!(foreign.header("x-amz-delete-marker"), None);
     assert_eq!(after, before);
 }
 
@@ -693,6 +694,7 @@ async fn delete_null_version_in_unversioned_bucket() {
 
     assert_eq!(resp.status, StatusCode::NO_CONTENT);
     assert_eq!(resp.header("x-amz-version-id"), Some("null"));
+    assert_eq!(resp.header("x-amz-delete-marker"), None);
     assert!(left.is_empty(), "{left:?}");
 }
 
@@ -989,6 +991,48 @@ async fn version_id_errors() {
             assert_error(resp, *status, code, name);
         } else {
             assert_eq!(resp.status, *status, "{name}");
+        }
+    }
+}
+
+// unverified: AWS's order of validation vs bucket lookup is not documented
+#[tokio::test]
+async fn version_validation_precedes_bucket_lookup() {
+    let t = case("version_validation_precedes_bucket_lookup").await;
+    let missing = random_bucket_name();
+    let mut results = Vec::new();
+    for (name, method, path) in [
+        (
+            "ListObjectVersions max-keys=-1",
+            Method::GET,
+            "?versions&max-keys=-1",
+        ),
+        (
+            "ListObjectVersions malformed version-id-marker",
+            Method::GET,
+            "?versions&key-marker=k&version-id-marker=abc",
+        ),
+        (
+            "DeleteObject versionId=abc",
+            Method::DELETE,
+            "/k?versionId=abc",
+        ),
+        ("GetObject versionId=abc", Method::GET, "/k?versionId=abc"),
+        ("HeadObject versionId=abc", Method::HEAD, "/k?versionId=abc"),
+    ] {
+        let resp = t
+            .raw()
+            .request(method.clone(), &format!("/{missing}{path}"))
+            .send()
+            .await;
+        results.push((name, method, resp));
+    }
+
+    for (name, method, resp) in results {
+        if method == Method::HEAD {
+            assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{name}");
+        } else {
+            assert_error(&resp, StatusCode::BAD_REQUEST, "InvalidArgument", name);
         }
     }
 }
