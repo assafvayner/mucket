@@ -92,3 +92,28 @@ async fn buckets_survive_reopen() {
     assert_eq!(got.uuid, b.uuid);
     assert_eq!(got.created, b.created);
 }
+
+#[tokio::test]
+async fn gc_removes_orphan_bucket_dirs() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::open(
+        d.path(),
+        StoreOptions {
+            gc_grace: std::time::Duration::ZERO,
+            ..StoreOptions::default()
+        },
+    )
+    .unwrap();
+    let b = s.create_bucket("a").await.unwrap();
+    let orphan = d
+        .path()
+        .join("blobs")
+        .join("00000000-0000-4000-8000-000000000000");
+    let blob = orphan.join("ab").join(format!("ab{}", "0".repeat(30)));
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, b"x").unwrap();
+    s.gc().await.unwrap();
+    assert!(!orphan.exists());
+    assert!(d.path().join("blobs").join(&b.uuid).is_dir());
+    s.get_bucket("a").await.unwrap();
+}

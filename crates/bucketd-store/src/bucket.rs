@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
+use crate::blob::blocking;
 use crate::error::StoreError;
 use crate::open::Store;
 
@@ -61,13 +62,21 @@ impl Store {
                     [],
                     from_row,
                 )?;
-                fs::create_dir(blobs.join(&bucket.uuid))?;
-                if fsync {
-                    File::open(&blobs)?.sync_all()?;
+                let dir = blobs.join(&bucket.uuid);
+                fs::create_dir(&dir)?;
+                let finished = (|| -> Result<(), StoreError> {
+                    if fsync {
+                        File::open(&blobs)?.sync_all()?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })();
+                if let Err(e) = finished {
+                    if let Err(rm) = fs::remove_dir(&dir) {
+                        tracing::warn!(uuid = %bucket.uuid, error = %rm, "failed to remove blob dir of uncreated bucket");
+                    }
+                    return Err(e);
                 }
-                tx.commit().inspect_err(|_| {
-                    let _ = fs::remove_dir(blobs.join(&bucket.uuid));
-                })?;
                 Ok(bucket)
             })
             .await?;
@@ -132,9 +141,13 @@ impl Store {
             })
             .await?;
         let dir = self.inner.data_dir.join("blobs").join(&bucket.uuid);
-        match fs::remove_dir_all(dir) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+        let removed = blocking(move || match fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        })
+        .await;
+        if let Err(e) = removed {
+            tracing::warn!(bucket = %bucket.name, uuid = %bucket.uuid, error = %e, "failed to remove bucket blob dir; left for gc");
         }
         tracing::info!(bucket = %bucket.name, uuid = %bucket.uuid, "bucket deleted");
         Ok(())

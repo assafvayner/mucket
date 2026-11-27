@@ -182,6 +182,24 @@ fn sweep_tmp(tmp: &Path, grace: Duration) -> io::Result<u64> {
     Ok(removed)
 }
 
+fn old_bucket_dirs(blobs: &Path, grace: Duration) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::new();
+    for entry in read_dir_if_exists(blobs)? {
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if !meta.is_dir() || !older_than(&meta, grace) {
+            continue;
+        }
+        if let Some(uuid) = entry.file_name().to_str() {
+            out.push((uuid.to_owned(), entry.path()));
+        }
+    }
+    Ok(out)
+}
+
 struct Candidate {
     id: String,
     path: PathBuf,
@@ -250,25 +268,42 @@ impl Store {
     pub async fn gc(&self) -> Result<GcReport, StoreError> {
         let data_dir = self.inner.data_dir.clone();
         let grace = self.inner.opts.gc_grace;
-        let (tmp_removed, candidates) = blocking(move || {
+        let (tmp_removed, bucket_dirs, candidates) = blocking(move || {
             let tmp_removed = sweep_tmp(&data_dir.join("tmp"), grace)?;
-            let candidates = old_blobs(&data_dir.join("blobs"), grace)?;
-            Ok((tmp_removed, candidates))
+            let blobs = data_dir.join("blobs");
+            let bucket_dirs = old_bucket_dirs(&blobs, grace)?;
+            let candidates = old_blobs(&blobs, grace)?;
+            Ok((tmp_removed, bucket_dirs, candidates))
         })
         .await?;
 
-        let referenced: HashSet<String> = self
+        let (buckets, referenced): (HashSet<String>, HashSet<String>) = self
             .inner
             .db
             .read(|conn| {
+                let mut stmt = conn.prepare("SELECT uuid FROM buckets")?;
+                let buckets = stmt
+                    .query_map(params![], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
                 let mut stmt =
                     conn.prepare("SELECT blob_id FROM versions WHERE blob_id IS NOT NULL")?;
-                let rows = stmt.query_map(params![], |r| r.get(0))?;
-                Ok(rows.collect::<Result<_, _>>()?)
+                let referenced = stmt
+                    .query_map(params![], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                Ok((buckets, referenced))
             })
             .await?;
 
         let blobs_removed = blocking(move || {
+            for (uuid, path) in bucket_dirs.iter().filter(|(u, _)| !buckets.contains(u)) {
+                match fs::remove_dir_all(path) {
+                    Ok(()) => tracing::info!(bucket_uuid = %uuid, "gc: removed orphan bucket dir"),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), error = %e, "gc: failed to remove orphan bucket dir");
+                    }
+                }
+            }
             let mut removed = 0;
             for c in candidates.iter().filter(|c| !referenced.contains(&c.id)) {
                 match fs::remove_file(&c.path) {
