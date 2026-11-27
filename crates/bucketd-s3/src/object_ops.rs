@@ -32,6 +32,7 @@ use crate::unsupported::{
 };
 
 const MAX_KEY_LEN: usize = 1024;
+const READ_CHUNK: usize = 64 * 1024;
 
 /// Maps a failure while reading the request body to the S3 error a client should see.
 fn body_error(err: StdError) -> S3Error {
@@ -213,7 +214,7 @@ pub(crate) async fn get_object(
             .await
             .map_err(S3Error::internal_error)?;
     }
-    let body = StreamingBlob::wrap(ReaderStream::new(file.take(len)));
+    let body = StreamingBlob::wrap(ReaderStream::with_capacity(file.take(len), READ_CHUNK));
     let overrides = ResponseOverrides::take_from_get(&mut req.input);
     let headers = ObjectHeaders::new(
         &version,

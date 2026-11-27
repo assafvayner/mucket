@@ -92,6 +92,24 @@ async fn connections_beyond_the_cap_wait_for_a_free_slot() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn head_health_is_ok_without_a_body() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"HEAD /-/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut raw))
+        .await
+        .expect("no response in time")
+        .unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+    assert!(raw.ends_with("\r\n\r\n"), "HEAD response has a body: {raw}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn multipart_post_is_rejected_without_reading_the_body() {
     let (addr, _data_dir) = start().await;
     let mut stream = TcpStream::connect(addr).await.unwrap();

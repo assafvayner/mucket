@@ -288,7 +288,9 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
     type Future = ResponseFuture;
 
     fn call(&self, req: Request<Incoming>) -> Self::Future {
-        if req.method() == Method::GET && req.uri().path() == HEALTH_PATH {
+        if req.uri().path() == HEALTH_PATH
+            && (req.method() == Method::GET || req.method() == Method::HEAD)
+        {
             return Box::pin(std::future::ready(Ok(health())));
         }
 

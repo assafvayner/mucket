@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -9,7 +10,7 @@ const DOMAIN: &str = "BUCKETD_DOMAIN";
 const API_ADDR: &str = "BUCKETD_API_ADDR";
 const FSYNC: &str = "BUCKETD_FSYNC";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub root_access_key: String,
     pub root_secret_key: String,
@@ -18,6 +19,20 @@ pub struct Config {
     pub domain: Option<String>,
     pub api_addr: SocketAddr,
     pub fsync: bool,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("root_access_key", &self.root_access_key)
+            .field("root_secret_key", &"<redacted>")
+            .field("data_dir", &self.data_dir)
+            .field("region", &self.region)
+            .field("domain", &self.domain)
+            .field("api_addr", &self.api_addr)
+            .field("fsync", &self.fsync)
+            .finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,6 +116,16 @@ mod tests {
     fn missing_root_key_is_an_error_naming_the_variable() {
         let err = Config::from_env(env(&[(ROOT_SECRET_KEY, "sk")])).unwrap_err();
         assert!(err.to_string().contains("BUCKETD_ROOT_ACCESS_KEY"), "{err}");
+    }
+
+    #[test]
+    fn debug_output_redacts_the_secret_key() {
+        let mut vars = KEYS.to_vec();
+        vars.push((ROOT_SECRET_KEY, "s3cr3t-value"));
+        let config = Config::from_env(env(&vars)).unwrap();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("s3cr3t-value"), "{debug}");
+        assert!(debug.contains("root_access_key: \"ak\""), "{debug}");
     }
 
     #[test]

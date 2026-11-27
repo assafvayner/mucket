@@ -273,6 +273,10 @@ impl Store {
         Ok(page)
     }
 
+    /// Rows the most recent `list_objects` call fetched from SQLite.
+    ///
+    /// Test instrumentation only: it is a single store-wide value, so it is
+    /// racy when lists run concurrently.
     #[doc(hidden)]
     pub fn last_list_rows_fetched(&self) -> u64 {
         self.inner.list_rows_fetched.load(Ordering::Relaxed)
