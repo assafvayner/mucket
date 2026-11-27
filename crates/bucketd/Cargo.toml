@@ -28,6 +28,7 @@ aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
 http-body-util = "0.1"
+mime = "=0.3.18"
 nix = { version = "0.31", features = ["signal"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "io-util"] }

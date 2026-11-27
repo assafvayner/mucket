@@ -625,6 +625,7 @@ dependencies = [
  "http-body-util",
  "hyper 1.13.0",
  "hyper-util",
+ "mime",
  "nix",
  "quick-xml",
  "rand 0.9.5",

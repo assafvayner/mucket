@@ -192,6 +192,20 @@ async fn multipart_post_with_non_ascii_parameter_is_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_with_subtype_suffix_is_rejected() {
+    assert_post_rejected_unread(&[b"multipart/form-data+x; boundary=b"]).await;
+    assert_post_rejected_unread(&[b"multipart/form-data+"]).await;
+}
+
+/// The gate rejects any POST mentioning `multipart`, not only form uploads; no
+/// implemented S3 operation sends such a body, so the over-rejection is intended.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_multipart_post_is_rejected() {
+    assert_post_rejected_unread(&[b"Multipart/Mixed; boundary=b"]).await;
+    assert_post_rejected_unread(&[b"application/x-multipart-thing"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn multipart_post_in_a_repeated_content_type_is_rejected() {
     assert_post_rejected_unread(&[
         b"application/xml",

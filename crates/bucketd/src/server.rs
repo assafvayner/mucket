@@ -32,6 +32,7 @@ const HEALTH_PATH: &str = "/-/health";
 const REQUEST_ID_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const MULTIPART: &[u8] = b"multipart";
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 1024;
 const POST_OBJECT_NOT_IMPLEMENTED: &str = concat!(
@@ -335,10 +336,15 @@ fn mark_partial_head(method: &Method, resp: &mut HttpResponse) {
 
 /// s3s parses a POST Object form (buffering parts of it in memory) before
 /// authenticating it, so these requests are answered here without reading
-/// their body. s3s treats a POST as a form when its single `Content-Type`
-/// value is UTF-8 and parses as `multipart/form-data`; this check is broader:
-/// any `Content-Type` value whose media type is `multipart/form-data` once
-/// split at `;` and trimmed, or any value that is not visible ASCII.
+/// their body.
+///
+/// Invariant: this must reject a superset of what `s3s::ops::is_multipart_post`
+/// accepts. s3s decides with the `mime` parser, whose quirks (for example
+/// `+suffix` subtypes counting as `form-data`) are not worth mirroring, so the
+/// test is deliberately structural: any `Content-Type` value containing
+/// `multipart` (case-insensitive) or any byte outside visible ASCII, space and
+/// tab is rejected. No implemented S3 operation sends such a POST, so the
+/// over-rejection (e.g. `application/x-multipart-thing`) is intended.
 fn is_post_object(method: &Method, headers: &HeaderMap) -> bool {
     method == Method::POST
         && headers
@@ -348,16 +354,14 @@ fn is_post_object(method: &Method, headers: &HeaderMap) -> bool {
 }
 
 fn form_or_opaque(value: &[u8]) -> bool {
-    if !value
+    let opaque = !value
         .iter()
-        .all(|&b| b.is_ascii_graphic() || b == b' ' || b == b'\t')
-    {
-        return true;
-    }
-    let media_type = value.split(|&b| b == b';').next().unwrap_or_default();
-    media_type
-        .trim_ascii()
-        .eq_ignore_ascii_case(b"multipart/form-data")
+        .all(|&b| b.is_ascii_graphic() || b == b' ' || b == b'\t');
+    opaque
+        || value
+            .to_ascii_lowercase()
+            .windows(MULTIPART.len())
+            .any(|w| w == MULTIPART)
 }
 
 fn post_object_not_implemented() -> HttpResponse {
@@ -416,6 +420,10 @@ mod tests {
             &["multipart/form-data; boundary=b; x=\"\u{e9}\"".as_bytes()],
             &[b"application/xml", b"multipart/form-data; boundary=b"],
             &[b"text/plain; x=\"\xff\""],
+            &[b"multipart/form-data+x; boundary=b"],
+            &[b"multipart/form-data+"],
+            &[b"Multipart/Mixed; boundary=b"],
+            &[b"application/x-multipart-thing"],
         ] {
             assert!(post_with(content_types), "{content_types:?}");
         }
@@ -425,8 +433,8 @@ mod tests {
     fn leaves_other_requests_alone() {
         for content_types in [
             &[&b"application/xml"[..]][..],
-            &[b"multipart/mixed; boundary=b"],
-            &[b"multipart/form-datax"],
+            &[b"application/octet-stream"],
+            &[b"text/plain; charset=utf-8"],
             &[],
         ] {
             assert!(!post_with(content_types), "{content_types:?}");
@@ -437,5 +445,56 @@ mod tests {
             HeaderValue::from_static("multipart/form-data; boundary=b"),
         );
         assert!(!is_post_object(&Method::PUT, &headers));
+    }
+
+    #[test]
+    fn rejects_everything_mime_parses_as_multipart() {
+        let table = [
+            "multipart/form-data",
+            "multipart/form-data; boundary=b",
+            "MULTIPART/FORM-DATA; boundary=b",
+            "Multipart/Form-Data;boundary=b",
+            "multipart/form-data+x; boundary=b",
+            "multipart/form-data+",
+            "multipart/form-data+json",
+            "multipart/mixed; boundary=b",
+            "multipart/alternative",
+            "multipart/related; type=text/xml",
+            "multipart/byteranges; boundary=x",
+            "multipart/x-custom",
+            "multipart/*",
+            "multipart/form-data; charset=utf-8",
+            "multipart/form-data; boundary=\"quoted value\"",
+            "multipart/form-data; boundary=b; x=y; z=w",
+            "multipart/form-data;boundary=b;x=\"\u{e9}\"",
+            "multipart/form-data ; boundary=b",
+            " multipart/form-data",
+            "multipart/form-data\t; boundary=b",
+            "multipart/form.data",
+            "multipart/form-data!",
+            "multipart/form-data#1",
+            "multipart/form_data",
+            "multipart/FORM-DATA+XML",
+            "application/xml",
+            "application/octet-stream",
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "application/x-www-form-urlencoded",
+            "application/json; charset=utf-8",
+            "application/x-multipart-thing",
+            "image/png",
+            "*/*",
+            "",
+        ];
+        assert!(table.len() >= 30);
+        for value in table {
+            let parsed = value.parse::<mime::Mime>();
+            if parsed.is_ok_and(|m| m.type_() == mime::MULTIPART) {
+                assert!(
+                    form_or_opaque(value.as_bytes()),
+                    "{value:?} slips past the gate"
+                );
+            }
+        }
     }
 }
