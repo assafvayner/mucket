@@ -86,8 +86,7 @@ impl VersionIdKey {
         for (i, b) in seq.iter_mut().enumerate() {
             *b = raw[RANDOM_LEN + i] ^ mask[i];
         }
-        let seq = i64::from_be_bytes(seq);
-        (seq >= 1).then_some(seq)
+        Some(i64::from_be_bytes(seq))
     }
 }
 
@@ -137,12 +136,22 @@ mod tests {
             format!("{valid}A"),
             format!("{}-", &valid[..31]),
             format!("{}/", &valid[..31]),
-            key.encode([9; 16], 0),
-            key.encode([9; 16], -1),
-            key.encode([9; 16], i64::MIN),
         ];
         for id in malformed {
             assert_eq!(key.version_seq(&id), None, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn every_masked_value_decodes() {
+        let key = key();
+        let random = [9; RANDOM_LEN];
+        let mut values = vec![0, -1, i64::MIN, 1, i64::MAX];
+        values.extend((0..64).map(|bit| 1i64 << bit));
+        values.extend((0..256).map(|_| rand::rng().next_u64() as i64));
+        for seq in values {
+            let id = key.encode(random, seq);
+            assert_eq!(key.version_seq(&id), Some(seq), "{id}");
         }
     }
 

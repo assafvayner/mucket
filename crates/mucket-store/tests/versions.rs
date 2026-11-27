@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::TryStreamExt as _;
 use mucket_store::{
     Bucket, Completion, Deletion, ListQuery, NewPart, ObjectMeta, ObjectVersion, Store, StoreError,
-    StoreOptions, VersionSelector, Versioning, WriteCondition,
+    StoreOptions, VersionListQuery, VersionSelector, Versioning, WriteCondition,
 };
 
 const GRACE: Duration = Duration::from_secs(3600);
@@ -1288,4 +1288,58 @@ async fn writes_report_the_versioning_state_of_their_transaction() {
         .unwrap();
     assert_eq!(written.versioning, Versioning::Enabled);
     assert_ne!(written.version.version_id, "null");
+}
+
+/// `id` with `delta` XORed into its masked `seq` bytes: still well formed.
+fn tampered(id: &str, delta: [u8; 8]) -> String {
+    let mut raw = URL_SAFE_NO_PAD.decode(id.replace('.', "-")).unwrap();
+    for (i, d) in delta.into_iter().enumerate() {
+        raw[16 + i] ^= d;
+    }
+    URL_SAFE_NO_PAD.encode(raw).replace('-', ".")
+}
+
+#[tokio::test]
+async fn out_of_range_version_ids_answer_like_unknown_ones() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = bucket(&s, Versioning::Enabled).await;
+    put(&s, &b, "k", b"v1").await;
+    let v2 = put(&s, &b, "k", b"v2").await.version_id;
+    let issued = seq_and_id(d.path(), "k");
+    let seq = issued.last().unwrap().0;
+    let mut deltas: Vec<[u8; 8]> = (0..64).map(|bit| (1u64 << bit).to_be_bytes()).collect();
+    deltas.push(seq.to_be_bytes());
+    deltas.push((seq ^ -1).to_be_bytes());
+    deltas.push((seq ^ i64::MIN).to_be_bytes());
+    for delta in deltas {
+        let id = tampered(&v2, delta);
+        let sel = s
+            .version_selector(Some(&id))
+            .unwrap_or_else(|e| panic!("{id}: {e:?}"));
+        assert!(
+            matches!(
+                s.head_object(&b, "k", &sel).await,
+                Err(StoreError::NoSuchVersion)
+            ),
+            "{id}"
+        );
+        match s.delete_object(&b, "k", &sel).await.unwrap() {
+            Deletion::VersionRemoved { found, .. } => assert!(!found, "{id}"),
+            other => panic!("{id}: {other:?}"),
+        }
+        let listed = s
+            .list_versions(
+                &b,
+                VersionListQuery {
+                    key_marker: Some("k".to_owned()),
+                    version_id_marker: Some(id.clone()),
+                    max_keys: 1000,
+                    ..VersionListQuery::default()
+                },
+            )
+            .await;
+        assert!(listed.is_ok(), "{id}: {listed:?}");
+    }
+    assert_eq!(seq_and_id(d.path(), "k"), issued);
 }

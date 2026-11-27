@@ -568,8 +568,9 @@ enum Found {
 }
 
 impl Store {
-    /// Which version a request's `versionId` addresses: `null`, or an id this data dir issued
-    /// that decodes to a `seq`; anything else is `InvalidVersionId`.
+    /// Which version a request's `versionId` addresses: `null`, or a well-formed id decoded to a
+    /// `seq`; a malformed id is `InvalidVersionId`. A decoded `seq` no write issued (`≤ 0`
+    /// included) names no row and answers like any other unknown id.
     pub fn version_selector(
         &self,
         version_id: Option<&str>,
