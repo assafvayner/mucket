@@ -277,7 +277,6 @@ pub fn check_delete_objects(input: &DeleteObjectsInput) -> S3Result<()> {
     )?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")?;
     for object in &input.delete.objects {
-        reject(object.version_id.is_some(), "VersionId")?;
         reject(object.e_tag.is_some(), "ETag")?;
         reject(object.last_modified_time.is_some(), "LastModifiedTime")?;
         reject(object.size.is_some(), "Size")?;

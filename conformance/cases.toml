@@ -488,7 +488,37 @@ verified = false
 [delete_objects_unsupported_inputs_are_501]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = false
-deviation = "delete-objects-unsupported-inputs: Mucket answers 501 NotImplemented for DeleteObjects entries with VersionId, ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention, x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them"
+deviation = "delete-objects-unsupported-inputs: Mucket answers 501 NotImplemented for DeleteObjects entries with ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention, x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+[delete_objects_creates_markers_in_versioned_bucket]
+ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions", "ListObjectsV2"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+[delete_objects_by_version_id]
+ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+[delete_objects_removing_a_marker]
+ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "DeleteObject", "GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+[delete_objects_mixed_entries_in_order]
+ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+[delete_objects_suspended_and_unversioned]
+ops = ["DeleteObjects", "PutObject", "PutBucketVersioning"]
+verified = false
+
+# unverified: per-entry NoSuchVersion error for a malformed or empty VersionId; the other entries proceed
+[delete_objects_bad_version_id]
+ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html
 [create_upload_part_abort]

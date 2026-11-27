@@ -1,9 +1,13 @@
 use std::collections::BTreeSet;
 
-use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
+use aws_sdk_s3::types::{BucketVersioningStatus, Delete, ObjectIdentifier};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use conformance::{RawResponse, Target, case, put};
+use conformance::{
+    Listed, RawResponse, Target, all_versions, case, put, put_version, set_versioning,
+    versioned_bucket,
+};
 use http::{HeaderMap, Method, StatusCode};
 use mucket_s3::digest_body;
 
@@ -89,6 +93,92 @@ fn deleted_keys(
 
 fn set(keys: &[&str]) -> BTreeSet<String> {
     keys.iter().map(|k| (*k).to_owned()).collect()
+}
+
+async fn sdk_delete_versions(
+    t: &Target,
+    bucket: &str,
+    entries: &[(&str, Option<&str>)],
+) -> DeleteObjectsOutput {
+    let objects = entries
+        .iter()
+        .map(|(key, version_id)| {
+            ObjectIdentifier::builder()
+                .key(*key)
+                .set_version_id(version_id.map(str::to_owned))
+                .build()
+                .unwrap()
+        })
+        .collect();
+    t.client
+        .delete_objects()
+        .bucket(bucket)
+        .delete(
+            Delete::builder()
+                .set_objects(Some(objects))
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .expect("DeleteObjects")
+}
+
+/// `(Key, VersionId, DeleteMarker, DeleteMarkerVersionId)` of each `Deleted` entry, in response
+/// order.
+type DeletedEntry = (String, Option<String>, Option<bool>, Option<String>);
+
+fn deleted_entries(out: &DeleteObjectsOutput) -> Vec<DeletedEntry> {
+    out.deleted()
+        .iter()
+        .map(|d| {
+            (
+                d.key().unwrap_or_default().to_owned(),
+                d.version_id().map(str::to_owned),
+                d.delete_marker(),
+                d.delete_marker_version_id().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+fn entry(
+    key: &str,
+    version_id: Option<&str>,
+    delete_marker: Option<bool>,
+    marker_id: Option<&str>,
+) -> DeletedEntry {
+    (
+        key.to_owned(),
+        version_id.map(str::to_owned),
+        delete_marker,
+        marker_id.map(str::to_owned),
+    )
+}
+
+/// `(key, version id, IsLatest, is a delete marker)` of every listed entry, sorted by key and
+/// version id.
+fn shape(listed: &[Listed]) -> Vec<(String, String, bool, bool)> {
+    let mut shape: Vec<_> = listed
+        .iter()
+        .map(|l| {
+            (
+                l.key.clone(),
+                l.version_id.clone(),
+                l.is_latest,
+                l.is_delete_marker,
+            )
+        })
+        .collect();
+    shape.sort();
+    shape
+}
+
+fn latest_marker(listed: &[Listed], key: &str) -> Option<String> {
+    listed
+        .iter()
+        .find(|l| l.key == key && l.is_latest && l.is_delete_marker)
+        .map(|l| l.version_id.clone())
 }
 
 fn assert_error(resp: &RawResponse, status: StatusCode, code: &str, what: &str) {
@@ -264,7 +354,6 @@ async fn delete_objects_unsupported_inputs_are_501() {
     put(&t, &bucket, "a", b"1").await;
     let mut results = Vec::new();
     for (name, object) in [
-        ("VersionId", "<VersionId>null</VersionId>"),
         ("ETag", "<ETag>\"abc\"</ETag>"),
         (
             "LastModifiedTime",
@@ -291,4 +380,195 @@ async fn delete_objects_unsupported_inputs_are_501() {
         assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", name);
     }
     assert!(kept);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+#[tokio::test]
+async fn delete_objects_creates_markers_in_versioned_bucket() {
+    let t = case("delete_objects_creates_markers_in_versioned_bucket").await;
+    let bucket = versioned_bucket(&t).await;
+    let a = put_version(&t, &bucket, "a", b"1").await;
+    let b = put_version(&t, &bucket, "b", b"2").await;
+    let out =
+        sdk_delete_versions(&t, &bucket, &[("a", None), ("b", None), ("missing", None)]).await;
+    let listed = all_versions(&t, &bucket).await;
+    let current = t.client.list_objects_v2().bucket(&bucket).send().await;
+    t.destroy_bucket(&bucket).await;
+
+    let markers: Vec<Option<String>> = ["a", "b", "missing"]
+        .iter()
+        .map(|key| latest_marker(&listed, key))
+        .collect();
+    assert!(markers.iter().all(Option::is_some), "{listed:?}");
+    let want: Vec<DeletedEntry> = ["a", "b", "missing"]
+        .iter()
+        .zip(&markers)
+        .map(|(key, marker)| entry(key, None, Some(true), marker.as_deref()))
+        .collect();
+    assert_eq!(deleted_entries(&out), want);
+    assert!(out.errors().is_empty());
+    for (key, id) in [("a", &a), ("b", &b)] {
+        assert!(
+            listed
+                .iter()
+                .any(|l| l.key == key && l.version_id == *id && !l.is_latest),
+            "{key}: {listed:?}"
+        );
+    }
+    assert!(current.expect("ListObjectsV2").contents().is_empty());
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+#[tokio::test]
+async fn delete_objects_by_version_id() {
+    let t = case("delete_objects_by_version_id").await;
+    let bucket = versioned_bucket(&t).await;
+    let v1 = put_version(&t, &bucket, "k", b"one").await;
+    let v2 = put_version(&t, &bucket, "k", b"two").await;
+    let out = sdk_delete_versions(&t, &bucket, &[("k", Some(&v1))]).await;
+    let listed = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(deleted_entries(&out), [entry("k", Some(&v1), None, None)]);
+    assert!(out.errors().is_empty());
+    assert_eq!(shape(&listed), [("k".to_owned(), v2, true, false)]);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+#[tokio::test]
+async fn delete_objects_removing_a_marker() {
+    let t = case("delete_objects_removing_a_marker").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"x").await;
+    let marker = t
+        .client
+        .delete_object()
+        .bucket(&bucket)
+        .key("k")
+        .send()
+        .await
+        .expect("DeleteObject")
+        .version_id()
+        .expect("delete marker id")
+        .to_owned();
+    let out = sdk_delete_versions(&t, &bucket, &[("k", Some(&marker))]).await;
+    let get = t.client.get_object().bucket(&bucket).key("k").send().await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        deleted_entries(&out),
+        [entry("k", Some(&marker), Some(true), Some(&marker))]
+    );
+    assert!(out.errors().is_empty());
+    assert!(get.is_ok(), "{get:?}");
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+#[tokio::test]
+async fn delete_objects_mixed_entries_in_order() {
+    let t = case("delete_objects_mixed_entries_in_order").await;
+    let bucket = versioned_bucket(&t).await;
+    let a1 = put_version(&t, &bucket, "a", b"a1").await;
+    let b1 = put_version(&t, &bucket, "b", b"b1").await;
+    let b2 = put_version(&t, &bucket, "b", b"b2").await;
+    let out = sdk_delete_versions(
+        &t,
+        &bucket,
+        &[
+            ("b", Some(&b1)),
+            ("a", None),
+            ("b", Some(&b1)),
+            ("a", Some(&b2)),
+        ],
+    )
+    .await;
+    let listed = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    let marker = latest_marker(&listed, "a").expect("a's delete marker is listed");
+    assert_eq!(
+        deleted_entries(&out),
+        [
+            entry("b", Some(&b1), None, None),
+            entry("a", None, Some(true), Some(&marker)),
+            entry("b", Some(&b1), None, None),
+            entry("a", Some(&b2), None, None),
+        ]
+    );
+    assert!(out.errors().is_empty());
+    let mut want = vec![
+        ("b".to_owned(), b2, true, false),
+        ("a".to_owned(), marker, true, true),
+        ("a".to_owned(), a1, false, false),
+    ];
+    want.sort();
+    assert_eq!(shape(&listed), want);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+#[tokio::test]
+async fn delete_objects_suspended_and_unversioned() {
+    let t = case("delete_objects_suspended_and_unversioned").await;
+    let plain = t.fresh_bucket().await;
+    put(&t, &plain, "k", b"x").await;
+    let unversioned = sdk_delete_versions(&t, &plain, &[("k", None)]).await;
+    let suspended_bucket = versioned_bucket(&t).await;
+    put(&t, &suspended_bucket, "k", b"x").await;
+    set_versioning(&t, &suspended_bucket, BucketVersioningStatus::Suspended).await;
+    let suspended = sdk_delete_versions(&t, &suspended_bucket, &[("k", None)]).await;
+    t.destroy_bucket(&plain).await;
+    t.destroy_bucket(&suspended_bucket).await;
+
+    assert_eq!(
+        deleted_entries(&unversioned),
+        [entry("k", None, None, None)]
+    );
+    assert!(unversioned.errors().is_empty());
+    assert_eq!(
+        deleted_entries(&suspended),
+        [entry("k", None, Some(true), Some("null"))]
+    );
+    assert!(suspended.errors().is_empty());
+}
+
+// unverified: per-entry NoSuchVersion error
+#[tokio::test]
+async fn delete_objects_bad_version_id() {
+    let t = case("delete_objects_bad_version_id").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "a", b"1").await;
+    put(&t, &bucket, "b", b"2").await;
+    let before = all_versions(&t, &bucket).await;
+    let out = sdk_delete_versions(
+        &t,
+        &bucket,
+        &[("a", Some("abc")), ("b", None), ("a", Some(""))],
+    )
+    .await;
+    let after = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    let errors: Vec<_> = out
+        .errors()
+        .iter()
+        .map(|e| (e.key(), e.version_id(), e.code(), e.message()))
+        .collect();
+    let missing = Some("The specified version does not exist.");
+    assert_eq!(
+        errors,
+        [
+            (Some("a"), Some("abc"), Some("NoSuchVersion"), missing),
+            (Some("a"), Some(""), Some("NoSuchVersion"), missing),
+        ]
+    );
+    let marker = latest_marker(&after, "b");
+    assert!(marker.is_some(), "{after:?}");
+    assert_eq!(
+        deleted_entries(&out),
+        [entry("b", None, Some(true), marker.as_deref())]
+    );
+    let of_a = |listed: &[Listed]| -> Vec<Listed> {
+        listed.iter().filter(|l| l.key == "a").cloned().collect()
+    };
+    assert_eq!(of_a(&after), of_a(&before));
 }

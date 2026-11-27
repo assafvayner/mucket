@@ -490,39 +490,73 @@ pub(crate) async fn delete_objects(
         return Err(s3_error!(MalformedXML));
     }
     let quiet = delete.quiet.unwrap_or(false);
-    let (targets, positions): (Vec<(String, VersionSelector)>, Vec<usize>) = delete
+    let checked: Vec<Result<VersionSelector, DeleteError>> = delete
         .objects
         .iter()
-        .enumerate()
-        .filter(|(_, object)| object.key.len() <= MAX_KEY_LEN)
-        .map(|(i, object)| ((object.key.clone(), VersionSelector::Latest), i))
-        .unzip();
+        .map(|object| {
+            if object.key.len() > MAX_KEY_LEN {
+                return Err(DeleteError {
+                    code: Some(S3ErrorCode::KeyTooLongError.as_str().to_owned()),
+                    key: Some(object.key.clone()),
+                    message: Some("Your key is too long".to_owned()),
+                    version_id: None,
+                });
+            }
+            selector(object.version_id.as_deref()).map_err(|_| DeleteError {
+                code: Some(S3ErrorCode::NoSuchVersion.as_str().to_owned()),
+                key: Some(object.key.clone()),
+                message: Some("The specified version does not exist.".to_owned()),
+                version_id: object.version_id.clone(),
+            })
+        })
+        .collect();
+    let targets: Vec<(String, VersionSelector)> = delete
+        .objects
+        .iter()
+        .zip(&checked)
+        .filter_map(|(object, check)| Some((object.key.clone(), check.as_ref().ok()?.clone())))
+        .collect();
     let removed = s3
         .store
         .delete_objects(&bucket, targets)
         .await
         .map_err(to_s3_error)?;
-    debug_assert_eq!(removed.len(), positions.len());
 
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
-    let mut valid = positions.into_iter().peekable();
-    for (i, object) in delete.objects.into_iter().enumerate() {
-        if valid.next_if_eq(&i).is_some() {
-            if !quiet {
-                deleted.push(DeletedObject {
-                    key: Some(object.key),
-                    ..Default::default()
-                });
-            }
-        } else {
-            errors.push(DeleteError {
-                code: Some(S3ErrorCode::KeyTooLongError.as_str().to_owned()),
-                key: Some(object.key),
-                message: Some("Your key is too long".to_owned()),
-                version_id: None,
-            });
+    let mut removed = removed.into_iter();
+    for (object, check) in delete.objects.into_iter().zip(checked) {
+        if let Err(error) = check {
+            errors.push(error);
+            continue;
         }
+        let deletion = removed.next().ok_or_else(|| s3_error!(InternalError))?;
+        if quiet {
+            continue;
+        }
+        let key = Some(object.key);
+        deleted.push(match deletion {
+            Deletion::Plain { .. } => DeletedObject {
+                key,
+                ..Default::default()
+            },
+            Deletion::MarkerCreated { version_id } => DeletedObject {
+                key,
+                delete_marker: Some(true),
+                delete_marker_version_id: Some(version_id),
+                ..Default::default()
+            },
+            Deletion::VersionRemoved {
+                version_id,
+                was_marker,
+                ..
+            } => DeletedObject {
+                key,
+                delete_marker: was_marker.then_some(true),
+                delete_marker_version_id: was_marker.then(|| version_id.clone()),
+                version_id: Some(version_id),
+            },
+        });
     }
     Ok(S3Response::new(DeleteObjectsOutput {
         deleted: (!deleted.is_empty()).then_some(deleted),
