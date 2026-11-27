@@ -642,8 +642,7 @@ impl Store {
                         is_delete_marker: false,
                     },
                 )?;
-                tx.commit()?;
-                Ok(pushed)
+                Ok(tx.commit().map(|()| pushed))
             })
             .await;
 
@@ -651,7 +650,11 @@ impl Store {
             version_id,
             removed,
         } = match committed {
-            Ok(pushed) => pushed,
+            Ok(Ok(pushed)) => pushed,
+            Ok(Err(commit)) => {
+                tracing::warn!(blob_id, error = %commit, "commit failed; new blob left to GC");
+                return Err(commit.into());
+            }
             Err(e) => {
                 self.unlink_blob(&bucket.uuid, &blob_id).await;
                 return Err(e);

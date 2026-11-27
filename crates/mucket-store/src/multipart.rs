@@ -396,13 +396,16 @@ impl Store {
                         row.crc64nvme,
                     ],
                 )?;
-                tx.commit()?;
-                Ok(old)
+                Ok(tx.commit().map(|()| old))
             })
             .await;
 
         let old = match committed {
-            Ok(old) => old,
+            Ok(Ok(old)) => old,
+            Ok(Err(commit)) => {
+                tracing::warn!(blob_id, error = %commit, "commit failed; new part blob left to GC");
+                return Err(commit.into());
+            }
             Err(e) => {
                 self.unlink_blob(&bucket.uuid, &blob_id).await;
                 return Err(e);

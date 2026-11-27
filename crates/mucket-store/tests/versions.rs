@@ -7,8 +7,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::TryStreamExt as _;
 use mucket_store::{
-    Bucket, Deletion, ListQuery, ObjectMeta, ObjectVersion, Store, StoreError, StoreOptions,
-    VersionSelector, Versioning, WriteCondition,
+    Bucket, Deletion, ListQuery, NewPart, ObjectMeta, ObjectVersion, Store, StoreError,
+    StoreOptions, VersionSelector, Versioning, WriteCondition,
 };
 
 const GRACE: Duration = Duration::from_secs(3600);
@@ -894,6 +894,11 @@ enum Fault {
     Install,
     /// The write transaction aborts at its `versions` insert, after any `null` row was removed.
     Transaction,
+    /// The upload-part transaction aborts at its `parts` insert.
+    PartTransaction,
+    /// Every statement succeeds and `COMMIT` fails: the insert leaves a deferred foreign key
+    /// violation that SQLite checks only at commit.
+    Commit,
 }
 
 async fn with_fault<T>(dir: &Path, b: &Bucket, fault: Fault, call: impl Future<Output = T>) -> T {
@@ -907,11 +912,36 @@ async fn with_fault<T>(dir: &Path, b: &Bucket, fault: Fault, call: impl Future<O
                  BEGIN SELECT RAISE(ABORT, 'injected fault'); END",
             )
             .unwrap(),
+        Fault::PartTransaction => conn
+            .execute_batch(
+                "CREATE TRIGGER inject_fault BEFORE INSERT ON parts \
+                 BEGIN SELECT RAISE(ABORT, 'injected fault'); END",
+            )
+            .unwrap(),
+        Fault::Commit => conn
+            .execute_batch(
+                "CREATE TABLE fault_parent (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE fault_child (parent INTEGER \
+                   REFERENCES fault_parent(id) DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TRIGGER inject_fault_versions AFTER INSERT ON versions \
+                 BEGIN INSERT INTO fault_child VALUES (1); END; \
+                 CREATE TRIGGER inject_fault_parts AFTER INSERT ON parts \
+                 BEGIN INSERT INTO fault_child VALUES (1); END;",
+            )
+            .unwrap(),
     }
     let out = call.await;
     match fault {
         Fault::Install => fs::rename(&aside, bucket_dir(dir, b)).unwrap(),
-        Fault::Transaction => conn.execute_batch("DROP TRIGGER inject_fault").unwrap(),
+        Fault::Transaction | Fault::PartTransaction => {
+            conn.execute_batch("DROP TRIGGER inject_fault").unwrap()
+        }
+        Fault::Commit => conn
+            .execute_batch(
+                "DROP TRIGGER inject_fault_versions; DROP TRIGGER inject_fault_parts; \
+                 DROP TABLE fault_child; DROP TABLE fault_parent;",
+            )
+            .unwrap(),
     }
     out
 }
@@ -919,7 +949,9 @@ async fn with_fault<T>(dir: &Path, b: &Bucket, fault: Fault, call: impl Future<O
 fn assert_fault<T: std::fmt::Debug>(fault: Fault, got: Result<T, StoreError>) {
     match (fault, got) {
         (Fault::Install, Err(StoreError::NoSuchBucket)) => {}
-        (Fault::Transaction, Err(e)) if e.to_string().contains("injected fault") => {}
+        (Fault::Transaction | Fault::PartTransaction, Err(e))
+            if e.to_string().contains("injected fault") => {}
+        (Fault::Commit, Err(e)) if e.to_string().contains("FOREIGN KEY constraint failed") => {}
         (fault, other) => panic!("{fault:?}: {other:?}"),
     }
 }
@@ -1097,4 +1129,90 @@ async fn reopen_keeps_the_version_id_key() {
         .query_row("SELECT count(*) FROM secrets", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+/// A write whose `COMMIT` fails may still be durable (WAL recovery can replay a commit frame
+/// whose fsync failed), so its new blob stays on disk; unreferenced, GC removes it after grace.
+#[tokio::test]
+async fn put_failing_at_commit_keeps_new_blob_for_gc() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let s = open_with_grace(dir);
+    let b = bucket(&s, Versioning::Enabled).await;
+    let v1 = put(&s, &b, "k", b"v1").await.version_id;
+    let before = sorted_files(&bucket_dir(dir, &b));
+    let got = with_fault(dir, &b, Fault::Commit, async {
+        put_if(&s, &b, "k", b"new", WriteCondition::Always).await
+    })
+    .await;
+    assert_fault(Fault::Commit, got);
+    assert_eq!(rows(dir, "k"), [(v1.clone(), true, false)]);
+    let after = sorted_files(&bucket_dir(dir, &b));
+    assert_eq!(after.len(), before.len() + 1, "{after:?}");
+    let new: Vec<&PathBuf> = after.iter().filter(|f| !before.contains(f)).collect();
+    assert_eq!(fs::read(new[0]).unwrap(), b"new");
+    assert_invariant(&s).await;
+
+    drop(s);
+    let s = open_with_grace(dir);
+    let b = s.get_bucket("b").await.unwrap();
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    age_all(&bucket_dir(dir, &b), 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 1);
+    assert_eq!(sorted_files(&bucket_dir(dir, &b)), before);
+    assert_eq!(get_bytes(&s, &b, "k", &by_id(&s, &v1)).await, b"v1");
+}
+
+/// UploadPart: a fault inside the transaction unlinks the new part blob at once; a failed
+/// `COMMIT` keeps it for GC.
+#[tokio::test]
+async fn upload_part_unlinks_its_blob_only_before_commit() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let s = open_with_grace(dir);
+    let b = bucket(&s, Versioning::Enabled).await;
+    let up = s
+        .create_upload(&b, "k", ObjectMeta::default(), None)
+        .await
+        .unwrap();
+    let part = |bytes: &'static [u8]| {
+        let s = s.clone();
+        async move {
+            let mut w = s.begin_blob().await.unwrap();
+            w.write(bytes).await.unwrap();
+            NewPart {
+                blob: w.finish().await.unwrap(),
+                checksum: None,
+                crc64nvme: String::new(),
+            }
+        }
+    };
+    let p = part(b"aborted").await;
+    let got = with_fault(dir, &b, Fault::PartTransaction, async {
+        s.upload_part(&b, "k", &up.upload_id, 1, p).await
+    })
+    .await;
+    assert_fault(Fault::PartTransaction, got);
+    assert!(files_under(&bucket_dir(dir, &b)).is_empty());
+
+    let p = part(b"commit-failed").await;
+    let got = with_fault(dir, &b, Fault::Commit, async {
+        s.upload_part(&b, "k", &up.upload_id, 1, p).await
+    })
+    .await;
+    assert_fault(Fault::Commit, got);
+    let kept = files_under(&bucket_dir(dir, &b));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read(&kept[0]).unwrap(), b"commit-failed");
+    assert!(
+        s.list_parts(&b, "k", &up.upload_id, 0, 1000)
+            .await
+            .unwrap()
+            .1
+            .is_empty()
+    );
+
+    age_all(&bucket_dir(dir, &b), 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 1);
+    assert!(files_under(&bucket_dir(dir, &b)).is_empty());
 }
