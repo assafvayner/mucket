@@ -5,6 +5,8 @@
 Mucket is a small, single-node, S3-compatible object store written in Rust that keeps its data on the local filesystem.
 Its goal is fidelity to real AWS S3 behavior on the surface it implements, with every deviation written down.
 
+**Versioning.** A bucket is Unversioned until `PutBucketVersioning` sets it to Enabled or Suspended; once Enabled it can be Suspended but never returns to Unversioned. Version ids are 32 URL-safe characters (`[A-Za-z0-9._]`); objects written while the bucket is Unversioned or Suspended have the version id `null`, and a Suspended write replaces the existing `null` version. A `DeleteObject` without a `versionId` in an Enabled or Suspended bucket adds a delete marker that hides the object; deleting the marker by its `versionId` brings the previous version back, and deleting any version by `versionId` removes it permanently. `ListObjectVersions` lists every version and delete marker, and `versionId` selects a version on GET, HEAD, DELETE, DeleteObjects, copy sources, tagging and GetObjectAttributes. MFA delete, lifecycle expiration of noncurrent versions and object lock are not implemented, so noncurrent versions are kept until deleted by `versionId`, and emptying a versioned bucket for `DeleteBucket` means deleting every version and delete marker.
+
 ## Running
 
 ```bash
@@ -44,7 +46,7 @@ fsync = true
 
 The server speaks HTTP/1.1 only (no HTTP/2, including h2c); a connection that does not deliver complete request headers within 30 seconds, including an idle keep-alive connection, is closed, and at most 1024 connections are served at once.
 
-`GET /-/health` answers `200 ok` (and `HEAD /-/health` a bodiless `200`) without authentication. `mucket healthcheck` loads the same configuration, sends `GET /-/health` to the configured API port (on loopback when the listen address is `0.0.0.0` or `::`), and exits 0 on a `200` within 3 seconds, 1 otherwise. Any other argument prints a usage message and exits 2. SIGTERM or SIGINT stops accepting connections, drains in-flight requests (at most 30 seconds), checkpoints the metadata database and exits 0. Exit code 2 means invalid configuration; exit code 1 means a startup failure, such as a data directory that is in use by another process, not writable, or written by a newer version.
+`GET /-/health` answers `200 ok` (and `HEAD /-/health` a bodiless `200`) without authentication. `mucket healthcheck` loads the same configuration, sends `GET /-/health` to the configured API port (on loopback when the listen address is `0.0.0.0` or `::`), and exits 0 on a `200` within 3 seconds, 1 otherwise. Any other argument prints a usage message and exits 2. SIGTERM or SIGINT stops accepting connections, drains in-flight requests (at most 30 seconds), checkpoints the metadata database and exits 0. A request is answered only after its write is committed, so after a clean stop, a SIGKILL or a crash (and, with `fsync` on, a power loss) a restarted server has every acknowledged object version, delete marker and versioning state, with the same version ids, and an interrupted write left either nothing or the complete new version. Exit code 2 means invalid configuration; exit code 1 means a startup failure, such as a data directory that is in use by another process, not writable, or written by a newer version.
 
 Example with the AWS CLI:
 

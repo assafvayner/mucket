@@ -237,4 +237,23 @@ mod tests {
             assert_eq!(support(op), Some(Support::Implemented), "{op}");
         }
     }
+
+    #[test]
+    fn plan_three_surface() {
+        for op in [
+            "GetBucketVersioning",
+            "ListObjectVersions",
+            "PutBucketVersioning",
+        ] {
+            assert_eq!(support(op), Some(Support::Implemented), "{op}");
+        }
+        for op in [
+            "PutObjectLockConfiguration",
+            "PutObjectRetention",
+            "PutObjectLegalHold",
+            "PutBucketLifecycleConfiguration",
+        ] {
+            assert_eq!(support(op), Some(Support::NotImplemented), "{op}");
+        }
+    }
 }

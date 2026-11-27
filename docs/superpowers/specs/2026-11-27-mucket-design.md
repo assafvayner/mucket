@@ -82,7 +82,7 @@ The owner picked `s3s` + opaque blobs/SQLite.
 - **Bucket:** `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListBuckets`, `GetBucketLocation`.
 - **Object:** `PutObject`, `GetObject` (range, conditionals, `partNumber`, `response-*` overrides), `HeadObject`, `DeleteObject`, `DeleteObjects`, `CopyObject`, `ListObjectsV2`, `ListObjects`, `GetObjectAttributes`.
 - **Multipart:** `CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts`, `ListMultipartUploads`.
-- **Versioning:** `PutBucketVersioning`, `GetBucketVersioning`, `ListObjectVersions`; `versionId` on Get/Head/Delete/Copy-source/tagging/attributes; delete markers; suspended-state `null` version semantics.
+- **Versioning:** `PutBucketVersioning`, `GetBucketVersioning`, `ListObjectVersions`; `versionId` on Get/Head/Delete, `DeleteObjects` entries, the copy source of `CopyObject` and `UploadPartCopy`, tagging and attributes; delete markers; suspended-state `null` version semantics. MFA delete (`MfaDelete`, `x-amz-mfa`) → `NotImplemented`.
 - **Tagging:** object tagging (Get/Put/Delete, `x-amz-tagging`, `x-amz-tagging-count`); bucket tagging **[call]**.
 - **Policy:** `PutBucketPolicy`, `GetBucketPolicy`, `DeleteBucketPolicy`, `GetBucketPolicyStatus`.
 - **Block Public Access:** `PutPublicAccessBlock`, `GetPublicAccessBlock`, `DeletePublicAccessBlock`, enforced as S3 does: `BlockPublicPolicy` rejects a public policy on `PutBucketPolicy`; `RestrictPublicBuckets` denies anonymous access under a public policy. The two ACL flags are stored and returned; with ACLs absent they have nothing to act on. New buckets get all four flags **on**, as on AWS, unless `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off` (§11).
@@ -163,7 +163,7 @@ IAM and STS requests arrive on the API listener and are told apart from S3 by th
 `rusqlite` (bundled SQLite), one writer connection, a small reader pool, calls made off the async runtime. Tables, in outline:
 
 - `buckets` — name, uuid, created, versioning state, and one column per stored config document (policy, cors, website, tags).
-- `versions` — bucket, key (BLOB; SQLite's default BLOB ordering is byte order = S3's UTF-8 binary order), version id, monotonic sequence, is-latest, is-delete-marker, size, ETag, checksums + checksum type, storage class, system headers (`Content-Type`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`, website redirect), user metadata, tags, last-modified, and either one blob id or a part manifest.
+- `versions` — bucket, key (BLOB; SQLite's default BLOB ordering is byte order = S3's UTF-8 binary order), version id, monotonic sequence, is-latest (a stored copy of 'highest sequence of the key', kept for the current-objects listing index), is-delete-marker, size, ETag, checksums + checksum type, storage class, system headers (`Content-Type`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`, website redirect), user metadata, tags, last-modified, and either one blob id or a part manifest (neither for a delete marker).
 - `uploads`, `parts` — in-progress multipart state.
 - `users`, `access_keys`, `user_policies`, `roles`, `role_policies`, `sts_sessions`.
 
@@ -185,7 +185,7 @@ Version ids are 32 characters of `[A-Za-z0-9._]`: 16 random bytes (CSPRNG) follo
 
 - Strong read-after-write and list-after-write consistency, as S3 has.
 - Concurrent writers to one key: last commit wins; conditional writes are decided inside the transaction.
-- **Listing:** index range scan. With a delimiter, after emitting a common prefix the scan seeks past it instead of walking its contents. Continuation tokens are opaque. `max-keys` capped at 1000. `encoding-type=url` supported. `ListObjectVersions` pages on (key, version) markers.
+- **Listing:** index range scan. With a delimiter, after emitting a common prefix the scan seeks past it instead of walking its contents. Continuation tokens are opaque. `max-keys` capped at 1000. `encoding-type=url` supported. `ListObjectVersions` pages on (key, version) markers; `NextKeyMarker` / `NextVersionIdMarker` name the last returned entry, and a marker naming a since-deleted version still resolves.
 - **Multipart:** re-uploading a part number replaces it. `Complete` validates part order, ETags, and the 5 MiB minimum on all but the last part, then stores a manifest of part blobs — no concatenation. Ranged and `partNumber` reads walk the manifest. S3's limits apply: 10,000 parts, 5 GiB per part or single PUT, 5 TiB per object.
 
 ## 8. Identity, credentials, authorization
@@ -301,6 +301,7 @@ Known deviations at design time:
 6. SSE-S3 is reported but data is not encrypted at rest.
 7. The container image creates buckets with Block Public Access off; the binary's default matches AWS.
 8. IAM and STS APIs are a working subset, not an exact replica.
+9. `ListObjectVersions` returns every `DeleteMarker` element before every `Version` element (s3s serialization); S3 interleaves them. SDK clients see no difference.
 
 ## 13. Suggested build order
 
