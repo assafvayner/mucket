@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::LazyLock;
+use std::sync::atomic::Ordering;
 
 use rusqlite::{Connection, OptionalExtension, ToSql, params};
 
@@ -211,9 +212,11 @@ fn lower_bound(
             let null_seq: Option<i64> = conn
                 .prepare_cached(
                     "SELECT seq FROM versions WHERE bucket_id = ?1 AND key = ?2 \
-                     AND version_id = 'null'",
+                     AND version_id = ?3",
                 )?
-                .query_row(params![bucket_id, key.as_bytes()], |r| r.get(0))
+                .query_row(params![bucket_id, key.as_bytes(), NULL_VERSION_ID], |r| {
+                    r.get(0)
+                })
                 .optional()?;
             match null_seq {
                 Some(below) => Lower::Tail { key, below },
@@ -299,6 +302,9 @@ impl Store {
                 Ok((page, scan.rows_fetched))
             })
             .await?;
+        self.inner
+            .list_rows_fetched
+            .store(fetched, Ordering::Relaxed);
         tracing::debug!(
             bucket = %bucket.name,
             versions = page.versions.len(),

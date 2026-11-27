@@ -293,7 +293,7 @@ impl Store {
         Ok(page)
     }
 
-    /// Rows the most recent `list_objects` call fetched from SQLite.
+    /// Rows the most recent `list_objects` or `list_versions` call fetched from SQLite.
     ///
     /// Test instrumentation only: it is a single store-wide value, so it is
     /// racy when lists run concurrently.

@@ -237,7 +237,12 @@ async fn delimiter_groups_and_counts_once() {
         delimiter: Some("/".to_owned()),
         ..q(key_marker, None, max_keys)
     };
+    for i in 0..300 {
+        put(&s, &b, &format!("c/x{i:03}")).await;
+    }
     let p = s.list_versions(&b, with_delim(None, 1000)).await.unwrap();
+    let fetched = s.last_list_rows_fetched();
+    assert!((1..30).contains(&fetched), "fetched {fetched} rows");
     let mut want = e[..4].to_vec();
     want.extend_from_slice(&e[7..]);
     assert_eq!(entries(&p), want);
@@ -343,4 +348,94 @@ async fn zero_limits_still_check_the_bucket() {
         s.list_uploads(&b, uploads).await,
         Err(StoreError::NoSuchBucket)
     ));
+}
+
+#[tokio::test]
+async fn pages_inside_one_key() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("b").await.unwrap();
+    s.set_bucket_versioning(&b, true).await.unwrap();
+    let mut want = Vec::new();
+    for _ in 0..10 {
+        want.push(entry("k", &put(&s, &b, "k").await));
+    }
+    want.reverse();
+    want.push(entry("l", &put(&s, &b, "l").await));
+    let mut all = Vec::new();
+    let mut sizes = Vec::new();
+    let (mut key, mut vid) = (None, None);
+    loop {
+        let p = s
+            .list_versions(&b, q(key.as_deref(), vid.as_deref(), 3))
+            .await
+            .unwrap();
+        sizes.push(p.versions.len());
+        all.extend(entries(&p));
+        if !p.is_truncated {
+            break;
+        }
+        key = p.next_key_marker;
+        vid = p.next_version_id_marker;
+    }
+    assert_eq!(sizes, [3, 3, 3, 2]);
+    assert_eq!(all, want);
+}
+
+#[tokio::test]
+async fn key_marker_of_a_vanished_key() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let (b, e) = fixture(&s).await;
+    let p = s
+        .list_versions(&b, q(Some("bb"), None, 1000))
+        .await
+        .unwrap();
+    assert_eq!(entries(&p), e[4..]);
+    for x in &e[..2] {
+        delete_found(&s, &b, x).await;
+    }
+    let p = s.list_versions(&b, q(Some("a"), None, 1000)).await.unwrap();
+    assert_eq!(entries(&p), e[2..]);
+    let p = s
+        .list_versions(&b, q(Some("a"), Some(&e[0].1), 1000))
+        .await
+        .unwrap();
+    assert_eq!(entries(&p), e[2..]);
+}
+
+#[tokio::test]
+async fn key_marker_outside_the_prefix() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let (b, e) = fixture(&s).await;
+    let with_prefix = |key_marker| VersionListQuery {
+        prefix: "c/".to_owned(),
+        ..q(Some(key_marker), None, 1000)
+    };
+    let p = s.list_versions(&b, with_prefix("a")).await.unwrap();
+    assert_eq!(entries(&p), e[4..7]);
+    let p = s.list_versions(&b, with_prefix("z")).await.unwrap();
+    assert!(p.versions.is_empty() && p.common_prefixes.is_empty() && !p.is_truncated);
+}
+
+#[tokio::test]
+async fn version_marker_inside_a_common_prefix_is_ignored() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let (b, e) = fixture(&s).await;
+    for (key, version_id) in [&e[4], &e[5], &e[6]] {
+        let p = s
+            .list_versions(
+                &b,
+                VersionListQuery {
+                    delimiter: Some("/".to_owned()),
+                    ..q(Some(key), Some(version_id), 1000)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(entries(&p), e[7..], "{key} {version_id}");
+        assert!(p.common_prefixes.is_empty());
+    }
 }
