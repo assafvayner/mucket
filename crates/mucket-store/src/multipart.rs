@@ -511,6 +511,38 @@ impl Store {
         key: &str,
         upload_id: &str,
     ) -> Result<Option<ObjectVersion>, StoreError> {
+        Ok(self
+            .completed(bucket, key, upload_id)
+            .await?
+            .map(|(version, _)| version))
+    }
+
+    /// The version a previous Complete of `upload_id` produced, for a retried Complete listing
+    /// `parts`: `None` if the upload produced no current version, `InvalidPart` if that version
+    /// was completed from other parts.
+    pub async fn retried_completion(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<Option<ObjectVersion>, StoreError> {
+        let Some((version, completed)) = self.completed(bucket, key, upload_id).await? else {
+            return Ok(None);
+        };
+        if completed != parts {
+            return Err(StoreError::InvalidPart);
+        }
+        Ok(Some(version))
+    }
+
+    /// The latest version of `key` produced by `upload_id`, with its `(part number, ETag)` list.
+    async fn completed(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<Option<(ObjectVersion, Vec<(u32, String)>)>, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let key = key.to_owned();
@@ -520,7 +552,7 @@ impl Store {
             .read(move |conn| {
                 let tx = conn.transaction()?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
-                let version = tx
+                let found = tx
                     .prepare_cached(&format!(
                         "SELECT {COLUMNS} FROM versions WHERE bucket_id = ?1 AND key = ?2 \
                          AND is_latest = 1 AND is_delete_marker = 0 AND upload_id = ?3"
@@ -529,7 +561,17 @@ impl Store {
                         from_row(&key, r)
                     })
                     .optional()?;
-                Ok(version.map(|(v, _)| v))
+                let Some((version, stored)) = found else {
+                    return Ok(None);
+                };
+                let parts = tx
+                    .prepare_cached(
+                        "SELECT part_number, etag FROM version_parts WHERE seq = ?1 \
+                         ORDER BY part_number",
+                    )?
+                    .query_map([stored.seq], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Some((version, parts)))
             })
             .await
     }

@@ -914,6 +914,35 @@ async fn complete_is_idempotent_for_retries() {
     );
 }
 
+// unverified: AWS behaviour for a retry listing other parts than the completed ones is unknown
+#[tokio::test]
+async fn complete_retry_with_other_parts_is_invalid_part() {
+    let t = case("complete_retry_with_other_parts_is_invalid_part").await;
+    let bucket = t.fresh_bucket().await;
+    let parts = [filled(5 * MIB, b'a'), b"b".to_vec()];
+    let id = create(&t, &bucket, "k").await;
+    let e1 = upload_part(&t, &bucket, "k", &id, 1, parts[0].clone()).await;
+    let e2 = upload_part(&t, &bucket, "k", &id, 2, parts[1].clone()).await;
+    let done = complete_request(&t, &bucket, "k", &id, &[(1, &e1), (2, &e2)])
+        .send()
+        .await;
+    let subset = complete_request(&t, &bucket, "k", &id, &[(1, &e1)])
+        .send()
+        .await;
+    let same = complete_request(&t, &bucket, "k", &id, &[(1, &e1), (2, &e2)])
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    let expected = multipart_etag(&[&parts[0], &parts[1]]);
+    assert_eq!(done.unwrap().e_tag(), Some(expected.as_str()));
+    assert_eq!(
+        failure(&subset),
+        (Some(400), Some("InvalidPart".to_owned()))
+    );
+    assert_eq!(same.unwrap().e_tag(), Some(expected.as_str()));
+}
+
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
 #[tokio::test]
 async fn complete_conditional_writes() {

@@ -320,15 +320,17 @@ fn completed_output(
     Ok(output)
 }
 
-/// The object a previous Complete of this upload produced, for a retried Complete.
+/// The object a previous Complete of this upload produced from the same parts, for a retried
+/// Complete.
 async fn retried(
     s3: &MucketS3,
     bucket: &Bucket,
     key: &str,
     upload_id: &str,
+    parts: &[(u32, String)],
 ) -> S3Result<ObjectVersion> {
     s3.store
-        .completed_version(bucket, key, upload_id)
+        .retried_completion(bucket, key, upload_id, parts)
         .await
         .map_err(to_s3_error)?
         .ok_or_else(|| s3_error!(NoSuchUpload))
@@ -362,7 +364,7 @@ pub(crate) async fn complete_multipart_upload(
     {
         Ok((_, parts, _)) => parts,
         Err(StoreError::NoSuchUpload) => {
-            let version = retried(s3, &bucket, key, id).await?;
+            let version = retried(s3, &bucket, key, id, &listed).await?;
             let output = completed_output(version, input.bucket, location)?;
             return Ok(S3Response::new(output));
         }
@@ -401,6 +403,7 @@ pub(crate) async fn complete_multipart_upload(
         .iter()
         .map(|p| (p.crc64nvme.as_str(), p.size))
         .collect();
+    let retry_parts = listed.clone();
     let completion = Completion {
         etag: multipart_etag(&parts)?,
         checksum: Some(StoredChecksum {
@@ -414,7 +417,7 @@ pub(crate) async fn complete_multipart_upload(
     };
     let version = match s3.store.complete_upload(&bucket, key, id, completion).await {
         Ok(version) => version,
-        Err(StoreError::NoSuchUpload) => retried(s3, &bucket, key, id).await?,
+        Err(StoreError::NoSuchUpload) => retried(s3, &bucket, key, id, &retry_parts).await?,
         Err(e) => return Err(to_s3_error(e)),
     };
     let output = completed_output(version, input.bucket, location)?;

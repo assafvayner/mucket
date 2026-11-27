@@ -550,3 +550,46 @@ async fn removed_part_file_is_a_stream_error() {
     assert!(failed, "stream ended cleanly after {read} bytes");
     assert_eq!(read, 8);
 }
+
+#[tokio::test]
+async fn retried_completion_must_list_the_completed_parts() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let (id, parts) = upload_all(&s, &b, "k", &[b"p1".to_vec(), b"p2".to_vec()]).await;
+    let listed = completion(&[&parts[0], &parts[1]]).parts;
+    assert!(
+        s.retried_completion(&b, "k", &id, &listed)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let done = s
+        .complete_upload(&b, "k", &id, completion(&[&parts[0], &parts[1]]))
+        .await
+        .unwrap();
+    let same = s
+        .retried_completion(&b, "k", &id, &listed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(same.etag, done.etag);
+    let mut wrong_etag = listed.clone();
+    wrong_etag[1].1 = "0".repeat(32);
+    for (what, parts) in [
+        ("subset", listed[..1].to_vec()),
+        ("wrong etag", wrong_etag),
+        (
+            "extra part",
+            [listed.clone(), vec![(3, parts[0].etag.clone())]].concat(),
+        ),
+    ] {
+        assert!(
+            matches!(
+                s.retried_completion(&b, "k", &id, &parts).await,
+                Err(StoreError::InvalidPart)
+            ),
+            "{what}"
+        );
+    }
+}

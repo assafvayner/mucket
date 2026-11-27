@@ -553,6 +553,11 @@ verified = false
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "PutObject"]
 verified = false
 
+# unverified: AWS behaviour for a retry listing other parts than the completed ones is unknown
+[complete_retry_with_other_parts_is_invalid_part]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
+verified = false
+
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
 [complete_conditional_writes]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "PutObject"]
