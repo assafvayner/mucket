@@ -2,7 +2,8 @@ FROM rust:1.100-bookworm AS build
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends musl-tools \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add "$(uname -m)-unknown-linux-musl"
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -15,7 +16,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     set -eux; \
     arch="$(uname -m)"; \
     target="${arch}-unknown-linux-musl"; \
-    rustup target add "${target}"; \
     export "CC_$(echo "${target}" | tr - _)=musl-gcc"; \
     cargo build --release --locked -p mucket --target "${target}"; \
     mkdir -p /rootfs/usr/local/bin /rootfs/data; \
