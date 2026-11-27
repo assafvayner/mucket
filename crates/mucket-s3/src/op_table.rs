@@ -84,7 +84,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("GetObject", Support::Implemented),
     ("GetObjectAcl", Support::NotImplemented),
     ("GetObjectAnnotation", Support::NotImplemented),
-    ("GetObjectAttributes", Support::NotImplemented),
+    ("GetObjectAttributes", Support::Implemented),
     ("GetObjectLegalHold", Support::NotImplemented),
     ("GetObjectLockConfiguration", Support::NotImplemented),
     ("GetObjectRetention", Support::NotImplemented),
@@ -230,6 +230,7 @@ mod tests {
             "ListParts",
             "ListMultipartUploads",
             "CompleteMultipartUpload",
+            "GetObjectAttributes",
         ] {
             assert_eq!(support(op), Some(Support::Implemented), "{op}");
         }

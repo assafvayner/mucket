@@ -1484,3 +1484,161 @@ async fn finished_uploads_are_not_listed() {
 
     assert_eq!(upload_pairs(&listed), [("open".to_owned(), open)]);
 }
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+// unverified: the status and message of partNumber combined with Range, and partNumber=0.
+#[tokio::test]
+async fn get_and_head_part_number() {
+    let t = case("get_and_head_part_number").await;
+    let bucket = t.fresh_bucket().await;
+    let parts = [filled(5 * MIB, b'a'), filled(5 * MIB, b'b'), b"c".to_vec()];
+    let object_etag = multipart_put(&t, &bucket, "k", &parts).await;
+    let get = t
+        .client
+        .get_object()
+        .bucket(&bucket)
+        .key("k")
+        .part_number(2)
+        .send()
+        .await;
+    let head = t
+        .client
+        .head_object()
+        .bucket(&bucket)
+        .key("k")
+        .part_number(3)
+        .send()
+        .await;
+    let raw_get = |query: &'static str| {
+        t.raw()
+            .request(Method::GET, &format!("/{bucket}/k?{query}"))
+            .send()
+    };
+    let beyond = raw_get("partNumber=4").await;
+    let zero = raw_get("partNumber=0").await;
+    let too_big = raw_get("partNumber=10001").await;
+    let with_range = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k?partNumber=1"))
+        .header("range", "bytes=0-1")
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    let get = get.unwrap();
+    assert_eq!(get.content_range(), Some("bytes 5242880-10485759/10485761"));
+    assert_eq!(get.parts_count(), Some(3));
+    assert_eq!(get.e_tag(), Some(object_etag.as_str()));
+    assert_eq!(get.content_length(), Some(5 * MIB as i64));
+    let body = get.body.collect().await.unwrap().to_vec();
+    assert!(body == parts[1], "partNumber=2 body differs from part 2");
+    let head = head.unwrap();
+    assert_eq!(head.content_length(), Some(1));
+    assert_eq!(
+        head.content_range(),
+        Some("bytes 10485760-10485760/10485761")
+    );
+    assert_eq!(head.parts_count(), Some(3));
+    assert_eq!(head.e_tag(), Some(object_etag.as_str()));
+    assert_error(
+        &beyond,
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "InvalidPartNumber",
+        "partNumber=4",
+    );
+    assert_error(
+        &zero,
+        StatusCode::BAD_REQUEST,
+        "InvalidArgument",
+        "partNumber=0",
+    );
+    assert_error(
+        &too_big,
+        StatusCode::BAD_REQUEST,
+        "InvalidArgument",
+        "partNumber=10001",
+    );
+    assert_error(
+        &with_range,
+        StatusCode::BAD_REQUEST,
+        "InvalidRequest",
+        "partNumber with Range",
+    );
+}
+
+// source: https://bugs.launchpad.net/swift/+bug/1735284
+#[tokio::test]
+async fn part_number_on_single_part_object() {
+    let t = case("part_number_on_single_part_object").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"hello world").await;
+    let first = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k?partNumber=1"))
+        .send()
+        .await;
+    let first_head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k?partNumber=1"))
+        .send()
+        .await;
+    let second = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k?partNumber=2"))
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(first.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(first.body.as_ref(), b"hello world");
+    assert_eq!(first.header("content-range"), Some("bytes 0-10/11"));
+    assert_eq!(first.header("x-amz-mp-parts-count"), None);
+    assert_eq!(first_head.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(first_head.header("content-length"), Some("11"));
+    assert_error(
+        &second,
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "InvalidPartNumber",
+        "partNumber=2",
+    );
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+#[tokio::test]
+async fn get_and_head_unsupported_inputs_are_501() {
+    let t = case("get_and_head_unsupported_inputs_are_501").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"x").await;
+    let mut results = Vec::new();
+    for (what, query, header) in [
+        ("versionId", "versionId=null", None),
+        (
+            "SSE-C",
+            "",
+            Some(("x-amz-server-side-encryption-customer-algorithm", "AES256")),
+        ),
+        (
+            "request payer",
+            "",
+            Some(("x-amz-request-payer", "requester")),
+        ),
+    ] {
+        for method in [Method::GET, Method::HEAD] {
+            let mut req = t
+                .raw()
+                .request(method.clone(), &format!("/{bucket}/k?{query}"));
+            if let Some((name, value)) = header {
+                req = req.header(name, value);
+            }
+            results.push((what, method, req.send().await));
+        }
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (what, method, resp) in results {
+        assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED, "{what} {method}");
+    }
+}

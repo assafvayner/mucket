@@ -2,7 +2,7 @@ use std::ops;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
-use mucket_store::{ChecksumKind, ObjectVersion, WriteCondition};
+use mucket_store::{ChecksumKind, ObjectVersion, StoredChecksum, WriteCondition};
 use s3s::dto::{
     ChecksumMode, ETag, ETagCondition, GetObjectInput, GetObjectOutput, HeadObjectInput,
     HeadObjectOutput, Metadata, Range, ServerSideEncryption, StorageClass, StreamingBlob,
@@ -211,35 +211,63 @@ pub(crate) struct ObjectHeaders {
     last_modified: Timestamp,
     metadata: Option<Metadata>,
     checksum: Option<(Algo, String, ChecksumKind)>,
+    parts_count: Option<i32>,
     storage_class: Option<String>,
     tag_count: usize,
 }
 
-/// The stored full-object checksum, returned only with `x-amz-checksum-mode: ENABLED` on a
+fn checksum_enabled(mode: Option<&ChecksumMode>) -> bool {
+    mode.is_some_and(|m| m.as_str() == ChecksumMode::ENABLED)
+}
+
+fn stored_algo(stored: &StoredChecksum) -> S3Result<Algo> {
+    Algo::from_s3_name(&stored.algo).ok_or_else(|| {
+        S3Error::internal_error(std::io::Error::other(format!(
+            "stored checksum algorithm {:?} is unknown",
+            stored.algo
+        )))
+    })
+}
+
+fn stored_checksum(version: &ObjectVersion) -> S3Result<Option<(Algo, String, ChecksumKind)>> {
+    version
+        .meta
+        .checksum
+        .as_ref()
+        .map(|stored| Ok((stored_algo(stored)?, stored.value.clone(), stored.kind)))
+        .transpose()
+}
+
+/// The stored object checksum, returned only with `x-amz-checksum-mode: ENABLED` on a
 /// whole-object read.
 fn returned_checksum(
     version: &ObjectVersion,
     range: Option<&ops::Range<u64>>,
     mode: Option<&ChecksumMode>,
 ) -> S3Result<Option<(Algo, String, ChecksumKind)>> {
-    let enabled = mode.is_some_and(|m| m.as_str() == ChecksumMode::ENABLED);
-    if !enabled || range.is_some() {
+    if !checksum_enabled(mode) || range.is_some() {
         return Ok(None);
     }
-    version
-        .meta
-        .checksum
-        .as_ref()
-        .map(|stored| {
-            let name = &stored.algo;
-            let algo = Algo::from_s3_name(name).ok_or_else(|| {
-                S3Error::internal_error(std::io::Error::other(format!(
-                    "stored checksum algorithm {name:?} is unknown"
-                )))
-            })?;
-            Ok((algo, stored.value.clone(), stored.kind))
-        })
-        .transpose()
+    stored_checksum(version)
+}
+
+/// The checksum of one part read: the whole object's for a single-blob object, the part's own
+/// for a composite multipart upload, none for a full-object one.
+fn part_checksum(
+    version: &ObjectVersion,
+    part: Option<&str>,
+) -> S3Result<Option<(Algo, String, ChecksumKind)>> {
+    if version.parts_count.is_none() {
+        return stored_checksum(version);
+    }
+    match (&version.meta.checksum, part) {
+        (Some(stored), Some(value)) if stored.kind == ChecksumKind::Composite => Ok(Some((
+            stored_algo(stored)?,
+            value.to_owned(),
+            ChecksumKind::Composite,
+        ))),
+        _ => Ok(None),
+    }
 }
 
 impl ObjectHeaders {
@@ -274,6 +302,7 @@ impl ObjectHeaders {
                 .or_else(|| stored(CONTENT_LANGUAGE)),
             content_length: i64::try_from(length).map_err(S3Error::internal_error)?,
             content_range: range
+                .filter(|r| r.end > r.start)
                 .map(|r| format!("bytes {}-{}/{}", r.start, r.end - 1, version.size)),
             content_type: overrides
                 .content_type
@@ -284,9 +313,30 @@ impl ObjectHeaders {
             last_modified: last_modified(version),
             metadata: (!metadata.is_empty()).then_some(metadata),
             checksum: returned_checksum(version, range, checksum_mode)?,
+            parts_count: None,
             storage_class: version.meta.storage_class.clone(),
             tag_count: version.meta.tags.len(),
         })
+    }
+
+    /// Marks the response as a `partNumber` read of `version`: `x-amz-mp-parts-count` for a
+    /// multipart object, and with checksum mode the part's checksum.
+    pub(crate) fn for_part(
+        mut self,
+        version: &ObjectVersion,
+        part_checksum_value: Option<&str>,
+        checksum_mode: Option<&ChecksumMode>,
+    ) -> S3Result<Self> {
+        self.parts_count = version
+            .parts_count
+            .map(|n| i32::try_from(n).map_err(S3Error::internal_error))
+            .transpose()?;
+        self.checksum = if checksum_enabled(checksum_mode) {
+            part_checksum(version, part_checksum_value)?
+        } else {
+            None
+        };
+        Ok(self)
     }
 
     /// SSE-S3 is a label only: every object is reported as `AES256`, but stored in plaintext.
@@ -312,6 +362,7 @@ impl ObjectHeaders {
             server_side_encryption: Some(Self::sse_s3()),
             storage_class: self.storage_class.map(StorageClass::from),
             tag_count: i32::try_from(self.tag_count).ok().filter(|n| *n > 0),
+            parts_count: self.parts_count,
             ..Default::default()
         };
         if let Some((algo, value, kind)) = self.checksum {
@@ -336,6 +387,7 @@ impl ObjectHeaders {
             metadata: self.metadata,
             server_side_encryption: Some(Self::sse_s3()),
             storage_class: self.storage_class.map(StorageClass::from),
+            parts_count: self.parts_count,
             ..Default::default()
         };
         if let Some((algo, value, kind)) = self.checksum {

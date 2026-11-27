@@ -145,7 +145,7 @@ verified = false
 [unsupported_headers_are_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
 [sse_s3_is_reported]
 ops = ["PutObject", "GetObject", "HeadObject"]
@@ -686,3 +686,52 @@ deviation = "composite-checksum-nonconsecutive-parts: Mucket completes a composi
 ops = ["CreateMultipartUpload", "CompleteMultipartUpload"]
 verified = false
 deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer or x-amz-sdk-checksum-algorithm); S3 support for them unverified"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+# unverified: the status and message of partNumber combined with Range, and of partNumber=0
+[get_and_head_part_number]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
+verified = false
+
+# source: https://bugs.launchpad.net/swift/+bug/1735284
+[part_number_on_single_part_object]
+ops = ["PutObject", "GetObject", "HeadObject"]
+verified = false
+
+# unverified: the part's own checksum for a composite upload and none for a full-object one; sources are silent
+[part_number_checksum_mode]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
+verified = false
+
+[get_and_head_unsupported_inputs_are_501]
+ops = ["GetObject", "HeadObject"]
+verified = false
+deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+
+[attributes_of_single_part_object]
+ops = ["PutObject", "GetObjectAttributes"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectAttributesParts.html
+[attributes_object_parts]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "PutObject", "GetObjectAttributes"]
+verified = false
+
+# source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py
+[attributes_etag_is_unquoted]
+ops = ["PutObject", "GetObjectAttributes"]
+verified = false
+
+[attributes_of_multipart_object_etag]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObjectAttributes"]
+verified = false
+
+# unverified: the error for an invalid x-amz-max-parts and the code for a missing x-amz-object-attributes header
+[attributes_errors]
+ops = ["PutObject", "GetObjectAttributes"]
+verified = false
+
+[attributes_unsupported_inputs_are_501]
+ops = ["PutObject", "GetObjectAttributes"]
+verified = false
+deviation = "object-attributes-unsupported-inputs: Mucket answers 501 NotImplemented for versionId, SSE-C, x-amz-request-payer and x-amz-expected-bucket-owner on GetObjectAttributes; AWS applies them"

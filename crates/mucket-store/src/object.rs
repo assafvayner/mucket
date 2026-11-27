@@ -315,7 +315,7 @@ fn version_exists(
 
 fn manifest(conn: &Connection, seq: i64) -> Result<Vec<ManifestPart>, StoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT part_number, offset, size, blob_id FROM version_parts WHERE seq = ?1 \
+        "SELECT part_number, offset, size, blob_id, checksum_value FROM version_parts WHERE seq = ?1 \
          ORDER BY part_number",
     )?;
     let parts = stmt
@@ -327,6 +327,7 @@ fn manifest(conn: &Connection, seq: i64) -> Result<Vec<ManifestPart>, StoreError
                 offset: offset.max(0) as u64,
                 size: size.max(0) as u64,
                 blob_id: r.get(3)?,
+                checksum: r.get(4)?,
             })
         })?
         .collect::<Result<_, _>>()?;

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Type;
@@ -10,8 +11,8 @@ use crate::error::StoreError;
 use crate::list::{Cursor, find, start_after_cursor, successor};
 use crate::object::{
     COLUMNS, ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, VersionRow, WriteCondition,
-    check_condition, from_ms, from_row, hex, insert_version, json_map, next_seq, remove_latest,
-    to_json,
+    check_condition, from_ms, from_row, hex, insert_version, json_map, latest, next_seq,
+    remove_latest, to_json,
 };
 use crate::open::Store;
 
@@ -37,6 +38,22 @@ pub struct PartInfo {
     pub checksum: Option<String>,
     /// Base64 CRC64NVME of the part, always computed.
     pub crc64nvme: String,
+}
+
+/// One part of a completed object, as GetObjectAttributes lists it.
+#[derive(Clone, Debug)]
+pub struct ObjectPartInfo {
+    pub part_number: u32,
+    pub size: u64,
+    /// Base64 checksum in the upload's algorithm; `None` when the upload had none.
+    pub checksum: Option<String>,
+}
+
+/// Where a part lies in its object, and its stored checksum.
+#[derive(Clone, Debug)]
+pub struct PartLocation {
+    pub range: Range<u64>,
+    pub checksum: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -594,6 +611,94 @@ impl Store {
                 let truncated = parts.len() > max as usize;
                 parts.truncate(max as usize);
                 Ok((upload, parts, truncated))
+            })
+            .await
+    }
+
+    /// The latest version of `key` and where its part `part_number` lies; `None` if it has no such
+    /// part. A single-blob object has one part, the whole object.
+    pub async fn head_part(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        part_number: u32,
+    ) -> Result<(ObjectVersion, Option<PartLocation>), StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let key = key.to_owned();
+        self.inner
+            .db
+            .read(move |conn| {
+                let tx = conn.transaction()?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
+                let (version, stored) =
+                    latest(&tx, bucket_id, &key)?.ok_or(StoreError::NoSuchKey)?;
+                if version.parts_count.is_none() {
+                    let location = (part_number == 1).then_some(PartLocation {
+                        range: 0..version.size,
+                        checksum: None,
+                    });
+                    return Ok((version, location));
+                }
+                let location = tx
+                    .prepare_cached(
+                        "SELECT offset, size, checksum_value FROM version_parts \
+                         WHERE seq = ?1 AND part_number = ?2",
+                    )?
+                    .query_row(params![stored.seq, part_number], |r| {
+                        let offset: i64 = r.get(0)?;
+                        let size: i64 = r.get(1)?;
+                        let start = offset.max(0) as u64;
+                        Ok(PartLocation {
+                            range: start..start + size.max(0) as u64,
+                            checksum: r.get(2)?,
+                        })
+                    })
+                    .optional()?;
+                Ok((version, location))
+            })
+            .await
+    }
+
+    /// Up to `max` parts of the latest version of `key` numbered above `after`, in order; the
+    /// flag says whether more follow. Empty for a single-blob object.
+    pub async fn object_parts(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        after: u32,
+        max: u32,
+    ) -> Result<(ObjectVersion, Vec<ObjectPartInfo>, bool), StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let key = key.to_owned();
+        self.inner
+            .db
+            .read(move |conn| {
+                let tx = conn.transaction()?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
+                let (version, stored) =
+                    latest(&tx, bucket_id, &key)?.ok_or(StoreError::NoSuchKey)?;
+                if version.parts_count.is_none() || max == 0 {
+                    return Ok((version, Vec::new(), false));
+                }
+                let mut parts = tx
+                    .prepare_cached(
+                        "SELECT part_number, size, checksum_value FROM version_parts \
+                         WHERE seq = ?1 AND part_number > ?2 ORDER BY part_number LIMIT ?3",
+                    )?
+                    .query_map(params![stored.seq, after, i64::from(max) + 1], |r| {
+                        let size: i64 = r.get(1)?;
+                        Ok(ObjectPartInfo {
+                            part_number: r.get(0)?,
+                            size: size.max(0) as u64,
+                            checksum: r.get(2)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let truncated = parts.len() > max as usize;
+                parts.truncate(max as usize);
+                Ok((version, parts, truncated))
             })
             .await
     }

@@ -18,6 +18,7 @@ pub(crate) struct ManifestPart {
     pub offset: u64,
     pub size: u64,
     pub blob_id: String,
+    pub checksum: Option<String>,
 }
 
 struct PinEntry {
@@ -215,6 +216,18 @@ impl ObjectReader {
                 .iter()
                 .find(|p| p.part_number == part_number)
                 .map(|p| p.offset..p.offset + p.size),
+        }
+    }
+
+    /// Checksum of part `part_number` in the upload's algorithm; `None` for a single-blob object
+    /// and for uploads without an algorithm.
+    pub fn part_checksum(&self, part_number: u32) -> Option<&str> {
+        match &self.source {
+            Source::Single(_) => None,
+            Source::Parts { manifest, .. } => manifest
+                .iter()
+                .find(|p| p.part_number == part_number)
+                .and_then(|p| p.checksum.as_deref()),
         }
     }
 

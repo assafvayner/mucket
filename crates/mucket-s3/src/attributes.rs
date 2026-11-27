@@ -1,0 +1,148 @@
+use mucket_store::ObjectPartInfo;
+use s3s::dto::{
+    Checksum, ETag, GetObjectAttributesInput, GetObjectAttributesOutput, GetObjectAttributesParts,
+    ObjectAttributes, ObjectPart, StorageClass,
+};
+use s3s::{S3Request, S3Response, S3Result, s3_error};
+
+use crate::MucketS3;
+use crate::checksum::{Algo, set_output_checksum};
+use crate::error::to_s3_error;
+use crate::multipart_ops::{MAX_PARTS, non_negative};
+use crate::object_headers::last_modified;
+use crate::unsupported::check_get_object_attributes;
+
+#[derive(Default)]
+struct Wanted {
+    etag: bool,
+    checksum: bool,
+    object_parts: bool,
+    object_size: bool,
+    storage_class: bool,
+}
+
+impl Wanted {
+    /// Each header value may itself be a comma-separated list.
+    fn parse(attributes: &[ObjectAttributes]) -> S3Result<Self> {
+        let mut wanted = Self::default();
+        for name in attributes
+            .iter()
+            .flat_map(|a| a.as_str().split(','))
+            .map(str::trim)
+        {
+            match name {
+                ObjectAttributes::ETAG => wanted.etag = true,
+                ObjectAttributes::CHECKSUM => wanted.checksum = true,
+                ObjectAttributes::OBJECT_PARTS => wanted.object_parts = true,
+                ObjectAttributes::OBJECT_SIZE => wanted.object_size = true,
+                ObjectAttributes::STORAGE_CLASS => wanted.storage_class = true,
+                _ => {
+                    return Err(s3_error!(
+                        InvalidArgument,
+                        "Invalid attribute name specified."
+                    ));
+                }
+            }
+        }
+        Ok(wanted)
+    }
+}
+
+fn object_part(part: ObjectPartInfo, algo: Option<Algo>) -> ObjectPart {
+    let mut listed = ObjectPart {
+        part_number: Some(part.part_number as i32),
+        size: Some(part.size as i64),
+        ..Default::default()
+    };
+    if let (Some(algo), Some(value)) = (algo, part.checksum) {
+        set_output_checksum!(listed, algo, value);
+    }
+    listed
+}
+
+pub(crate) async fn get_object_attributes(
+    s3: &MucketS3,
+    req: S3Request<GetObjectAttributesInput>,
+) -> S3Result<S3Response<GetObjectAttributesOutput>> {
+    let input = req.input;
+    check_get_object_attributes(&input)?;
+    let wanted = Wanted::parse(&input.object_attributes)?;
+    let max_parts = non_negative(input.max_parts, MAX_PARTS, "x-amz-max-parts")?.min(MAX_PARTS);
+    let marker = non_negative(input.part_number_marker, 0, "x-amz-part-number-marker")?;
+    let bucket = s3
+        .store
+        .get_bucket(&input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    let (version, parts, truncated) = if wanted.object_parts {
+        s3.store
+            .object_parts(&bucket, &input.key, marker as u32, max_parts as u32)
+            .await
+    } else {
+        s3.store
+            .head_object(&bucket, &input.key)
+            .await
+            .map(|version| (version, Vec::new(), false))
+    }
+    .map_err(to_s3_error)?;
+
+    let mut output = GetObjectAttributesOutput {
+        last_modified: Some(last_modified(&version)),
+        ..Default::default()
+    };
+    if wanted.etag {
+        output.e_tag = Some(ETag::Strong(version.etag.clone()));
+    }
+    if wanted.object_size {
+        output.object_size =
+            Some(i64::try_from(version.size).map_err(s3s::S3Error::internal_error)?);
+    }
+    if wanted.storage_class {
+        output.storage_class = Some(StorageClass::from(
+            version
+                .meta
+                .storage_class
+                .clone()
+                .unwrap_or_else(|| StorageClass::STANDARD.to_owned()),
+        ));
+    }
+    let stored_algo = version
+        .meta
+        .checksum
+        .as_ref()
+        .map(|stored| {
+            Algo::from_s3_name(&stored.algo).ok_or_else(|| {
+                s3s::S3Error::internal_error(std::io::Error::other(format!(
+                    "stored checksum algorithm {:?} is unknown",
+                    stored.algo
+                )))
+            })
+        })
+        .transpose()?;
+    if let (true, Some(stored), Some(algo)) = (wanted.checksum, &version.meta.checksum, stored_algo)
+    {
+        let mut checksum = Checksum::default();
+        set_output_checksum!(checksum, algo, stored.value.clone(), stored.kind);
+        output.checksum = Some(checksum);
+    }
+    if let (true, Some(total)) = (wanted.object_parts, version.parts_count) {
+        let has_checksums = parts.iter().any(|p| p.checksum.is_some());
+        let next_marker = truncated
+            .then(|| parts.last().map(|p| p.part_number as i32))
+            .flatten();
+        output.object_parts = Some(GetObjectAttributesParts {
+            total_parts_count: Some(i32::try_from(total).map_err(s3s::S3Error::internal_error)?),
+            part_number_marker: Some(marker),
+            next_part_number_marker: next_marker,
+            max_parts: Some(max_parts),
+            is_truncated: Some(truncated),
+            parts: has_checksums.then(|| {
+                parts
+                    .into_iter()
+                    .map(|part| object_part(part, stored_algo))
+                    .collect()
+            }),
+        });
+    }
+    Ok(S3Response::new(output))
+}

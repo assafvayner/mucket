@@ -2,9 +2,9 @@ use http::HeaderMap;
 use s3s::dto::{
     AbortMultipartUploadInput, CompleteMultipartUploadInput, CreateMultipartUploadInput,
     DeleteBucketTaggingInput, DeleteObjectInput, DeleteObjectTaggingInput, DeleteObjectsInput,
-    GetBucketTaggingInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
-    ListMultipartUploadsInput, ListObjectsInput, ListObjectsV2Input, ListPartsInput,
-    ObjectCannedACL, PutBucketTaggingInput, PutObjectInput, PutObjectTaggingInput,
+    GetBucketTaggingInput, GetObjectAttributesInput, GetObjectInput, GetObjectTaggingInput,
+    HeadObjectInput, ListMultipartUploadsInput, ListObjectsInput, ListObjectsV2Input,
+    ListPartsInput, ObjectCannedACL, PutBucketTaggingInput, PutObjectInput, PutObjectTaggingInput,
     ServerSideEncryption, UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
@@ -171,7 +171,6 @@ macro_rules! check_read_input {
         let input = $input;
         reject_expected_owner(input.expected_bucket_owner.as_ref())?;
         reject(input.version_id.is_some(), "versionId")?;
-        reject(input.part_number.is_some(), "partNumber")?;
         reject(
             input.sse_customer_algorithm.is_some()
                 || input.sse_customer_key.is_some()
@@ -188,6 +187,10 @@ pub fn check_get_object(input: &GetObjectInput) -> S3Result<()> {
 }
 
 pub fn check_head_object(input: &HeadObjectInput) -> S3Result<()> {
+    check_read_input!(input)
+}
+
+pub fn check_get_object_attributes(input: &GetObjectAttributesInput) -> S3Result<()> {
     check_read_input!(input)
 }
 

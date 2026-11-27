@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::StreamExt as _;
+use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
 use mucket_store::{ChecksumKind, ObjectVersion, PendingBlob, Store, StoredChecksum};
 use s3s::dto::{
@@ -265,11 +266,46 @@ fn check_preconditions<T>(
     }
 }
 
+const MAX_PART_NUMBER: i32 = 10_000;
+
+/// The `partNumber` of a read, validated; it excludes `Range`.
+fn requested_part(part_number: Option<i32>, has_range: bool) -> S3Result<Option<u32>> {
+    let Some(number) = part_number else {
+        return Ok(None);
+    };
+    let number = u32::try_from(number)
+        .ok()
+        .filter(|n| (1..=MAX_PART_NUMBER as u32).contains(n))
+        .ok_or_else(|| {
+            s3_error!(
+                InvalidArgument,
+                "Part number must be an integer between 1 and 10000, inclusive"
+            )
+        })?;
+    if has_range {
+        return Err(s3_error!(
+            InvalidRequest,
+            "Cannot specify both Range header and partNumber query parameter"
+        ));
+    }
+    Ok(Some(number))
+}
+
+fn invalid_part_number() -> S3Error {
+    let mut err = S3Error::with_message(
+        S3ErrorCode::Custom("InvalidPartNumber".into()),
+        "The requested partnumber is not satisfiable",
+    );
+    err.set_status_code(StatusCode::RANGE_NOT_SATISFIABLE);
+    err
+}
+
 pub(crate) async fn get_object(
     s3: &MucketS3,
     mut req: S3Request<GetObjectInput>,
 ) -> S3Result<S3Response<GetObjectOutput>> {
     check_get_object(&req.input)?;
+    let part = requested_part(req.input.part_number, req.input.range.is_some())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -286,17 +322,30 @@ pub(crate) async fn get_object(
         req.input.if_unmodified_since.as_ref(),
         &version,
     )?;
-    let range = resolve_range(req.input.range.as_ref(), version.size)?;
+    let (range, part_checksum) = match part {
+        Some(number) => (
+            Some(reader.part_range(number).ok_or_else(invalid_part_number)?),
+            reader.part_checksum(number).map(str::to_owned),
+        ),
+        None => (resolve_range(req.input.range.as_ref(), version.size)?, None),
+    };
 
     let bytes = range.clone().unwrap_or(0..version.size);
     let body = StreamingBlob::wrap(reader.into_stream(bytes, READ_CHUNK));
     let overrides = ResponseOverrides::take_from_get(&mut req.input);
-    let headers = ObjectHeaders::new(
+    let mut headers = ObjectHeaders::new(
         &version,
         range.as_ref(),
         overrides,
         req.input.checksum_mode.as_ref(),
     )?;
+    if part.is_some() {
+        headers = headers.for_part(
+            &version,
+            part_checksum.as_deref(),
+            req.input.checksum_mode.as_ref(),
+        )?;
+    }
     Ok(S3Response::new(headers.into_get_output(body)))
 }
 
@@ -305,30 +354,53 @@ pub(crate) async fn head_object(
     mut req: S3Request<HeadObjectInput>,
 ) -> S3Result<S3Response<HeadObjectOutput>> {
     check_head_object(&req.input)?;
+    let part = requested_part(req.input.part_number, req.input.range.is_some())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
         .await
         .map_err(to_s3_error)?;
-    let version = s3
-        .store
-        .head_object(&bucket, &req.input.key)
-        .await
-        .map_err(to_s3_error)?;
+    let (version, location) = match part {
+        Some(number) => {
+            let (version, location) = s3
+                .store
+                .head_part(&bucket, &req.input.key, number)
+                .await
+                .map_err(to_s3_error)?;
+            (version, Some(location.ok_or_else(invalid_part_number)?))
+        }
+        None => (
+            s3.store
+                .head_object(&bucket, &req.input.key)
+                .await
+                .map_err(to_s3_error)?,
+            None,
+        ),
+    };
     check_preconditions(
         &req,
         req.input.if_modified_since.as_ref(),
         req.input.if_unmodified_since.as_ref(),
         &version,
     )?;
-    let range = resolve_range(req.input.range.as_ref(), version.size)?;
+    let range = match &location {
+        Some(location) => Some(location.range.clone()),
+        None => resolve_range(req.input.range.as_ref(), version.size)?,
+    };
     let overrides = ResponseOverrides::take_from_head(&mut req.input);
-    let headers = ObjectHeaders::new(
+    let mut headers = ObjectHeaders::new(
         &version,
         range.as_ref(),
         overrides,
         req.input.checksum_mode.as_ref(),
     )?;
+    if let Some(location) = &location {
+        headers = headers.for_part(
+            &version,
+            location.checksum.as_deref(),
+            req.input.checksum_mode.as_ref(),
+        )?;
+    }
     Ok(S3Response::new(headers.into_head_output()))
 }
 

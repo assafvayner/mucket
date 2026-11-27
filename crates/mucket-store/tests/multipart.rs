@@ -884,3 +884,87 @@ async fn part_checksums_survive_reopen_into_manifest() {
         ]
     );
 }
+
+async fn complete_three(s: &Store, b: &Bucket, key: &str, sizes: [&[u8]; 3]) {
+    let up = create(s, b, key).await;
+    let mut listed = Vec::new();
+    for (i, bytes) in sizes.iter().enumerate() {
+        let n = i as u32 + 1;
+        let part = upload(s, b, key, &up.upload_id, n, bytes).await;
+        listed.push((n, part.etag));
+    }
+    let list: Vec<(u32, &str)> = listed.iter().map(|(n, e)| (*n, e.as_str())).collect();
+    s.complete_upload(b, key, &up.upload_id, completion(&list, 0))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn head_part_ranges() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    complete_three(&s, &b, "k", [b"abc", b"d", b"efgh"]).await;
+    let range = |loc: Option<mucket_store::PartLocation>| loc.map(|l| l.range);
+    assert_eq!(range(s.head_part(&b, "k", 1).await.unwrap().1), Some(0..3));
+    let (version, second) = s.head_part(&b, "k", 2).await.unwrap();
+    assert_eq!(version.parts_count, Some(3));
+    assert_eq!(range(second), Some(3..4));
+    assert_eq!(range(s.head_part(&b, "k", 3).await.unwrap().1), Some(4..8));
+    assert!(s.head_part(&b, "k", 4).await.unwrap().1.is_none());
+    assert!(s.head_part(&b, "k", 0).await.unwrap().1.is_none());
+
+    let mut w = s.begin_blob().await.unwrap();
+    w.write(b"hello").await.unwrap();
+    s.put_object(
+        &b,
+        "single",
+        w.finish().await.unwrap(),
+        ObjectMeta::default(),
+    )
+    .await
+    .unwrap();
+    let (version, first) = s.head_part(&b, "single", 1).await.unwrap();
+    assert_eq!(version.parts_count, None);
+    assert_eq!(range(first), Some(0..5));
+    assert!(s.head_part(&b, "single", 2).await.unwrap().1.is_none());
+    assert!(matches!(
+        s.head_part(&b, "missing", 1).await,
+        Err(StoreError::NoSuchKey)
+    ));
+}
+
+#[tokio::test]
+async fn object_parts_pages() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    complete_three(&s, &b, "k", [b"abc", b"d", b"efgh"]).await;
+    let (_, first, truncated) = s.object_parts(&b, "k", 0, 2).await.unwrap();
+    assert_eq!(
+        first
+            .iter()
+            .map(|p| (p.part_number, p.size))
+            .collect::<Vec<_>>(),
+        [(1, 3), (2, 1)]
+    );
+    assert!(truncated);
+    let (_, rest, truncated) = s.object_parts(&b, "k", 2, 2).await.unwrap();
+    assert_eq!(rest.iter().map(|p| p.part_number).collect::<Vec<_>>(), [3]);
+    assert!(!truncated);
+    assert!(rest[0].checksum.is_none());
+
+    let mut w = s.begin_blob().await.unwrap();
+    w.write(b"hello").await.unwrap();
+    s.put_object(
+        &b,
+        "single",
+        w.finish().await.unwrap(),
+        ObjectMeta::default(),
+    )
+    .await
+    .unwrap();
+    let (version, parts, truncated) = s.object_parts(&b, "single", 0, 1000).await.unwrap();
+    assert_eq!(version.parts_count, None);
+    assert!(parts.is_empty() && !truncated);
+}

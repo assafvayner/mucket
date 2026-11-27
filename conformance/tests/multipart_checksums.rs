@@ -698,3 +698,100 @@ async fn multipart_extra_checksum_algorithms_are_501() {
     }
     assert_eq!(listed.unwrap().parts().len(), 1);
 }
+
+// unverified: AWS returns the part's own checksum for a composite upload and none for a
+// full-object one; sources are silent.
+#[tokio::test]
+async fn part_number_checksum_mode() {
+    let t = case("part_number_checksum_mode").await;
+    let bucket = t.fresh_bucket().await;
+    let algo = ChecksumAlgorithm::Crc32;
+    let bodies = [filled(5 * MIB, b'a'), b"tail".to_vec()];
+    let mut part_values = Vec::new();
+    let mut outputs = Vec::new();
+    for (name, kind) in [
+        ("composite", ChecksumType::Composite),
+        ("full", ChecksumType::FullObject),
+    ] {
+        let key = format!("{name}-k");
+        let id = t
+            .client
+            .create_multipart_upload()
+            .bucket(&bucket)
+            .key(&key)
+            .checksum_algorithm(algo.clone())
+            .checksum_type(kind)
+            .send()
+            .await
+            .unwrap()
+            .upload_id()
+            .unwrap()
+            .to_owned();
+        let mut parts = Vec::new();
+        for (i, body) in bodies.iter().enumerate() {
+            let n = i as i32 + 1;
+            let out = t
+                .client
+                .upload_part()
+                .bucket(&bucket)
+                .key(&key)
+                .upload_id(&id)
+                .part_number(n)
+                .checksum_algorithm(algo.clone())
+                .body(ByteStream::from(body.clone()))
+                .send()
+                .await
+                .unwrap();
+            let value = out.checksum_crc32().unwrap().to_owned();
+            parts.push(completed(n, out.e_tag().unwrap(), Some((&algo, &value))));
+            part_values.push(value);
+        }
+        t.client
+            .complete_multipart_upload()
+            .bucket(&bucket)
+            .key(&key)
+            .upload_id(&id)
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .set_parts(Some(parts))
+                    .build(),
+            )
+            .send()
+            .await
+            .unwrap();
+        let get = |n: i32| {
+            t.client
+                .get_object()
+                .bucket(&bucket)
+                .key(&key)
+                .part_number(n)
+                .checksum_mode(ChecksumMode::Enabled)
+                .send()
+        };
+        let head = t
+            .client
+            .head_object()
+            .bucket(&bucket)
+            .key(&key)
+            .part_number(2)
+            .checksum_mode(ChecksumMode::Enabled)
+            .send()
+            .await
+            .unwrap();
+        outputs.push((get(1).await.unwrap(), head));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    let (composite_get, composite_head) = &outputs[0];
+    assert_eq!(
+        composite_get.checksum_crc32(),
+        Some(part_values[0].as_str())
+    );
+    assert_eq!(
+        composite_head.checksum_crc32(),
+        Some(part_values[1].as_str())
+    );
+    let (full_get, full_head) = &outputs[1];
+    assert_eq!(full_get.checksum_crc32(), None);
+    assert_eq!(full_head.checksum_crc32(), None);
+}

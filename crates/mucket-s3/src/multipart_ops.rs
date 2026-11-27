@@ -30,7 +30,7 @@ use crate::unsupported::{
 };
 
 const MAX_PART_NUMBER: u32 = 10_000;
-const MAX_PARTS: i32 = 1000;
+pub(crate) const MAX_PARTS: i32 = 1000;
 const MAX_UPLOADS: i32 = 1000;
 const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
 const MAX_OBJECT_SIZE: u64 = 5 * 1024 * 1024 * 1024 * 1024;
@@ -174,7 +174,7 @@ pub(crate) async fn abort_multipart_upload(
     Ok(S3Response::new(AbortMultipartUploadOutput::default()))
 }
 
-fn non_negative(value: Option<i32>, default: i32, name: &str) -> S3Result<i32> {
+pub(crate) fn non_negative(value: Option<i32>, default: i32, name: &str) -> S3Result<i32> {
     match value {
         None => Ok(default),
         Some(n) if n < 0 => Err(s3_error!(
