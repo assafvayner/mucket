@@ -1388,3 +1388,67 @@ async fn upload_part_copy_unsupported_inputs_are_501() {
     }
     assert!(listed.parts().is_empty());
 }
+
+#[tokio::test]
+async fn upload_part_copy_empty_source_and_replacement() {
+    let t = case("upload_part_copy_empty_source_and_replacement").await;
+    let bucket = t.fresh_bucket().await;
+    put_bytes(&t, &bucket, "empty", Vec::new()).await;
+    put_body(&t, &bucket, "src", BODY).await;
+    let id = create_upload(&t, &bucket, None).await;
+    let empty = part_copy(&t, &bucket, &id, 1, &copy_source(&bucket, "empty"))
+        .send()
+        .await;
+    let done_empty = match &empty {
+        Ok(out) => {
+            let etag = out.copy_part_result().unwrap().e_tag().unwrap();
+            Some(complete_parts(&t, &bucket, &id, vec![completed(1, etag)]).await)
+        }
+        Err(_) => None,
+    };
+    let empty_body = get_body(&t, &bucket, "dest").await;
+
+    let id2 = create_upload(&t, &bucket, None).await;
+    let source = copy_source(&bucket, "src");
+    let first = part_copy(&t, &bucket, &id2, 1, &source)
+        .copy_source_range("bytes=0-4")
+        .send()
+        .await
+        .unwrap();
+    let second = part_copy(&t, &bucket, &id2, 1, &source)
+        .copy_source_range("bytes=5-9")
+        .send()
+        .await
+        .unwrap();
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("dest")
+        .upload_id(&id2)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    empty.unwrap();
+    done_empty.unwrap().unwrap();
+    assert!(empty_body.is_empty());
+    let first = first
+        .copy_part_result()
+        .unwrap()
+        .e_tag()
+        .unwrap()
+        .to_owned();
+    let second = second
+        .copy_part_result()
+        .unwrap()
+        .e_tag()
+        .unwrap()
+        .to_owned();
+    assert_eq!(first, etag_of(&BODY[..5]));
+    assert_eq!(second, etag_of(&BODY[5..10]));
+    assert_eq!(listed.parts().len(), 1);
+    assert_eq!(listed.parts()[0].e_tag(), Some(second.as_str()));
+    assert_eq!(listed.parts()[0].size(), Some(5));
+}

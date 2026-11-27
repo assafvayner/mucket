@@ -156,6 +156,17 @@ pub(crate) fn parse_copy_source_range(value: &str, size: u64) -> S3Result<Range<
     Ok(first..last + 1)
 }
 
+/// The bytes of the source one part copies: the requested range or the whole source, at most
+/// 5 GiB.
+pub(crate) fn copy_part_range(value: Option<&str>, size: u64) -> S3Result<Range<u64>> {
+    let range = match value {
+        Some(value) => parse_copy_source_range(value, size)?,
+        None => 0..size,
+    };
+    check_copy_source_size(range.end - range.start)?;
+    Ok(range)
+}
+
 pub(crate) async fn upload_part_copy(
     s3: &MucketS3,
     req: S3Request<UploadPartCopyInput>,
@@ -187,12 +198,8 @@ pub(crate) async fn upload_part_copy(
         },
     )
     .await?;
-    let range = match input.copy_source_range.as_deref() {
-        Some(value) => parse_copy_source_range(value, source.version.size)?,
-        None => 0..source.version.size,
-    };
+    let range = copy_part_range(input.copy_source_range.as_deref(), source.version.size)?;
     let size = range.end - range.start;
-    check_copy_source_size(size)?;
     let Ingested {
         blob,
         checksum,
@@ -452,6 +459,25 @@ mod tests {
                 Some("Range specified is not valid for source object of size: 11")
             );
         }
+    }
+
+    #[test]
+    fn copy_part_range_limit() {
+        const GIB: u64 = 1 << 30;
+        let size = 6 * GIB;
+        assert_eq!(
+            copy_part_range(Some("bytes=0-1048575"), size).unwrap(),
+            0..1_048_576
+        );
+        assert_eq!(
+            copy_part_range(Some("bytes=0-5368709119"), size).unwrap(),
+            0..5 * GIB
+        );
+        for over in [Some("bytes=0-5368709120"), None] {
+            let err = copy_part_range(over, size).unwrap_err();
+            assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidRequest, "{over:?}");
+        }
+        assert_eq!(copy_part_range(None, 5 * GIB).unwrap(), 0..5 * GIB);
     }
 
     async fn blob(store: &Store, bytes: &[u8]) -> mucket_store::PendingBlob {

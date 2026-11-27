@@ -440,7 +440,7 @@ async fn copied_part_survives_sigkill() {
     let mut first = settings.start(tmp.path(), "first");
     first.wait_healthy().await;
     let client = settings.client(&first);
-    let id = create_upload(&client).await;
+    let id = create_upload_with(&client, Some(ChecksumAlgorithm::Crc32)).await;
     client
         .put_object()
         .bucket(BUCKET)
@@ -449,7 +449,7 @@ async fn copied_part_survives_sigkill() {
         .send()
         .await
         .unwrap();
-    let e1 = upload_part(&client, BUCKET, KEY, &id, 1, &p1).await;
+    let (e1, c1) = upload_part_crc32(&client, &id, 1, &p1).await;
     let e2 = client
         .upload_part_copy()
         .bucket(BUCKET)
@@ -468,6 +468,7 @@ async fn copied_part_survives_sigkill() {
         .to_owned();
     assert_eq!(e2, format!("\"{}\"", md5_hex(&[copied])));
     let before = list_parts(&client, &id).await;
+    assert_eq!(before[1].crc32.as_deref(), Some(crc32(copied).as_str()));
     drop(client);
 
     let second = restart(&settings, first, Signal::SIGKILL, tmp.path(), "second").await;
@@ -476,12 +477,49 @@ async fn copied_part_survives_sigkill() {
     assert_eq!(summary(&after), [(1, e1.as_str()), (2, e2.as_str())]);
     assert_eq!(after, before);
 
-    let etag = complete(&client, &id, &[(1, &e1), (2, &e2)]).await.unwrap();
+    let c2 = crc32(copied);
+    let (etag, checksum) = complete_crc32(&client, &id, &[(1, &e1, &c1), (2, &e2, &c2)])
+        .await
+        .unwrap();
+    assert_eq!(checksum, Some(composite_crc32(&[&p1, copied])));
     assert_eq!(etag, multipart_etag(&[&p1, copied]));
     assert_eq!(
         get(&client).await,
         ((5 * MIB + MIB) as i64, etag, md5_hex(&[&p1, copied]))
     );
+}
+
+#[tokio::test]
+async fn recopied_part_leaves_one_blob() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = Settings::new(tmp.path().join("data"));
+    let mut server = settings.start(tmp.path(), "only");
+    server.wait_healthy().await;
+    let client = settings.client(&server);
+    let id = create_upload(&client).await;
+    client
+        .put_object()
+        .bucket(BUCKET)
+        .key("src")
+        .body(ByteStream::from(pattern(1000, 5)))
+        .send()
+        .await
+        .unwrap();
+    for range in ["bytes=0-99", "bytes=100-299"] {
+        client
+            .upload_part_copy()
+            .bucket(BUCKET)
+            .key(KEY)
+            .upload_id(&id)
+            .part_number(1)
+            .copy_source(format!("{BUCKET}/src"))
+            .copy_source_range(range)
+            .send()
+            .await
+            .unwrap();
+    }
+    assert_eq!(list_parts(&client, &id).await.len(), 1);
+    assert_eq!(blob_files(&settings.data_dir).len(), 2);
 }
 
 #[tokio::test]
