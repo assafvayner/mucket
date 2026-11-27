@@ -1,21 +1,43 @@
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    matches(pattern, text, |p, t| p == t)
+    if pattern.is_ascii() && text.is_ascii() {
+        matches(pattern.as_bytes(), text.as_bytes(), b'*', b'?', |p, t| {
+            p == t
+        })
+    } else {
+        let (p, t) = (chars(pattern), chars(text));
+        matches(&p, &t, '*', '?', |p, t| p == t)
+    }
 }
 
 pub fn wildcard_match_ignore_ascii_case(pattern: &str, text: &str) -> bool {
-    matches(pattern, text, |p, t| p.eq_ignore_ascii_case(&t))
+    if pattern.is_ascii() && text.is_ascii() {
+        matches(pattern.as_bytes(), text.as_bytes(), b'*', b'?', |p, t| {
+            p.eq_ignore_ascii_case(&t)
+        })
+    } else {
+        let (p, t) = (chars(pattern), chars(text));
+        matches(&p, &t, '*', '?', |p, t| p.eq_ignore_ascii_case(&t))
+    }
 }
 
-fn matches(pattern: &str, text: &str, eq: impl Fn(char, char) -> bool) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+fn chars(s: &str) -> Vec<char> {
+    s.chars().collect()
+}
+
+fn matches<T: Copy + PartialEq>(
+    p: &[T],
+    t: &[T],
+    star: T,
+    one: T,
+    eq: impl Fn(T, T) -> bool,
+) -> bool {
     let (mut pi, mut ti) = (0, 0);
     let mut backtrack: Option<(usize, usize)> = None;
     while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
+        if pi < p.len() && p[pi] == star {
             backtrack = Some((pi + 1, ti));
             pi += 1;
-        } else if pi < p.len() && (p[pi] == '?' || eq(p[pi], t[ti])) {
+        } else if pi < p.len() && (p[pi] == one || eq(p[pi], t[ti])) {
             pi += 1;
             ti += 1;
         } else if let Some((star_next, star_text)) = backtrack {
@@ -26,7 +48,7 @@ fn matches(pattern: &str, text: &str, eq: impl Fn(char, char) -> bool) -> bool {
             return false;
         }
     }
-    p[pi..].iter().all(|&c| c == '*')
+    p[pi..].iter().all(|&c| c == star)
 }
 
 #[cfg(test)]
@@ -46,6 +68,8 @@ mod tests {
             ("s3:Get*", "s3:GetObject"),
             ("arn:aws:s3:::b/*", "arn:aws:s3:::b/x/y"),
             ("*a*b*", "xxaxxbxx"),
+            ("caf?/*", "café/x"),
+            ("é*", "éa"),
         ] {
             assert!(wildcard_match(p, t), "{p} vs {t}");
         }
@@ -55,6 +79,8 @@ mod tests {
             ("abc", "ABC"),
             ("", "a"),
             ("arn:aws:s3:::b/*", "arn:aws:s3:::b"),
+            ("caf??", "café"),
+            ("É", "é"),
         ] {
             assert!(!wildcard_match(p, t), "{p} vs {t}");
         }
@@ -62,6 +88,8 @@ mod tests {
             "S3:getobject",
             "s3:GetObject"
         ));
+        assert!(wildcard_match_ignore_ascii_case("CAF?", "café"));
+        assert!(!wildcard_match_ignore_ascii_case("É", "é"));
     }
 
     #[test]

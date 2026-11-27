@@ -6,7 +6,8 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 pub(crate) enum Json {
     Null,
     Bool(bool),
-    Number(String),
+    Integer(String),
+    Fraction(String),
     String(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
@@ -49,7 +50,7 @@ impl fmt::Display for Json {
         match self {
             Json::Null => f.write_str("null"),
             Json::Bool(b) => write!(f, "{b}"),
-            Json::Number(n) => f.write_str(n),
+            Json::Integer(n) | Json::Fraction(n) => f.write_str(n),
             Json::String(s) => f.write_str(&quote(s)),
             Json::Array(items) => {
                 f.write_str("[")?;
@@ -103,16 +104,16 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<Json, E> {
-        Ok(Json::Number(v.to_string()))
+        Ok(Json::Integer(v.to_string()))
     }
 
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<Json, E> {
-        Ok(Json::Number(v.to_string()))
+        Ok(Json::Integer(v.to_string()))
     }
 
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<Json, E> {
         serde_json::Number::from_f64(v)
-            .map(|n| Json::Number(n.to_string()))
+            .map(|n| Json::Fraction(n.to_string()))
             .ok_or_else(|| E::custom("non-finite number"))
     }
 

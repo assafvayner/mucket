@@ -1,6 +1,6 @@
-use std::net::IpAddr;
+use std::{collections::HashSet, net::IpAddr};
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 
 use crate::{
     json::{self, Json, JsonError, quote},
@@ -25,6 +25,7 @@ const BAD_ACTION: &str = "Policy has invalid action";
 const MISSING_RESOURCE: &str = "Missing required field Resource";
 const RESOURCE_NOT_ALLOWED: &str = "Has prohibited field Resource";
 const BAD_RESOURCE: &str = "Policy has invalid resource";
+const DUPLICATE_SID: &str = "Statement IDs (SID) in a single policy must be unique";
 pub(crate) const USERNAME_VARIABLE: &str = "${aws:username}";
 
 const TOP_LEVEL_FIELDS: &[&str] = &["Version", "Id", "Statement"];
@@ -306,10 +307,9 @@ fn is_iam_or_sts(service: &str) -> bool {
     service.eq_ignore_ascii_case("iam") || service.eq_ignore_ascii_case("sts")
 }
 
-/// Rewrites the account field of an `iam`/`sts` ARN from `account_id` to the placeholder.
-/// `None` when the ARN is not of the form `arn:<partition>:<service>:<region>:<account>:<resource>`
-/// with wildcard-free partition, service and region, or names an account other than `account_id`
-/// or `*` for `iam`/`sts`.
+/// Rewrites the account field from `account_id` to the placeholder. `None` unless the ARN has
+/// six fields, `arn`, wildcard-free partition, service and region, and an account that is
+/// `account_id`, `*`, or (outside `iam`/`sts`) empty.
 fn account_free_arn(arn: &str, account_id: &str) -> Option<String> {
     let fields: Vec<&str> = arn.splitn(6, ':').collect();
     if fields.len() != 6 || fields[0] != "arn" {
@@ -318,12 +318,10 @@ fn account_free_arn(arn: &str, account_id: &str) -> Option<String> {
     if fields[1..4].iter().any(|f| f.contains(['*', '?'])) {
         return None;
     }
-    if !is_iam_or_sts(fields[2]) {
-        return Some(arn.to_string());
-    }
     let account = match fields[4] {
         a if a == account_id => ACCOUNT_PLACEHOLDER,
         "*" => "*",
+        "" if !is_iam_or_sts(fields[2]) => "",
         _ => return None,
     };
     Some(
@@ -334,13 +332,17 @@ fn account_free_arn(arn: &str, account_id: &str) -> Option<String> {
     )
 }
 
+fn principal_arn_value(value: &str, account_id: &str) -> Option<String> {
+    let service = value.split(':').nth(2)?;
+    if !is_iam_or_sts(service) {
+        return None;
+    }
+    account_free_arn(value, account_id)
+}
+
 pub(crate) fn render_arn(text: &str, account_id: &str) -> String {
     let fields: Vec<&str> = text.splitn(6, ':').collect();
-    if fields.len() == 6
-        && fields[0] == "arn"
-        && is_iam_or_sts(fields[2])
-        && fields[4] == ACCOUNT_PLACEHOLDER
-    {
+    if fields.len() == 6 && fields[0] == "arn" && fields[4] == ACCOUNT_PLACEHOLDER {
         [
             fields[0], fields[1], fields[2], fields[3], account_id, fields[5],
         ]
@@ -459,7 +461,7 @@ fn condition_values(value: &Json) -> Option<Vec<String>> {
     let scalar = |v: &Json| match v {
         Json::String(s) => Some(s.clone()),
         Json::Bool(b) => Some(b.to_string()),
-        Json::Number(n) => Some(n.clone()),
+        Json::Integer(n) => Some(n.clone()),
         _ => None,
     };
     match value {
@@ -474,6 +476,26 @@ fn is_integer(value: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && value.parse::<i64>().is_ok()
 }
 
+fn unmapped_net(value: &str) -> Option<String> {
+    let net = match value.parse::<IpNet>() {
+        Ok(net) => net,
+        Err(_) => IpNet::from(value.parse::<IpAddr>().ok()?),
+    };
+    let IpNet::V6(v6) = net else {
+        return Some(value.to_string());
+    };
+    let Some(v4) = v6.addr().to_ipv4_mapped() else {
+        return Some(value.to_string());
+    };
+    let prefix = v6.prefix_len().checked_sub(96)?;
+    let v4 = Ipv4Net::new(v4, prefix).ok()?;
+    Some(if value.contains('/') {
+        v4.to_string()
+    } else {
+        v4.addr().to_string()
+    })
+}
+
 fn parse_condition_value(
     value: &str,
     op: Operator,
@@ -486,7 +508,7 @@ fn parse_condition_value(
     let valid = match op {
         Operator::Bool | Operator::Null => value == "true" || value == "false",
         Operator::IpAddress | Operator::NotIpAddress => {
-            value.parse::<IpNet>().is_ok() || value.parse::<IpAddr>().is_ok()
+            return unmapped_net(value).map_or_else(invalid, Ok);
         }
         Operator::NumericEquals
         | Operator::NumericNotEquals
@@ -499,8 +521,8 @@ fn parse_condition_value(
         | Operator::StringLike
         | Operator::StringNotLike => {
             check_variables(value, version)?;
-            if key == ConditionKey::PrincipalArn && value.starts_with("arn:") {
-                return account_free_arn(value, account_id).map_or_else(invalid, Ok);
+            if key == ConditionKey::PrincipalArn && value != "*" {
+                return principal_arn_value(value, account_id).map_or_else(invalid, Ok);
             }
             true
         }
@@ -803,6 +825,14 @@ impl Policy {
             .iter()
             .map(|s| parse_statement(s, kind, version, account_id))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut sids = HashSet::new();
+        if statements
+            .iter()
+            .filter_map(|s| s.sid.as_deref())
+            .any(|sid| !sids.insert(sid))
+        {
+            return fail(DUPLICATE_SID);
+        }
         Ok(Policy {
             version,
             id,
@@ -1131,6 +1161,71 @@ mod tests {
                 format!("Invalid condition value for {op}: {shown}"),
             ));
         }
+        for value in [
+            "*:aws:iam::123456789012:user/mallory",
+            "ar?:aws:iam::999999999999:user/x",
+            "ARN:aws:iam::999999999999:root",
+            "*:aws:iam::{account}:user/x",
+            "arn:aws:iam::{account}:user/x",
+            "arn:aws:s3:::b",
+            "alice",
+            "",
+        ] {
+            rows.push((
+                with_condition("StringLike", "aws:PrincipalArn", &format!(r#""{value}""#)),
+                format!("Invalid condition value for StringLike: {value}"),
+            ));
+        }
+        for (op, key, value, shown) in [
+            ("StringEquals", "s3:prefix", "1e2", "100.0"),
+            ("StringEquals", "s3:prefix", "1.0", "1.0"),
+            ("StringEquals", "s3:prefix", "-0", "-0.0"),
+            (
+                "StringEquals",
+                "s3:prefix",
+                "18446744073709551616",
+                "1.8446744073709552e+19",
+            ),
+            ("NumericEquals", "s3:max-keys", "1e2", "100.0"),
+            (
+                "IpAddress",
+                "aws:SourceIp",
+                r#""::ffff:10.0.0.0/80""#,
+                "::ffff:10.0.0.0/80",
+            ),
+        ] {
+            rows.push((
+                with_condition(op, key, value),
+                format!("Invalid condition value for {op}: {shown}"),
+            ));
+        }
+        for p in [
+            r#"{"AWS":"{account}"}"#,
+            r#"{"AWS":"arn:aws:iam::{account}:root"}"#,
+        ] {
+            rows.push((principal(p), BAD_PRINCIPAL.into()));
+        }
+        rows.push((
+            r#"{"Statement":[{"Sid":"a","Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"},{"Sid":"a","Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/*"}]}"#.into(),
+            "Statement IDs (SID) in a single policy must be unique".into(),
+        ));
+        rows.push(("\u{feff}".to_string() + &allow_get(""), NOT_JSON.into()));
+        rows.push((
+            format!(
+                r#"{{"Statement":{}{}}}"#,
+                "[".repeat(10_000),
+                "]".repeat(10_000)
+            ),
+            NOT_JSON.into(),
+        ));
+        rows.push((
+            format!(
+                r#"{{"Id":{}1{}}}"#,
+                r#"{"a":"#.repeat(10_000),
+                "}".repeat(10_000)
+            ),
+            NOT_JSON.into(),
+        ));
         rows.push((
             resource(r#","Resource":"arn:aws:s3:::b/${aws:userid}/*""#),
             "Unsupported policy variable: ${aws:userid}".into(),
@@ -1155,6 +1250,7 @@ mod tests {
         for json in [
             r#"{"Version":"2012-10-17","Version":"2012-10-17","Statement":{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}}"#,
             r#"{"Statement":{"Effect":"Deny","Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}}"#,
+            r#"{"Statement":{"Effect":"Deny","\u0045ffect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}}"#,
             r#"{"Statement":{"Effect":"Allow","Principal":{"AWS":"*","AWS":"*"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}}"#,
             r#"{"Statement":{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*","Condition":{"StringLike":{"s3:prefix":"a","s3:prefix":"b"}}}}"#,
         ] {
@@ -1309,6 +1405,49 @@ mod tests {
     }
 
     #[test]
+    fn condition_values_are_normalised_or_kept_verbatim() {
+        let values = |op: &str, key: &str, value: &str| {
+            bucket(&with_condition(op, key, value)).unwrap().statements[0].conditions[0]
+                .values
+                .clone()
+        };
+        assert_eq!(
+            values(
+                "IpAddress",
+                "aws:SourceIp",
+                r#"["::ffff:10.0.0.0/104","::ffff:10.1.2.3","::ffff:10.1.2.3/128","2001:db8::/32","10.0.0.0/8"]"#
+            ),
+            strings(&[
+                "10.0.0.0/8",
+                "10.1.2.3",
+                "10.1.2.3/32",
+                "2001:db8::/32",
+                "10.0.0.0/8"
+            ])
+        );
+        assert_eq!(
+            values(
+                "StringEquals",
+                "s3:prefix",
+                "[18446744073709551615,-9223372036854775808,true]"
+            ),
+            strings(&["18446744073709551615", "-9223372036854775808", "true"])
+        );
+        assert_eq!(
+            values(
+                "StringLike",
+                "aws:PrincipalArn",
+                r#"["*","arn:aws:iam::*:user/*","arn:aws:sts::123456789012:assumed-role/r/*"]"#
+            ),
+            strings(&[
+                "*",
+                "arn:aws:iam::*:user/*",
+                "arn:aws:sts::{account}:assumed-role/r/*"
+            ])
+        );
+    }
+
+    #[test]
     fn variable_is_allowed_only_as_aws_username() {
         let stmt = r#""Statement":{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/home/${aws:username}/*"}"#;
         assert!(bucket(&format!(r#"{{"Version":"2012-10-17",{stmt}}}"#)).is_ok());
@@ -1410,7 +1549,7 @@ mod tests {
             ),
             (
                 PolicyKind::Bucket { bucket: "b" },
-                r#"{"Statement":{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":["arn:aws:s3:::b/a/*","arn:aws:s3:::b/c/*"],"Condition":{"Bool":{"aws:SecureTransport":true},"StringEquals":{"aws:PrincipalArn":["arn:aws:iam::123456789012:user/alice","x\"y"]}}}}"#.into(),
+                r#"{"Statement":{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:GetObject","Resource":["arn:aws:s3:::b/a/*","arn:aws:s3:::b/c/*"],"Condition":{"Bool":{"aws:SecureTransport":true},"StringEquals":{"aws:PrincipalArn":["arn:aws:iam::123456789012:user/alice","*"]}}}}"#.into(),
             ),
             (
                 PolicyKind::Trust,
@@ -1419,6 +1558,10 @@ mod tests {
             (
                 PolicyKind::Identity,
                 r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::b/home/${aws:username}/*","Condition":{"IpAddressIfExists":{"aws:SourceIp":["10.0.0.0/8","2001:db8::/32"]},"StringLikeIfExists":{"s3:prefix":"home/${aws:username}/*"},"StringLike":{"aws:PrincipalArn":"arn:aws:iam::123456789012:user/*"}}},{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"arn:aws:iam::123456789012:role/r"}]}"#.into(),
+            ),
+            (
+                PolicyKind::Bucket { bucket: "b" },
+                r#"{"Version":"2012-10-17","Statement":[{"Sid":"a","Effect":"Deny","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::b/*","Condition":{"StringNotLike":{"aws:PrincipalArn":["*","arn:aws:sts::123456789012:assumed-role/r/*","arn:aws:iam::123456789012:user/x"]},"NotIpAddress":{"aws:SourceIp":"::ffff:10.0.0.0/104"},"StringEquals":{"s3:prefix":[7,true]}}},{"Sid":"b","Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}"#.into(),
             ),
             (
                 PolicyKind::Session,

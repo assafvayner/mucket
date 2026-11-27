@@ -1670,6 +1670,33 @@ mod tests {
     }
 
     #[test]
+    fn mapped_cidr_deny_matches_ipv4_and_mapped_peers() {
+        let alice = user("alice", &[]);
+        let p = bp(&[
+            allow("*", "s3:ListBucket", BKT),
+            st(
+                "Deny",
+                Some("*"),
+                "s3:ListBucket",
+                BKT,
+                r#"{"IpAddress":{"aws:SourceIp":"::ffff:10.0.0.0/104"}}"#,
+            ),
+        ]);
+        for (ip, expected) in [
+            ("10.1.2.3", ExplicitDeny),
+            ("::ffff:10.1.2.3", ExplicitDeny),
+            ("11.0.0.1", Allow),
+        ] {
+            let c = cx(ip, false, &[]);
+            assert_eq!(
+                ask_in(&alice, Some(&p), false, "s3:ListBucket", BKT, &c, ACCT),
+                expected,
+                "{ip}"
+            );
+        }
+    }
+
+    #[test]
     fn stored_policy_matches_under_any_account_id() {
         let original = bp(&[st(
             "Allow",
