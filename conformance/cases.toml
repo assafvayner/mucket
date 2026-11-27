@@ -145,7 +145,7 @@ verified = false
 [unsupported_headers_are_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId and SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
 [sse_s3_is_reported]
 ops = ["PutObject", "GetObject", "HeadObject"]
@@ -729,7 +729,7 @@ verified = false
 [get_and_head_unsupported_inputs_are_501]
 ops = ["GetObject", "HeadObject"]
 verified = false
-deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for versionId and SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
 [attributes_of_single_part_object]
 ops = ["PutObject", "GetObjectAttributes"]
@@ -1042,3 +1042,58 @@ deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD
 ops = ["PutBucketVersioning", "PutBucketTagging", "GetBucketVersioning", "GetBucketTagging"]
 verified = false
 deviation = "xml-body-trailer-unsupported: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging and DeleteObjects (trailing checksums on XML request bodies are not implemented); S3 behavior unverified"
+
+# unverified: no x-amz-version-id in a never-versioned bucket; x-amz-version-id: null on a Suspended PUT
+[put_returns_version_ids_per_state]
+ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
+[preexisting_object_becomes_null_version]
+ops = ["PutObject", "GetObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/AddingObjectstoVersionSuspendedBuckets.html
+[suspended_put_replaces_only_null_version]
+ops = ["PutObject", "GetObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html
+[get_and_head_latest_delete_marker]
+ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning", "DeleteObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html
+[get_and_head_delete_marker_by_version_id]
+ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning", "DeleteObject"]
+verified = false
+
+# unverified: an empty versionId is 400; a missing key addressed with versionId=null is 404 NoSuchVersion
+[version_id_errors]
+ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
+[metadata_is_per_version]
+ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html
+[list_objects_hide_delete_marked_keys]
+ops = ["ListObjects", "ListObjectsV2", "PutObject", "PutBucketVersioning", "DeleteObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteBucket.html
+[delete_bucket_with_versions_or_markers_is_not_empty]
+ops = ["DeleteBucket", "DeleteObject", "ListObjectsV2", "PutObject", "PutBucketVersioning"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+[conditional_put_in_versioned_bucket]
+ops = ["PutObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+[conditional_put_with_delete_marker_latest]
+ops = ["PutObject", "PutBucketVersioning", "DeleteObject", "ListObjectVersions"]
+verified = false

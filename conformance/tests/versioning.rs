@@ -1,10 +1,13 @@
+use std::time::{Duration, SystemTime};
+
 use aws_sdk_s3::operation::get_bucket_versioning::GetBucketVersioningOutput;
-use aws_sdk_s3::types::BucketVersioningStatus;
+use aws_sdk_s3::primitives::{ByteStream, DateTime, DateTimeFormat};
+use aws_sdk_s3::types::{BucketVersioningStatus, ChecksumAlgorithm, ChecksumMode};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{
-    Listed, RawResponse, Target, all_versions, case, put, random_bucket_name, set_versioning,
-    versioned_bucket,
+    Listed, RawResponse, Target, all_versions, case, put, put_version, random_bucket_name,
+    set_versioning, versioned_bucket,
 };
 use http::{HeaderMap, Method, StatusCode};
 use md5::{Digest as _, Md5};
@@ -691,4 +694,486 @@ async fn delete_null_version_in_unversioned_bucket() {
     assert_eq!(resp.status, StatusCode::NO_CONTENT);
     assert_eq!(resp.header("x-amz-version-id"), Some("null"));
     assert!(left.is_empty(), "{left:?}");
+}
+
+async fn put_object_raw(t: &Target, bucket: &str, key: &str, body: &str) -> RawResponse {
+    t.raw()
+        .request(Method::PUT, &format!("/{bucket}/{key}"))
+        .body(body.to_owned())
+        .send()
+        .await
+}
+
+async fn read_raw(
+    t: &Target,
+    method: Method,
+    bucket: &str,
+    key: &str,
+    query: &str,
+    headers: &[(&str, &str)],
+) -> RawResponse {
+    let mut req = t.raw().request(method, &format!("/{bucket}/{key}{query}"));
+    for (name, value) in headers {
+        req = req.header(name, value);
+    }
+    req.send().await
+}
+
+async fn body_of(t: &Target, bucket: &str, key: &str, version_id: Option<&str>) -> Vec<u8> {
+    t.client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .set_version_id(version_id.map(str::to_owned))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("getting {bucket}/{key} version {version_id:?}: {e:?}"))
+        .body
+        .collect()
+        .await
+        .expect("reading body")
+        .to_vec()
+}
+
+fn etag_of(body: &[u8]) -> String {
+    format!("\"{:x}\"", Md5::digest(body))
+}
+
+fn ids(listed: &[Listed]) -> Vec<&str> {
+    listed.iter().map(|l| l.version_id.as_str()).collect()
+}
+
+fn version(key: &str, version_id: &str, is_latest: bool, body: &[u8]) -> Listed {
+    Listed {
+        key: key.to_owned(),
+        version_id: version_id.to_owned(),
+        is_latest,
+        is_delete_marker: false,
+        etag: Some(etag_of(body)),
+    }
+}
+
+// unverified: no x-amz-version-id in a never-versioned bucket; x-amz-version-id: null on a Suspended PUT
+#[tokio::test]
+async fn put_returns_version_ids_per_state() {
+    let t = case("put_returns_version_ids_per_state").await;
+
+    let plain = t.fresh_bucket().await;
+    let plain_put = put_object_raw(&t, &plain, "k", "x").await;
+    let plain_get = read_raw(&t, Method::GET, &plain, "k", "", &[]).await;
+    let plain_head = read_raw(&t, Method::HEAD, &plain, "k", "", &[]).await;
+    t.destroy_bucket(&plain).await;
+
+    let enabled = versioned_bucket(&t).await;
+    let put1 = put_object_raw(&t, &enabled, "k", "one").await;
+    let put2 = put_object_raw(&t, &enabled, "k", "second").await;
+    let v1 = put1
+        .header("x-amz-version-id")
+        .unwrap_or_default()
+        .to_owned();
+    let v2 = put2
+        .header("x-amz-version-id")
+        .unwrap_or_default()
+        .to_owned();
+    let latest = read_raw(&t, Method::GET, &enabled, "k", "", &[]).await;
+    let by_v1 = format!("?versionId={v1}");
+    let get_v1 = read_raw(&t, Method::GET, &enabled, "k", &by_v1, &[]).await;
+    let head_v1 = read_raw(&t, Method::HEAD, &enabled, "k", &by_v1, &[]).await;
+    let listed = all_versions(&t, &enabled).await;
+    t.destroy_bucket(&enabled).await;
+
+    let suspended = t.fresh_bucket().await;
+    set_versioning(&t, &suspended, BucketVersioningStatus::Suspended).await;
+    let suspended_put = put_object_raw(&t, &suspended, "k", "s").await;
+    let null_get = read_raw(&t, Method::GET, &suspended, "k", "?versionId=null", &[]).await;
+    t.destroy_bucket(&suspended).await;
+
+    assert_eq!(plain_put.status, StatusCode::OK);
+    assert_eq!(plain_put.header("x-amz-version-id"), None);
+    assert_eq!(plain_get.status, StatusCode::OK);
+    assert_eq!(plain_get.header("x-amz-version-id"), None);
+    assert_eq!(plain_head.status, StatusCode::OK);
+    assert_eq!(plain_head.header("x-amz-version-id"), None);
+
+    assert_eq!(put1.status, StatusCode::OK);
+    assert_eq!(put2.status, StatusCode::OK);
+    assert!(!v1.is_empty() && !v2.is_empty());
+    assert_ne!(v1, v2);
+    assert_ne!(v1, "null");
+    assert_ne!(v2, "null");
+    assert_eq!(latest.status, StatusCode::OK);
+    assert_eq!(&latest.body[..], b"second");
+    assert_eq!(latest.header("x-amz-version-id"), Some(v2.as_str()));
+    assert_eq!(get_v1.status, StatusCode::OK);
+    assert_eq!(&get_v1.body[..], b"one");
+    assert_eq!(get_v1.header("etag"), Some(etag_of(b"one").as_str()));
+    assert_eq!(get_v1.header("x-amz-version-id"), Some(v1.as_str()));
+    assert_eq!(head_v1.status, StatusCode::OK);
+    assert_eq!(head_v1.header("content-length"), Some("3"));
+    assert_eq!(head_v1.header("x-amz-version-id"), Some(v1.as_str()));
+    assert_eq!(ids(&listed), [v2.as_str(), v1.as_str()]);
+
+    assert_eq!(suspended_put.status, StatusCode::OK);
+    assert_eq!(suspended_put.header("x-amz-version-id"), Some("null"));
+    assert_eq!(null_get.status, StatusCode::OK);
+    assert_eq!(&null_get.body[..], b"s");
+    assert_eq!(null_get.header("x-amz-version-id"), Some("null"));
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
+#[tokio::test]
+async fn preexisting_object_becomes_null_version() {
+    let t = case("preexisting_object_becomes_null_version").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"old").await;
+    set_versioning(&t, &bucket, BucketVersioningStatus::Enabled).await;
+    let latest = read_raw(&t, Method::GET, &bucket, "k", "", &[]).await;
+    let null = body_of(&t, &bucket, "k", Some("null")).await;
+    let v = put_version(&t, &bucket, "k", b"new").await;
+    let latest_after = body_of(&t, &bucket, "k", None).await;
+    let null_after = body_of(&t, &bucket, "k", Some("null")).await;
+    let listed = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(latest.status, StatusCode::OK);
+    assert_eq!(&latest.body[..], b"old");
+    assert_eq!(latest.header("x-amz-version-id"), Some("null"));
+    assert_eq!(null, b"old");
+    assert_eq!(latest_after, b"new");
+    assert_eq!(null_after, b"old");
+    assert_eq!(
+        listed,
+        [
+            version("k", &v, true, b"new"),
+            version("k", "null", false, b"old")
+        ]
+    );
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/AddingObjectstoVersionSuspendedBuckets.html
+#[tokio::test]
+async fn suspended_put_replaces_only_null_version() {
+    let t = case("suspended_put_replaces_only_null_version").await;
+    let bucket = versioned_bucket(&t).await;
+    let va = put_version(&t, &bucket, "k", b"A").await;
+    set_versioning(&t, &bucket, BucketVersioningStatus::Suspended).await;
+    put(&t, &bucket, "k", b"B").await;
+    put(&t, &bucket, "k", b"C").await;
+    let suspended = all_versions(&t, &bucket).await;
+    let latest = body_of(&t, &bucket, "k", None).await;
+    let null = body_of(&t, &bucket, "k", Some("null")).await;
+    let a = body_of(&t, &bucket, "k", Some(&va)).await;
+    set_versioning(&t, &bucket, BucketVersioningStatus::Enabled).await;
+    let vd = put_version(&t, &bucket, "k", b"D").await;
+    let enabled = all_versions(&t, &bucket).await;
+    let null_after = body_of(&t, &bucket, "k", Some("null")).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        suspended,
+        [
+            version("k", "null", true, b"C"),
+            version("k", &va, false, b"A")
+        ]
+    );
+    assert_eq!(latest, b"C");
+    assert_eq!(null, b"C");
+    assert_eq!(a, b"A");
+    assert_eq!(
+        enabled,
+        [
+            version("k", &vd, true, b"D"),
+            version("k", "null", false, b"C"),
+            version("k", &va, false, b"A")
+        ]
+    );
+    assert_eq!(null_after, b"C");
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html
+#[tokio::test]
+async fn get_and_head_latest_delete_marker() {
+    let t = case("get_and_head_latest_delete_marker").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"x").await;
+    let deleted = delete_raw(&t, &bucket, "k", "").await;
+    let marker = deleted
+        .header("x-amz-version-id")
+        .unwrap_or_default()
+        .to_owned();
+    let get = read_raw(&t, Method::GET, &bucket, "k", "", &[]).await;
+    let head = read_raw(&t, Method::HEAD, &bucket, "k", "", &[]).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert!(!marker.is_empty());
+    assert_error(&get, StatusCode::NOT_FOUND, "NoSuchKey", "GET");
+    assert_eq!(get.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(get.header("x-amz-version-id"), Some(marker.as_str()));
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+    assert_eq!(head.header("x-amz-delete-marker"), Some("true"));
+    assert!(head.body.is_empty());
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html
+#[tokio::test]
+async fn get_and_head_delete_marker_by_version_id() {
+    let t = case("get_and_head_delete_marker_by_version_id").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"x").await;
+    let deleted = delete_raw(&t, &bucket, "k", "").await;
+    let marker = deleted
+        .header("x-amz-version-id")
+        .unwrap_or_default()
+        .to_owned();
+    let query = format!("?versionId={marker}");
+    let get = read_raw(&t, Method::GET, &bucket, "k", &query, &[]).await;
+    let head = read_raw(&t, Method::HEAD, &bucket, "k", &query, &[]).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert!(!marker.is_empty());
+    assert_error(
+        &get,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "MethodNotAllowed",
+        "GET",
+    );
+    assert_eq!(head.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(head.body.is_empty());
+    let now = SystemTime::now();
+    for (name, resp) in [("GET", &get), ("HEAD", &head)] {
+        assert_eq!(resp.header("x-amz-delete-marker"), Some("true"), "{name}");
+        assert_eq!(resp.header("allow"), Some("DELETE"), "{name}");
+        let last_modified = resp.header("last-modified").expect("Last-Modified");
+        let parsed = DateTime::from_str(last_modified, DateTimeFormat::HttpDate)
+            .unwrap_or_else(|e| panic!("{name} Last-Modified {last_modified:?}: {e}"));
+        let parsed = SystemTime::try_from(parsed).expect("Last-Modified after the epoch");
+        let age = now.duration_since(parsed).unwrap_or_else(|e| e.duration());
+        assert!(age < Duration::from_secs(300), "{name} {last_modified}");
+    }
+}
+
+// unverified: an empty versionId is 400; a missing key addressed with versionId=null is 404 NoSuchVersion
+#[tokio::test]
+async fn version_id_errors() {
+    let t = case("version_id_errors").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"x").await;
+    let other_id = put_version(&t, &bucket, "other", b"y").await;
+    let foreign = format!("?versionId={other_id}");
+    let mut results = Vec::new();
+    for method in [Method::GET, Method::HEAD] {
+        for (what, key, query) in [
+            ("malformed", "k", "?versionId=abc"),
+            ("empty", "k", "?versionId="),
+            ("other key's version", "k", foreign.as_str()),
+            ("no null version", "k", "?versionId=null"),
+            ("missing key, null", "missing", "?versionId=null"),
+            ("missing key", "missing", ""),
+        ] {
+            let resp = read_raw(&t, method.clone(), &bucket, key, query, &[]).await;
+            results.push((format!("{method} {what}"), method.clone(), resp));
+        }
+    }
+    t.destroy_bucket(&bucket).await;
+
+    let expected = [
+        (StatusCode::BAD_REQUEST, "InvalidArgument"),
+        (StatusCode::BAD_REQUEST, "InvalidArgument"),
+        (StatusCode::NOT_FOUND, "NoSuchVersion"),
+        (StatusCode::NOT_FOUND, "NoSuchVersion"),
+        (StatusCode::NOT_FOUND, "NoSuchVersion"),
+        (StatusCode::NOT_FOUND, "NoSuchKey"),
+    ];
+    for ((name, method, resp), (status, code)) in results.iter().zip(expected.iter().cycle()) {
+        if *method == Method::GET {
+            assert_error(resp, *status, code, name);
+        } else {
+            assert_eq!(resp.status, *status, "{name}");
+        }
+    }
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
+#[tokio::test]
+async fn metadata_is_per_version() {
+    let t = case("metadata_is_per_version").await;
+    let bucket = versioned_bucket(&t).await;
+    let put1 = t
+        .client
+        .put_object()
+        .bucket(&bucket)
+        .key("k")
+        .body(ByteStream::from_static(b"one"))
+        .content_type("text/plain")
+        .metadata("n", "1")
+        .checksum_algorithm(ChecksumAlgorithm::Crc32)
+        .send()
+        .await
+        .expect("putting V1");
+    let put2 = t
+        .client
+        .put_object()
+        .bucket(&bucket)
+        .key("k")
+        .body(ByteStream::from_static(b"second"))
+        .content_type("application/json")
+        .metadata("n", "2")
+        .send()
+        .await
+        .expect("putting V2");
+    let v1 = put1.version_id().expect("V1 id").to_owned();
+    let head = |version_id: Option<String>| {
+        t.client
+            .head_object()
+            .bucket(&bucket)
+            .key("k")
+            .set_version_id(version_id)
+            .checksum_mode(ChecksumMode::Enabled)
+            .send()
+    };
+    let head_v1 = head(Some(v1.clone())).await.expect("HEAD V1");
+    let head_latest = head(None).await.expect("HEAD latest");
+    let ranged = t
+        .client
+        .get_object()
+        .bucket(&bucket)
+        .key("k")
+        .version_id(&v1)
+        .range("bytes=1-1")
+        .send()
+        .await
+        .expect("ranged GET of V1")
+        .body
+        .collect()
+        .await
+        .expect("reading body")
+        .to_vec();
+    let v1_etag = put1.e_tag().expect("V1 ETag").to_owned();
+    let conditional = [("if-none-match", v1_etag.as_str())];
+    let by_v1 = format!("?versionId={v1}");
+    let not_modified = read_raw(&t, Method::GET, &bucket, "k", &by_v1, &conditional).await;
+    let modified = read_raw(&t, Method::GET, &bucket, "k", "", &conditional).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(head_v1.e_tag(), Some(v1_etag.as_str()));
+    assert_eq!(head_v1.content_type(), Some("text/plain"));
+    assert_eq!(
+        head_v1
+            .metadata()
+            .and_then(|m| m.get("n"))
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(put1.checksum_crc32().is_some());
+    assert_eq!(head_v1.checksum_crc32(), put1.checksum_crc32());
+    assert_eq!(head_v1.version_id(), Some(v1.as_str()));
+    assert_eq!(head_latest.e_tag(), put2.e_tag());
+    assert_eq!(head_latest.content_type(), Some("application/json"));
+    assert_eq!(
+        head_latest
+            .metadata()
+            .and_then(|m| m.get("n"))
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(head_latest.version_id(), put2.version_id());
+    assert_eq!(ranged, b"n");
+    assert_eq!(not_modified.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(modified.status, StatusCode::OK);
+    assert_eq!(&modified.body[..], b"second");
+}
+
+async fn list_v2_pages(t: &Target, bucket: &str, max_keys: Option<i32>) -> Vec<Vec<(String, i64)>> {
+    let mut pages = Vec::new();
+    let mut token = None;
+    loop {
+        let page = t
+            .client
+            .list_objects_v2()
+            .bucket(bucket)
+            .set_max_keys(max_keys)
+            .set_continuation_token(token.take())
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("listing {bucket}: {e:?}"));
+        let keys: Vec<(String, i64)> = page
+            .contents()
+            .iter()
+            .map(|o| {
+                (
+                    o.key().unwrap_or_default().to_owned(),
+                    o.size().unwrap_or(-1),
+                )
+            })
+            .collect();
+        assert_eq!(page.key_count(), i32::try_from(keys.len()).ok(), "{keys:?}");
+        pages.push(keys);
+        token = page.next_continuation_token().map(str::to_owned);
+        if page.is_truncated() != Some(true) {
+            return pages;
+        }
+    }
+}
+
+async fn list_v1_pages(t: &Target, bucket: &str, max_keys: Option<i32>) -> Vec<Vec<String>> {
+    let mut pages = Vec::new();
+    let mut marker = None;
+    loop {
+        let page = t
+            .client
+            .list_objects()
+            .bucket(bucket)
+            .set_max_keys(max_keys)
+            .set_marker(marker.take())
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("listing {bucket}: {e:?}"));
+        let keys: Vec<String> = page
+            .contents()
+            .iter()
+            .filter_map(|o| o.key().map(str::to_owned))
+            .collect();
+        marker = keys.last().cloned();
+        pages.push(keys);
+        if page.is_truncated() != Some(true) {
+            return pages;
+        }
+    }
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html
+#[tokio::test]
+async fn list_objects_hide_delete_marked_keys() {
+    let t = case("list_objects_hide_delete_marked_keys").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "a", b"first").await;
+    put(&t, &bucket, "a", b"latest!!").await;
+    put(&t, &bucket, "b", b"b").await;
+    let deleted = delete_raw(&t, &bucket, "b", "").await;
+    let marker = deleted
+        .header("x-amz-version-id")
+        .unwrap_or_default()
+        .to_owned();
+    put(&t, &bucket, "c", b"c").await;
+    let v2 = list_v2_pages(&t, &bucket, None).await;
+    let v1 = list_v1_pages(&t, &bucket, None).await;
+    let v2_paged = list_v2_pages(&t, &bucket, Some(1)).await;
+    let v1_paged = list_v1_pages(&t, &bucket, Some(1)).await;
+    delete_raw(&t, &bucket, "b", &format!("?versionId={marker}")).await;
+    let restored = listed_keys(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        v2,
+        [vec![("a".to_owned(), 8), ("c".to_owned(), 1)]],
+        "ListObjectsV2"
+    );
+    assert_eq!(v1, [vec!["a".to_owned(), "c".to_owned()]], "ListObjects");
+    let v2_paged_keys: Vec<Vec<&str>> = v2_paged
+        .iter()
+        .map(|page| page.iter().map(|(k, _)| k.as_str()).collect())
+        .collect();
+    assert_eq!(v2_paged_keys, [vec!["a"], vec!["c"]]);
+    assert_eq!(v1_paged, [vec!["a"], vec!["c"]]);
+    assert_eq!(restored, ["a", "b", "c"]);
 }

@@ -227,7 +227,6 @@ macro_rules! check_read_input {
     ($input:expr) => {{
         let input = $input;
         reject_expected_owner(input.expected_bucket_owner.as_ref())?;
-        reject(input.version_id.is_some(), "versionId")?;
         reject(
             input.sse_customer_algorithm.is_some()
                 || input.sse_customer_key.is_some()
@@ -248,6 +247,7 @@ pub fn check_head_object(input: &HeadObjectInput) -> S3Result<()> {
 }
 
 pub fn check_get_object_attributes(input: &GetObjectAttributesInput) -> S3Result<()> {
+    reject(input.version_id.is_some(), "versionId")?;
     check_read_input!(input)
 }
 

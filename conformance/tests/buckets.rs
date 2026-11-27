@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
-use conformance::{case, random_bucket_name};
+use conformance::{case, put_version, random_bucket_name, versioned_bucket};
 use http::{Method, StatusCode};
 
 #[tokio::test]
@@ -415,4 +415,50 @@ async fn delete_non_empty_bucket() {
     let err = refused.unwrap_err();
     assert_eq!(err.code(), Some("BucketNotEmpty"), "{err:?}");
     assert_eq!(err.raw_response().map(|r| r.status().as_u16()), Some(409));
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteBucket.html
+#[tokio::test]
+async fn delete_bucket_with_versions_or_markers_is_not_empty() {
+    let t = case("delete_bucket_with_versions_or_markers_is_not_empty").await;
+    let bucket = versioned_bucket(&t).await;
+    let version = put_version(&t, &bucket, "k", b"x").await;
+    let delete = |query: String| {
+        t.raw()
+            .request(Method::DELETE, &format!("/{bucket}{query}"))
+            .send()
+    };
+    let marker = delete("/k".to_owned()).await;
+    let marker_id = marker
+        .header("x-amz-version-id")
+        .unwrap_or_default()
+        .to_owned();
+    let listed = t
+        .client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .send()
+        .await
+        .expect("listing")
+        .key_count();
+    let with_marker = delete(String::new()).await;
+    delete(format!("/k?versionId={marker_id}")).await;
+    let with_version = delete(String::new()).await;
+    delete(format!("/k?versionId={version}")).await;
+    let emptied = delete(String::new()).await;
+    if emptied.status != StatusCode::NO_CONTENT {
+        t.destroy_bucket(&bucket).await;
+    }
+
+    assert!(!marker_id.is_empty());
+    assert_eq!(listed, Some(0));
+    for (name, resp) in [("marker", &with_marker), ("version", &with_version)] {
+        assert_eq!(resp.status, StatusCode::CONFLICT, "{name}");
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("BucketNotEmpty"),
+            "{name}"
+        );
+    }
+    assert_eq!(emptied.status, StatusCode::NO_CONTENT);
 }

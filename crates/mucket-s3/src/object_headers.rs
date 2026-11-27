@@ -137,7 +137,7 @@ pub(crate) fn whole_seconds(time: SystemTime) -> Timestamp {
     Timestamp::from(UNIX_EPOCH + Duration::from_secs(secs))
 }
 
-fn http_date(ts: &Timestamp) -> S3Result<String> {
+pub(crate) fn http_date(ts: &Timestamp) -> S3Result<String> {
     let mut buf = Vec::new();
     ts.format(TimestampFormat::HttpDate, &mut buf)
         .map_err(S3Error::internal_error)?;
@@ -214,6 +214,7 @@ pub(crate) struct ObjectHeaders {
     parts_count: Option<i32>,
     storage_class: Option<String>,
     tag_count: usize,
+    version_id: Option<String>,
 }
 
 fn checksum_enabled(mode: Option<&ChecksumMode>) -> bool {
@@ -315,6 +316,7 @@ impl ObjectHeaders {
             parts_count: None,
             storage_class: version.meta.storage_class.clone(),
             tag_count: version.meta.tags.len(),
+            version_id: None,
         })
     }
 
@@ -336,6 +338,11 @@ impl ObjectHeaders {
             None
         };
         Ok(self)
+    }
+
+    pub(crate) fn with_version_id(mut self, version_id: Option<String>) -> Self {
+        self.version_id = version_id;
+        self
     }
 
     /// SSE-S3 is a label only: every object is reported as `AES256`, but stored in plaintext.
@@ -362,6 +369,7 @@ impl ObjectHeaders {
             storage_class: self.storage_class.map(StorageClass::from),
             tag_count: i32::try_from(self.tag_count).ok().filter(|n| *n > 0),
             parts_count: self.parts_count,
+            version_id: self.version_id,
             ..Default::default()
         };
         if let Some((algo, value, kind)) = self.checksum {
@@ -387,6 +395,7 @@ impl ObjectHeaders {
             server_side_encryption: Some(Self::sse_s3()),
             storage_class: self.storage_class.map(StorageClass::from),
             parts_count: self.parts_count,
+            version_id: self.version_id,
             ..Default::default()
         };
         if let Some((algo, value, kind)) = self.checksum {

@@ -1665,7 +1665,6 @@ async fn get_and_head_unsupported_inputs_are_501() {
     put(&t, &bucket, "k", b"x").await;
     let mut results = Vec::new();
     for (what, query, header) in [
-        ("versionId", "versionId=null", None),
         (
             "SSE-C",
             "",

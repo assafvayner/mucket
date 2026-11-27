@@ -270,6 +270,7 @@ pub(crate) async fn put_object(
     let mut output = PutObjectOutput {
         e_tag: Some(ETag::Strong(version.etag)),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
+        version_id: version_header(&bucket, &version.version_id, false),
         ..Default::default()
     };
     set_output_checksum!(output, algo, computed, ChecksumKind::FullObject);
@@ -327,6 +328,7 @@ pub(crate) async fn get_object(
 ) -> S3Result<S3Response<GetObjectOutput>> {
     check_get_object(&req.input)?;
     let part = requested_part(req.input.part_number, req.input.range.is_some())?;
+    let sel = selector(req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -334,7 +336,7 @@ pub(crate) async fn get_object(
         .map_err(to_s3_error)?;
     let (version, reader) = s3
         .store
-        .get_object(&bucket, &req.input.key, &VersionSelector::Latest)
+        .get_object(&bucket, &req.input.key, &sel)
         .await
         .map_err(to_s3_error)?;
     check_preconditions(
@@ -367,6 +369,11 @@ pub(crate) async fn get_object(
             req.input.checksum_mode.as_ref(),
         )?;
     }
+    let headers = headers.with_version_id(version_header(
+        &bucket,
+        &version.version_id,
+        sel.is_explicit(),
+    ));
     Ok(S3Response::new(headers.into_get_output(body)))
 }
 
@@ -376,6 +383,7 @@ pub(crate) async fn head_object(
 ) -> S3Result<S3Response<HeadObjectOutput>> {
     check_head_object(&req.input)?;
     let part = requested_part(req.input.part_number, req.input.range.is_some())?;
+    let sel = selector(req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -385,14 +393,14 @@ pub(crate) async fn head_object(
         Some(number) => {
             let (version, location) = s3
                 .store
-                .head_part(&bucket, &req.input.key, &VersionSelector::Latest, number)
+                .head_part(&bucket, &req.input.key, &sel, number)
                 .await
                 .map_err(to_s3_error)?;
             (version, Some(location.ok_or_else(invalid_part_number)?))
         }
         None => (
             s3.store
-                .head_object(&bucket, &req.input.key, &VersionSelector::Latest)
+                .head_object(&bucket, &req.input.key, &sel)
                 .await
                 .map_err(to_s3_error)?,
             None,
@@ -422,6 +430,11 @@ pub(crate) async fn head_object(
             req.input.checksum_mode.as_ref(),
         )?;
     }
+    let headers = headers.with_version_id(version_header(
+        &bucket,
+        &version.version_id,
+        sel.is_explicit(),
+    ));
     Ok(S3Response::new(headers.into_head_output()))
 }
 

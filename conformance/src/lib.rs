@@ -81,6 +81,20 @@ pub async fn put(t: &Target, bucket: &str, key: &str, body: &'static [u8]) {
         .unwrap_or_else(|e| panic!("putting {bucket}/{key}: {e:?}"));
 }
 
+pub async fn put_version(t: &Target, bucket: &str, key: &str, body: &'static [u8]) -> String {
+    t.client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from_static(body))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("putting {bucket}/{key}: {e:?}"))
+        .version_id()
+        .unwrap_or_else(|| panic!("putting {bucket}/{key} returned no version id"))
+        .to_owned()
+}
+
 pub async fn get_body(t: &Target, bucket: &str, key: &str) -> Vec<u8> {
     let out = t
         .client
