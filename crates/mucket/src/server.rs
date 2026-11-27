@@ -501,6 +501,7 @@ fn header_value(value: String) -> HeaderValue {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     fn proc_u32(path: &str) -> u32 {
         std::fs::read_to_string(path)
             .unwrap()
@@ -524,13 +525,21 @@ mod tests {
         buffers
     }
 
+    /// Linux stores twice the requested size; a request above `net.core.{r,w}mem_max` is clamped
+    /// to it, so the test only runs where both maxima admit the request.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn accepted_connections_inherit_the_socket_buffer() {
+        let requested = 64 * 1024;
+        let rmem_max = proc_u32("/proc/sys/net/core/rmem_max");
+        let wmem_max = proc_u32("/proc/sys/net/core/wmem_max");
+        if rmem_max < requested || wmem_max < requested {
+            eprintln!("skipped: rmem_max {rmem_max} or wmem_max {wmem_max} below {requested}");
+            return;
+        }
         let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
-        let requested = 1 << 20;
         let (listener, reported) = bind_listener(loopback, requested).unwrap();
-        let recv = 2 * requested.min(proc_u32("/proc/sys/net/core/rmem_max"));
-        let send = 2 * requested.min(proc_u32("/proc/sys/net/core/wmem_max"));
+        let (recv, send) = (2 * requested, 2 * requested);
         assert_eq!((reported.recv, reported.send), (recv, send));
         assert_eq!(accepted_buffers(&listener).await, (recv, send));
     }

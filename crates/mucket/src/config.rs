@@ -15,6 +15,8 @@ const DEFAULT_DATA_DIR: &str = "/data";
 const DEFAULT_REGION: &str = "us-east-1";
 const DEFAULT_API_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9000);
 const DEFAULT_SOCKET_BUFFER: u32 = 256 * 1024;
+/// Below this the kernel's clamp leaves a buffer smaller than one loopback segment (64 KiB MSS).
+const MIN_SOCKET_BUFFER: u32 = 64 * 1024;
 const MAX_SOCKET_BUFFER: u32 = i32::MAX as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,7 +210,7 @@ impl Config {
         let (socket_buffer, socket_buffer_src) = or_default(
             resolver.get(
                 &SOCKET_BUFFER,
-                "a whole number of bytes up to 2147483647, 0 for kernel autotuning",
+                "0 (kernel autotuning) or a whole number of bytes from 65536 to 2147483647",
                 socket_buffer,
             )?,
             DEFAULT_SOCKET_BUFFER,
@@ -432,7 +434,7 @@ fn socket_buffer(raw: Raw<'_>) -> Option<u32> {
         Raw::Int(i) => u32::try_from(i).ok()?,
         _ => return None,
     };
-    (bytes <= MAX_SOCKET_BUFFER).then_some(bytes)
+    (bytes == 0 || (MIN_SOCKET_BUFFER..=MAX_SOCKET_BUFFER).contains(&bytes)).then_some(bytes)
 }
 
 #[cfg(test)]
@@ -578,6 +580,24 @@ mod tests {
     }
 
     #[test]
+    fn socket_buffer_below_the_minimum_names_the_bound() {
+        let mut vars = KEYS.to_vec();
+        vars.push(("MUCKET_SOCKET_BUFFER", "1"));
+        let err = load(&vars, &[]).unwrap_err().to_string();
+        assert!(
+            err.contains("MUCKET_SOCKET_BUFFER") && err.contains("65536"),
+            "{err}"
+        );
+        let err = with_file(&KEYS, "socket_buffer = 1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("socket_buffer") && err.contains("65536"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn socket_buffer_accepts_an_integer_or_a_string_of_digits() {
         for (toml, bytes) in [
             ("socket_buffer = 0", 0),
@@ -649,6 +669,8 @@ mod tests {
             ("data_dir = \"\"", "data_dir"),
             ("root_secret_key = 42", "root_secret_key"),
             ("socket_buffer = -1", "socket_buffer"),
+            ("socket_buffer = 1", "socket_buffer"),
+            ("socket_buffer = 65535", "socket_buffer"),
             ("socket_buffer = 2147483648", "socket_buffer"),
             ("socket_buffer = \"1MiB\"", "socket_buffer"),
             ("socket_buffer = true", "socket_buffer"),
@@ -725,6 +747,8 @@ mod tests {
             ("MUCKET_API_ADDR", "nowhere"),
             ("MUCKET_REGION", "Us-East-1"),
             ("MUCKET_SOCKET_BUFFER", "-1"),
+            ("MUCKET_SOCKET_BUFFER", "1"),
+            ("MUCKET_SOCKET_BUFFER", "65535"),
             ("MUCKET_SOCKET_BUFFER", "+1024"),
             ("MUCKET_SOCKET_BUFFER", "1 MiB"),
             ("MUCKET_SOCKET_BUFFER", "4294967296"),

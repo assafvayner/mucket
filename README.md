@@ -24,7 +24,7 @@ cargo run --release -p mucket
 | `MUCKET_API_ADDR` | `api_addr` | `0.0.0.0:9000` | Listen address |
 | `MUCKET_FSYNC` | `fsync` | `on` | `off` skips fsyncs, for throwaway test runs; the file also accepts `true`/`false` |
 | `MUCKET_LOG_FORMAT` | `log_format` | `text` | `text` or `json` |
-| `MUCKET_SOCKET_BUFFER` | `socket_buffer` | `262144` | `SO_RCVBUF` and `SO_SNDBUF` of API connections, in bytes (whole number; the file also accepts a TOML integer); `0` leaves kernel autotuning on |
+| `MUCKET_SOCKET_BUFFER` | `socket_buffer` | `262144` | `SO_RCVBUF` and `SO_SNDBUF` of API connections, in bytes: `0` or ≥ 65536 (whole number; the file also accepts a TOML integer); `0` leaves kernel autotuning on, smaller non-zero values are a startup error because the kernel would clamp them below one loopback segment |
 | `MUCKET_CONFIG` | | `/etc/mucket/mucket.toml` | Path of the TOML config file |
 | `RUST_LOG` | | `warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off` | Log filter; Mucket logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
 
