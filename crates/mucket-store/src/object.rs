@@ -156,6 +156,15 @@ fn hex(bytes: &[u8]) -> String {
         })
 }
 
+/// Precondition on the current latest version of a key, evaluated atomically with the write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteCondition {
+    Always,
+    IfAbsent,
+    /// Unquoted ETag the existing object must have, or `*` for any existing object.
+    IfMatch(String),
+}
+
 impl Store {
     pub async fn put_object(
         &self,
@@ -163,6 +172,18 @@ impl Store {
         key: &str,
         blob: PendingBlob,
         meta: ObjectMeta,
+    ) -> Result<ObjectVersion, StoreError> {
+        self.put_object_if(bucket, key, blob, meta, WriteCondition::Always)
+            .await
+    }
+
+    pub async fn put_object_if(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        blob: PendingBlob,
+        meta: ObjectMeta,
+        cond: WriteCondition,
     ) -> Result<ObjectVersion, StoreError> {
         let data_dir = &self.inner.data_dir;
         let fsync = self.inner.opts.fsync;
@@ -197,6 +218,28 @@ impl Store {
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 ensure_bucket(&tx, bucket_id, &bucket_uuid)?;
+                if cond != WriteCondition::Always {
+                    let current: Option<String> = tx
+                        .query_row(
+                            "SELECT etag FROM versions WHERE bucket_id = ?1 AND key = ?2 \
+                             AND is_latest = 1",
+                            params![bucket_id, key_bytes],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    match (&cond, current) {
+                        (WriteCondition::IfAbsent, Some(_)) => {
+                            return Err(StoreError::PreconditionFailed);
+                        }
+                        (WriteCondition::IfMatch(_), None) => return Err(StoreError::NoSuchKey),
+                        (WriteCondition::IfMatch(want), Some(have))
+                            if want != "*" && *want != have =>
+                        {
+                            return Err(StoreError::PreconditionFailed);
+                        }
+                        _ => {}
+                    }
+                }
                 let seq: i64 = tx.query_row(
                     "UPDATE counters SET value = value + 1 WHERE name = 'seq' RETURNING value",
                     [],

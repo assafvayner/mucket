@@ -5,6 +5,7 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
     match e {
         StoreError::NoSuchBucket => s3_error!(NoSuchBucket),
         StoreError::NoSuchKey => s3_error!(NoSuchKey),
+        StoreError::PreconditionFailed => s3_error!(PreconditionFailed),
         StoreError::BucketNotEmpty => s3_error!(BucketNotEmpty),
         StoreError::BucketAlreadyExists => s3_error!(BucketAlreadyOwnedByYou),
         StoreError::InvalidContinuationToken => {

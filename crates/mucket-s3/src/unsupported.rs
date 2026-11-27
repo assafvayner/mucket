@@ -76,8 +76,6 @@ pub fn check_put_object(input: &PutObjectInput) -> S3Result<()> {
         input.website_redirect_location.is_some(),
         "x-amz-website-redirect-location",
     )?;
-    reject(input.if_match.is_some(), "If-Match")?;
-    reject(input.if_none_match.is_some(), "If-None-Match")?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")?;
     reject(
         input.write_offset_bytes.is_some(),

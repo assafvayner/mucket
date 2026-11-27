@@ -25,7 +25,7 @@ use crate::error::to_s3_error;
 use crate::object_headers::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, Conditionals, EXPIRES,
     ObjectHeaders, Precondition, ResponseOverrides, header_list, last_modified, not_modified,
-    resolve_range, stored_content_encoding,
+    resolve_range, stored_content_encoding, write_condition,
 };
 use crate::storage_class::stored_storage_class;
 use crate::unsupported::{
@@ -103,6 +103,7 @@ pub(crate) async fn put_object(
 ) -> S3Result<S3Response<PutObjectOutput>> {
     let mut input = req.input;
     check_put_object(&input)?;
+    let condition = write_condition(input.if_match.as_ref(), input.if_none_match.as_ref())?;
     let storage_class = stored_storage_class(input.storage_class.as_ref())?;
     let bucket = s3
         .store
@@ -158,7 +159,7 @@ pub(crate) async fn put_object(
     });
     let version = s3
         .store
-        .put_object(&bucket, &input.key, blob, meta)
+        .put_object_if(&bucket, &input.key, blob, meta, condition)
         .await
         .map_err(to_s3_error)?;
     let mut output = PutObjectOutput {

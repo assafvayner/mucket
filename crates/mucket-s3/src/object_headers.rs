@@ -2,10 +2,11 @@ use std::ops;
 use std::time::{Duration, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
-use mucket_store::{ChecksumKind, ObjectVersion};
+use mucket_store::{ChecksumKind, ObjectVersion, WriteCondition};
 use s3s::dto::{
-    ChecksumMode, ETag, GetObjectInput, GetObjectOutput, HeadObjectInput, HeadObjectOutput,
-    Metadata, Range, ServerSideEncryption, StorageClass, StreamingBlob, Timestamp, TimestampFormat,
+    ChecksumMode, ETag, ETagCondition, GetObjectInput, GetObjectOutput, HeadObjectInput,
+    HeadObjectOutput, Metadata, Range, ServerSideEncryption, StorageClass, StreamingBlob,
+    Timestamp, TimestampFormat,
 };
 use s3s::{S3Error, S3Result, s3_error};
 
@@ -85,6 +86,30 @@ pub(crate) fn header_list(headers: &HeaderMap, name: HeaderName) -> Option<Strin
         .filter_map(|v| v.to_str().ok())
         .collect();
     (!values.is_empty()).then(|| values.join(","))
+}
+
+/// Maps the `If-Match` and `If-None-Match` headers of a write to a store condition.
+/// S3 supports only `If-None-Match: *`, and not together with `If-Match`.
+pub(crate) fn write_condition(
+    if_match: Option<&ETagCondition>,
+    if_none_match: Option<&ETagCondition>,
+) -> S3Result<WriteCondition> {
+    match (if_match, if_none_match) {
+        (None, None) => Ok(WriteCondition::Always),
+        (None, Some(ETagCondition::Any)) => Ok(WriteCondition::IfAbsent),
+        (None, Some(ETagCondition::ETag(_))) => Err(s3_error!(
+            NotImplemented,
+            "If-None-Match with an ETag is not implemented; only If-None-Match: * is supported"
+        )),
+        (Some(ETagCondition::Any), None) => Ok(WriteCondition::IfMatch("*".to_owned())),
+        (Some(ETagCondition::ETag(etag)), None) => {
+            Ok(WriteCondition::IfMatch(etag.value().to_owned()))
+        }
+        (Some(_), Some(_)) => Err(s3_error!(
+            NotImplemented,
+            "If-Match together with If-None-Match is not implemented"
+        )),
+    }
 }
 
 /// Byte range to serve, or `None` for the whole object.
@@ -472,6 +497,33 @@ mod tests {
             Some("gzip".to_owned())
         );
         assert_eq!(stored_content_encoding("gzip"), Some("gzip".to_owned()));
+    }
+
+    #[test]
+    fn write_condition_mapping() {
+        let etag = ETagCondition::ETag(ETag::Strong("abc".to_owned()));
+        let any = ETagCondition::Any;
+        assert_eq!(write_condition(None, None).unwrap(), WriteCondition::Always);
+        assert_eq!(
+            write_condition(None, Some(&any)).unwrap(),
+            WriteCondition::IfAbsent
+        );
+        assert_eq!(
+            write_condition(Some(&etag), None).unwrap(),
+            WriteCondition::IfMatch("abc".to_owned())
+        );
+        assert_eq!(
+            write_condition(Some(&any), None).unwrap(),
+            WriteCondition::IfMatch("*".to_owned())
+        );
+        for (m, n) in [
+            (None, Some(&etag)),
+            (Some(&any), Some(&any)),
+            (Some(&etag), Some(&any)),
+        ] {
+            let err = write_condition(m, n).unwrap_err();
+            assert_eq!(*err.code(), s3s::S3ErrorCode::NotImplemented);
+        }
     }
 
     #[test]

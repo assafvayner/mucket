@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use mucket_store::{
     Bucket, ChecksumKind, ObjectMeta, ObjectVersion, PendingBlob, Store, StoreError, StoreOptions,
-    StoredChecksum,
+    StoredChecksum, WriteCondition,
 };
 use tokio::io::AsyncReadExt;
 
@@ -424,4 +424,100 @@ async fn get_during_overwrites_always_returns_a_whole_version() {
     for r in readers {
         assert!(r.await.unwrap() > 0);
     }
+}
+
+async fn pending(store: &Store, bytes: &[u8]) -> PendingBlob {
+    let mut w = store.begin_blob().await.unwrap();
+    w.write(bytes).await.unwrap();
+    w.finish().await.unwrap()
+}
+
+#[tokio::test]
+async fn failed_condition_unlinks_blob() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    put(&s, &b, "k", b"old").await;
+
+    let blob = pending(&s, b"new").await;
+    let err = s
+        .put_object_if(
+            &b,
+            "k",
+            blob,
+            ObjectMeta::default(),
+            WriteCondition::IfAbsent,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::PreconditionFailed), "{err:?}");
+
+    assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 1);
+    assert_eq!(tmp_entries(d.path()), 0);
+    assert_eq!(version_rows(d.path()), 1);
+    let (_, body) = get_bytes(&s, &b, "k").await;
+    assert_eq!(body, b"old");
+}
+
+#[tokio::test]
+async fn if_match_on_missing_key() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    for cond in [
+        WriteCondition::IfMatch("x".into()),
+        WriteCondition::IfMatch("*".into()),
+    ] {
+        let blob = pending(&s, b"new").await;
+        let err = s
+            .put_object_if(&b, "k", blob, ObjectMeta::default(), cond)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NoSuchKey), "{err:?}");
+    }
+    assert!(files_under(&bucket_dir(d.path(), &b)).is_empty());
+    assert_eq!(tmp_entries(d.path()), 0);
+    assert_eq!(version_rows(d.path()), 0);
+}
+
+#[tokio::test]
+async fn if_match_and_if_absent_succeed_when_satisfied() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let blob = pending(&s, b"one").await;
+    let first = s
+        .put_object_if(
+            &b,
+            "k",
+            blob,
+            ObjectMeta::default(),
+            WriteCondition::IfAbsent,
+        )
+        .await
+        .unwrap();
+    for cond in [
+        WriteCondition::IfMatch(first.etag.clone()),
+        WriteCondition::IfMatch("*".into()),
+    ] {
+        let blob = pending(&s, b"two").await;
+        s.put_object_if(&b, "k", blob, ObjectMeta::default(), cond)
+            .await
+            .unwrap();
+    }
+    let blob = pending(&s, b"three").await;
+    let err = s
+        .put_object_if(
+            &b,
+            "k",
+            blob,
+            ObjectMeta::default(),
+            WriteCondition::IfMatch(first.etag),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::PreconditionFailed), "{err:?}");
+    let (_, body) = get_bytes(&s, &b, "k").await;
+    assert_eq!(body, b"two");
+    assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 1);
 }
