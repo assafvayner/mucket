@@ -28,8 +28,26 @@ Ideas and known issues that are deliberately not being worked on yet. Each entry
 
 **Cause:** two buffers per request. hyper's HTTP/1 read buffer had no `max_buf_size`, so it grew to its default ceiling of ~400 KiB on every connection streaming a body. `BlobWriter::write` (`crates/mucket-store/src/blob.rs`) uses `tokio::fs::File::write_all`, which copies each chunk into an internal buffer handed to a blocking task; that buffer stays as large as the biggest chunk seen.
 
-**Mitigation:** `crates/mucket/src/server.rs` sets `max_buf_size(64 KiB)` on the hyper connection builder, so the read buffer, and with it the largest body chunk s3s hands to the blob writer, stays near 64 KiB. hyper can overshoot that target by one allocation while reading a request head, so `max_header_size(64 KiB)` caps the head separately: a larger request head is answered `431 Request Header Fields Too Large` and the connection is closed. The blob writer is unchanged.
+**Mitigation:** `crates/mucket/src/server.rs` sets `max_buf_size(64 KiB)` on the hyper connection builder, so the read buffer, and with it the largest body chunk s3s hands to the blob writer, stays near 64 KiB. `max_buf_size` also caps hyper's write queue, so a GET response body is flushed to the socket once per 64 KiB. hyper can overshoot that target by one allocation while reading a request head, so `max_header_size(64 KiB)` caps the head separately: a larger request head is answered `431 Request Header Fields Too Large` and the connection is closed. The blob writer is unchanged.
 
-**Status:** to be validated by the next benchmark: memory per in-flight part, and 5 MB and 1 GB PUT throughput before and after.
+**Status:** measured; keep the cap. The after-Plan-2 rebench is one run per cell ([docs/benchmarks.md](benchmarks.md#after-plan-2-2026-11-27)):
+- **Memory.** Anon memory per in-flight 5 MB PUT fell from ~0.88 to ~0.37 MiB (138 → 47 MiB at 128 in flight). Multipart parts in flight cost about the same: 1.6 / 2.5 / 3.9 MiB anon at 1 / 4 / 8 parts.
+- **PUT throughput.** 5 MB PUT: 118 MiB/s against 117. 1 GB PUT: 128 MiB/s against 128. Both within noise (EBS-bound).
+- **GET throughput.** 1 GB GET: 126 MiB/s against 125, within noise (EBS-bound).
+- **Cost.** Server CPU per GiB rose 17 % on 1 GB PUT (this also includes the new CRC64NVME) and 6 % on 1 GB GET. Cached 5 MB GETs, which are CPU-bound, ran 12 % slower (1,111 against 1,262 MiB/s, CPU per GiB +13 %); that is likely the per-64-KiB flush, but it is n = 1.
+
+The fallback below is not needed for throughput. Kernel socket buffers are not bounded by the cap and are now the larger per-upload term; see the next entry.
 
 **Fallback if throughput drops:** keep the 64 KiB cap and replace the tokio file in `BlobWriter` with a std `File` written by one blocking task per blob, fed through a bounded channel of chunks, so memory stays bounded without the small reads costing a blocking-pool hop each.
+
+## Socket receive buffers can OOM-kill a 256 MiB container
+
+**Seen:** after-Plan-2 rebench ([docs/benchmarks.md](benchmarks.md#defects-after-plan-2)). The size-mix write workload was OOM-killed at 256 MiB / 1 CPU: 16 uploads in flight, 1 % of them 1 GB. Kernel report: `sock 248016896`, `anon 5558272`, dirty + writeback 12.7 MB.
+
+**Cause:** the server's TCP receive buffers are charged to the container's cgroup and are not reclaimable. Uploads arrive over loopback faster than the blob writer drains them to EBS, so the kernel grows each connection's receive window (host `tcp_rmem` max 32 MiB). Before Plan 2 the same workload reached ~160 MiB of this memory without a kill. That figure is inferred: `memory.current − anon − kernel − file`. So the 64 KiB cap did not introduce it; whether the cap adds to it is not determined.
+
+**Idea:** bound the receive buffer per connection (`SO_RCVBUF` on accepted sockets, which also disables autotuning for them), or limit concurrent large uploads. Cost: possibly lower single-stream throughput on high-latency links; needs a benchmark.
+
+**Status:** not fixed; found by the benchmark only.
+
+**Revisit:** now. It breaks the 256 MiB floor for concurrent large uploads.

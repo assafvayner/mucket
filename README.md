@@ -106,13 +106,13 @@ Measured with `scripts/spec-probe.sh`; method, results and caveats in [docs/sizi
 | Measured minimum (not for deployment) | 128 MiB | 0.25 |
 | Recommended (average case); 256 MiB is the practical floor | 256 MiB | 1 |
 
-Do not deploy below 256 MiB. Below 96 MiB a single large upload can get the container OOM-killed by its own dirty page cache ([docs/notes.md](docs/notes.md)). Keep `/data` on a volume; metadata costs about 280 bytes per object on top of the object bytes.
+Do not deploy below 256 MiB. Below 96 MiB a single large upload can get the container OOM-killed by its own dirty page cache ([docs/notes.md](docs/notes.md)). At 256 MiB, 16 concurrent uploads that include 1 GB objects were OOM-killed by kernel socket receive buffers (not fixed; [docs/notes.md](docs/notes.md)). Avoid many concurrent multi-GB uploads at that size. Keep `/data` on a volume; metadata costs about 280 bytes per object on top of the object bytes.
 
 `mucket-bench` (`bench/`) is the load generator behind those numbers: `cargo run --release -p mucket-bench -- --help`.
 
 ### Performance
 
-At 256 MiB / 1 CPU with fsync on, on an AWS EBS volume (network-attached: every write and fsync is a network round trip, so these ceilings are the volume's and differ on local NVMe), one client on the same host: 5 KB PUTs 235 req/s (fsync-bound; 1,587 req/s with `fsync = "off"`), 5 KB GETs 3,554 req/s (CPU-bound), 5 MB PUTs 117 MiB/s and 1 GB PUTs/GETs ~125–128 MiB/s (EBS throughput), 5 MB GETs from the page cache 1,262 MiB/s, all at 32 in flight (1 GB one at a time), with no errors. Writes reach that plateau from 0.5 CPU; GETs keep scaling with CPU. Method, all results, the spec ladder and known risks in [docs/benchmarks.md](docs/benchmarks.md); `scripts/bench.sh` re-runs them within a 30-minute time box.
+At 256 MiB / 1 CPU with fsync on, on an AWS EBS volume (network-attached: every write and fsync is a network round trip, so these ceilings are the volume's and differ on local NVMe), one client on the same host: 5 KB PUTs 235 req/s (fsync-bound; 1,587 req/s with `fsync = "off"`), 5 KB GETs 3,554 req/s (CPU-bound), 5 MB PUTs 117 MiB/s and 1 GB PUTs/GETs ~125–128 MiB/s (EBS throughput), 5 MB GETs from the page cache 1,262 MiB/s, all at 32 in flight (1 GB one at a time), with no errors. Writes reach that plateau from 0.5 CPU; GETs keep scaling with CPU. Method, all results, the spec ladder and known risks in [docs/benchmarks.md](docs/benchmarks.md); `scripts/bench.sh` re-runs them within a 30-minute time box. After Plan 2 (multipart, 64 KiB HTTP buffer cap; one run): the same within noise, except cached 5 MB GETs at 1,111 MiB/s (−12 %). A 1 GB multipart upload in 8 MiB parts runs at 125–140 MiB/s.
 
 ## Testing
 

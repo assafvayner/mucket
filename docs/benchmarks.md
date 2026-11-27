@@ -4,6 +4,112 @@ Throughput and latency of the Mucket container at the recommended spec (256 MiB,
 
 > **Storage caveat.** All data lived on an **AWS EBS volume** (network-attached block storage, `Amazon Elastic Block Store`, 256 GB, NVMe-attached, ext4). Every disk write and every fsync is a network round trip. The ~230 PUT/s ceiling for small objects (fsync latency) and the ~120–140 MiB/s ceiling for large objects (EBS throughput) are properties of this volume, not of Mucket: on local NVMe/SSD both will be different (not measured). Volume type, provisioned IOPS and throughput could not be read without AWS credentials.
 
+## After Plan 2 (2026-11-27)
+
+A rebench of `main` at 2a49aa3 (multipart upload, CopyObject, CRC64NVME computed on every PutObject, and hyper's read buffer / write queue and request head capped at 64 KiB in `crates/mucket/src/server.rs`), plus the first multipart measurements. Everything below *After Plan 2* is the **baseline** (pre-Plan-2) and is kept unchanged.
+
+> **Same EBS caveat.** Same host, same EBS volume: every disk write and fsync is a network round trip, and the fsync-bound and throughput-bound ceilings are properties of this volume, not of Mucket.
+>
+> **Every number in this section is a single run (n = 1).** The baseline's 3-run cells spread up to 4 % on stable cells (26 % on 5 MB mixed; 24 % on the ladder's 5 MB GET at the same spec). A difference smaller than that spread is reported as *within noise*, not as a regression or an improvement.
+
+### Headline
+
+- **No throughput regression on any EBS-bound cell** (5 KB PUT, 5 MB PUT, 1 GB PUT and GET): all within noise.
+- **Memory per in-flight 5 MB PUT fell from ~0.9 MiB to ~0.4 MiB** (anon 138 → 47 MiB at 128 in flight). The 64 KiB cap does what it was meant to.
+- **Cost of the cap:** 5 MB GETs served from the page cache (CPU-bound) ran at 1,111 MiB/s against 1,262 (−12 %, server CPU per GiB +13 %). That is outside the baseline's 1 % 3-run spread, but n = 1 and the ladder's cell at the same spec measured 1,137 (24 % spread), so it is likely but not proven. Server CPU per GiB for 1 GB PUT is +17 % and for 1 GB GET +6 %. Neither costs 1 GB throughput, because those cells are EBS-bound with the CPU at 29–42 % of its quota.
+- **1 GB multipart upload in 8 MiB parts:** 140 MiB/s at 1 part in flight (the tool's default), and 125 MiB/s at 4 and at 8, against 128 MiB/s for a single-stream PUT. CompleteMultipartUpload took 24–25 ms on the server. GET of the multipart object ran at 128 MiB/s, against 126 for a single-blob object.
+- **New defect: OOM kill at 256 MiB.** The size-mix write workload (16 in flight, 1 % of objects 1 GB) was OOM-killed after ~101 s. The kernel charged **237 MiB of socket buffers** (`sock 248016896`) to the container. Anon memory was only 5.3 MiB and dirty + writeback pages 12 MiB. See *Defects (after Plan 2)*.
+
+### Method deltas
+
+- Image `mucket:dev` `sha256:f1740f95…`, 19,447,541 bytes, built 2026-11-27T14:30:26Z from 2a49aa3 (committed 14:28:11Z). `mucket-bench` was built from the same commit.
+- `scripts/bench.sh` gained a preset, `PHASES=REBENCH`, which runs the cells in priority order. At 256 MiB / 1 CPU with fsync on: 5 KB put and get at c32; 5 MB put c32, get c32, mixed c128 (same read group); 1 GB put and get at c1, 4 objects each (the arrangement of the baseline's 128 / 125 MiB/s headline); 5 MB put c128; MP; the size-mix writes (180 s, 500 keys, c16, no read phase: `MIX_READS=0`); 5 KB put c32 with fsync off; 5 MB put c8 last. MP now runs one 1 GB multipart PUT per `MULTIPART_PART_CONCURRENCIES` (default `1 4 8`), then one GET of the first object with CRC32 over the whole body. It saves the server's POST log lines (Create/Complete, with `duration_ms`) to `logs/MP-posts.log`.
+- **Time box:** one measurement run, `MAX_MINUTES=30`, **14:39:17–14:48:12 UTC (8 min 55 s)**. Nothing was skipped by the deadline. Before it: a dry run with `MAX_MINUTES=0` (no load; every step recorded as skipped) and a 31-second MP pre-flight with `MAX_MINUTES=2` (14:38:37–14:39:08). The pre-flight's numbers are not reported.
+- **CPU per GiB** = server `cpu.stat` seconds ÷ GiB moved by successful requests. The baseline's values come from `dist/bench-main/results.jsonl` (the same fields).
+- **Socket memory** is not sampled by the script: `memory.stat` `kernel` excludes `sock`. "Unaccounted" below is `memory.current − anon − kernel − file`, peak over the run's 0.2 s samples, which is `sock` plus small terms. The kernel's OOM report gives the exact `sock` value at the kill.
+- Data: `dist/bench-plan2/`. The container log of the killed group is `logs/M-256m-1c-mix{,.tail}.log`.
+
+### The run (256 MiB / 1 CPU, n = 1)
+
+| # | Cell | req/s | MiB/s | p50 / p99 | srv CPU | CPU s/GiB | anon peak MiB | unaccounted peak MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 5 KB put c32 | 240 | 1.1 | 133 / 143 ms | 22 % | | 4.9 | 3 |
+| 2 | 5 KB get c32 (cached) | 3,923 | 18.7 | 4.5 / 52.7 ms | 100 % | 63.0 | 12.5 | 3 |
+| 3 | 5 MB put c32 | 24.8 | 118.1 | 1,377 / 2,109 ms | 58 % | 5.76 | 11.9 | 26 |
+| 4 | 5 MB get c32 (cached) | 233 | 1,111 | 129 / 173 ms | 100 % | 1.06 | 7.3 | 3 |
+| 5 | 5 MB mixed 80/20 c128 | 35.6 | 169.6 | 839 ms / 20.3 s | 44 % | | 41.7 | 132 |
+| 6 | 1 GB put c1 (4 objects) | 0.13 | 128.2 | 7.63 / 7.69 s | 42 % | 3.33 | 1.6 | 2 |
+| 7 | 1 GB get c1 (4 keys, from EBS) | 0.13 | 125.6 | 7.63 / 7.63 s | 30 % | 2.42 | 4.4 | 2 |
+| 8 | 5 MB put c128 | 22.9 | 109.1 | 4,960 / 7,799 ms | 60 % | 6.41 | 47.2 | 39 |
+| 9 | 1 GB multipart put, part concurrency 1 | | 139.9 | 6.82 s | 46 % | 3.40 | 1.6 | 8 |
+| 10 | GET of that multipart object (from EBS) | | 127.8 | 7.46 s | 32 % | 2.59 | 1.7 | 1 |
+| 11 | 1 GB multipart put, part concurrency 4 | | 125.1 | 7.62 s | 45 % | 3.75 | 2.5 | 8 |
+| 12 | 1 GB multipart put, part concurrency 8 | | 125.0 | 7.63 s | 48 % | 3.94 | 3.9 | 4 |
+| 13 | size mix writes c16, 500 keys, 180 s | — | — | — | — | | 7 | **237 → OOM kill** |
+| 14 | 5 KB put c32, fsync off | 1,863 | 8.9 | 5.4 / 78.8 ms | 100 % | | 6.1 | 3 |
+| 15 | 5 MB put c8 | 25.2 | 120.2 | 350 / 508 ms | 57 % | 5.56 | 3.8 | 24 |
+
+Errors: 0 in every cell except 13. The client still counted 1,597 successes before the kill, including 4 × 1 GB with p50 46 s. Its 504,643 `transport` errors came after the kill: the client kept issuing requests to the dead endpoint for the rest of the 180 s (its 6.6 client cores in that cell are that loop). Every 1 GB cell was within 1 % of its disk-bound rate, and its disk reads or writes equal the bytes moved (`io.stat`).
+
+### Before / after (256 MiB / 1 CPU, fsync on)
+
+| Cell | Before (runs, spread) | After (n = 1) | Change | Verdict |
+| --- | --- | --- | --- | --- |
+| 5 KB PUT c32 | 235 req/s (3, 1 %), p99 256 ms | 240 req/s, p99 143 ms | +2 % | within noise |
+| 5 KB GET c32 (cached) | 3,554 req/s (3, 4 %); 69–72 CPU s/GiB | 3,923 req/s; 63 CPU s/GiB | +10 % | above the spread, n = 1: possibly faster, not claimed |
+| 5 MB PUT c32 | 117 MiB/s (3, 4 %); 5.1–5.3 CPU s/GiB | 118 MiB/s; 5.8 CPU s/GiB | +1 % (CPU +8–14 %) | within noise; CPU higher, EBS-bound |
+| 5 MB GET c32 (cached) | 1,262 MiB/s (3, 1 %); 0.93–0.94 CPU s/GiB | 1,111 MiB/s; 1.06 CPU s/GiB | **−12 %** (CPU +13 %) | likely cost of the 64 KiB write queue (one flush per 64 KiB). Ladder cell at the same spec: 1,137 (2 runs, 24 %) |
+| 5 MB GET c32 (cold) | 667 MiB/s (3, 4 %) | not measured | | left out of the preset (see *Not measured*) |
+| 1 GB PUT c1 (4 objects) | 128 MiB/s (1); 2.85 CPU s/GiB (ladder 2.78–2.89) | 128.2 MiB/s; 3.33 CPU s/GiB | 0 % (CPU +17 %) | within noise; CPU includes the new CRC64NVME |
+| 1 GB GET c1 (4 keys) | 125 MiB/s (1); 2.29 CPU s/GiB (ladder 2.23–2.24) | 125.6 MiB/s; 2.42 CPU s/GiB | 0 % (CPU +6 %) | within noise |
+| 5 MB PUT c128: anon peak | 138 MiB (108 MiB/s) | 47 MiB (109 MiB/s) | −66 % | improvement (far beyond any spread) |
+| 5 MB mixed 80/20 c128 | 153 MiB/s, PUT p50 11.5 s / p99 19.8 s | 170 MiB/s, PUT p50 14.7 s / p99 20.7 s | | collapse unchanged |
+| 5 KB PUT c32, fsync off | 1,587 req/s (1) | 1,863 req/s | +17 % | both n = 1: possibly faster, not claimed |
+| Size-mix writes c16 | 123 MiB/s, p99 6.0 s (1) | OOM-killed after ~101 s | | **new defect** |
+
+### Memory per in-flight upload
+
+| 5 MB PUT | c8 | c32 | c128 | Slope c32 → c128 |
+| --- | --- | --- | --- | --- |
+| anon peak, before | 11 MiB | 54 MiB | 138 MiB | 0.88 MiB per request |
+| anon peak, after | 3.8 MiB | 11.9 MiB | 47.2 MiB | **0.37 MiB per request** |
+| unaccounted (≈ socket buffers) peak, before | 19 MiB | 36–46 MiB (3 runs) | 54 MiB | |
+| unaccounted peak, after | 24 MiB | 26 MiB | 39 MiB | |
+
+The 64 KiB cap cuts anon memory per in-flight multi-MB upload by ~60 %. The remaining ~0.37 MiB per request was not broken down. `BlobWriter`'s tokio file buffer, which is unchanged (see [docs/notes.md](notes.md)), is the obvious candidate. Multipart parts behave the same way: anon peaked at 1.6 / 2.5 / 3.9 MiB with 1 / 4 / 8 parts in flight. Extrapolated to the 1,024-connection cap: ~0.4 GiB of anon memory, against ~1 GiB before. That is still above 256 MiB, and the extrapolation is not measured. Kernel socket memory is not bounded by the cap and is now the larger term under load (next sections).
+
+### 1 GB multipart, 8 MiB parts (119 parts + 1)
+
+| | Part concurrency 1 (tool default) | 4 | 8 | Single-stream PUT |
+| --- | --- | --- | --- | --- |
+| Throughput | 139.9 MiB/s (6.82 s) | 125.1 MiB/s (7.62 s) | 125.0 MiB/s (7.63 s) | 128.2 MiB/s (4 objects); 136–140 MiB/s for one object in the baseline ladder |
+| Server CPU per GiB | 3.40 s | 3.75 s | 3.94 s | 3.33 s |
+| Anon peak / dirty + writeback peak | 1.6 / 8 MiB | 2.5 / 27 MiB | 3.9 / 55 MiB | 1.6 / 102 MiB |
+| CreateMultipartUpload / CompleteMultipartUpload (server `duration_ms`) | 4 / 25 ms | 5 / 24 ms | 3 / 25 ms | |
+
+- Multipart costs no throughput. One object at part concurrency 1 matches the single-object baseline (136–140 MiB/s for one 1 GB object, which partly fits in dirty page cache). More parts in flight buy nothing on this EBS-bound volume.
+- **Complete is small:** 24–25 ms for 120 parts. It copies no bytes. The 25 ms was not broken down; it is in the range of a few fsync round trips on this volume.
+- GET of the multipart object (CRC32 over all of it): 127.8 MiB/s, 2.59 CPU s/GiB, from EBS. GET of single-blob 1 GB objects: 125.6 MiB/s, 2.42 CPU s/GiB. Within noise.
+- **Ranged GET across a part boundary: not run.** `mucket-bench` has no range option, and the tool was not extended for it.
+
+### Bottlenecks (after Plan 2)
+
+Unchanged from the baseline. Small PUTs are bound by fsync on EBS (CPU 22 %). Large PUTs and GETs from disk are bound by EBS throughput (CPU 29–60 %). Small and cached 5 MB GETs are bound by the server CPU (100 %). The client used ≤ 1.1 cores. Plan 2 moved CPU per byte up on large transfers (CRC64NVME on PUT, 64 KiB reads and flushes), which is invisible where EBS is the limit and shows on the CPU-bound cached 5 MB GET.
+
+### Defects (after Plan 2)
+
+1. **OOM kill at 256 MiB from socket buffer memory (new, not fixed).** The size-mix write run (`--size-mix 5000:70,5000000:25,64000000:4,1000000000:1`, 500 keys, c16) was OOM-killed ~101 s into 180 s (exit 137, `OOMKilled=true`). Kernel OOM report: `memory: usage 262152kB, limit 262144kB`, `anon 5558272`, `file 12800000`, `file_dirty 9437184`, `file_writeback 3297280`, **`sock 248016896`**, `Killed process 1024295 (mucket) … anon-rss:5428kB`. The memory went to **TCP receive buffers** of the server's connections, charged to the container's cgroup: 16 uploads of up to 1 GB, sent over loopback faster than the server writes them to EBS. That memory is outside anon, outside the 64 KiB hyper cap, and not reclaimable. The samples show it rising from ~40 to 226 MiB over the last 40 s. The container log has nothing after startup (`dist/bench-plan2/logs/M-256m-1c-mix.log`; the per-request tail is in `.tail.log`). Before Plan 2 the same workload already reached **158–164 MiB** of this unaccounted memory (`dist/bench-main/runs/0051…`, `0052…`), without a kill. So the risk predates the 64 KiB cap; whether the cap made it worse cannot be separated from run-to-run variation with n = 1. Other cells also show it: 5 MB mixed c128 132 MiB (73 before), 64 MB sustained c4 126 MiB (before). The host's `net.ipv4.tcp_rmem` maximum is 32 MiB per socket; the container network namespace's value was not read. Throughput up to the kill (~91 MiB/s over the first 100 s, against 114 for the same span before) is not comparable: the run is bursty (baseline CV 0.78) and was cut short.
+2. **5 MB mixed c128 latency collapse persists** (baseline defect 1): PUT p50 14.7 s, p99 20.7 s, 2.1 GiB read back from EBS in 26 s.
+3. No other errors, hangs or exits: every other group stopped cleanly with exit 0. Multipart had no failures.
+
+### Not measured (after Plan 2)
+
+- **Nothing was skipped by the time box** (the run used 9 of its 30 minutes).
+- 5 MB cold GET (baseline 667 MiB/s): left out of the `REBENCH` preset by mistake, so no comparison. 1 GB GET is the from-EBS read check that was run.
+- Size-mix writes: lost to the OOM kill. The read phase was not planned.
+- Ranged GET across a part boundary: the tool has no range option.
+- Any repeat: no spread exists for this section's numbers.
+
 ## Headline numbers (256 MiB, 1 CPU, fsync on, 1 client on the same host)
 
 | Workload | Result | Runs | Limit |
@@ -226,12 +332,13 @@ Server CPU in the ladder: 5 KB PUTs use 91 % of 0.25 CPU, 46 % of 0.5, 25 % of 1
 - A third repeat for most ladder cells; concurrency above 128 (the cap is 1,024; see risk 2); more than one client host; a client over a real network; TLS.
 - Runs longer than 3–4 minutes, range GETs, deletes at scale, listings under load, many buckets.
 
-## Not run: 1 GB multipart upload, 8 MiB parts
+## 1 GB multipart upload, 8 MiB parts (re-run commands)
 
-Mucket now supports multipart upload; the runs above predate it (it answered 501 NotImplemented). `mucket-bench put --multipart [--part-size 8MiB] [--part-concurrency N]` uploads through CreateMultipartUpload / UploadPart / CompleteMultipartUpload and aborts the upload on failure. The same call sequence is pinned by the conformance test `three_part_8_mib_upload_round_trips` (`conformance/tests/multipart.rs`). Measure it with:
+Not run in the baseline: the runs above predate multipart support, when it answered 501 NotImplemented. It was measured in *After Plan 2*. `mucket-bench put --multipart [--part-size 8MiB] [--part-concurrency N]` uploads through CreateMultipartUpload / UploadPart / CompleteMultipartUpload and aborts the upload on failure. The same call sequence is pinned by the conformance test `three_part_8_mib_upload_round_trips` (`conformance/tests/multipart.rs`). Measure it with:
 
 ```bash
-PHASES=MP scripts/bench.sh                       # 256 MiB / 1 CPU, one 1 GB upload in 8 MiB parts
+PHASES=MP scripts/bench.sh                       # 256 MiB / 1 CPU, 1 GB in 8 MiB parts at part concurrency 1, 4, 8, then a GET
+PHASES=REBENCH scripts/bench.sh                  # the whole after-Plan-2 rebench (~9 minutes)
 # or directly against a running container:
 MUCKET_BENCH_ENDPOINT=http://127.0.0.1:9000 MUCKET_BENCH_ACCESS_KEY=… MUCKET_BENCH_SECRET_KEY=… \
   target/release/mucket-bench --prefix mp/ put --size 1000000000 --count 4 -c 1 \
