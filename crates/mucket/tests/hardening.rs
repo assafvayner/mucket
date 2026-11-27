@@ -213,3 +213,41 @@ async fn multipart_post_in_a_repeated_content_type_is_rejected() {
     ])
     .await;
 }
+
+fn health_request_with_headers(total: usize) -> Vec<u8> {
+    let mut req = String::from("GET /-/health HTTP/1.1\r\nHost: localhost\r\n");
+    let value = "a".repeat(4096);
+    for i in 0..total.div_ceil(value.len()) {
+        req.push_str(&format!("x-pad-{i}: {value}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_request_head_is_served() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&health_request_with_headers(32 * 1024))
+        .await
+        .unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_head_over_64_kib_is_rejected() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&health_request_with_headers(80 * 1024))
+        .await
+        .unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    assert_eq!(
+        resp.status_line,
+        "HTTP/1.1 431 Request Header Fields Too Large"
+    );
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+}

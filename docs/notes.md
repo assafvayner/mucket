@@ -21,3 +21,15 @@ Ideas and known issues that are deliberately not being worked on yet. Each entry
 **Idea:** group commit — batch the SQLite commits (and, where possible, the directory fsyncs) of PUTs that arrive within a short window, acknowledging each request only after its batch is durable. Durability semantics stay the same; throughput scales with concurrency instead of with fsync latency.
 
 **Status:** not started; decide after the PUT/GET benchmark (`docs/benchmarks.md`).
+
+## Memory per in-flight upload
+
+**Seen:** final review of Plan 2. Each in-flight PutObject or UploadPart costs roughly 1 MiB of server memory (inferred from the code, not measured in isolation).
+
+**Cause:** two buffers per request. hyper's HTTP/1 read buffer had no `max_buf_size`, so it grew to its default ceiling of ~400 KiB on every connection streaming a body. `BlobWriter::write` (`crates/mucket-store/src/blob.rs`) uses `tokio::fs::File::write_all`, which copies each chunk into an internal buffer handed to a blocking task; that buffer stays as large as the biggest chunk seen.
+
+**Mitigation:** `crates/mucket/src/server.rs` sets `max_buf_size(64 KiB)` on the hyper connection builder, so the read buffer, and with it the largest body chunk s3s hands to the blob writer, stays near 64 KiB. hyper can overshoot that target by one allocation while reading a request head, so `max_header_size(64 KiB)` caps the head separately: a larger request head is answered `431 Request Header Fields Too Large` and the connection is closed. The blob writer is unchanged.
+
+**Status:** to be validated by the next benchmark: memory per in-flight part, and 5 MB and 1 GB PUT throughput before and after.
+
+**Fallback if throughput drops:** keep the 64 KiB cap and replace the tokio file in `BlobWriter` with a std `File` written by one blocking task per blob, fed through a bounded channel of chunks, so memory stays bounded without the small reads costing a blocking-pool hop each.

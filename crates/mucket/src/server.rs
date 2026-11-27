@@ -38,6 +38,10 @@ const MULTIPART: &[u8] = b"multipart";
 const XML_BODY_LIMIT: usize = 20 * 1024 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 1024;
+/// hyper's per-connection read buffer target, ~400 KiB by default (see "Memory per in-flight
+/// upload" in `docs/notes.md`); hyper may overshoot it by one allocation, so the request head is
+/// capped separately with `max_header_size` (431 above it).
+const MAX_READ_BUFFER: usize = 64 * 1024;
 const MAX_MESSAGE_LENGTH_EXCEEDED: &str = concat!(
     r#"<?xml version="1.0" encoding="UTF-8"?>"#,
     "<Error><Code>MaxMessageLengthExceeded</Code>",
@@ -147,6 +151,8 @@ impl Server {
         let mut http = ConnBuilder::new();
         http.timer(TokioTimer::new())
             .header_read_timeout(header_read_timeout)
+            .max_buf_size(MAX_READ_BUFFER)
+            .max_header_size(MAX_READ_BUFFER)
             .keep_alive(true);
         let slots = Arc::new(Semaphore::new(max_connections));
         let graceful = GracefulShutdown::new();
