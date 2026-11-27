@@ -96,11 +96,18 @@ echo "${uids}"
 [[ "${uids}" == "10001:10001 mucket" ]] || fail "unexpected processes: ${uids}"
 
 echo "== restart keeps data"
+mp_begin="$(smoke a smokekey smokesecret mp-begin keep mp.bin)"
+echo "${mp_begin}"
+upload_id="$(sed -n 's/^upload-id //p' <<<"${mp_begin}")"
+part_etag="$(sed -n 's/^etag //p' <<<"${mp_begin}")"
+[[ -n "${upload_id}" ]] || fail "mp-begin printed no upload id"
+[[ -n "${part_etag}" ]] || fail "mp-begin printed no part etag"
 stop a
 docker start "${PREFIX}-a" >/dev/null
 echo "restarted ${PREFIX}-a"
 wait_healthy a
 smoke a smokekey smokesecret check keep object.bin
+smoke a smokekey smokesecret mp-finish keep mp.bin "${upload_id}" "${part_etag}"
 stop a
 
 echo "== credentials from a mounted config file"
