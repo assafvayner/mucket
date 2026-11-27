@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use futures_util::StreamExt as _;
+use futures_util::{Stream, StreamExt as _, stream};
 use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
 use mucket_store::{ChecksumKind, ObjectVersion, PendingBlob, Store, StoredChecksum};
@@ -38,7 +38,7 @@ use crate::unsupported::{
 
 pub(crate) const MAX_KEY_LEN: usize = 1024;
 const MAX_DELETE_KEYS: usize = 1000;
-const READ_CHUNK: usize = 64 * 1024;
+pub(crate) const READ_CHUNK: usize = 64 * 1024;
 
 /// Maps a failure while reading the request body to the S3 error a client should see.
 fn body_error(err: StdError) -> S3Error {
@@ -128,10 +128,48 @@ pub(crate) struct Ingested {
     pub crc64nvme: String,
 }
 
-/// Streams `body` into a new blob in bounded chunks while computing its size, MD5, CRC64NVME and
-/// the `requested` algorithm (or `default_algo` when nothing is requested), then checks the
-/// declared `content_length`, `content_md5` and the claimed checksum (from the headers or
-/// `trailing_headers`). The blob is not installed; on any error its tmp file is removed.
+/// Streams `body` into a new blob in bounded chunks while computing its size, MD5, CRC64NVME and,
+/// given `algo`, its digest in that algorithm. Chunk errors map through `read_error`. The blob is
+/// not installed; on any error its tmp file is removed. PutObject and UploadPart reach it through
+/// [`ingest_body`]; CopyObject and UploadPartCopy stream an `ObjectReader` into it.
+pub(crate) async fn ingest_stream<S, T, E>(
+    store: &Store,
+    mut body: S,
+    algo: Option<Algo>,
+    read_error: impl Fn(E) -> S3Error,
+) -> S3Result<Ingested>
+where
+    S: Stream<Item = Result<T, E>> + Unpin,
+    T: AsRef<[u8]>,
+{
+    let mut hasher = algo.filter(|a| *a != Algo::Crc64Nvme).map(Hasher::new);
+    let mut crc64nvme = Hasher::new(Algo::Crc64Nvme);
+    let mut writer = store.begin_blob().await.map_err(to_s3_error)?;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(&read_error)?;
+        let chunk = chunk.as_ref();
+        if let Some(hasher) = &mut hasher {
+            hasher.update(chunk);
+        }
+        crc64nvme.update(chunk);
+        writer.write(chunk).await.map_err(to_s3_error)?;
+    }
+    let blob = writer.finish().await.map_err(to_s3_error)?;
+    let crc64nvme = crc64nvme.finish_base64();
+    let checksum = algo.map(|algo| {
+        let value = hasher.map_or_else(|| crc64nvme.clone(), Hasher::finish_base64);
+        (algo, value)
+    });
+    Ok(Ingested {
+        blob,
+        checksum,
+        crc64nvme,
+    })
+}
+
+/// Streams a request `body` through [`ingest_stream`] in the `requested` algorithm (or
+/// `default_algo` when nothing is requested), then checks the declared `content_length`,
+/// `content_md5` and the claimed checksum (from the headers or `trailing_headers`).
 pub(crate) async fn ingest_body(
     store: &Store,
     body: Option<StreamingBlob>,
@@ -143,44 +181,33 @@ pub(crate) async fn ingest_body(
 ) -> S3Result<Ingested> {
     let expected_md5 = content_md5.map(parse_content_md5).transpose()?;
     let algo = requested.map(|(algo, _)| *algo).or(default_algo);
-    let mut claimed_hasher = algo.filter(|a| *a != Algo::Crc64Nvme).map(Hasher::new);
-    let mut crc64nvme = Hasher::new(Algo::Crc64Nvme);
-
-    let mut writer = store.begin_blob().await.map_err(to_s3_error)?;
-    if let Some(mut body) = body {
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(body_error)?;
-            if let Some(hasher) = &mut claimed_hasher {
-                hasher.update(&chunk);
-            }
-            crc64nvme.update(&chunk);
-            writer.write(&chunk).await.map_err(to_s3_error)?;
+    let ingested = match body {
+        Some(body) => ingest_stream(store, body, algo, body_error).await?,
+        None => {
+            ingest_stream(
+                store,
+                stream::empty::<Result<Vec<u8>, StdError>>(),
+                algo,
+                body_error,
+            )
+            .await?
         }
-    }
-    let blob = writer.finish().await.map_err(to_s3_error)?;
+    };
 
-    if content_length.is_some_and(|declared| u64::try_from(declared).ok() != Some(blob.size)) {
+    if content_length
+        .is_some_and(|declared| u64::try_from(declared).ok() != Some(ingested.blob.size))
+    {
         return Err(s3_error!(IncompleteBody));
     }
     let trailers = trailing_headers.and_then(TrailingHeaders::take);
     let claimed = checksum::claimed(requested, trailers.as_ref())?;
-    if expected_md5.is_some_and(|md5| md5 != blob.md5) {
+    if expected_md5.is_some_and(|md5| md5 != ingested.blob.md5) {
         return Err(s3_error!(BadDigest));
     }
-    let crc64nvme = crc64nvme.finish_base64();
-    let checksum = match (algo, claimed_hasher) {
-        (Some(algo), Some(hasher)) => Some((algo, hasher.finish_base64())),
-        (Some(algo), None) => Some((algo, crc64nvme.clone())),
-        (None, _) => None,
-    };
-    if let Some((algo, computed)) = &checksum {
+    if let Some((algo, computed)) = &ingested.checksum {
         checksum::verify(*algo, claimed.as_deref(), computed)?;
     }
-    Ok(Ingested {
-        blob,
-        checksum,
-        crc64nvme,
-    })
+    Ok(ingested)
 }
 
 pub(crate) fn header_tags(value: Option<&str>) -> S3Result<BTreeMap<String, String>> {
