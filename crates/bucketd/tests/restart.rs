@@ -135,6 +135,22 @@ impl Drop for Bucketd {
     }
 }
 
+/// Makes a directory read-only; dropping it restores 0o755 so the temp dir can be removed.
+struct ReadOnly(PathBuf);
+
+impl ReadOnly {
+    fn set(dir: &Path) -> ReadOnly {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        ReadOnly(dir.to_path_buf())
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
 async fn health_ok(addr: SocketAddr) -> bool {
     let Ok(mut stream) = TcpStream::connect(addr).await else {
         return false;
@@ -417,7 +433,7 @@ async fn read_only_data_dir_fails_with_clear_message() {
     let tmp = tempfile::tempdir().unwrap();
     let settings = Settings::new(tmp.path().join("data"));
     fs::create_dir(&settings.data_dir).unwrap();
-    fs::set_permissions(&settings.data_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let _restore = ReadOnly::set(&settings.data_dir);
     if File::create(settings.data_dir.join("probe")).is_ok() {
         eprintln!("skipping: running as root");
         return;
@@ -425,7 +441,6 @@ async fn read_only_data_dir_fails_with_clear_message() {
 
     let mut server = settings.start(tmp.path(), "server");
     let status = server.wait_exit(Duration::from_secs(5)).await;
-    fs::set_permissions(&settings.data_dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(status.code(), Some(1));
     assert!(
         server.stderr().contains("not writable"),

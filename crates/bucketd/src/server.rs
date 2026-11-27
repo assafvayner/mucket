@@ -18,7 +18,7 @@ use s3s::host::{DomainError, SingleDomain};
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, HttpError, HttpResponse};
 use tokio::net::TcpListener;
-use tokio_util::task::TaskTracker;
+use tokio::task::{JoinError, JoinSet};
 use tracing::Instrument as _;
 
 use crate::config::Config;
@@ -49,6 +49,7 @@ pub struct Server {
     local_addr: SocketAddr,
     service: HttpService,
     store: Store,
+    drain_timeout: Duration,
 }
 
 impl Server {
@@ -88,6 +89,7 @@ impl Server {
             local_addr,
             service,
             store,
+            drain_timeout: GRACEFUL_SHUTDOWN_TIMEOUT,
         })
     }
 
@@ -108,16 +110,21 @@ impl Server {
             local_addr,
             service,
             store: _,
+            drain_timeout,
         } = self;
         let http = ConnBuilder::new(TokioExecutor::new());
         let graceful = GracefulShutdown::new();
-        let connections = TaskTracker::new();
+        let mut connections = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
 
         tracing::info!(addr = %local_addr, "listening");
         loop {
             let accepted = tokio::select! {
                 res = listener.accept() => res,
+                Some(res) = connections.join_next(), if !connections.is_empty() => {
+                    log_connection_end(res);
+                    continue;
+                }
                 () = shutdown.as_mut() => break,
             };
             let socket = match accepted {
@@ -139,17 +146,44 @@ impl Server {
         drop(listener);
 
         tracing::info!(connections = connections.len(), "draining connections");
-        tokio::select! {
-            () = graceful.shutdown() => tracing::info!("server stopped"),
-            () = tokio::time::sleep(GRACEFUL_SHUTDOWN_TIMEOUT) => {
-                tracing::warn!(
-                    timeout = ?GRACEFUL_SHUTDOWN_TIMEOUT,
-                    dropped = connections.len(),
-                    "graceful shutdown timed out; dropping connections"
-                );
+        let drained = tokio::time::timeout(drain_timeout, async {
+            graceful.shutdown().await;
+            while let Some(res) = connections.join_next().await {
+                log_connection_end(res);
+            }
+        })
+        .await;
+        if drained.is_ok() {
+            tracing::info!("server stopped");
+            return Ok(());
+        }
+
+        connections.abort_all();
+        let mut dropped = 0usize;
+        while let Some(res) = connections.join_next().await {
+            match res {
+                Err(error) if error.is_cancelled() => dropped += 1,
+                res => log_connection_end(res),
             }
         }
+        tracing::warn!(
+            timeout = ?drain_timeout,
+            dropped,
+            "graceful shutdown timed out; dropped connections"
+        );
         Ok(())
+    }
+
+    /// Overrides how long `serve` waits for in-flight connections after shutdown begins.
+    #[doc(hidden)]
+    pub fn set_drain_timeout(&mut self, timeout: Duration) {
+        self.drain_timeout = timeout;
+    }
+}
+
+fn log_connection_end(res: Result<(), JoinError>) {
+    if let Err(error) = res {
+        tracing::error!(%error, "connection task failed");
     }
 }
 
