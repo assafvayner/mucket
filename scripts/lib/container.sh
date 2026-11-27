@@ -120,15 +120,19 @@ cgroup_dir() {
 
 # --- memory sampling -----------------------------------------------------------------------
 
-# sampler CGROUP_DIR OUT PID : appends "anon kernel file current threads" every 0.2 s.
+# sampler CGROUP_DIR OUT PID : every 0.2 s appends
+# "anon kernel file current threads unix_ms cpu_usage_usec file_dirty file_writeback".
 sampler() {
-    local cg="$1" out="$2" pid="$3" cur threads
+    local cg="$1" out="$2" pid="$3" cur threads usec
     while true; do
         cur="$(cat "${cg}/memory.current" 2>/dev/null)" || { sleep 0.2; continue; }
         threads="$(awk '$1 == "Threads:" { print $2 }' "/proc/${pid}/status" 2>/dev/null)" || threads=0
-        awk -v cur="${cur}" -v threads="${threads:-0}" \
+        usec="$(awk '$1 == "usage_usec" { print $2 }' "${cg}/cpu.stat" 2>/dev/null)" || usec=0
+        awk -v cur="${cur}" -v threads="${threads:-0}" -v now="$(date +%s%3N)" -v usec="${usec:-0}" \
             '$1 == "anon" { a = $2 } $1 == "kernel" { k = $2 } $1 == "file" { f = $2 }
-            END { print a + 0, k + 0, f + 0, cur, threads }' "${cg}/memory.stat" 2>/dev/null >>"${out}" || true
+            $1 == "file_dirty" { d = $2 } $1 == "file_writeback" { w = $2 }
+            END { print a + 0, k + 0, f + 0, cur, threads, now, usec, d + 0, w + 0 }' \
+            "${cg}/memory.stat" 2>/dev/null >>"${out}" || true
         sleep 0.2
     done
 }
