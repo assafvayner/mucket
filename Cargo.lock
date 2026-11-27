@@ -751,6 +751,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sdk-s3",
  "aws-sigv4",
+ "aws-smithy-checksums",
  "bucketd",
  "bytes",
  "http 1.5.0",

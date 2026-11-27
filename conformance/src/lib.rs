@@ -245,6 +245,7 @@ pub struct RawRequest {
     body: Bytes,
     signing: Signing,
     time: Option<SystemTime>,
+    payload_hash: Option<String>,
 }
 
 impl RawClient {
@@ -257,6 +258,7 @@ impl RawClient {
             body: Bytes::new(),
             signing: Signing::Target,
             time: None,
+            payload_hash: None,
         }
     }
 }
@@ -287,6 +289,12 @@ impl RawRequest {
 
     pub fn sign_at(mut self, time: SystemTime) -> Self {
         self.time = Some(time);
+        self
+    }
+
+    /// Signs with this `x-amz-content-sha256` value instead of the body's hash.
+    pub fn payload_hash(mut self, value: &str) -> Self {
+        self.payload_hash = Some(value.to_owned());
         self
     }
 
@@ -379,7 +387,10 @@ impl RawRequest {
             req.headers()
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.to_str().expect("ASCII header value"))),
-            SignableBody::Bytes(req.body()),
+            match &self.payload_hash {
+                Some(hash) => SignableBody::Precomputed(hash.clone()),
+                None => SignableBody::Bytes(req.body()),
+            },
         )
         .expect("signable request");
         let (instructions, _signature) = sign(signable, &params).expect("signing").into_parts();

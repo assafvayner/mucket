@@ -1,0 +1,502 @@
+use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode};
+use conformance::{RawRequest, RawResponse, Target, case};
+use http::{Method, StatusCode};
+
+const BODY: &[u8] = b"hello world";
+const CRC32: &str = "DUoRhQ==";
+const CRC32C: &str = "yZRlqg==";
+const SHA1: &str = "Kq5sNclPz7QV2+lfQIuc6R7oRu0=";
+const SHA256: &str = "uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=";
+const UNSIGNED_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
+
+fn sdk_crc64nvme(data: &[u8]) -> String {
+    let mut hasher = aws_smithy_checksums::ChecksumAlgorithm::Crc64Nvme.into_impl();
+    hasher.update(data);
+    hasher.header_value().to_str().unwrap().to_owned()
+}
+
+fn checksum_headers(resp: &RawResponse) -> Vec<String> {
+    resp.headers
+        .keys()
+        .map(|k| k.as_str().to_owned())
+        .filter(|k| k.starts_with("x-amz-checksum-"))
+        .collect()
+}
+
+async fn put(t: &Target, bucket: &str, key: &str, body: &'static [u8]) {
+    t.client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from_static(body))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("putting {bucket}/{key}: {e:?}"));
+}
+
+async fn get_body(t: &Target, bucket: &str, key: &str) -> Vec<u8> {
+    let out = t
+        .client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("getting {bucket}/{key}: {e:?}"));
+    out.body.collect().await.unwrap().to_vec()
+}
+
+async fn head_status(t: &Target, bucket: &str, key: &str) -> StatusCode {
+    t.raw()
+        .request(Method::HEAD, &format!("/{bucket}/{key}"))
+        .send()
+        .await
+        .status
+}
+
+async fn cleanup(t: &Target, bucket: &str, keys: &[&str]) {
+    for key in keys {
+        t.client
+            .delete_object()
+            .bucket(bucket)
+            .key(*key)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("deleting {bucket}/{key}: {e:?}"));
+    }
+    t.client
+        .delete_bucket()
+        .bucket(bucket)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("deleting bucket {bucket}: {e:?}"));
+}
+
+fn raw_put(t: &Target, bucket: &str, key: &str) -> RawRequest {
+    t.raw()
+        .request(Method::PUT, &format!("/{bucket}/{key}"))
+        .body(BODY)
+}
+
+/// An unsigned aws-chunked PUT of `BODY` whose trailer block is `trailer` (may be empty).
+fn chunked_put(t: &Target, bucket: &str, key: &str, declared: &str, trailer: &str) -> RawRequest {
+    let hello = std::str::from_utf8(BODY).unwrap();
+    let body = format!("{:x}\r\n{hello}\r\n0\r\n{trailer}\r\n", BODY.len());
+    t.raw()
+        .request(Method::PUT, &format!("/{bucket}/{key}"))
+        .header("content-encoding", "aws-chunked")
+        .header("x-amz-decoded-content-length", &BODY.len().to_string())
+        .header("x-amz-trailer", declared)
+        .payload_hash(UNSIGNED_TRAILER)
+        .body(body)
+}
+
+#[tokio::test]
+async fn sdk_default_checksum_round_trips() {
+    let t = case("sdk_default_checksum_round_trips").await;
+    let bucket = t.fresh_bucket().await;
+    let put = t
+        .client
+        .put_object()
+        .bucket(&bucket)
+        .key("k")
+        .body(ByteStream::from_static(BODY))
+        .send()
+        .await;
+    let get = t
+        .client
+        .get_object()
+        .bucket(&bucket)
+        .key("k")
+        .checksum_mode(ChecksumMode::Enabled)
+        .send()
+        .await;
+    let head = t
+        .client
+        .head_object()
+        .bucket(&bucket)
+        .key("k")
+        .checksum_mode(ChecksumMode::Enabled)
+        .send()
+        .await;
+    let plain_get = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    let plain_head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    let ranged_get = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k"))
+        .header("x-amz-checksum-mode", "ENABLED")
+        .header("range", "bytes=0-4")
+        .send()
+        .await;
+    let ranged_head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k"))
+        .header("x-amz-checksum-mode", "ENABLED")
+        .header("range", "bytes=0-4")
+        .send()
+        .await;
+    cleanup(&t, &bucket, &["k"]).await;
+
+    let put = put.unwrap();
+    assert_eq!(put.checksum_crc32(), Some(CRC32));
+    assert_eq!(put.checksum_type().map(|c| c.as_str()), Some("FULL_OBJECT"));
+    let get = get.unwrap();
+    assert_eq!(get.checksum_crc32(), Some(CRC32));
+    assert_eq!(get.checksum_type().map(|c| c.as_str()), Some("FULL_OBJECT"));
+    assert_eq!(get.body.collect().await.unwrap().to_vec(), BODY);
+    let head = head.unwrap();
+    assert_eq!(head.checksum_crc32(), Some(CRC32));
+    assert_eq!(
+        head.checksum_type().map(|c| c.as_str()),
+        Some("FULL_OBJECT")
+    );
+    for resp in [&plain_get, &plain_head, &ranged_get, &ranged_head] {
+        assert!(resp.status.is_success(), "{}", resp.status);
+        assert_eq!(checksum_headers(resp), Vec::<String>::new());
+    }
+    assert_eq!(&ranged_get.body[..], b"hello");
+}
+
+#[tokio::test]
+async fn each_algorithm() {
+    let t = case("each_algorithm").await;
+    let bucket = t.fresh_bucket().await;
+    let crc64nvme = sdk_crc64nvme(BODY);
+    let algorithms = [
+        ("crc32c", ChecksumAlgorithm::Crc32C, CRC32C.to_owned()),
+        ("sha1", ChecksumAlgorithm::Sha1, SHA1.to_owned()),
+        ("sha256", ChecksumAlgorithm::Sha256, SHA256.to_owned()),
+        ("crc64nvme", ChecksumAlgorithm::Crc64Nvme, crc64nvme),
+    ];
+    let mut results = Vec::new();
+    for (key, algo, expected) in algorithms {
+        let put = t
+            .client
+            .put_object()
+            .bucket(&bucket)
+            .key(key)
+            .checksum_algorithm(algo)
+            .body(ByteStream::from_static(BODY))
+            .send()
+            .await;
+        let head = t
+            .client
+            .head_object()
+            .bucket(&bucket)
+            .key(key)
+            .checksum_mode(ChecksumMode::Enabled)
+            .send()
+            .await;
+        results.push((key, expected, put, head));
+    }
+    let stored: Vec<&str> = results
+        .iter()
+        .filter(|(_, _, put, _)| put.is_ok())
+        .map(|(key, ..)| *key)
+        .collect();
+    cleanup(&t, &bucket, &stored).await;
+
+    for (key, expected, put, head) in results {
+        let put = put.unwrap_or_else(|e| panic!("put {key}: {e:?}"));
+        let head = head.unwrap_or_else(|e| panic!("head {key}: {e:?}"));
+        let (put_value, head_value) = match key {
+            "crc32c" => (put.checksum_crc32_c(), head.checksum_crc32_c()),
+            "sha1" => (put.checksum_sha1(), head.checksum_sha1()),
+            "sha256" => (put.checksum_sha256(), head.checksum_sha256()),
+            "crc64nvme" => (put.checksum_crc64_nvme(), head.checksum_crc64_nvme()),
+            _ => unreachable!(),
+        };
+        assert_eq!(put_value, Some(expected.as_str()), "put {key}");
+        assert_eq!(head_value, Some(expected.as_str()), "head {key}");
+        assert_eq!(put.checksum_crc32(), None, "put {key}");
+        assert_eq!(head.checksum_crc32(), None, "head {key}");
+    }
+}
+
+#[tokio::test]
+async fn default_checksum_is_crc64nvme() {
+    let t = case("default_checksum_is_crc64nvme").await;
+    let bucket = t.fresh_bucket().await;
+    let put = raw_put(&t, &bucket, "k").send().await;
+    let head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k"))
+        .header("x-amz-checksum-mode", "ENABLED")
+        .send()
+        .await;
+    cleanup(&t, &bucket, &["k"]).await;
+
+    let expected = sdk_crc64nvme(BODY);
+    assert_eq!(put.status, StatusCode::OK);
+    assert_eq!(
+        put.header("x-amz-checksum-crc64nvme"),
+        Some(expected.as_str())
+    );
+    assert_eq!(put.header("x-amz-checksum-type"), Some("FULL_OBJECT"));
+    assert_eq!(
+        checksum_headers(&put),
+        ["x-amz-checksum-crc64nvme", "x-amz-checksum-type"]
+    );
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(
+        head.header("x-amz-checksum-crc64nvme"),
+        Some(expected.as_str())
+    );
+    assert_eq!(head.header("x-amz-checksum-type"), Some("FULL_OBJECT"));
+}
+
+#[tokio::test]
+async fn header_checksum_mismatch() {
+    let t = case("header_checksum_mismatch").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "existing", b"old").await;
+    let good = raw_put(&t, &bucket, "good")
+        .header("x-amz-checksum-crc32", CRC32)
+        .send()
+        .await;
+    let fresh = raw_put(&t, &bucket, "fresh")
+        .header("x-amz-checksum-crc32", "AAAAAA==")
+        .send()
+        .await;
+    let over = raw_put(&t, &bucket, "existing")
+        .header("x-amz-checksum-crc32", "AAAAAA==")
+        .send()
+        .await;
+    let fresh_get = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/fresh"))
+        .send()
+        .await;
+    let existing = get_body(&t, &bucket, "existing").await;
+    cleanup(&t, &bucket, &["existing", "good"]).await;
+
+    assert_eq!(good.status, StatusCode::OK);
+    assert_eq!(good.header("x-amz-checksum-crc32"), Some(CRC32));
+    for resp in [&fresh, &over] {
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        assert_eq!(resp.error_code().as_deref(), Some("BadDigest"));
+    }
+    assert_eq!(fresh_get.status, StatusCode::NOT_FOUND);
+    assert_eq!(existing, b"old");
+}
+
+#[tokio::test]
+async fn trailer_checksum_mismatch() {
+    let t = case("trailer_checksum_mismatch").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "existing", b"old").await;
+    let declared = "x-amz-checksum-crc32";
+    let good = chunked_put(
+        &t,
+        &bucket,
+        "good",
+        declared,
+        &format!("x-amz-checksum-crc32:{CRC32}\r\n"),
+    )
+    .send()
+    .await;
+    let wrong = "x-amz-checksum-crc32:AAAAAA==\r\n";
+    let fresh = chunked_put(&t, &bucket, "fresh", declared, wrong)
+        .send()
+        .await;
+    let over = chunked_put(&t, &bucket, "existing", declared, wrong)
+        .send()
+        .await;
+    let fresh_get = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/fresh"))
+        .send()
+        .await;
+    let good_body = get_body(&t, &bucket, "good").await;
+    let existing = get_body(&t, &bucket, "existing").await;
+    cleanup(&t, &bucket, &["existing", "good"]).await;
+
+    assert_eq!(good.status, StatusCode::OK);
+    assert_eq!(good.header("x-amz-checksum-crc32"), Some(CRC32));
+    assert_eq!(good_body, BODY);
+    for resp in [&fresh, &over] {
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        assert_eq!(resp.error_code().as_deref(), Some("BadDigest"));
+    }
+    assert_eq!(fresh_get.status, StatusCode::NOT_FOUND);
+    assert_eq!(existing, b"old");
+}
+
+#[tokio::test]
+async fn two_checksum_headers_are_rejected() {
+    let t = case("two_checksum_headers_are_rejected").await;
+    let bucket = t.fresh_bucket().await;
+    let put = raw_put(&t, &bucket, "k")
+        .header("x-amz-checksum-crc32", CRC32)
+        .header("x-amz-checksum-sha256", SHA256)
+        .send()
+        .await;
+    let head = head_status(&t, &bucket, "k").await;
+    cleanup(&t, &bucket, &[]).await;
+
+    assert_eq!(put.status, StatusCode::BAD_REQUEST);
+    assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
+    assert_eq!(head, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn algorithm_header_without_value_is_rejected() {
+    let t = case("algorithm_header_without_value_is_rejected").await;
+    let bucket = t.fresh_bucket().await;
+    let put = raw_put(&t, &bucket, "k")
+        .header("x-amz-sdk-checksum-algorithm", "CRC32")
+        .send()
+        .await;
+    let head = head_status(&t, &bucket, "k").await;
+    cleanup(&t, &bucket, &[]).await;
+
+    assert_eq!(put.status, StatusCode::BAD_REQUEST);
+    assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
+    assert_eq!(head, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn algorithm_header_disagreeing_with_value_is_rejected() {
+    let t = case("algorithm_header_disagreeing_with_value_is_rejected").await;
+    let bucket = t.fresh_bucket().await;
+    let header = raw_put(&t, &bucket, "header")
+        .header("x-amz-sdk-checksum-algorithm", "SHA256")
+        .header("x-amz-checksum-crc32", CRC32)
+        .send()
+        .await;
+    let trailer = chunked_put(
+        &t,
+        &bucket,
+        "trailer",
+        "x-amz-checksum-crc32",
+        &format!("x-amz-checksum-crc32:{CRC32}\r\n"),
+    )
+    .header("x-amz-sdk-checksum-algorithm", "SHA256")
+    .send()
+    .await;
+    let heads = [
+        head_status(&t, &bucket, "header").await,
+        head_status(&t, &bucket, "trailer").await,
+    ];
+    cleanup(&t, &bucket, &[]).await;
+
+    for resp in [&header, &trailer] {
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        assert_eq!(resp.error_code().as_deref(), Some("InvalidRequest"));
+    }
+    assert_eq!(heads, [StatusCode::NOT_FOUND; 2]);
+}
+
+#[tokio::test]
+async fn malformed_checksum_value_is_rejected() {
+    let t = case("malformed_checksum_value_is_rejected").await;
+    let bucket = t.fresh_bucket().await;
+    let mut results = Vec::new();
+    for (name, value) in [
+        ("x-amz-checksum-crc32", "not-base64!"),
+        ("x-amz-checksum-crc32", "AAAA"),
+        ("x-amz-checksum-sha256", CRC32),
+        ("x-amz-checksum-crc64nvme", CRC32),
+    ] {
+        let put = raw_put(&t, &bucket, "k").header(name, value).send().await;
+        results.push((name, value, put));
+    }
+    let trailer = chunked_put(
+        &t,
+        &bucket,
+        "k",
+        "x-amz-checksum-crc32",
+        "x-amz-checksum-crc32:AAAA\r\n",
+    )
+    .send()
+    .await;
+    results.push(("trailer x-amz-checksum-crc32", "AAAA", trailer));
+    let head = head_status(&t, &bucket, "k").await;
+    cleanup(&t, &bucket, &[]).await;
+
+    for (name, value, put) in results {
+        assert_eq!(put.status, StatusCode::BAD_REQUEST, "{name}: {value}");
+        assert_eq!(
+            put.error_code().as_deref(),
+            Some("InvalidRequest"),
+            "{name}: {value}"
+        );
+    }
+    assert_eq!(head, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn declared_trailer_missing_is_rejected() {
+    let t = case("declared_trailer_missing_is_rejected").await;
+    let bucket = t.fresh_bucket().await;
+    let put = chunked_put(&t, &bucket, "k", "x-amz-checksum-crc32", "")
+        .send()
+        .await;
+    let head = head_status(&t, &bucket, "k").await;
+    cleanup(&t, &bucket, &[]).await;
+
+    assert_eq!(put.status, StatusCode::BAD_REQUEST);
+    assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
+    assert_eq!(head, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn undeclared_trailer_is_rejected() {
+    let t = case("undeclared_trailer_is_rejected").await;
+    let bucket = t.fresh_bucket().await;
+    let put = chunked_put(
+        &t,
+        &bucket,
+        "k",
+        "x-amz-checksum-crc32",
+        &format!("x-amz-checksum-crc32:{CRC32}\r\nx-amz-checksum-sha256:{SHA256}\r\n"),
+    )
+    .send()
+    .await;
+    let head = head_status(&t, &bucket, "k").await;
+    cleanup(&t, &bucket, &[]).await;
+
+    assert_eq!(put.status, StatusCode::BAD_REQUEST);
+    assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
+    assert_eq!(head, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn unsupported_checksum_algorithms_are_501() {
+    let t = case("unsupported_checksum_algorithms_are_501").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let mut results = Vec::new();
+    for (name, value) in [
+        ("x-amz-checksum-sha512", SHA256),
+        ("x-amz-checksum-md5", "XrY7u+Ae7tCTyyK7j1rNww=="),
+        ("x-amz-checksum-xxhash64", "AAAAAAAAAAA="),
+        ("x-amz-sdk-checksum-algorithm", "XXHASH3"),
+    ] {
+        let put = raw_put(&t, &bucket, "k").header(name, value).send().await;
+        results.push((name, put));
+    }
+    let head = head_status(&t, &bucket, "k").await;
+    cleanup(&t, &bucket, &[]).await;
+
+    for (name, put) in results {
+        assert_eq!(put.status, StatusCode::NOT_IMPLEMENTED, "{name}");
+        assert_eq!(
+            put.error_code().as_deref(),
+            Some("NotImplemented"),
+            "{name}"
+        );
+    }
+    assert_eq!(head, StatusCode::NOT_FOUND);
+}

@@ -1,6 +1,7 @@
 mod access;
 mod auth;
 mod bucket_ops;
+mod checksum;
 mod error;
 mod object_headers;
 mod object_ops;

@@ -4,10 +4,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use bucketd_store::ObjectVersion;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use s3s::dto::{
-    ETag, GetObjectInput, GetObjectOutput, HeadObjectInput, HeadObjectOutput, Metadata, Range,
-    StreamingBlob, Timestamp, TimestampFormat,
+    ChecksumMode, ETag, GetObjectInput, GetObjectOutput, HeadObjectInput, HeadObjectOutput,
+    Metadata, Range, StreamingBlob, Timestamp, TimestampFormat,
 };
 use s3s::{S3Error, S3Result, s3_error};
+
+use crate::checksum::{Algo, set_output_checksum};
 
 pub(crate) const DEFAULT_CONTENT_TYPE: &str = "binary/octet-stream";
 pub(crate) const CACHE_CONTROL: &str = "cache-control";
@@ -179,6 +181,33 @@ pub(crate) struct ObjectHeaders {
     expires: Option<String>,
     last_modified: Timestamp,
     metadata: Option<Metadata>,
+    checksum: Option<(Algo, String)>,
+}
+
+/// The stored full-object checksum, returned only with `x-amz-checksum-mode: ENABLED` on a
+/// whole-object read.
+fn returned_checksum(
+    version: &ObjectVersion,
+    range: Option<&ops::Range<u64>>,
+    mode: Option<&ChecksumMode>,
+) -> S3Result<Option<(Algo, String)>> {
+    let enabled = mode.is_some_and(|m| m.as_str() == ChecksumMode::ENABLED);
+    if !enabled || range.is_some() {
+        return Ok(None);
+    }
+    version
+        .meta
+        .checksum
+        .as_ref()
+        .map(|(name, value)| {
+            let algo = Algo::from_s3_name(name).ok_or_else(|| {
+                S3Error::internal_error(std::io::Error::other(format!(
+                    "stored checksum algorithm {name:?} is unknown"
+                )))
+            })?;
+            Ok((algo, value.clone()))
+        })
+        .transpose()
 }
 
 impl ObjectHeaders {
@@ -186,6 +215,7 @@ impl ObjectHeaders {
         version: &ObjectVersion,
         range: Option<&ops::Range<u64>>,
         overrides: ResponseOverrides,
+        checksum_mode: Option<&ChecksumMode>,
     ) -> S3Result<Self> {
         let stored = |name: &str| version.meta.headers.get(name).cloned();
         let expires = match &overrides.expires {
@@ -221,11 +251,12 @@ impl ObjectHeaders {
             expires,
             last_modified: last_modified(version),
             metadata: (!metadata.is_empty()).then_some(metadata),
+            checksum: returned_checksum(version, range, checksum_mode)?,
         })
     }
 
     pub(crate) fn into_get_output(self, body: StreamingBlob) -> GetObjectOutput {
-        GetObjectOutput {
+        let mut output = GetObjectOutput {
             accept_ranges: Some("bytes".to_owned()),
             body: Some(body),
             cache_control: self.cache_control,
@@ -240,11 +271,15 @@ impl ObjectHeaders {
             last_modified: Some(self.last_modified),
             metadata: self.metadata,
             ..Default::default()
+        };
+        if let Some((algo, value)) = self.checksum {
+            set_output_checksum!(output, algo, value);
         }
+        output
     }
 
     pub(crate) fn into_head_output(self) -> HeadObjectOutput {
-        HeadObjectOutput {
+        let mut output = HeadObjectOutput {
             accept_ranges: Some("bytes".to_owned()),
             cache_control: self.cache_control,
             content_disposition: self.content_disposition,
@@ -258,7 +293,11 @@ impl ObjectHeaders {
             last_modified: Some(self.last_modified),
             metadata: self.metadata,
             ..Default::default()
+        };
+        if let Some((algo, value)) = self.checksum {
+            set_output_checksum!(output, algo, value);
         }
+        output
     }
 }
 

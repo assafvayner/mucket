@@ -14,12 +14,13 @@ use s3s::stream::aws_chunked_stream::AwsChunkedStreamError;
 use s3s::stream::upload_stream::UploadStreamError;
 use s3s::{
     BodySizeLimitExceeded, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, StdError,
-    s3_error,
+    TrailingHeaders, s3_error,
 };
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio_util::io::ReaderStream;
 
 use crate::BucketdS3;
+use crate::checksum::{self, Algo, Hasher, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::object_headers::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, Conditionals, EXPIRES,
@@ -112,11 +113,17 @@ pub(crate) async fn put_object(
         .as_deref()
         .map(parse_content_md5)
         .transpose()?;
+    let requested = checksum::requested(&input, &req.headers)?;
+    let algo = requested
+        .as_ref()
+        .map_or(Algo::Crc64Nvme, |(algo, _)| *algo);
+    let mut hasher = Hasher::new(algo);
 
     let mut writer = s3.store.begin_blob().await.map_err(to_s3_error)?;
     if let Some(mut body) = input.body.take() {
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(body_error)?;
+            hasher.update(&chunk);
             writer.write(&chunk).await.map_err(to_s3_error)?;
         }
     }
@@ -128,20 +135,30 @@ pub(crate) async fn put_object(
     {
         return Err(s3_error!(IncompleteBody));
     }
+    let trailers = req
+        .trailing_headers
+        .as_ref()
+        .and_then(TrailingHeaders::take);
+    let claimed = checksum::claimed(requested.as_ref(), trailers.as_ref())?;
     if expected_md5.is_some_and(|md5| md5 != blob.md5) {
         return Err(s3_error!(BadDigest));
     }
+    let computed = hasher.finish_base64();
+    checksum::verify(algo, claimed.as_deref(), &computed)?;
 
-    let meta = object_meta(&mut input);
+    let mut meta = object_meta(&mut input);
+    meta.checksum = Some((algo.s3_name().to_owned(), computed.clone()));
     let version = s3
         .store
         .put_object(&bucket, &input.key, blob, meta)
         .await
         .map_err(to_s3_error)?;
-    Ok(S3Response::new(PutObjectOutput {
+    let mut output = PutObjectOutput {
         e_tag: Some(ETag::Strong(version.etag)),
         ..Default::default()
-    }))
+    };
+    set_output_checksum!(output, algo, computed);
+    Ok(S3Response::new(output))
 }
 
 fn check_preconditions<T>(
@@ -198,7 +215,12 @@ pub(crate) async fn get_object(
     }
     let body = StreamingBlob::wrap(ReaderStream::new(file.take(len)));
     let overrides = ResponseOverrides::take_from_get(&mut req.input);
-    let headers = ObjectHeaders::new(&version, range.as_ref(), overrides)?;
+    let headers = ObjectHeaders::new(
+        &version,
+        range.as_ref(),
+        overrides,
+        req.input.checksum_mode.as_ref(),
+    )?;
     Ok(S3Response::new(headers.into_get_output(body)))
 }
 
@@ -225,7 +247,12 @@ pub(crate) async fn head_object(
     )?;
     let range = resolve_range(req.input.range.as_ref(), version.size)?;
     let overrides = ResponseOverrides::take_from_head(&mut req.input);
-    let headers = ObjectHeaders::new(&version, range.as_ref(), overrides)?;
+    let headers = ObjectHeaders::new(
+        &version,
+        range.as_ref(),
+        overrides,
+        req.input.checksum_mode.as_ref(),
+    )?;
     Ok(S3Response::new(headers.into_head_output()))
 }
 

@@ -190,3 +190,52 @@ verified = false
 [conditional_head]
 ops = ["HeadObject"]
 verified = false
+
+[sdk_default_checksum_round_trips]
+ops = ["PutObject", "GetObject", "HeadObject"]
+verified = false
+
+[each_algorithm]
+ops = ["PutObject", "HeadObject"]
+verified = false
+
+[default_checksum_is_crc64nvme]
+ops = ["PutObject", "HeadObject"]
+verified = false
+
+[header_checksum_mismatch]
+ops = ["PutObject"]
+verified = false
+
+[trailer_checksum_mismatch]
+ops = ["PutObject"]
+verified = false
+
+[two_checksum_headers_are_rejected]
+ops = ["PutObject"]
+verified = false
+
+[algorithm_header_without_value_is_rejected]
+ops = ["PutObject"]
+verified = false
+
+[algorithm_header_disagreeing_with_value_is_rejected]
+ops = ["PutObject"]
+verified = false
+
+[malformed_checksum_value_is_rejected]
+ops = ["PutObject"]
+verified = false
+
+[declared_trailer_missing_is_rejected]
+ops = ["PutObject"]
+verified = false
+
+[undeclared_trailer_is_rejected]
+ops = ["PutObject"]
+verified = false
+
+[unsupported_checksum_algorithms_are_501]
+ops = ["PutObject"]
+verified = false
+deviation = "checksum-extra-algorithms: bucketd answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer or x-amz-sdk-checksum-algorithm); S3 support for them unverified"
