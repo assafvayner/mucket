@@ -400,12 +400,12 @@ verified = false
 [put_if_none_match_etag_is_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
+deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
 
 [put_if_match_with_if_none_match_is_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
+deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
 [concurrent_if_none_match_has_one_winner]
@@ -602,6 +602,11 @@ verified = false
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "PutObject"]
 verified = false
 
+[complete_conditional_etag_forms_are_501]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts"]
+verified = false
+deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
+
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
 [complete_if_none_match_after_delete_is_conflict]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "DeleteObject"]
@@ -663,6 +668,7 @@ verified = false
 
 # source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py (test_multipart_checksum_sha256: a wrong composite header is BadDigest)
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+# unverified: BadDigest for an x-amz-checksum-type other than the upload's and for a wrong full-object checksum header; the sources above document only the wrong composite header
 [complete_checks_checksums]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false
@@ -702,7 +708,7 @@ verified = false
 
 # unverified: the part's own checksum for a composite upload, none for a full-object one, and the object's checksum for partNumber=1 of a single-blob object; sources are silent
 [part_number_checksum_mode]
-ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "PutObject", "GetObject", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
@@ -763,6 +769,7 @@ verified = false
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false
 
+# unverified: BadDigest for an UploadPart whose x-amz-checksum-* header does not match its body, and no part stored
 [upload_part_wrong_checksum_is_bad_digest]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts"]
 verified = false
@@ -835,7 +842,7 @@ verified = false
 [copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
-deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), SSE-C and copy-source SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner, x-amz-request-payer, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE-C and copy-source SSE-C, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 [copy_from_archive_class_is_invalid_object_state]
@@ -848,7 +855,7 @@ ops = ["PutObject", "CopyObject", "GetObject", "HeadObject"]
 verified = false
 deviation = "storage-class-archive-readable: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first"
 
-# unverified: a source range with first <= last < size copies those bytes; no range copies the whole source; each copied part's ETag is the MD5 of its bytes; a range (or whole source) longer than 5 GiB is 400 InvalidRequest (pinned by unit test copy_part_range_limit)
+# unverified: a source range with first <= last < size copies those bytes; no range copies the whole source; each copied part's ETag is the MD5 of its bytes; a range (or whole source) longer than 5 GiB is 400 InvalidRequest; that limit is checked by the unit test copy_part_range_limit, not here
 [upload_part_copy_whole_and_ranges]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts", "CompleteMultipartUpload", "GetObject"]
 verified = false
@@ -882,7 +889,7 @@ verified = false
 [upload_part_copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
 verified = false
-deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), SSE-C and copy-source SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner, x-amz-request-payer, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE-C and copy-source SSE-C, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # unverified: a whole-object copy of a zero-byte source is a zero-byte part (the ETag of empty content) that can be the only part of a Complete; re-copying a part number replaces the part (one part listed with the new ETag) and the replaced blob is removed
 [upload_part_copy_empty_source_and_replacement]

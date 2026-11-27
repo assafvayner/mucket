@@ -995,6 +995,48 @@ async fn complete_conditional_writes() {
     assert_eq!(failure(&absent), (Some(404), Some("NoSuchKey".to_owned())));
 }
 
+#[tokio::test]
+async fn complete_conditional_etag_forms_are_501() {
+    let t = case("complete_conditional_etag_forms_are_501").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let id = create(&t, &bucket, "k").await;
+    let etag = upload_part(&t, &bucket, "k", &id, 1, b"x".to_vec()).await;
+    let parts = [(1, etag.as_str())];
+    let etag_form = complete_request(&t, &bucket, "k", &id, &parts)
+        .if_none_match("\"abc\"")
+        .send()
+        .await;
+    let both = complete_request(&t, &bucket, "k", &id, &parts)
+        .if_match("\"abc\"")
+        .if_none_match("*")
+        .send()
+        .await;
+    let listed = list_parts_status(&t, &bucket, "k", &id).await;
+    let head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    let not_implemented = (Some(501), Some("NotImplemented".to_owned()));
+    assert_eq!(
+        failure(&etag_form),
+        not_implemented,
+        "If-None-Match: <etag>"
+    );
+    assert_eq!(
+        failure(&both),
+        not_implemented,
+        "If-Match with If-None-Match"
+    );
+    assert_eq!(listed, Some(200));
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+}
+
 async fn complete_if_none_match_after_delete(
     t: &Target,
     bucket: &str,
