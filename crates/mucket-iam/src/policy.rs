@@ -25,7 +25,7 @@ const BAD_ACTION: &str = "Policy has invalid action";
 const MISSING_RESOURCE: &str = "Missing required field Resource";
 const RESOURCE_NOT_ALLOWED: &str = "Has prohibited field Resource";
 const BAD_RESOURCE: &str = "Policy has invalid resource";
-const USERNAME_VARIABLE: &str = "${aws:username}";
+pub(crate) const USERNAME_VARIABLE: &str = "${aws:username}";
 
 const TOP_LEVEL_FIELDS: &[&str] = &["Version", "Id", "Statement"];
 const STATEMENT_FIELDS: &[&str] = &[
@@ -143,7 +143,7 @@ impl Operator {
         Some((op, if_exists))
     }
 
-    fn supports(self, key: ConditionKey) -> bool {
+    pub(crate) fn supports(self, key: ConditionKey) -> bool {
         match self {
             Operator::StringEquals
             | Operator::StringNotEquals
@@ -334,7 +334,7 @@ fn account_free_arn(arn: &str, account_id: &str) -> Option<String> {
     )
 }
 
-fn render_arn(text: &str, account_id: &str) -> String {
+pub(crate) fn render_arn(text: &str, account_id: &str) -> String {
     let fields: Vec<&str> = text.splitn(6, ':').collect();
     if fields.len() == 6
         && fields[0] == "arn"

@@ -1,12 +1,16 @@
+pub mod eval;
 mod json;
 pub mod pattern;
 pub mod policy;
+pub mod public;
 mod s3_actions;
 
+pub use eval::{Access, Caller, Context, Decision, ROOT_EXEMPT_ACTIONS, authorize, may_assume};
 pub use pattern::{wildcard_match, wildcard_match_ignore_ascii_case};
 pub use policy::{
     ACCOUNT_PLACEHOLDER, Condition, ConditionKey, Effect, MAX_BUCKET_POLICY_BYTES,
     MAX_IAM_POLICY_BYTES, MAX_SESSION_POLICY_CHARS, Operator, Policy, PolicyError, PolicyKind,
     PrincipalRef, Principals, Selector, Statement, Version,
 };
+pub use public::is_public;
 pub use s3_actions::S3_ACTIONS;
