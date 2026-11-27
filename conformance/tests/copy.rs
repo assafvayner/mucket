@@ -150,60 +150,85 @@ async fn copy_copies_bytes_metadata_and_tags() {
     assert_eq!(head.header("x-amz-storage-class"), None);
 }
 
+const EXPIRES: &str = "Wed, 21 Oct 2037 07:28:00 GMT";
+const SYSTEM_HEADERS: [&str; 5] = [
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "expires",
+];
+
 #[tokio::test]
 async fn metadata_directive_replace() {
     // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
     let t = case("metadata_directive_replace").await;
     let bucket = t.fresh_bucket().await;
-    t.client
-        .put_object()
-        .bucket(&bucket)
-        .key("k")
-        .content_type("text/plain")
-        .cache_control("max-age=60")
-        .metadata("color", "blue")
-        .body(ByteStream::from_static(BODY))
-        .send()
-        .await
-        .unwrap();
-    let copy = t
-        .client
-        .copy_object()
-        .bucket(&bucket)
-        .key("replaced")
-        .copy_source(copy_source(&bucket, "k"))
-        .metadata_directive(MetadataDirective::Replace)
-        .content_type("application/json")
-        .metadata("x", "1")
-        .send()
-        .await;
-    let head = t
-        .client
-        .head_object()
-        .bucket(&bucket)
-        .key("replaced")
-        .send()
-        .await;
+    let source_headers = [
+        ("content-type", "text/plain"),
+        ("cache-control", "max-age=60"),
+        ("content-disposition", "attachment"),
+        ("content-encoding", "identity"),
+        ("content-language", "en"),
+        ("expires", EXPIRES),
+        ("x-amz-meta-color", "blue"),
+    ];
+    let mut put = t.raw().request(Method::PUT, &format!("/{bucket}/k"));
+    for (name, value) in source_headers {
+        put = put.header(name, value);
+    }
+    assert_eq!(put.body(BODY).send().await.status, StatusCode::OK);
+    let source = copy_source(&bucket, "k");
+    let copy = |dest: &str, headers: &[(&str, &str)]| {
+        let mut req = t
+            .raw()
+            .request(Method::PUT, &format!("/{bucket}/{dest}"))
+            .header("x-amz-copy-source", &source);
+        for (name, value) in headers {
+            req = req.header(name, value);
+        }
+        req.send()
+    };
+    let request_headers = [
+        ("content-type", "application/json"),
+        ("content-language", "fr"),
+        ("x-amz-meta-x", "1"),
+    ];
+    let copied = copy("copied", &request_headers).await;
+    let mut replace_headers = request_headers.to_vec();
+    replace_headers.push(("x-amz-metadata-directive", "REPLACE"));
+    let replaced = copy("replaced", &replace_headers).await;
+    let head = |key: &'static str| {
+        t.raw()
+            .request(Method::HEAD, &format!("/{bucket}/{key}"))
+            .send()
+    };
+    let copied_head = head("copied").await;
+    let replaced_head = head("replaced").await;
     let body = get_body(&t, &bucket, "replaced").await;
-    let unknown = t
-        .raw()
-        .request(Method::PUT, &format!("/{bucket}/unknown"))
-        .header("x-amz-copy-source", &copy_source(&bucket, "k"))
-        .header("x-amz-metadata-directive", "FOO")
-        .send()
-        .await;
-    let unknown_head = t
-        .raw()
-        .request(Method::HEAD, &format!("/{bucket}/unknown"))
-        .send()
-        .await;
+    let unknown = copy("unknown", &[("x-amz-metadata-directive", "FOO")]).await;
+    let unknown_head = head("unknown").await;
     t.destroy_bucket(&bucket).await;
 
-    copy.unwrap();
-    let head = head.unwrap();
-    assert_eq!(head.content_type(), Some("application/json"));
-    assert_eq!(head.metadata().unwrap(), &pairs(&[("x", "1")]));
-    assert_eq!(head.cache_control(), None);
+    assert_eq!(copied.status, StatusCode::OK);
+    for (name, value) in source_headers {
+        assert_eq!(copied_head.header(name), Some(value), "COPY {name}");
+    }
+    assert_eq!(copied_head.header("x-amz-meta-x"), None);
+    assert_eq!(replaced.status, StatusCode::OK);
+    assert_eq!(
+        replaced_head.header("content-type"),
+        Some("application/json")
+    );
+    assert_eq!(replaced_head.header("content-language"), Some("fr"));
+    assert_eq!(replaced_head.header("x-amz-meta-x"), Some("1"));
+    assert_eq!(replaced_head.header("x-amz-meta-color"), None);
+    for name in SYSTEM_HEADERS
+        .into_iter()
+        .filter(|n| *n != "content-language")
+    {
+        assert_eq!(replaced_head.header(name), None, "REPLACE {name}");
+    }
     assert_eq!(body, BODY);
     assert_error(
         &unknown,
@@ -289,7 +314,8 @@ async fn tagging_directive() {
 async fn copy_to_self() {
     // source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py
     // unverified: the 200s for a storage class or x-amz-server-side-encryption header are
-    // inferred from the error message.
+    // inferred from the error message; a self-copy that only sets x-amz-checksum-algorithm is
+    // allowed, and one that only sets tagging directive REPLACE is rejected with 400.
     let t = case("copy_to_self").await;
     let bucket = t.fresh_bucket().await;
     t.client
@@ -310,6 +336,15 @@ async fn copy_to_self() {
             .copy_source(&source)
     };
     let unchanged = copy().send().await;
+    let tags_only = copy()
+        .tagging_directive(TaggingDirective::Replace)
+        .tagging("t=1")
+        .send()
+        .await;
+    let checksum_only = copy()
+        .checksum_algorithm(ChecksumAlgorithm::Sha256)
+        .send()
+        .await;
     let replaced = copy()
         .metadata_directive(MetadataDirective::Replace)
         .metadata("new", "2")
@@ -333,6 +368,17 @@ async fn copy_to_self() {
     let (status, code) = failure(&unchanged);
     assert_eq!(status, Some(400));
     assert_eq!(code.as_deref(), Some("InvalidRequest"));
+    let (status, code) = failure(&tags_only);
+    assert_eq!(status, Some(400), "tagging directive REPLACE only");
+    assert_eq!(code.as_deref(), Some("InvalidRequest"));
+    let checksum_only = checksum_only
+        .unwrap()
+        .copy_object_result
+        .expect("CopyObjectResult");
+    assert_eq!(
+        checksum_only.checksum_sha256(),
+        Some(digest_of(aws_smithy_checksums::ChecksumAlgorithm::Sha256, BODY).as_str())
+    );
     replaced.unwrap();
     assert_eq!(
         replaced_head.unwrap().metadata().unwrap(),
@@ -411,6 +457,7 @@ async fn copy_source_conditionals() {
                 .await,
             412,
         ),
+        // unverified: a future If-Modified-Since date fails the copy.
         (
             "if-modified-since hour ahead",
             "d4",
@@ -512,6 +559,7 @@ async fn copy_missing_source() {
 
 #[tokio::test]
 async fn copy_awkward_source_key() {
+    // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
     let t = case("copy_awkward_source_key").await;
     let bucket = t.fresh_bucket().await;
     let key = "sp ace/pl+us/ünï";
@@ -529,6 +577,49 @@ async fn copy_awkward_source_key() {
 
     copy.unwrap();
     assert_eq!(body, BODY);
+}
+
+#[tokio::test]
+async fn copy_source_key_encoding() {
+    // unverified: a literal `+` stays `+` (not a space), the `/bucket/key` form is accepted, and a
+    // percent-encoded `?versionId=` belongs to the key rather than selecting a version.
+    let t = case("copy_source_key_encoding").await;
+    let bucket = t.fresh_bucket().await;
+    let cases = [
+        ("per%cent", format!("{bucket}/per%25cent")),
+        ("que?stion", format!("{bucket}/que%3Fstion")),
+        ("a+b", format!("{bucket}/a+b")),
+        ("lead", format!("/{bucket}/lead")),
+        ("k?versionId=abc", format!("{bucket}/k%3FversionId%3Dabc")),
+    ];
+    let mut results = Vec::new();
+    for (i, (key, header)) in cases.iter().enumerate() {
+        put_body(&t, &bucket, key, BODY).await;
+        let dest = format!("dest{i}");
+        let copy = t
+            .raw()
+            .request(Method::PUT, &format!("/{bucket}/{dest}"))
+            .header("x-amz-copy-source", header)
+            .send()
+            .await;
+        let head = t
+            .raw()
+            .request(Method::HEAD, &format!("/{bucket}/{dest}"))
+            .send()
+            .await;
+        results.push((*key, copy, head));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (key, copy, head) in results {
+        assert_eq!(copy.status, StatusCode::OK, "{key}");
+        assert_eq!(head.status, StatusCode::OK, "{key}");
+        assert_eq!(
+            head.header("content-length"),
+            Some(BODY.len().to_string().as_str()),
+            "{key}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -671,14 +762,6 @@ async fn copy_unsupported_inputs_are_501() {
         ),
         ("x-amz-acl", None, one("x-amz-acl", "public-read")),
         (
-            "x-amz-grant-read",
-            None,
-            one(
-                "x-amz-grant-read",
-                "uri=\"http://acs.amazonaws.com/groups/global/AllUsers\"",
-            ),
-        ),
-        (
             "website redirect",
             None,
             one("x-amz-website-redirect-location", "/other"),
@@ -701,16 +784,39 @@ async fn copy_unsupported_inputs_are_501() {
             one("x-amz-request-payer", "requester"),
         ),
         (
-            "checksum algorithm MD5",
-            None,
-            one("x-amz-checksum-algorithm", "MD5"),
-        ),
-        (
             "annotation directive",
             None,
             one("x-amz-object-annotation-directive", "FOO"),
         ),
     ];
+    let mut cases: Vec<(String, Option<&str>, Headers)> = cases
+        .into_iter()
+        .map(|(what, source, headers)| (what.to_owned(), source, headers))
+        .collect();
+    cases.push((
+        "SSE aws:kms:dsse".to_owned(),
+        None,
+        one("x-amz-server-side-encryption", "aws:kms:dsse"),
+    ));
+    for grant in [
+        "x-amz-grant-full-control",
+        "x-amz-grant-read",
+        "x-amz-grant-read-acp",
+        "x-amz-grant-write-acp",
+    ] {
+        cases.push((
+            grant.to_owned(),
+            None,
+            one(grant, "id=\"0123456789abcdef\""),
+        ));
+    }
+    for algorithm in ["MD5", "SHA512", "XXHASH64", "XXHASH3", "XXHASH128"] {
+        cases.push((
+            format!("checksum algorithm {algorithm}"),
+            None,
+            one("x-amz-checksum-algorithm", algorithm),
+        ));
+    }
     let mut results = Vec::new();
     for (what, copy_source_value, headers) in cases {
         let mut req = t
@@ -727,12 +833,43 @@ async fn copy_unsupported_inputs_are_501() {
         .request(Method::HEAD, &format!("/{bucket}/dest"))
         .send()
         .await;
+    let mut annotations = Vec::new();
+    for directive in ["COPY", "EXCLUDE"] {
+        let resp = t
+            .raw()
+            .request(Method::PUT, &format!("/{bucket}/annotated-{directive}"))
+            .header("x-amz-copy-source", &source)
+            .header("x-amz-object-annotation-directive", directive)
+            .send()
+            .await;
+        annotations.push((directive, resp));
+    }
     t.destroy_bucket(&bucket).await;
 
-    for (what, resp) in results {
-        assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", what);
+    for (what, resp) in &results {
+        assert_error(resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", what);
     }
+    let (_, source_owner) = results
+        .iter()
+        .find(|(what, _)| what == "source expected bucket owner")
+        .expect("source owner case");
+    assert!(
+        source_owner
+            .error_field("Message")
+            .is_some_and(|m| m.contains("x-amz-source-expected-bucket-owner")),
+        "{:?}",
+        source_owner.error_field("Message")
+    );
     assert_eq!(head.status, StatusCode::NOT_FOUND);
+    // No Mucket object can carry annotations (PutObjectAnnotation is 501), so COPY and EXCLUDE
+    // both copy none: accepting them ignores nothing.
+    for (directive, resp) in annotations {
+        assert_eq!(
+            resp.status,
+            StatusCode::OK,
+            "annotation directive {directive}"
+        );
+    }
 }
 
 fn part_pattern(len: usize, seed: u8) -> Vec<u8> {

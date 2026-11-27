@@ -387,6 +387,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copy_source_parsing() {
+        for (header, bucket, key) in [
+            ("bkt/per%25cent", "bkt", "per%cent"),
+            ("bkt/que%3Fstion", "bkt", "que?stion"),
+            ("bkt/a+b", "bkt", "a+b"),
+            ("/bkt/lead", "bkt", "lead"),
+            ("bkt/k%3FversionId%3Dabc", "bkt", "k?versionId=abc"),
+            ("bkt/sp%20ace/%C3%BC", "bkt", "sp ace/ü"),
+        ] {
+            let source = CopySource::parse(header).unwrap();
+            assert_eq!(
+                copy_source_location(&source).unwrap(),
+                (bucket, key),
+                "{header}"
+            );
+        }
+        for header in [
+            "bkt/k?versionId=abc",
+            "bkt/k?versionId=null",
+            "arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap/object/k",
+        ] {
+            let source = CopySource::parse(header).unwrap();
+            let err = copy_source_location(&source).unwrap_err();
+            assert_eq!(*err.code(), s3s::S3ErrorCode::NotImplemented, "{header}");
+        }
+    }
+
+    #[test]
     fn copy_source_size_limit() {
         check_copy_source_size(5_368_709_120).unwrap();
         let err = check_copy_source_size(5_368_709_121).unwrap_err();

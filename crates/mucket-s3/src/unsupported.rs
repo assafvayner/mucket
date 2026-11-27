@@ -103,7 +103,10 @@ pub fn check_create_multipart_upload(input: &CreateMultipartUploadInput) -> S3Re
 
 pub fn check_copy_object(input: &CopyObjectInput) -> S3Result<()> {
     check_object_write_input!(input)?;
-    reject_expected_owner(input.expected_source_bucket_owner.as_ref())?;
+    reject(
+        input.expected_source_bucket_owner.is_some(),
+        "x-amz-source-expected-bucket-owner",
+    )?;
     reject(
         input.copy_source_sse_customer_algorithm.is_some()
             || input.copy_source_sse_customer_key.is_some()
@@ -157,7 +160,10 @@ pub fn check_upload_part(input: &UploadPartInput) -> S3Result<()> {
 
 pub fn check_upload_part_copy(input: &UploadPartCopyInput) -> S3Result<()> {
     reject_expected_owner(input.expected_bucket_owner.as_ref())?;
-    reject_expected_owner(input.expected_source_bucket_owner.as_ref())?;
+    reject(
+        input.expected_source_bucket_owner.is_some(),
+        "x-amz-source-expected-bucket-owner",
+    )?;
     reject_sse_c!(input)?;
     reject(
         input.copy_source_sse_customer_algorithm.is_some()

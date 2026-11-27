@@ -689,8 +689,8 @@ ops = ["CreateMultipartUpload", "CompleteMultipartUpload"]
 verified = false
 deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
-# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
 # unverified: the status and message of partNumber combined with Range, and of partNumber=0
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
 [get_and_head_part_number]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
 verified = false
@@ -794,8 +794,8 @@ verified = false
 ops = ["PutObject", "CopyObject", "GetObjectTagging"]
 verified = false
 
+# unverified: 200 for a copy to itself that only sets x-amz-storage-class or x-amz-server-side-encryption (inferred from the error message); 200 for one that only sets x-amz-checksum-algorithm; 400 InvalidRequest for one that only sets tagging directive REPLACE
 # source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py
-# unverified: 200 for a copy to itself that only sets x-amz-storage-class or x-amz-server-side-encryption (inferred from the error message)
 [copy_to_self]
 ops = ["PutObject", "CopyObject", "GetObject", "HeadObject"]
 verified = false
@@ -805,6 +805,7 @@ verified = false
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "CopyObject", "GetObject"]
 verified = false
 
+# unverified: a future x-amz-copy-source-if-modified-since date fails the copy with 412 (the source does not cover future dates)
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 [copy_source_conditionals]
 ops = ["PutObject", "CopyObject", "HeadObject"]
@@ -815,8 +816,14 @@ verified = false
 ops = ["CopyObject"]
 verified = false
 
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 [copy_awkward_source_key]
 ops = ["PutObject", "CopyObject", "GetObject"]
+verified = false
+
+# unverified: a literal + in x-amz-copy-source stays +; the /bucket/key form is accepted; a percent-encoded ?versionId= is part of the key, not a version
+[copy_source_key_encoding]
+ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
@@ -824,6 +831,7 @@ verified = false
 ops = ["PutObject", "CopyObject"]
 verified = false
 
+# An x-amz-object-annotation-directive of COPY or EXCLUDE is accepted: no Mucket object can carry annotations (PutObjectAnnotation is 501), so either value copies none and nothing is ignored.
 [copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
