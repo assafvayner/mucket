@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mucket-store", "crates/mucket-s3", "crates/mucket", "conformance", "bench"]
+members = ["crates/mucket-store", "crates/mucket-s3", "crates/mucket-iam", "crates/mucket", "conformance", "bench"]
 
 [workspace.package]
 edition = "2024"
@@ -15,6 +15,7 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 md-5 = "0.10"
+serde = "1"
 serde_json = "1"
 base64 = "0.22"
 s3s = "=0.17.0"
