@@ -1,0 +1,700 @@
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadOutput;
+use aws_sdk_s3::operation::complete_multipart_upload::builders::CompleteMultipartUploadFluentBuilder;
+use aws_sdk_s3::operation::create_multipart_upload::CreateMultipartUploadOutput;
+use aws_sdk_s3::operation::get_object::GetObjectOutput;
+use aws_sdk_s3::operation::head_object::HeadObjectOutput;
+use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::types::{
+    ChecksumAlgorithm, ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart, Part,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use conformance::{MIB, Target, case, filled};
+use http::{Method, StatusCode};
+
+fn smithy(algo: &ChecksumAlgorithm) -> aws_smithy_checksums::ChecksumAlgorithm {
+    match algo {
+        ChecksumAlgorithm::Crc32 => aws_smithy_checksums::ChecksumAlgorithm::Crc32,
+        ChecksumAlgorithm::Crc32C => aws_smithy_checksums::ChecksumAlgorithm::Crc32c,
+        ChecksumAlgorithm::Crc64Nvme => aws_smithy_checksums::ChecksumAlgorithm::Crc64Nvme,
+        ChecksumAlgorithm::Sha1 => aws_smithy_checksums::ChecksumAlgorithm::Sha1,
+        ChecksumAlgorithm::Sha256 => aws_smithy_checksums::ChecksumAlgorithm::Sha256,
+        other => panic!("no digest for {other:?}"),
+    }
+}
+
+fn digest_of(algo: &ChecksumAlgorithm, bytes: &[u8]) -> String {
+    let mut hasher = smithy(algo).into_impl();
+    hasher.update(bytes);
+    hasher.header_value().to_str().unwrap().to_owned()
+}
+
+/// `base64(H(concat(binary part checksums)))-N`, computed with the SDK's digests.
+fn composite_of(algo: &ChecksumAlgorithm, parts: &[&str]) -> String {
+    let mut concat = Vec::new();
+    for part in parts {
+        concat.extend(BASE64.decode(part).unwrap());
+    }
+    format!("{}-{}", digest_of(algo, &concat), parts.len())
+}
+
+fn failure<T, E: ProvideErrorMetadata>(
+    result: &Result<T, SdkError<E>>,
+) -> (Option<u16>, Option<String>) {
+    match result {
+        Ok(_) => (Some(200), None),
+        Err(e) => (
+            e.raw_response().map(|r| r.status().as_u16()),
+            e.code().map(str::to_owned),
+        ),
+    }
+}
+
+fn bad(code: &str) -> (Option<u16>, Option<String>) {
+    (Some(400), Some(code.to_owned()))
+}
+
+macro_rules! checksum_of {
+    ($out:expr, $algo:expr) => {
+        match $algo {
+            ChecksumAlgorithm::Crc32 => $out.checksum_crc32(),
+            ChecksumAlgorithm::Crc32C => $out.checksum_crc32_c(),
+            ChecksumAlgorithm::Crc64Nvme => $out.checksum_crc64_nvme(),
+            ChecksumAlgorithm::Sha1 => $out.checksum_sha1(),
+            ChecksumAlgorithm::Sha256 => $out.checksum_sha256(),
+            other => panic!("no checksum field for {other:?}"),
+        }
+        .map(str::to_owned)
+    };
+}
+
+async fn create(
+    t: &Target,
+    bucket: &str,
+    algo: Option<ChecksumAlgorithm>,
+    kind: Option<ChecksumType>,
+) -> Result<CreateMultipartUploadOutput, String> {
+    t.client
+        .create_multipart_upload()
+        .bucket(bucket)
+        .key("k")
+        .set_checksum_algorithm(algo)
+        .set_checksum_type(kind)
+        .send()
+        .await
+        .map_err(|e| format!("{:?}", failure(&Err::<(), _>(e))))
+}
+
+async fn create_id(
+    t: &Target,
+    bucket: &str,
+    algo: Option<ChecksumAlgorithm>,
+    kind: Option<ChecksumType>,
+) -> String {
+    create(t, bucket, algo, kind)
+        .await
+        .unwrap()
+        .upload_id()
+        .unwrap()
+        .to_owned()
+}
+
+/// Uploads a part, with `algo`'s checksum when given; (ETag, checksum the response returned).
+async fn upload_part(
+    t: &Target,
+    bucket: &str,
+    id: &str,
+    n: i32,
+    body: Vec<u8>,
+    algo: Option<ChecksumAlgorithm>,
+) -> (String, Option<String>) {
+    let out = t
+        .client
+        .upload_part()
+        .bucket(bucket)
+        .key("k")
+        .upload_id(id)
+        .part_number(n)
+        .set_checksum_algorithm(algo.clone())
+        .body(ByteStream::from(body))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("uploading part {n}: {e:?}"));
+    let checksum = algo.and_then(|a| checksum_of!(out, &a));
+    (out.e_tag().unwrap().to_owned(), checksum)
+}
+
+fn completed(n: i32, etag: &str, checksum: Option<(&ChecksumAlgorithm, &str)>) -> CompletedPart {
+    let builder = CompletedPart::builder().part_number(n).e_tag(etag);
+    match checksum {
+        None => builder,
+        Some((ChecksumAlgorithm::Crc32, v)) => builder.checksum_crc32(v),
+        Some((ChecksumAlgorithm::Crc32C, v)) => builder.checksum_crc32_c(v),
+        Some((ChecksumAlgorithm::Crc64Nvme, v)) => builder.checksum_crc64_nvme(v),
+        Some((ChecksumAlgorithm::Sha1, v)) => builder.checksum_sha1(v),
+        Some((ChecksumAlgorithm::Sha256, v)) => builder.checksum_sha256(v),
+        Some((other, _)) => panic!("no part checksum field for {other:?}"),
+    }
+    .build()
+}
+
+fn complete(
+    t: &Target,
+    bucket: &str,
+    id: &str,
+    parts: Vec<CompletedPart>,
+) -> CompleteMultipartUploadFluentBuilder {
+    t.client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key("k")
+        .upload_id(id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(parts))
+                .build(),
+        )
+}
+
+async fn head_checksummed(t: &Target, bucket: &str) -> HeadObjectOutput {
+    t.client
+        .head_object()
+        .bucket(bucket)
+        .key("k")
+        .checksum_mode(ChecksumMode::Enabled)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn get_checksummed(t: &Target, bucket: &str) -> (GetObjectOutput, Vec<u8>) {
+    let mut out = t
+        .client
+        .get_object()
+        .bucket(bucket)
+        .key("k")
+        .checksum_mode(ChecksumMode::Enabled)
+        .send()
+        .await
+        .unwrap();
+    let body = std::mem::take(&mut out.body)
+        .collect()
+        .await
+        .unwrap()
+        .to_vec();
+    (out, body)
+}
+
+fn part_checksums(parts: &[Part], algo: &ChecksumAlgorithm) -> Vec<Option<String>> {
+    parts.iter().map(|p| checksum_of!(p, algo)).collect()
+}
+
+async fn composite_round_trip(name: &str, algo: ChecksumAlgorithm) {
+    let t = case(name).await;
+    let bucket = t.fresh_bucket().await;
+    let created = create(&t, &bucket, Some(algo.clone()), None).await.unwrap();
+    let id = created.upload_id().unwrap().to_owned();
+    let bodies = [filled(5 * MIB, b'a'), vec![b'b']];
+    let mut uploaded = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        uploaded.push(
+            upload_part(
+                &t,
+                &bucket,
+                &id,
+                i as i32 + 1,
+                body.clone(),
+                Some(algo.clone()),
+            )
+            .await,
+        );
+    }
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("k")
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    let parts: Vec<CompletedPart> = uploaded
+        .iter()
+        .enumerate()
+        .map(|(i, (etag, c))| completed(i as i32 + 1, etag, Some((&algo, c.as_deref().unwrap()))))
+        .collect();
+    let done = complete(&t, &bucket, &id, parts.clone())
+        .send()
+        .await
+        .unwrap();
+    let retried = complete(&t, &bucket, &id, parts).send().await.unwrap();
+    let head = head_checksummed(&t, &bucket).await;
+    let (get, body) = get_checksummed(&t, &bucket).await;
+    let list = t
+        .client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    let part_values: Vec<String> = bodies.iter().map(|b| digest_of(&algo, b)).collect();
+    assert_eq!(created.checksum_algorithm(), Some(&algo));
+    assert_eq!(created.checksum_type(), Some(&ChecksumType::Composite));
+    for ((_, returned), expected) in uploaded.iter().zip(&part_values) {
+        assert_eq!(returned.as_deref(), Some(expected.as_str()));
+    }
+    assert_eq!(listed.checksum_algorithm(), Some(&algo));
+    assert_eq!(listed.checksum_type(), Some(&ChecksumType::Composite));
+    assert_eq!(
+        part_checksums(listed.parts(), &algo),
+        part_values.iter().cloned().map(Some).collect::<Vec<_>>()
+    );
+    let refs: Vec<&str> = part_values.iter().map(String::as_str).collect();
+    let expected = composite_of(&algo, &refs);
+    assert!(expected.ends_with("-2"), "{expected}");
+    assert_eq!(checksum_of!(done, &algo), Some(expected.clone()));
+    assert_eq!(done.checksum_type(), Some(&ChecksumType::Composite));
+    assert_eq!(checksum_of!(retried, &algo), Some(expected.clone()));
+    assert_eq!(retried.checksum_type(), Some(&ChecksumType::Composite));
+    assert_eq!(retried.e_tag(), done.e_tag());
+    assert_eq!(checksum_of!(head, &algo), Some(expected.clone()));
+    assert_eq!(head.checksum_type(), Some(&ChecksumType::Composite));
+    assert_eq!(checksum_of!(get, &algo), Some(expected));
+    assert_eq!(get.checksum_type(), Some(&ChecksumType::Composite));
+    assert!(body == bodies.concat(), "GET body differs from the parts");
+    let objects = list.contents();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].checksum_algorithm(), [algo]);
+    assert_eq!(objects[0].checksum_type(), Some(&ChecksumType::Composite));
+}
+
+#[tokio::test]
+async fn composite_crc32() {
+    composite_round_trip("composite_crc32", ChecksumAlgorithm::Crc32).await;
+}
+
+#[tokio::test]
+async fn composite_sha256() {
+    composite_round_trip("composite_sha256", ChecksumAlgorithm::Sha256).await;
+}
+
+#[tokio::test]
+async fn full_object_crc32c() {
+    let t = case("full_object_crc32c").await;
+    let bucket = t.fresh_bucket().await;
+    let algo = ChecksumAlgorithm::Crc32C;
+    let created = create(
+        &t,
+        &bucket,
+        Some(algo.clone()),
+        Some(ChecksumType::FullObject),
+    )
+    .await
+    .unwrap();
+    let id = created.upload_id().unwrap().to_owned();
+    let bodies = [filled(5 * MIB, b'c'), b"tail".to_vec()];
+    let mut parts = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        let n = i as i32 + 1;
+        let (etag, value) =
+            upload_part(&t, &bucket, &id, n, body.clone(), Some(algo.clone())).await;
+        parts.push(completed(
+            n,
+            &etag,
+            Some((&algo, value.as_deref().unwrap())),
+        ));
+    }
+    let done = complete(&t, &bucket, &id, parts).send().await.unwrap();
+    let head = head_checksummed(&t, &bucket).await;
+    let (get, body) = get_checksummed(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    let whole = digest_of(&algo, &bodies.concat());
+    assert_eq!(created.checksum_algorithm(), Some(&algo));
+    assert_eq!(created.checksum_type(), Some(&ChecksumType::FullObject));
+    assert_eq!(done.checksum_crc32_c(), Some(whole.as_str()));
+    assert_eq!(done.checksum_type(), Some(&ChecksumType::FullObject));
+    assert_eq!(head.checksum_crc32_c(), Some(whole.as_str()));
+    assert_eq!(head.checksum_type(), Some(&ChecksumType::FullObject));
+    assert_eq!(get.checksum_crc32_c(), Some(whole.as_str()));
+    assert_eq!(get.checksum_type(), Some(&ChecksumType::FullObject));
+    assert!(body == bodies.concat(), "GET body differs from the parts");
+}
+
+#[tokio::test]
+async fn crc64nvme_defaults_to_full_object() {
+    let t = case("crc64nvme_defaults_to_full_object").await;
+    let bucket = t.fresh_bucket().await;
+    let algo = ChecksumAlgorithm::Crc64Nvme;
+    let created = create(&t, &bucket, Some(algo.clone()), None).await.unwrap();
+    let id = created.upload_id().unwrap().to_owned();
+    let body = b"only part".to_vec();
+    let (etag, value) = upload_part(&t, &bucket, &id, 1, body.clone(), Some(algo.clone())).await;
+    let done = complete(&t, &bucket, &id, vec![completed(1, &etag, None)])
+        .send()
+        .await
+        .unwrap();
+    let head = head_checksummed(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    let expected = digest_of(&algo, &body);
+    assert_eq!(created.checksum_algorithm(), Some(&algo));
+    assert_eq!(created.checksum_type(), Some(&ChecksumType::FullObject));
+    assert_eq!(value.as_deref(), Some(expected.as_str()));
+    assert_eq!(done.checksum_crc64_nvme(), Some(expected.as_str()));
+    assert_eq!(done.checksum_type(), Some(&ChecksumType::FullObject));
+    assert_eq!(head.checksum_crc64_nvme(), Some(expected.as_str()));
+    assert_eq!(head.checksum_type(), Some(&ChecksumType::FullObject));
+}
+
+#[tokio::test]
+async fn invalid_algorithm_and_type_combinations() {
+    let t = case("invalid_algorithm_and_type_combinations").await;
+    let bucket = t.fresh_bucket().await;
+    let mut results = Vec::new();
+    for (algo, kind) in [
+        (Some(ChecksumAlgorithm::Sha256), ChecksumType::FullObject),
+        (Some(ChecksumAlgorithm::Sha1), ChecksumType::FullObject),
+        (Some(ChecksumAlgorithm::Crc64Nvme), ChecksumType::Composite),
+        (None, ChecksumType::FullObject),
+    ] {
+        let r = t
+            .client
+            .create_multipart_upload()
+            .bucket(&bucket)
+            .key("k")
+            .set_checksum_algorithm(algo.clone())
+            .checksum_type(kind.clone())
+            .send()
+            .await;
+        results.push((format!("{algo:?} {kind:?}"), failure(&r)));
+    }
+    let uploads = t
+        .client
+        .list_multipart_uploads()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    for (what, result) in results {
+        assert_eq!(result, bad("InvalidRequest"), "{what}");
+    }
+    assert!(uploads.uploads().is_empty());
+}
+
+#[tokio::test]
+async fn part_checksum_algorithm_mismatch() {
+    let t = case("part_checksum_algorithm_mismatch").await;
+    let bucket = t.fresh_bucket().await;
+    let id = create_id(&t, &bucket, Some(ChecksumAlgorithm::Sha256), None).await;
+    let path = format!("/{bucket}/k?partNumber=1&uploadId={id}");
+    let mismatch = t
+        .raw()
+        .request(Method::PUT, &path)
+        .header(
+            "x-amz-checksum-crc32",
+            &digest_of(&ChecksumAlgorithm::Crc32, b"x"),
+        )
+        .body("x")
+        .send()
+        .await;
+    // unverified: a part without a checksum in an upload with an algorithm gets one computed
+    let unclaimed = t.raw().request(Method::PUT, &path).body("x").send().await;
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("k")
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(mismatch.status, StatusCode::BAD_REQUEST);
+    assert_eq!(mismatch.error_code().as_deref(), Some("InvalidRequest"));
+    assert_eq!(unclaimed.status, StatusCode::OK);
+    let sha = digest_of(&ChecksumAlgorithm::Sha256, b"x");
+    assert_eq!(
+        unclaimed.header("x-amz-checksum-sha256"),
+        Some(sha.as_str())
+    );
+    assert_eq!(
+        part_checksums(listed.parts(), &ChecksumAlgorithm::Sha256),
+        [Some(sha)]
+    );
+}
+
+#[tokio::test]
+async fn complete_checks_checksums() {
+    let t = case("complete_checks_checksums").await;
+    let bucket = t.fresh_bucket().await;
+    let crc32 = ChecksumAlgorithm::Crc32;
+    let crc32c = ChecksumAlgorithm::Crc32C;
+    let sha256 = ChecksumAlgorithm::Sha256;
+
+    let composite = create_id(&t, &bucket, Some(crc32.clone()), None).await;
+    let (etag, value) = upload_part(
+        &t,
+        &bucket,
+        &composite,
+        1,
+        b"x".to_vec(),
+        Some(crc32.clone()),
+    )
+    .await;
+    let value = value.unwrap();
+    let wrong_part = complete(
+        &t,
+        &bucket,
+        &composite,
+        vec![completed(1, &etag, Some((&crc32, "AAAAAA==")))],
+    )
+    .send()
+    .await;
+    let missing_part = complete(&t, &bucket, &composite, vec![completed(1, &etag, None)])
+        .send()
+        .await;
+    let wrong_type = complete(
+        &t,
+        &bucket,
+        &composite,
+        vec![completed(1, &etag, Some((&crc32, &value)))],
+    )
+    .checksum_type(ChecksumType::FullObject)
+    .send()
+    .await;
+
+    let full = create_id(
+        &t,
+        &bucket,
+        Some(crc32c.clone()),
+        Some(ChecksumType::FullObject),
+    )
+    .await;
+    let (full_etag, _) =
+        upload_part(&t, &bucket, &full, 1, b"y".to_vec(), Some(crc32c.clone())).await;
+    let wrong_full = complete(&t, &bucket, &full, vec![completed(1, &full_etag, None)])
+        .checksum_crc32_c(digest_of(&crc32c, b"not y"))
+        .send()
+        .await;
+
+    let sha = create_id(&t, &bucket, Some(sha256.clone()), None).await;
+    let (sha_etag, sha_value) =
+        upload_part(&t, &bucket, &sha, 1, b"z".to_vec(), Some(sha256.clone())).await;
+    let sha_value = sha_value.unwrap();
+    let sha_parts = || vec![completed(1, &sha_etag, Some((&sha256, sha_value.as_str())))];
+    let wrong_composite = complete(&t, &bucket, &sha, sha_parts())
+        .checksum_sha256("bad")
+        .send()
+        .await;
+    let expected = composite_of(&sha256, &[&sha_value]);
+    let right_composite = complete(&t, &bucket, &sha, sha_parts())
+        .checksum_sha256(&expected)
+        .send()
+        .await;
+
+    let plain = create_id(&t, &bucket, None, None).await;
+    let (plain_etag, _) = upload_part(&t, &bucket, &plain, 1, b"w".to_vec(), None).await;
+    let plain_with_part_checksum = complete(
+        &t,
+        &bucket,
+        &plain,
+        vec![completed(
+            1,
+            &plain_etag,
+            Some((&crc32, &digest_of(&crc32, b"w"))),
+        )],
+    )
+    .send()
+    .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        failure(&wrong_part),
+        bad("InvalidPart"),
+        "wrong part checksum"
+    );
+    assert_eq!(
+        failure(&missing_part),
+        bad("InvalidRequest"),
+        "composite part without checksum"
+    );
+    assert_eq!(failure(&wrong_type), bad("BadDigest"), "checksum type");
+    assert_eq!(failure(&wrong_full), bad("BadDigest"), "full-object header");
+    assert_eq!(
+        failure(&wrong_composite),
+        bad("BadDigest"),
+        "composite header"
+    );
+    let right = right_composite.unwrap();
+    assert!(expected.ends_with("-1"), "{expected}");
+    assert_eq!(right.checksum_sha256(), Some(expected.as_str()));
+    assert_eq!(right.checksum_type(), Some(&ChecksumType::Composite));
+    assert_eq!(
+        failure(&plain_with_part_checksum),
+        bad("InvalidRequest"),
+        "part checksum without upload algorithm"
+    );
+}
+
+#[tokio::test]
+async fn complete_header_checksum_without_algorithm_is_ignored() {
+    let t = case("complete_header_checksum_without_algorithm_is_ignored").await;
+    let bucket = t.fresh_bucket().await;
+    let id = create_id(&t, &bucket, None, None).await;
+    let body = b"no algorithm".to_vec();
+    let (etag, _) = upload_part(&t, &bucket, &id, 1, body.clone(), None).await;
+    let done = complete(&t, &bucket, &id, vec![completed(1, &etag, None)])
+        .checksum_sha256(BASE64.encode([0u8; 32]))
+        .send()
+        .await;
+    let head = head_checksummed(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    let done = done.unwrap();
+    let crc64 = digest_of(&ChecksumAlgorithm::Crc64Nvme, &body);
+    assert_eq!(done.checksum_crc64_nvme(), Some(crc64.as_str()));
+    assert_eq!(done.checksum_sha256(), None);
+    assert_eq!(head.checksum_crc64_nvme(), Some(crc64.as_str()));
+    assert_eq!(head.checksum_type(), Some(&ChecksumType::FullObject));
+    assert_eq!(head.checksum_sha256(), None);
+}
+
+/// Completes a composite CRC32 upload of parts 1 and 3: (result, part checksums, both bodies).
+async fn complete_nonconsecutive(
+    t: &Target,
+    bucket: &str,
+) -> (
+    Result<CompleteMultipartUploadOutput, (Option<u16>, Option<String>)>,
+    [String; 2],
+    Vec<u8>,
+) {
+    let crc32 = ChecksumAlgorithm::Crc32;
+    let id = create_id(t, bucket, Some(crc32.clone()), None).await;
+    let (p1, p3) = (filled(5 * MIB, b'1'), b"three".to_vec());
+    let (e1, c1) = upload_part(t, bucket, &id, 1, p1.clone(), Some(crc32.clone())).await;
+    let (e3, c3) = upload_part(t, bucket, &id, 3, p3.clone(), Some(crc32.clone())).await;
+    let (c1, c3) = (c1.unwrap(), c3.unwrap());
+    let result = complete(
+        t,
+        bucket,
+        &id,
+        vec![
+            completed(1, &e1, Some((&crc32, &c1))),
+            completed(3, &e3, Some((&crc32, &c3))),
+        ],
+    )
+    .send()
+    .await
+    .map_err(|e| failure(&Err::<(), _>(e)));
+    if result.is_err() {
+        t.client
+            .abort_multipart_upload()
+            .bucket(bucket)
+            .key("k")
+            .upload_id(&id)
+            .send()
+            .await
+            .unwrap();
+    }
+    (result, [c1, c3], [p1, p3].concat())
+}
+
+#[tokio::test]
+async fn composite_nonconsecutive_parts_is_500() {
+    let t = case("composite_nonconsecutive_parts_is_500").await;
+    if !t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let (result, _, _) = complete_nonconsecutive(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(result.err().and_then(|(status, _)| status), Some(500));
+}
+
+#[tokio::test]
+async fn composite_nonconsecutive_parts_current_behavior() {
+    let t = case("composite_nonconsecutive_parts_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let (result, [c1, c3], body) = complete_nonconsecutive(&t, &bucket).await;
+    let read = match &result {
+        Ok(_) => Some(get_checksummed(&t, &bucket).await.1),
+        Err(_) => None,
+    };
+    t.destroy_bucket(&bucket).await;
+
+    let done = result.unwrap();
+    let expected = composite_of(&ChecksumAlgorithm::Crc32, &[&c1, &c3]);
+    assert!(expected.ends_with("-2"), "{expected}");
+    assert_eq!(done.checksum_crc32(), Some(expected.as_str()));
+    assert_eq!(done.checksum_type(), Some(&ChecksumType::Composite));
+    assert!(read == Some(body), "GET body differs from parts 1 and 3");
+}
+
+#[tokio::test]
+async fn multipart_extra_checksum_algorithms_are_501() {
+    let t = case("multipart_extra_checksum_algorithms_are_501").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let mut results = Vec::new();
+    for algo in ["MD5", "SHA512", "XXHASH64", "XXHASH3", "XXHASH128"] {
+        let r = t
+            .raw()
+            .request(Method::POST, &format!("/{bucket}/k?uploads"))
+            .header("x-amz-checksum-algorithm", algo)
+            .send()
+            .await;
+        results.push((format!("create {algo}"), r));
+    }
+    let id = create_id(&t, &bucket, None, None).await;
+    let (etag, _) = upload_part(&t, &bucket, &id, 1, b"x".to_vec(), None).await;
+    let path = format!("/{bucket}/k?uploadId={id}");
+    let part = |extra: &str| {
+        format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag>\
+             {extra}</Part></CompleteMultipartUpload>"
+        )
+    };
+    let header = t
+        .raw()
+        .request(Method::POST, &path)
+        .header("x-amz-checksum-sha512", &BASE64.encode([0u8; 64]))
+        .body(part(""))
+        .send()
+        .await;
+    results.push(("complete x-amz-checksum-sha512".to_owned(), header));
+    let in_part = t
+        .raw()
+        .request(Method::POST, &path)
+        .body(part("<ChecksumMD5>AAAAAAAAAAAAAAAAAAAAAA==</ChecksumMD5>"))
+        .send()
+        .await;
+    results.push(("complete part ChecksumMD5".to_owned(), in_part));
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("k")
+        .upload_id(&id)
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    for (what, r) in &results {
+        assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "{what}");
+        assert_eq!(r.error_code().as_deref(), Some("NotImplemented"), "{what}");
+    }
+    assert_eq!(listed.unwrap().parts().len(), 1);
+}

@@ -565,7 +565,7 @@ verified = false
 [multipart_unsupported_inputs_are_501]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload", "ListMultipartUploads"]
 verified = false
-deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for x-amz-checksum-algorithm and x-amz-checksum-type, SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on CompleteMultipartUpload for part and object checksums, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them"
+deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them"
 
 [complete_and_read_back]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject", "ListObjectsV2", "ListParts"]
@@ -632,3 +632,57 @@ verified = false
 [default_checksum_of_multipart_object]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
 verified = false
+
+[composite_crc32]
+ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "CompleteMultipartUpload", "HeadObject", "GetObject", "ListObjectsV2"]
+verified = false
+
+[composite_sha256]
+ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "CompleteMultipartUpload", "HeadObject", "GetObject", "ListObjectsV2"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+[full_object_crc32c]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject", "GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+[crc64nvme_defaults_to_full_object]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+[invalid_algorithm_and_type_combinations]
+ops = ["CreateMultipartUpload", "ListMultipartUploads"]
+verified = false
+
+[part_checksum_algorithm_mismatch]
+ops = ["CreateMultipartUpload", "UploadPart", "ListParts"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+[complete_checks_checksums]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+[complete_header_checksum_without_algorithm_is_ignored]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+[composite_nonconsecutive_parts_is_500]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
+verified = false
+deviation = "composite-checksum-nonconsecutive-parts: Mucket completes a composite-checksum multipart upload whose part numbers are not consecutive from 1; S3 fails it with HTTP 500"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+[composite_nonconsecutive_parts_current_behavior]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject"]
+verified = false
+deviation = "composite-checksum-nonconsecutive-parts: Mucket completes a composite-checksum multipart upload whose part numbers are not consecutive from 1; S3 fails it with HTTP 500"
+
+[multipart_extra_checksum_algorithms_are_501]
+ops = ["CreateMultipartUpload", "CompleteMultipartUpload"]
+verified = false
+deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer or x-amz-sdk-checksum-algorithm); S3 support for them unverified"

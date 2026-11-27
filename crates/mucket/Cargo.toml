@@ -29,6 +29,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 aws-credential-types = "1"
 aws-sigv4 = "1"
 aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
+aws-smithy-checksums = "0.65"
 futures-util = { version = "0.3", default-features = false }
 http-body-util = "0.1"
 md-5.workspace = true

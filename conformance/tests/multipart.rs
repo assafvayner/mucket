@@ -463,8 +463,6 @@ async fn multipart_unsupported_inputs_are_501() {
     let id = create(&t, &bucket, "k").await;
     let mut results = Vec::new();
     for (name, value) in [
-        ("x-amz-checksum-algorithm", "SHA256"),
-        ("x-amz-checksum-type", "FULL_OBJECT"),
         ("x-amz-server-side-encryption", "aws:kms"),
         ("x-amz-object-lock-mode", "GOVERNANCE"),
         ("x-amz-website-redirect-location", "/other"),
@@ -518,29 +516,14 @@ async fn multipart_unsupported_inputs_are_501() {
         "complete SSE-C".to_owned(),
         sse_c_complete.body(plain.clone()).send().await,
     ));
-    for (name, value) in [
-        ("x-amz-request-payer", "requester"),
-        ("x-amz-checksum-crc32", "AAAAAA=="),
-        ("x-amz-checksum-crc64nvme", "AAAAAAAAAAA="),
-        ("x-amz-checksum-type", "FULL_OBJECT"),
-    ] {
-        let r = t
-            .raw()
-            .request(Method::POST, &complete_path)
-            .header(name, value)
-            .body(plain.clone())
-            .send()
-            .await;
-        results.push((format!("complete {name}"), r));
-    }
-    let part_checksum = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{x_etag}</ETag>\
-         <ChecksumCRC32>AAAAAA==</ChecksumCRC32></Part></CompleteMultipartUpload>"
-    );
-    results.push((
-        "complete part checksum".to_owned(),
-        complete_raw(&t, &bucket, "k", &id, part_checksum).await,
-    ));
+    let payer_complete = t
+        .raw()
+        .request(Method::POST, &complete_path)
+        .header("x-amz-request-payer", "requester")
+        .body(plain.clone())
+        .send()
+        .await;
+    results.push(("complete x-amz-request-payer".to_owned(), payer_complete));
     let upload_path = format!("/{bucket}/k?uploadId={id}");
     let mut sse_c_list = t.raw().request(Method::GET, &upload_path);
     for (name, value) in sse_c {

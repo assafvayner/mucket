@@ -97,12 +97,7 @@ pub fn check_put_object(input: &PutObjectInput) -> S3Result<()> {
 }
 
 pub fn check_create_multipart_upload(input: &CreateMultipartUploadInput) -> S3Result<()> {
-    check_object_write_input!(input)?;
-    reject(
-        input.checksum_algorithm.is_some(),
-        "x-amz-checksum-algorithm",
-    )?;
-    reject(input.checksum_type.is_some(), "x-amz-checksum-type")
+    check_object_write_input!(input)
 }
 
 macro_rules! reject_sse_c {
@@ -143,44 +138,32 @@ pub fn check_abort_multipart_upload(input: &AbortMultipartUploadInput) -> S3Resu
     reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 
+/// Checksums of the algorithms Mucket does not implement (see `checksum::UNSUPPORTED`).
+macro_rules! reject_extra_checksums {
+    ($x:expr) => {{
+        let x = $x;
+        reject(x.checksum_md5.is_some(), "x-amz-checksum-md5")?;
+        reject(x.checksum_sha512.is_some(), "x-amz-checksum-sha512")?;
+        reject(x.checksum_xxhash64.is_some(), "x-amz-checksum-xxhash64")?;
+        reject(x.checksum_xxhash3.is_some(), "x-amz-checksum-xxhash3")?;
+        reject(x.checksum_xxhash128.is_some(), "x-amz-checksum-xxhash128")
+    }};
+}
+
 pub fn check_complete_multipart_upload(input: &CompleteMultipartUploadInput) -> S3Result<()> {
     reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject_sse_c!(input)?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")?;
-    reject(
-        input.checksum_crc32.is_some()
-            || input.checksum_crc32c.is_some()
-            || input.checksum_crc64nvme.is_some()
-            || input.checksum_md5.is_some()
-            || input.checksum_sha1.is_some()
-            || input.checksum_sha256.is_some()
-            || input.checksum_sha512.is_some()
-            || input.checksum_xxhash64.is_some()
-            || input.checksum_xxhash3.is_some()
-            || input.checksum_xxhash128.is_some()
-            || input.checksum_type.is_some(),
-        "x-amz-checksum-* on CompleteMultipartUpload",
-    )?;
+    reject_extra_checksums!(input)?;
     let parts = input
         .multipart_upload
         .as_ref()
         .and_then(|m| m.parts.as_deref())
         .unwrap_or_default();
-    reject(
-        parts.iter().any(|p| {
-            p.checksum_crc32.is_some()
-                || p.checksum_crc32c.is_some()
-                || p.checksum_crc64nvme.is_some()
-                || p.checksum_md5.is_some()
-                || p.checksum_sha1.is_some()
-                || p.checksum_sha256.is_some()
-                || p.checksum_sha512.is_some()
-                || p.checksum_xxhash64.is_some()
-                || p.checksum_xxhash3.is_some()
-                || p.checksum_xxhash128.is_some()
-        }),
-        "part checksums in CompleteMultipartUpload",
-    )
+    for part in parts {
+        reject_extra_checksums!(part)?;
+    }
+    Ok(())
 }
 
 macro_rules! check_read_input {

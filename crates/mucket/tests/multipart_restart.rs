@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+use aws_sdk_s3::types::{ChecksumAlgorithm, CompletedMultipartUpload, CompletedPart};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use common::Mucket;
 use md5::{Digest as _, Md5};
 use nix::sys::signal::Signal;
@@ -118,12 +120,32 @@ fn tmp_files_with_data(data_dir: &Path) -> usize {
         .count()
 }
 
+fn crc32(bytes: &[u8]) -> String {
+    let mut hasher = aws_smithy_checksums::ChecksumAlgorithm::Crc32.into_impl();
+    hasher.update(bytes);
+    BASE64.encode(hasher.finalize())
+}
+
+/// S3's composite CRC32 of a multipart object: CRC32 of the parts' binary CRC32s, then `-N`.
+fn composite_crc32(parts: &[&[u8]]) -> String {
+    let mut concat = Vec::new();
+    for p in parts {
+        concat.extend(BASE64.decode(crc32(p)).unwrap());
+    }
+    format!("{}-{}", crc32(&concat), parts.len())
+}
+
 async fn create_upload(client: &Client) -> String {
+    create_upload_with(client, None).await
+}
+
+async fn create_upload_with(client: &Client, algo: Option<ChecksumAlgorithm>) -> String {
     client.create_bucket().bucket(BUCKET).send().await.unwrap();
     client
         .create_multipart_upload()
         .bucket(BUCKET)
         .key(KEY)
+        .set_checksum_algorithm(algo)
         .send()
         .await
         .unwrap()
@@ -155,12 +177,37 @@ async fn upload_part(
         .to_owned()
 }
 
+/// Uploads a part with a CRC32 checksum: (ETag, the CRC32 the response returned).
+async fn upload_part_crc32(
+    client: &Client,
+    upload_id: &str,
+    n: i32,
+    body: &[u8],
+) -> (String, String) {
+    let out = client
+        .upload_part()
+        .bucket(BUCKET)
+        .key(KEY)
+        .upload_id(upload_id)
+        .part_number(n)
+        .checksum_algorithm(ChecksumAlgorithm::Crc32)
+        .body(ByteStream::from(body.to_vec()))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("upload part {n}: {e:?}"));
+    (
+        out.e_tag().unwrap().to_owned(),
+        out.checksum_crc32().unwrap().to_owned(),
+    )
+}
+
 #[derive(Debug, PartialEq)]
 struct Listed {
     number: i32,
     etag: String,
     size: i64,
     last_modified: DateTime,
+    crc32: Option<String>,
 }
 
 async fn list_parts(client: &Client, upload_id: &str) -> Vec<Listed> {
@@ -179,6 +226,7 @@ async fn list_parts(client: &Client, upload_id: &str) -> Vec<Listed> {
             etag: p.e_tag().unwrap().to_owned(),
             size: p.size().unwrap(),
             last_modified: *p.last_modified().unwrap(),
+            crc32: p.checksum_crc32().map(str::to_owned),
         })
         .collect()
 }
@@ -211,6 +259,41 @@ async fn complete(
         .await
         .map_err(|e| e.code().map_or_else(|| format!("{e:?}"), str::to_owned))?;
     Ok(out.e_tag().unwrap().to_owned())
+}
+
+/// Completes with each part's CRC32: (quoted ETag, object CRC32), or the error code.
+async fn complete_crc32(
+    client: &Client,
+    upload_id: &str,
+    parts: &[(i32, &str, &str)],
+) -> Result<(String, Option<String>), String> {
+    let parts = parts
+        .iter()
+        .map(|(n, e, c)| {
+            CompletedPart::builder()
+                .part_number(*n)
+                .e_tag(*e)
+                .checksum_crc32(*c)
+                .build()
+        })
+        .collect();
+    let out = client
+        .complete_multipart_upload()
+        .bucket(BUCKET)
+        .key(KEY)
+        .upload_id(upload_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(parts))
+                .build(),
+        )
+        .send()
+        .await
+        .map_err(|e| e.code().map_or_else(|| format!("{e:?}"), str::to_owned))?;
+    Ok((
+        out.e_tag().unwrap().to_owned(),
+        out.checksum_crc32().map(str::to_owned),
+    ))
 }
 
 /// (Content-Length, ETag, md5 of the body)
@@ -256,9 +339,10 @@ async fn parts_survive_restart(stop: Signal, fsync: bool) {
     let mut first = settings.start(tmp.path(), "first");
     first.wait_healthy().await;
     let client = settings.client(&first);
-    let id = create_upload(&client).await;
-    let e1 = upload_part(&client, BUCKET, KEY, &id, 1, &p1).await;
-    let e2 = upload_part(&client, BUCKET, KEY, &id, 2, &p2).await;
+    let id = create_upload_with(&client, Some(ChecksumAlgorithm::Crc32)).await;
+    let (e1, c1) = upload_part_crc32(&client, &id, 1, &p1).await;
+    let (e2, c2) = upload_part_crc32(&client, &id, 2, &p2).await;
+    assert_eq!([c1.as_str(), c2.as_str()], [crc32(&p1), crc32(&p2)]);
     let before = list_parts(&client, &id).await;
     drop(client);
 
@@ -270,12 +354,18 @@ async fn parts_survive_restart(stop: Signal, fsync: bool) {
         after.iter().map(|p| p.size).collect::<Vec<_>>(),
         [5 * MIB as i64; 2]
     );
+    assert_eq!(
+        after.iter().map(|p| p.crc32.as_deref()).collect::<Vec<_>>(),
+        [Some(c1.as_str()), Some(c2.as_str())]
+    );
     assert_eq!(after, before);
 
-    let e3 = upload_part(&client, BUCKET, KEY, &id, 3, &p3).await;
-    let etag = complete(&client, &id, &[(1, &e1), (2, &e2), (3, &e3)])
-        .await
-        .unwrap();
+    let (e3, c3) = upload_part_crc32(&client, &id, 3, &p3).await;
+    let (etag, checksum) =
+        complete_crc32(&client, &id, &[(1, &e1, &c1), (2, &e2, &c2), (3, &e3, &c3)])
+            .await
+            .unwrap();
+    assert_eq!(checksum, Some(composite_crc32(&[&p1, &p2, &p3])));
     assert_eq!(etag, multipart_etag(&[&p1, &p2, &p3]));
     assert!(etag.ends_with("-3\""), "{etag}");
     assert_eq!(
@@ -402,7 +492,7 @@ async fn aborted_upload_stays_aborted_after_sigkill() {
     first.wait_healthy().await;
     let client = settings.client(&first);
     let id = create_upload(&client).await;
-    upload_part(&client, BUCKET, KEY, &id, 1, &p1).await;
+    let e1 = upload_part(&client, BUCKET, KEY, &id, 1, &p1).await;
     client
         .abort_multipart_upload()
         .bucket(BUCKET)
@@ -444,6 +534,10 @@ async fn aborted_upload_stays_aborted_after_sigkill() {
         .await
         .unwrap_err();
     assert_eq!(code(&abort), Some("NoSuchUpload"), "{abort:?}");
+    assert_eq!(
+        complete(&client, &id, &[(1, &e1)]).await,
+        Err("NoSuchUpload".to_owned())
+    );
     assert_eq!(blob_files(&settings.data_dir), Vec::<PathBuf>::new());
     let head = client
         .head_object()

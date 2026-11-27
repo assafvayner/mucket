@@ -797,3 +797,90 @@ async fn list_uploads_prefix_pages_and_zero() {
         .unwrap();
     assert!(page.uploads.is_empty() && !page.is_truncated);
 }
+
+#[tokio::test]
+async fn part_checksums_survive_reopen_into_manifest() {
+    let d = tempfile::tempdir().unwrap();
+    let reopen = |s: Store| {
+        drop(s);
+        open(d.path())
+    };
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let up = s
+        .create_upload(
+            &b,
+            "k",
+            ObjectMeta::default(),
+            Some(("CRC32".to_owned(), ChecksumKind::Composite)),
+        )
+        .await
+        .unwrap();
+    let id = up.upload_id;
+    let mut before = Vec::new();
+    for (n, bytes, value) in [(1, b"one".as_slice(), "AAAAAQ=="), (2, b"two", "AAAAAg==")] {
+        let mut part = new_part(&s, bytes).await;
+        part.checksum = Some(value.to_owned());
+        before.push(s.upload_part(&b, "k", &id, n, part).await.unwrap());
+    }
+
+    let s = reopen(s);
+    let (up, listed, _) = s.list_parts(&b, "k", &id, 0, 1000).await.unwrap();
+    assert_eq!(
+        up.checksum,
+        Some(("CRC32".to_owned(), ChecksumKind::Composite))
+    );
+    let values = |parts: &[PartInfo]| -> Vec<Option<String>> {
+        parts.iter().map(|p| p.checksum.clone()).collect()
+    };
+    assert_eq!(
+        values(&listed),
+        [Some("AAAAAQ==".to_owned()), Some("AAAAAg==".to_owned())]
+    );
+    assert_eq!(values(&listed), values(&before));
+
+    let object = StoredChecksum {
+        algo: "CRC32".to_owned(),
+        value: format!(
+            "{}{}-2",
+            listed[0].checksum.as_deref().unwrap(),
+            listed[1].checksum.as_deref().unwrap()
+        ),
+        kind: ChecksumKind::Composite,
+    };
+    let mut c = completion(&[(1, &listed[0].etag), (2, &listed[1].etag)], 0);
+    c.checksum = Some(object.clone());
+    s.complete_upload(&b, "k", &id, c).await.unwrap();
+
+    let s = reopen(s);
+    assert_eq!(
+        s.head_object(&b, "k").await.unwrap().meta.checksum,
+        Some(object.clone())
+    );
+    let retried = s
+        .retried_completion(
+            &b,
+            "k",
+            &id,
+            &[(1, listed[0].etag.clone()), (2, listed[1].etag.clone())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried.meta.checksum, Some(object));
+    let conn = rusqlite::Connection::open(d.path().join("meta.sqlite")).unwrap();
+    let manifest: Vec<(u32, Option<String>)> = conn
+        .prepare("SELECT part_number, checksum_value FROM version_parts ORDER BY part_number")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        manifest,
+        [
+            (1, Some("AAAAAQ==".to_owned())),
+            (2, Some("AAAAAg==".to_owned()))
+        ]
+    );
+}

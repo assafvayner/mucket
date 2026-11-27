@@ -120,15 +120,15 @@ pub(crate) use object_meta;
 /// A request body streamed into a pending blob, its digests verified against the request.
 pub(crate) struct Ingested {
     pub blob: PendingBlob,
-    /// The algorithm the request claimed (header or trailer) and the body's digest in it, which
-    /// matched the claim.
+    /// The algorithm the request claimed (header or trailer), else the `default_algo` given to
+    /// [`ingest_body`], and the body's digest in it, which matched the claim.
     pub checksum: Option<(Algo, String)>,
     /// Base64 CRC64NVME of the body, always computed.
     pub crc64nvme: String,
 }
 
 /// Streams `body` into a new blob in bounded chunks while computing its size, MD5, CRC64NVME and
-/// the `requested` algorithm, then checks the declared `content_length`, `content_md5` and the
+/// the `requested` algorithm (or `default_algo` when nothing is requested), then checks the declared `content_length`, `content_md5` and the
 /// claimed checksum (from the headers or `trailing_headers`). The blob is not installed; on any
 /// error its tmp file is removed.
 pub(crate) async fn ingest_body(
@@ -137,10 +137,11 @@ pub(crate) async fn ingest_body(
     content_length: Option<i64>,
     content_md5: Option<&str>,
     requested: Option<&(Algo, Option<String>)>,
+    default_algo: Option<Algo>,
     trailing_headers: Option<&TrailingHeaders>,
 ) -> S3Result<Ingested> {
     let expected_md5 = content_md5.map(parse_content_md5).transpose()?;
-    let algo = requested.map(|(algo, _)| *algo);
+    let algo = requested.map(|(algo, _)| *algo).or(default_algo);
     let mut claimed_hasher = algo.filter(|a| *a != Algo::Crc64Nvme).map(Hasher::new);
     let mut crc64nvme = Hasher::new(Algo::Crc64Nvme);
 
@@ -217,6 +218,7 @@ pub(crate) async fn put_object(
         input.content_length,
         input.content_md5.as_deref(),
         requested.as_ref(),
+        None,
         req.trailing_headers.as_ref(),
     )
     .await?;

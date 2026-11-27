@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::{HeaderMap, HeaderName};
+use mucket_store::ChecksumKind;
 use s3s::crypto::{Checksum as _, Crc32, Crc32c, Crc64Nvme, Md5, Sha1, Sha256};
 use s3s::dto::{PutObjectInput, UploadPartInput};
 use s3s::{S3Result, s3_error};
@@ -187,6 +188,31 @@ pub fn combine(algo: Algo, parts: &[(&str, u64)]) -> S3Result<String> {
     Ok(BASE64.encode(&acc.to_be_bytes()[8 - width..]))
 }
 
+/// S3's composite checksum of a multipart object: the digest of the concatenated binary part
+/// digests, in base64, a dash, and the part count.
+pub fn composite(algo: Algo, part_values: &[&str]) -> S3Result<String> {
+    if part_values.is_empty() {
+        return Err(s3s::S3Error::internal_error(std::io::Error::other(
+            "no checksums to combine",
+        )));
+    }
+    let mut hasher = Hasher::new(algo);
+    for value in part_values {
+        let bytes = BASE64
+            .decode(value)
+            .ok()
+            .filter(|b| b.len() == algo.digest_len())
+            .ok_or_else(|| {
+                s3s::S3Error::internal_error(std::io::Error::other(format!(
+                    "stored {} value {value:?} is malformed",
+                    algo.s3_name()
+                )))
+            })?;
+        hasher.update(&bytes);
+    }
+    Ok(format!("{}-{}", hasher.finish_base64(), part_values.len()))
+}
+
 /// The checksum value in canonical base64, or `InvalidRequest` if it cannot be one for `algo`.
 fn canonical_value(algo: Algo, value: &str) -> S3Result<String> {
     BASE64
@@ -218,11 +244,16 @@ fn sdk_algorithm(headers: &HeaderMap) -> S3Result<Option<Algo>> {
         return Err(invalid());
     }
     let name = value.to_str().map_err(|_| invalid())?;
+    parse_algorithm(name, invalid).map(Some)
+}
+
+/// An S3 algorithm name: `NotImplemented` for one Mucket lacks, `invalid()` for an unknown one.
+fn parse_algorithm(name: &str, invalid: impl FnOnce() -> s3s::S3Error) -> S3Result<Algo> {
     if let Some(algo) = Algo::ALL
         .into_iter()
         .find(|a| a.s3_name().eq_ignore_ascii_case(name))
     {
-        return Ok(Some(algo));
+        return Ok(algo);
     }
     if let Some((_, s3_name)) = UNSUPPORTED
         .iter()
@@ -234,6 +265,67 @@ fn sdk_algorithm(headers: &HeaderMap) -> S3Result<Option<Algo>> {
         ));
     }
     Err(invalid())
+}
+
+/// The checksum algorithm and type of a new multipart upload, from `x-amz-checksum-algorithm`
+/// and `x-amz-checksum-type`. The type defaults to FULL_OBJECT for CRC64NVME, else COMPOSITE.
+pub fn multipart_checksum(
+    algorithm: Option<&str>,
+    kind: Option<&str>,
+) -> S3Result<Option<(Algo, ChecksumKind)>> {
+    let Some(algorithm) = algorithm else {
+        return match kind {
+            Some(_) => Err(s3_error!(
+                InvalidRequest,
+                "The x-amz-checksum-type header can only be used with the x-amz-checksum-algorithm header."
+            )),
+            None => Ok(None),
+        };
+    };
+    let algo = parse_algorithm(algorithm, || {
+        s3_error!(
+            InvalidRequest,
+            "Value for x-amz-checksum-algorithm header is invalid."
+        )
+    })?;
+    let kind = match kind {
+        None if algo == Algo::Crc64Nvme => ChecksumKind::FullObject,
+        None => ChecksumKind::Composite,
+        Some(kind) => parse_kind(kind)?,
+    };
+    let supported = match kind {
+        ChecksumKind::FullObject => !matches!(algo, Algo::Sha1 | Algo::Sha256),
+        ChecksumKind::Composite => algo != Algo::Crc64Nvme,
+    };
+    if !supported {
+        return Err(s3_error!(
+            InvalidRequest,
+            "The {} checksum type cannot be used with the {} checksum algorithm.",
+            kind.as_str(),
+            algo.s3_name().to_ascii_lowercase()
+        ));
+    }
+    Ok(Some((algo, kind)))
+}
+
+/// A checksum type named by `x-amz-checksum-type`.
+pub fn parse_kind(kind: &str) -> S3Result<ChecksumKind> {
+    ChecksumKind::parse(&kind.to_ascii_uppercase()).ok_or_else(|| {
+        s3_error!(
+            InvalidRequest,
+            "Value for x-amz-checksum-type header is invalid."
+        )
+    })
+}
+
+/// A request checksum in another algorithm than the upload's (`None`: the upload has none).
+pub fn type_mismatch(expected: Option<Algo>, actual: Algo) -> s3s::S3Error {
+    let expected = expected.map_or_else(|| "null".to_owned(), |a| a.s3_name().to_ascii_lowercase());
+    s3_error!(
+        InvalidRequest,
+        "Checksum Type mismatch occurred, expected checksum Type: {expected}, actual checksum Type: {}",
+        actual.s3_name().to_ascii_lowercase()
+    )
 }
 
 fn declared_trailer(headers: &HeaderMap) -> S3Result<Option<Algo>> {
@@ -257,7 +349,7 @@ fn declared_trailer(headers: &HeaderMap) -> S3Result<Option<Algo>> {
     Ok(declared)
 }
 
-fn multiple_checksums() -> s3s::S3Error {
+pub(crate) fn multiple_checksums() -> s3s::S3Error {
     s3_error!(
         InvalidRequest,
         "Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed."
@@ -601,6 +693,109 @@ mod tests {
         }
         assert!(combine(Algo::Sha256, &[("x", 1)]).is_err());
         assert!(combine(Algo::Crc32, &[]).is_err());
+    }
+
+    #[test]
+    fn combine_matches_whole() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let whole: Vec<u8> = (0..1000).map(|_| next() as u8).collect();
+        let mut cuts: Vec<usize> = (0..10).map(|_| (next() % 1001) as usize).collect();
+        cuts.extend([0, 1000]);
+        cuts.sort_unstable();
+        let pieces: Vec<&[u8]> = cuts.windows(2).map(|w| &whole[w[0]..w[1]]).collect();
+        assert_eq!(pieces.len(), 11);
+        for algo in [Algo::Crc32, Algo::Crc32c, Algo::Crc64Nvme] {
+            let digests: Vec<String> = pieces.iter().map(|p| digest(algo, &[p])).collect();
+            let listed: Vec<(&str, u64)> = digests
+                .iter()
+                .zip(&pieces)
+                .map(|(d, p)| (d.as_str(), p.len() as u64))
+                .collect();
+            assert_eq!(
+                combine(algo, &listed).unwrap(),
+                digest(algo, &[&whole]),
+                "{algo:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn composite_known_value() {
+        let hello = digest(Algo::Crc32, &[b"hello"]);
+        let world = digest(Algo::Crc32, &[b" world"]);
+        let mut concat = BASE64.decode(&hello).unwrap();
+        concat.extend(BASE64.decode(&world).unwrap());
+        let expected = format!("{}-2", digest(Algo::Crc32, &[&concat]));
+        assert_eq!(expected, "otMqCw==-2");
+        assert_eq!(composite(Algo::Crc32, &[&hello, &world]).unwrap(), expected);
+        assert!(composite(Algo::Crc32, &[]).is_err());
+        assert!(composite(Algo::Crc32, &["AAAA"]).is_err());
+    }
+
+    #[test]
+    fn multipart_checksum_matrix() {
+        use ChecksumKind::{Composite, FullObject};
+        for (algo, default, full_object, composite) in [
+            (Algo::Crc32, Composite, true, true),
+            (Algo::Crc32c, Composite, true, true),
+            (Algo::Crc64Nvme, FullObject, true, false),
+            (Algo::Sha1, Composite, false, true),
+            (Algo::Sha256, Composite, false, true),
+        ] {
+            let name = algo.s3_name();
+            assert_eq!(
+                multipart_checksum(Some(name), None).unwrap(),
+                Some((algo, default)),
+                "{name}"
+            );
+            for (kind, allowed) in [(FullObject, full_object), (Composite, composite)] {
+                let result = multipart_checksum(Some(name), Some(kind.as_str()));
+                if allowed {
+                    assert_eq!(result.unwrap(), Some((algo, kind)), "{name} {kind:?}");
+                } else {
+                    assert_eq!(code(result), "InvalidRequest", "{name} {kind:?}");
+                }
+            }
+        }
+        assert_eq!(multipart_checksum(None, None).unwrap(), None);
+        for kind in ["FULL_OBJECT", "COMPOSITE"] {
+            assert_eq!(code(multipart_checksum(None, Some(kind))), "InvalidRequest");
+        }
+        assert_eq!(
+            code(multipart_checksum(Some("CRC32"), Some("PARTIAL"))),
+            "InvalidRequest"
+        );
+        assert_eq!(
+            code(multipart_checksum(Some("CRC16"), None)),
+            "InvalidRequest"
+        );
+        for name in ["MD5", "SHA512", "XXHASH64", "XXHASH3", "XXHASH128"] {
+            assert_eq!(code(multipart_checksum(Some(name), None)), "NotImplemented");
+        }
+    }
+
+    #[test]
+    fn type_mismatch_names_both_algorithms() {
+        let err = type_mismatch(Some(Algo::Sha256), Algo::Crc32);
+        assert_eq!(err.code().as_str(), "InvalidRequest");
+        assert_eq!(
+            err.message(),
+            Some(
+                "Checksum Type mismatch occurred, expected checksum Type: sha256, actual checksum Type: crc32"
+            )
+        );
+        assert_eq!(
+            type_mismatch(None, Algo::Crc32c).message(),
+            Some(
+                "Checksum Type mismatch occurred, expected checksum Type: null, actual checksum Type: crc32c"
+            )
+        );
     }
 
     #[test]

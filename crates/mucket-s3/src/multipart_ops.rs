@@ -51,6 +51,13 @@ pub(crate) async fn create_multipart_upload(
     check_create_multipart_upload(&input)?;
     let storage_class = stored_storage_class(input.storage_class.as_ref())?;
     let tags = header_tags(input.tagging.as_deref())?;
+    let checksum = checksum::multipart_checksum(
+        input
+            .checksum_algorithm
+            .as_ref()
+            .map(ChecksumAlgorithm::as_str),
+        input.checksum_type.as_ref().map(ChecksumType::as_str),
+    )?;
     let bucket = s3
         .store
         .get_bucket(&input.bucket)
@@ -62,7 +69,12 @@ pub(crate) async fn create_multipart_upload(
     let meta = object_meta!(input, storage_class, tags);
     let upload = s3
         .store
-        .create_upload(&bucket, &input.key, meta, None)
+        .create_upload(
+            &bucket,
+            &input.key,
+            meta,
+            checksum.map(|(algo, kind)| (algo.s3_name().to_owned(), kind)),
+        )
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(CreateMultipartUploadOutput {
@@ -70,6 +82,9 @@ pub(crate) async fn create_multipart_upload(
         key: Some(input.key),
         upload_id: Some(upload.upload_id),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
+        checksum_algorithm: checksum
+            .map(|(algo, _)| ChecksumAlgorithm::from_static(algo.s3_name())),
+        checksum_type: checksum.map(|(_, kind)| ChecksumType::from_static(kind.as_str())),
         ..Default::default()
     }))
 }
@@ -95,6 +110,17 @@ pub(crate) async fn upload_part(
         .await
         .map_err(to_s3_error)?;
     let requested = checksum::requested(&HeaderChecksums::from(&input), &req.headers)?;
+    let (upload, _, _) = s3
+        .store
+        .list_parts(&bucket, &input.key, &input.upload_id, 0, 0)
+        .await
+        .map_err(to_s3_error)?;
+    let upload_algo = upload_algorithm(&upload)?;
+    if let (Some(expected), Some((claimed, _))) = (upload_algo, &requested)
+        && expected != *claimed
+    {
+        return Err(checksum::type_mismatch(Some(expected), *claimed));
+    }
     let Ingested {
         blob,
         checksum,
@@ -105,12 +131,13 @@ pub(crate) async fn upload_part(
         input.content_length,
         input.content_md5.as_deref(),
         requested.as_ref(),
+        upload_algo,
         req.trailing_headers.as_ref(),
     )
     .await?;
     let part = NewPart {
         blob,
-        checksum: None,
+        checksum: upload_algo.and(checksum.as_ref().map(|(_, value)| value.clone())),
         crc64nvme,
     };
     let info = s3
@@ -158,6 +185,23 @@ fn non_negative(value: Option<i32>, default: i32, name: &str) -> S3Result<i32> {
     }
 }
 
+fn known_algorithm(name: &str) -> S3Result<Algo> {
+    Algo::from_s3_name(name).ok_or_else(|| {
+        S3Error::internal_error(std::io::Error::other(format!(
+            "stored checksum algorithm {name:?} is unknown"
+        )))
+    })
+}
+
+/// The checksum algorithm the upload was created with.
+fn upload_algorithm(upload: &Upload) -> S3Result<Option<Algo>> {
+    upload
+        .checksum
+        .as_ref()
+        .map(|(name, _)| known_algorithm(name))
+        .transpose()
+}
+
 fn listed_part(part: PartInfo, algo: Option<Algo>) -> Part {
     let mut listed = Part {
         e_tag: Some(ETag::Strong(part.etag)),
@@ -196,10 +240,7 @@ pub(crate) async fn list_parts(
         )
         .await
         .map_err(to_s3_error)?;
-    let algo = upload
-        .checksum
-        .as_ref()
-        .and_then(|(name, _)| Algo::from_s3_name(name));
+    let algo = upload_algorithm(&upload)?;
     let next_marker = parts.last().map(|p| p.part_number as i32);
     let owner = bucket_owner();
     Ok(S3Response::new(ListPartsOutput {
@@ -210,6 +251,11 @@ pub(crate) async fn list_parts(
         next_part_number_marker: next_marker,
         max_parts: Some(max_parts),
         is_truncated: Some(truncated),
+        checksum_algorithm: algo.map(|a| ChecksumAlgorithm::from_static(a.s3_name())),
+        checksum_type: upload
+            .checksum
+            .as_ref()
+            .map(|(_, kind)| ChecksumType::from_static(kind.as_str())),
         initiator: Some(Initiator {
             display_name: owner.display_name.clone(),
             id: owner.id.clone(),
@@ -405,12 +451,7 @@ fn completed_output(
         ..Default::default()
     };
     if let Some(stored) = version.meta.checksum {
-        let algo = Algo::from_s3_name(&stored.algo).ok_or_else(|| {
-            S3Error::internal_error(std::io::Error::other(format!(
-                "stored checksum algorithm {:?} is unknown",
-                stored.algo
-            )))
-        })?;
+        let algo = known_algorithm(&stored.algo)?;
         set_output_checksum!(output, algo, stored.value, stored.kind);
     }
     Ok(output)
@@ -424,12 +465,184 @@ async fn retried(
     key: &str,
     upload_id: &str,
     parts: &[(u32, String)],
+    claims: &CompleteClaims<'_>,
 ) -> S3Result<ObjectVersion> {
-    s3.store
+    let version = s3
+        .store
         .retried_completion(bucket, key, upload_id, parts)
         .await
         .map_err(to_s3_error)?
-        .ok_or_else(|| s3_error!(NoSuchUpload))
+        .ok_or_else(|| s3_error!(NoSuchUpload))?;
+    if let Some(stored) = &version.meta.checksum {
+        claims.check_kind(stored.kind)?;
+        if let Some((algo, value)) = claims.object
+            && algo.s3_name() == stored.algo
+            && value != stored.value
+        {
+            return Err(bad_object_checksum(algo));
+        }
+    }
+    Ok(version)
+}
+
+/// The checksum named among `fields`, if any; more than one is `InvalidRequest`.
+fn single_checksum(fields: [(Algo, Option<&String>); 5]) -> S3Result<Option<(Algo, &str)>> {
+    let mut named = fields
+        .into_iter()
+        .filter_map(|(algo, value)| value.map(|v| (algo, v.as_str())));
+    let first = named.next();
+    if named.next().is_some() {
+        return Err(checksum::multiple_checksums());
+    }
+    Ok(first)
+}
+
+macro_rules! named_checksums {
+    ($x:expr) => {{
+        let x = $x;
+        [
+            (Algo::Crc32, x.checksum_crc32.as_ref()),
+            (Algo::Crc32c, x.checksum_crc32c.as_ref()),
+            (Algo::Crc64Nvme, x.checksum_crc64nvme.as_ref()),
+            (Algo::Sha1, x.checksum_sha1.as_ref()),
+            (Algo::Sha256, x.checksum_sha256.as_ref()),
+        ]
+    }};
+}
+
+/// The checksums a CompleteMultipartUpload request states.
+struct CompleteClaims<'a> {
+    /// One entry per listed part, in request order.
+    parts: Vec<Option<(Algo, &'a str)>>,
+    /// The `x-amz-checksum-<algorithm>` header.
+    object: Option<(Algo, &'a str)>,
+    /// The `x-amz-checksum-type` header.
+    kind: Option<ChecksumKind>,
+}
+
+impl<'a> CompleteClaims<'a> {
+    fn new(input: &'a CompleteMultipartUploadInput) -> S3Result<Self> {
+        let parts = input
+            .multipart_upload
+            .as_ref()
+            .and_then(|m| m.parts.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .map(|p| single_checksum(named_checksums!(p)))
+            .collect::<S3Result<_>>()?;
+        Ok(Self {
+            parts,
+            object: single_checksum(named_checksums!(input))?,
+            kind: input
+                .checksum_type
+                .as_ref()
+                .map(|t| checksum::parse_kind(t.as_str()))
+                .transpose()?,
+        })
+    }
+
+    fn check_kind(&self, kind: ChecksumKind) -> S3Result<()> {
+        match self.kind {
+            Some(claimed) if claimed != kind => Err(s3_error!(
+                BadDigest,
+                "The upload was created using the {} checksum mode. The complete request must use the same checksum mode.",
+                kind.as_str()
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn bad_object_checksum(algo: Algo) -> S3Error {
+    s3_error!(
+        BadDigest,
+        "The {} you specified did not match the calculated checksum.",
+        algo.s3_name()
+    )
+}
+
+/// The object checksum of a Complete, from the stored part checksums, after checking the
+/// request's claims against them. An upload created without an algorithm gets a full-object
+/// CRC64NVME; the other algorithms' object headers are then accepted unchecked, as S3 does.
+fn completed_checksum(
+    upload: Option<(Algo, ChecksumKind)>,
+    parts: &[&PartInfo],
+    claims: &CompleteClaims<'_>,
+) -> S3Result<StoredChecksum> {
+    let (algo, kind, value) = match upload {
+        None => {
+            if let Some((claimed, _)) = claims.parts.iter().flatten().next() {
+                return Err(checksum::type_mismatch(None, *claimed));
+            }
+            claims.check_kind(ChecksumKind::FullObject)?;
+            let crcs: Vec<(&str, u64)> = parts
+                .iter()
+                .map(|p| (p.crc64nvme.as_str(), p.size))
+                .collect();
+            let value = checksum::combine(Algo::Crc64Nvme, &crcs)?;
+            (Algo::Crc64Nvme, ChecksumKind::FullObject, value)
+        }
+        Some((algo, kind)) => {
+            claims.check_kind(kind)?;
+            let values = parts
+                .iter()
+                .map(|p| {
+                    p.checksum.as_deref().ok_or_else(|| {
+                        S3Error::internal_error(std::io::Error::other(format!(
+                            "part {} has no {} checksum",
+                            p.part_number,
+                            algo.s3_name()
+                        )))
+                    })
+                })
+                .collect::<S3Result<Vec<&str>>>()?;
+            for ((claim, value), part) in claims.parts.iter().zip(&values).zip(parts) {
+                match claim {
+                    None if kind == ChecksumKind::Composite => {
+                        return Err(s3_error!(
+                            InvalidRequest,
+                            "The upload was created using a {} checksum. The complete request must include the checksum for each part. It was missing for part {} in the request.",
+                            algo.s3_name().to_ascii_lowercase(),
+                            part.part_number
+                        ));
+                    }
+                    Some((claimed, _)) if *claimed != algo => {
+                        return Err(checksum::type_mismatch(Some(algo), *claimed));
+                    }
+                    Some((_, claimed)) if claimed != value => return Err(s3_error!(InvalidPart)),
+                    _ => {}
+                }
+            }
+            let value = match kind {
+                ChecksumKind::Composite => checksum::composite(algo, &values)?,
+                ChecksumKind::FullObject => {
+                    let listed: Vec<(&str, u64)> = values
+                        .iter()
+                        .zip(parts)
+                        .map(|(v, p)| (*v, p.size))
+                        .collect();
+                    checksum::combine(algo, &listed)?
+                }
+            };
+            if let Some((claimed, _)) = claims.object
+                && claimed != algo
+            {
+                return Err(checksum::type_mismatch(Some(algo), claimed));
+            }
+            (algo, kind, value)
+        }
+    };
+    if let Some((claimed, claimed_value)) = claims.object
+        && claimed == algo
+        && claimed_value != value
+    {
+        return Err(bad_object_checksum(algo));
+    }
+    Ok(StoredChecksum {
+        algo: algo.s3_name().to_owned(),
+        value,
+        kind,
+    })
 }
 
 pub(crate) async fn complete_multipart_upload(
@@ -439,6 +652,7 @@ pub(crate) async fn complete_multipart_upload(
     let input = req.input;
     check_complete_multipart_upload(&input)?;
     let listed = listed_parts(&input)?;
+    let claims = CompleteClaims::new(&input)?;
     let cond = write_condition(input.if_match.as_ref(), input.if_none_match.as_ref())?;
     let bucket = s3
         .store
@@ -453,14 +667,14 @@ pub(crate) async fn complete_multipart_upload(
     let key = &input.key;
     let id = &input.upload_id;
 
-    let stored = match s3
+    let (upload, stored) = match s3
         .store
         .list_parts(&bucket, key, id, 0, MAX_PART_NUMBER)
         .await
     {
-        Ok((_, parts, _)) => parts,
+        Ok((upload, parts, _)) => (upload, parts),
         Err(StoreError::NoSuchUpload) => {
-            let version = retried(s3, &bucket, key, id, &listed).await?;
+            let version = retried(s3, &bucket, key, id, &listed, &claims).await?;
             let output = completed_output(version, input.bucket, location)?;
             return Ok(S3Response::new(output));
         }
@@ -495,25 +709,21 @@ pub(crate) async fn complete_multipart_upload(
             "The provided 'x-amz-mp-object-size' header value does not match the object size"
         ));
     }
-    let crcs: Vec<(&str, u64)> = parts
-        .iter()
-        .map(|p| (p.crc64nvme.as_str(), p.size))
-        .collect();
+    let upload_checksum = upload_algorithm(&upload)?.zip(upload.checksum.map(|(_, kind)| kind));
+    let checksum = completed_checksum(upload_checksum, &parts, &claims)?;
     let retry_parts = listed.clone();
     let completion = Completion {
         etag: multipart_etag(&parts)?,
-        checksum: Some(StoredChecksum {
-            algo: Algo::Crc64Nvme.s3_name().to_owned(),
-            value: checksum::combine(Algo::Crc64Nvme, &crcs)?,
-            kind: ChecksumKind::FullObject,
-        }),
+        checksum: Some(checksum),
         parts: listed,
         cond,
         min_part_size: MIN_PART_SIZE,
     };
     let version = match s3.store.complete_upload(&bucket, key, id, completion).await {
         Ok(version) => version,
-        Err(StoreError::NoSuchUpload) => retried(s3, &bucket, key, id, &retry_parts).await?,
+        Err(StoreError::NoSuchUpload) => {
+            retried(s3, &bucket, key, id, &retry_parts, &claims).await?
+        }
         Err(e) => return Err(to_s3_error(e)),
     };
     let output = completed_output(version, input.bucket, location)?;
@@ -522,7 +732,186 @@ pub(crate) async fn complete_multipart_upload(
 
 #[cfg(test)]
 mod tests {
+    use std::time::UNIX_EPOCH;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
     use super::*;
+    use crate::checksum::Hasher;
+
+    const BODIES: [&[u8]; 2] = [b"hello", b" world"];
+
+    fn digest(algo: Algo, bytes: &[u8]) -> String {
+        let mut hasher = Hasher::new(algo);
+        hasher.update(bytes);
+        hasher.finish_base64()
+    }
+
+    fn parts(algo: Option<Algo>) -> Vec<PartInfo> {
+        BODIES
+            .iter()
+            .enumerate()
+            .map(|(i, body)| PartInfo {
+                part_number: i as u32 + 1,
+                size: body.len() as u64,
+                etag: String::new(),
+                last_modified: UNIX_EPOCH,
+                checksum: algo.map(|a| digest(a, body)),
+                crc64nvme: digest(Algo::Crc64Nvme, body),
+            })
+            .collect()
+    }
+
+    fn claims(parts: Vec<Option<(Algo, &str)>>) -> CompleteClaims<'_> {
+        CompleteClaims {
+            parts,
+            object: None,
+            kind: None,
+        }
+    }
+
+    fn code(result: S3Result<StoredChecksum>) -> String {
+        result.unwrap_err().code().as_str().to_owned()
+    }
+
+    #[test]
+    fn completed_checksum_matrix() {
+        use ChecksumKind::{Composite, FullObject};
+        for (algo, kind) in [
+            (Algo::Crc32, Composite),
+            (Algo::Crc32, FullObject),
+            (Algo::Crc32c, Composite),
+            (Algo::Crc32c, FullObject),
+            (Algo::Crc64Nvme, FullObject),
+            (Algo::Sha1, Composite),
+            (Algo::Sha256, Composite),
+        ] {
+            let what = format!("{algo:?} {kind:?}");
+            let stored = parts(Some(algo));
+            let refs: Vec<&PartInfo> = stored.iter().collect();
+            let values: Vec<&str> = stored
+                .iter()
+                .map(|p| p.checksum.as_deref().unwrap())
+                .collect();
+            let expected = match kind {
+                Composite => {
+                    let mut concat = Vec::new();
+                    for v in &values {
+                        concat.extend(BASE64.decode(v).unwrap());
+                    }
+                    format!("{}-2", digest(algo, &concat))
+                }
+                FullObject => digest(algo, &BODIES.concat()),
+            };
+            let all = claims(values.iter().map(|v| Some((algo, *v))).collect());
+            let done = completed_checksum(Some((algo, kind)), &refs, &all).unwrap();
+            assert_eq!(done.algo, algo.s3_name(), "{what}");
+            assert_eq!(done.kind, kind, "{what}");
+            assert_eq!(done.value, expected, "{what}");
+
+            let missing = claims(vec![Some((algo, values[0])), None]);
+            let result = completed_checksum(Some((algo, kind)), &refs, &missing);
+            match kind {
+                Composite => assert_eq!(code(result), "InvalidRequest", "{what}"),
+                FullObject => assert_eq!(result.unwrap().value, expected, "{what}"),
+            }
+
+            let other = if algo == Algo::Crc32 {
+                Algo::Sha1
+            } else {
+                Algo::Crc32
+            };
+            let foreign = claims(vec![Some((algo, values[0])), Some((other, values[1]))]);
+            assert_eq!(
+                code(completed_checksum(Some((algo, kind)), &refs, &foreign)),
+                "InvalidRequest",
+                "{what}"
+            );
+            let wrong = claims(vec![Some((algo, values[1])), Some((algo, values[1]))]);
+            assert_eq!(
+                code(completed_checksum(Some((algo, kind)), &refs, &wrong)),
+                "InvalidPart",
+                "{what}"
+            );
+
+            let mut header = claims(values.iter().map(|v| Some((algo, *v))).collect());
+            header.object = Some((algo, expected.as_str()));
+            assert!(
+                completed_checksum(Some((algo, kind)), &refs, &header).is_ok(),
+                "{what}"
+            );
+            header.object = Some((algo, values[0]));
+            assert_eq!(
+                code(completed_checksum(Some((algo, kind)), &refs, &header)),
+                "BadDigest",
+                "{what}"
+            );
+
+            let mut mode = claims(values.iter().map(|v| Some((algo, *v))).collect());
+            mode.kind = Some(kind);
+            assert!(
+                completed_checksum(Some((algo, kind)), &refs, &mode).is_ok(),
+                "{what}"
+            );
+            mode.kind = Some(if kind == Composite {
+                FullObject
+            } else {
+                Composite
+            });
+            assert_eq!(
+                code(completed_checksum(Some((algo, kind)), &refs, &mode)),
+                "BadDigest",
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_checksum_without_algorithm() {
+        let stored = parts(None);
+        let refs: Vec<&PartInfo> = stored.iter().collect();
+        let crc64 = digest(Algo::Crc64Nvme, &BODIES.concat());
+        let done = completed_checksum(None, &refs, &claims(vec![None, None])).unwrap();
+        assert_eq!(
+            done,
+            StoredChecksum {
+                algo: "CRC64NVME".to_owned(),
+                value: crc64.clone(),
+                kind: ChecksumKind::FullObject,
+            }
+        );
+
+        for algo in [Algo::Crc32, Algo::Crc32c, Algo::Sha1, Algo::Sha256] {
+            let mut ignored = claims(vec![None, None]);
+            ignored.object = Some((algo, "not checked"));
+            assert_eq!(
+                completed_checksum(None, &refs, &ignored).unwrap().value,
+                crc64,
+                "{algo:?}"
+            );
+        }
+        let mut right = claims(vec![None, None]);
+        right.object = Some((Algo::Crc64Nvme, crc64.as_str()));
+        assert!(completed_checksum(None, &refs, &right).is_ok());
+        let mut wrong = claims(vec![None, None]);
+        wrong.object = Some((Algo::Crc64Nvme, "AAAAAAAAAAA="));
+        assert_eq!(code(completed_checksum(None, &refs, &wrong)), "BadDigest");
+
+        let part = claims(vec![Some((Algo::Crc32, "AAAAAA==")), None]);
+        assert_eq!(
+            code(completed_checksum(None, &refs, &part)),
+            "InvalidRequest"
+        );
+        let mut composite = claims(vec![None, None]);
+        composite.kind = Some(ChecksumKind::Composite);
+        assert_eq!(
+            code(completed_checksum(None, &refs, &composite)),
+            "BadDigest"
+        );
+        composite.kind = Some(ChecksumKind::FullObject);
+        assert!(completed_checksum(None, &refs, &composite).is_ok());
+    }
 
     #[test]
     fn location_is_path_or_virtual_host_style() {
