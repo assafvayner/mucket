@@ -1,0 +1,414 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{LazyLock, OnceLock};
+use std::time::SystemTime;
+
+use aws_credential_types::Credentials;
+use aws_credential_types::provider::ProvideCredentials as _;
+use aws_sdk_s3::config::{BehaviorVersion, Region};
+use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
+use aws_sigv4::http_request::{
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
+    UriPathNormalizationMode, sign,
+};
+use aws_sigv4::sign::v4;
+use bucketd::{Config, Server};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use rand::Rng as _;
+use serde::Deserialize;
+use tempfile::TempDir;
+
+const CASES_TOML: &str = include_str!("../cases.toml");
+const TEST_ACCESS_KEY: &str = "bucketdtestkey";
+const TEST_SECRET_KEY: &str = "bucketdtestsecret";
+const TEST_REGION: &str = "us-east-1";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "parsed to validate cases.toml; not yet read")]
+struct CaseEntry {
+    ops: Vec<String>,
+    verified: bool,
+    deviation: Option<String>,
+}
+
+static CASES: LazyLock<BTreeMap<String, CaseEntry>> =
+    LazyLock::new(|| toml::from_str(CASES_TOML).expect("cases.toml is malformed"));
+
+pub async fn case(name: &str) -> Target {
+    assert!(
+        CASES.contains_key(name),
+        "conformance case {name:?} is missing from conformance/cases.toml"
+    );
+    match std::env::var("CONFORMANCE_TARGET").as_deref() {
+        Ok("bucketd") | Err(std::env::VarError::NotPresent) => Target::bucketd(),
+        Ok("aws") => Target::aws().await,
+        Ok(other) => panic!("CONFORMANCE_TARGET={other:?}: expected bucketd or aws"),
+        Err(e) => panic!("CONFORMANCE_TARGET: {e}"),
+    }
+}
+
+pub fn random_bucket_name() -> String {
+    let mut rng = rand::rng();
+    let suffix: String = (0..20)
+        .map(|_| char::from_digit(rng.random_range(0..16), 16).expect("digit below 16"))
+        .collect();
+    format!("bkd-{suffix}")
+}
+
+pub struct Target {
+    pub client: aws_sdk_s3::Client,
+    pub endpoint: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub is_aws: bool,
+    session_token: Option<String>,
+}
+
+impl Target {
+    fn bucketd() -> Target {
+        let endpoint = format!("http://{}", in_process_server());
+        let sdk_config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(&endpoint)
+            .region(Region::new(TEST_REGION))
+            .credentials_provider(Credentials::new(
+                TEST_ACCESS_KEY,
+                TEST_SECRET_KEY,
+                None,
+                None,
+                "conformance",
+            ))
+            .force_path_style(true)
+            .build();
+        Target {
+            client: aws_sdk_s3::Client::from_conf(sdk_config),
+            endpoint,
+            region: TEST_REGION.to_owned(),
+            access_key: TEST_ACCESS_KEY.to_owned(),
+            secret_key: TEST_SECRET_KEY.to_owned(),
+            is_aws: false,
+            session_token: None,
+        }
+    }
+
+    async fn aws() -> Target {
+        let shared = aws_config::load_defaults(BehaviorVersion::latest()).await;
+        let region = shared
+            .region()
+            .expect("CONFORMANCE_TARGET=aws requires AWS_REGION")
+            .to_string();
+        let credentials = shared
+            .credentials_provider()
+            .expect("no AWS credential provider configured")
+            .provide_credentials()
+            .await
+            .expect("loading AWS credentials");
+        Target {
+            client: aws_sdk_s3::Client::new(&shared),
+            endpoint: format!("https://s3.{region}.amazonaws.com"),
+            region,
+            access_key: credentials.access_key_id().to_owned(),
+            secret_key: credentials.secret_access_key().to_owned(),
+            is_aws: true,
+            session_token: credentials.session_token().map(str::to_owned),
+        }
+    }
+
+    pub async fn fresh_bucket(&self) -> String {
+        let name = random_bucket_name();
+        let mut req = self.client.create_bucket().bucket(&name);
+        if self.region != "us-east-1" {
+            req = req.create_bucket_configuration(
+                CreateBucketConfiguration::builder()
+                    .location_constraint(BucketLocationConstraint::from(self.region.as_str()))
+                    .build(),
+            );
+        }
+        req.send()
+            .await
+            .unwrap_or_else(|e| panic!("creating bucket {name}: {e:?}"));
+        name
+    }
+
+    pub async fn destroy_bucket(&self, name: &str) {
+        let mut pages = self
+            .client
+            .list_objects_v2()
+            .bucket(name)
+            .into_paginator()
+            .send();
+        while let Some(page) = pages.next().await {
+            let page = page.unwrap_or_else(|e| panic!("listing bucket {name}: {e:?}"));
+            for object in page.contents() {
+                let key = object.key().expect("listed object has a key");
+                self.client
+                    .delete_object()
+                    .bucket(name)
+                    .key(key)
+                    .send()
+                    .await
+                    .unwrap_or_else(|e| panic!("deleting {name}/{key}: {e:?}"));
+            }
+        }
+        self.client
+            .delete_bucket()
+            .bucket(name)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("deleting bucket {name}: {e:?}"));
+    }
+
+    pub fn raw(&self) -> RawClient {
+        RawClient {
+            http: reqwest::Client::new(),
+            endpoint: self.endpoint.clone(),
+            region: self.region.clone(),
+            access_key: self.access_key.clone(),
+            secret_key: self.secret_key.clone(),
+            session_token: self.session_token.clone(),
+        }
+    }
+}
+
+struct InProcess {
+    addr: SocketAddr,
+    _data_dir: TempDir,
+}
+
+static IN_PROCESS: OnceLock<InProcess> = OnceLock::new();
+
+fn in_process_server() -> SocketAddr {
+    IN_PROCESS.get_or_init(start_in_process_server).addr
+}
+
+fn start_in_process_server() -> InProcess {
+    let data_dir = tempfile::tempdir().expect("creating server data dir");
+    let config = Config {
+        root_access_key: TEST_ACCESS_KEY.to_owned(),
+        root_secret_key: TEST_SECRET_KEY.to_owned(),
+        data_dir: data_dir.path().to_path_buf(),
+        region: TEST_REGION.to_owned(),
+        domain: None,
+        api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        fsync: false,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("bucketd-conformance".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("building server runtime");
+            runtime.block_on(async move {
+                let server = Server::bind(config).await.expect("binding server");
+                tx.send(server.local_addr())
+                    .expect("test thread waits for the address");
+                server.serve(std::future::pending()).await.expect("serving");
+            });
+        })
+        .expect("spawning server thread");
+    let addr = rx.recv().expect("server thread failed to start");
+    InProcess {
+        addr,
+        _data_dir: data_dir,
+    }
+}
+
+#[derive(Clone)]
+pub struct RawClient {
+    http: reqwest::Client,
+    endpoint: String,
+    region: String,
+    access_key: String,
+    secret_key: String,
+    session_token: Option<String>,
+}
+
+enum Signing {
+    Target,
+    Unsigned,
+    With {
+        access_key: String,
+        secret_key: String,
+    },
+}
+
+pub struct RawRequest {
+    client: RawClient,
+    method: Method,
+    path_and_query: String,
+    headers: Vec<(String, String)>,
+    body: Bytes,
+    signing: Signing,
+    time: Option<SystemTime>,
+}
+
+impl RawClient {
+    pub fn request(&self, method: Method, path_and_query: &str) -> RawRequest {
+        RawRequest {
+            client: self.clone(),
+            method,
+            path_and_query: path_and_query.to_owned(),
+            headers: Vec::new(),
+            body: Bytes::new(),
+            signing: Signing::Target,
+            time: None,
+        }
+    }
+}
+
+impl RawRequest {
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    pub fn body(mut self, bytes: impl Into<Bytes>) -> Self {
+        self.body = bytes.into();
+        self
+    }
+
+    pub fn unsigned(mut self) -> Self {
+        self.signing = Signing::Unsigned;
+        self
+    }
+
+    pub fn sign_with(mut self, access_key: &str, secret_key: &str) -> Self {
+        self.signing = Signing::With {
+            access_key: access_key.to_owned(),
+            secret_key: secret_key.to_owned(),
+        };
+        self
+    }
+
+    pub fn sign_at(mut self, time: SystemTime) -> Self {
+        self.time = Some(time);
+        self
+    }
+
+    pub async fn send(self) -> RawResponse {
+        let url = format!("{}{}", self.client.endpoint, self.path_and_query);
+        let mut req = http::Request::builder()
+            .method(self.method.clone())
+            .uri(&url)
+            .body(self.body.clone())
+            .expect("building request");
+        let host = {
+            let uri = req.uri();
+            let host = uri.host().expect("endpoint has a host");
+            match uri.port_u16() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            }
+        };
+        let headers = req.headers_mut();
+        headers.insert(http::header::HOST, header_value(&host));
+        for (name, value) in &self.headers {
+            let name = HeaderName::from_bytes(name.as_bytes()).expect("valid header name");
+            headers.append(name, header_value(value));
+        }
+
+        let credentials = match &self.signing {
+            Signing::Unsigned => None,
+            Signing::Target => Some(Credentials::new(
+                &self.client.access_key,
+                &self.client.secret_key,
+                self.client.session_token.clone(),
+                None,
+                "conformance",
+            )),
+            Signing::With {
+                access_key,
+                secret_key,
+            } => Some(Credentials::new(
+                access_key,
+                secret_key,
+                None,
+                None,
+                "conformance",
+            )),
+        };
+        if let Some(credentials) = credentials {
+            self.sign(&mut req, credentials);
+        }
+
+        let req = reqwest::Request::try_from(req).expect("converting request");
+        let resp = self
+            .client
+            .http
+            .execute(req)
+            .await
+            .unwrap_or_else(|e| panic!("{} {url}: {e}", self.method));
+        RawResponse {
+            status: resp.status(),
+            headers: resp.headers().clone(),
+            body: resp.bytes().await.expect("reading response body"),
+        }
+    }
+
+    fn sign(&self, req: &mut http::Request<Bytes>, credentials: Credentials) {
+        let identity = credentials.into();
+        let mut settings = SigningSettings::default();
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.client.region)
+            .name("s3")
+            .time(self.time.unwrap_or_else(SystemTime::now))
+            .settings(settings)
+            .build()
+            .expect("signing params")
+            .into();
+        let url = req.uri().to_string();
+        let signable = SignableRequest::new(
+            req.method().as_str(),
+            url,
+            req.headers()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.to_str().expect("ASCII header value"))),
+            SignableBody::Bytes(req.body()),
+        )
+        .expect("signable request");
+        let (instructions, _signature) = sign(signable, &params).expect("signing").into_parts();
+        instructions.apply_to_request_http1x(req);
+    }
+}
+
+pub struct RawResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl RawResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    pub fn error_code(&self) -> Option<String> {
+        self.error_field("Code")
+    }
+
+    pub fn error_field(&self, name: &str) -> Option<String> {
+        let text = std::str::from_utf8(&self.body).ok()?;
+        let doc = roxmltree::Document::parse(text).ok()?;
+        let root = doc.root_element();
+        if root.tag_name().name() != "Error" {
+            return None;
+        }
+        root.children()
+            .find(|n| n.tag_name().name() == name)
+            .and_then(|n| n.text())
+            .map(str::to_owned)
+    }
+}
+
+fn header_value(value: &str) -> HeaderValue {
+    HeaderValue::from_str(value).expect("valid header value")
+}

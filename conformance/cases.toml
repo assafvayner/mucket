@@ -1,0 +1,33 @@
+[health_endpoint]
+ops = []
+verified = false
+deviation = "health-endpoint: bucketd answers GET /-/health without authentication; AWS has no such endpoint"
+
+[unsigned_request_is_denied]
+ops = ["ListBuckets"]
+verified = false
+
+[unknown_access_key]
+ops = ["ListBuckets"]
+verified = false
+
+[wrong_secret]
+ops = ["ListBuckets"]
+verified = false
+
+[skewed_clock]
+ops = ["ListBuckets"]
+verified = false
+
+[unsupported_operation_is_501]
+ops = ["GetBucketLifecycleConfiguration"]
+verified = false
+deviation = "unsupported-operations: bucketd answers 501 NotImplemented for operations it does not implement"
+
+[unsigned_unsupported_operation_is_denied]
+ops = ["GetBucketLifecycleConfiguration"]
+verified = false
+
+[request_ids_are_present_and_consistent]
+ops = ["GetBucketLocation"]
+verified = false

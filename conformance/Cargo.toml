@@ -1,0 +1,28 @@
+[package]
+name = "conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-credential-types = "1"
+aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
+aws-sigv4 = "1"
+bucketd = { path = "../crates/bucketd" }
+bytes = "1"
+http.workspace = true
+rand.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+toml = "0.8"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

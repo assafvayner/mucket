@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bucketd-store"]
+members = ["crates/bucketd-store", "crates/bucketd-s3", "crates/bucketd", "conformance"]
 
 [workspace.package]
 edition = "2024"
@@ -17,6 +17,12 @@ tempfile = "3"
 md-5 = "0.10"
 serde_json = "1"
 base64 = "0.22"
+s3s = "=0.17.0"
+async-trait = "0.1"
+http = "1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "http1", "http2", "tokio"] }
+rand = "0.9"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

@@ -1,0 +1,258 @@
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use http::{HeaderValue, Method};
+use http_body::Body as _;
+use quick_xml::Reader;
+use quick_xml::Writer;
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use s3s::{Body, HttpError, HttpResponse};
+
+pub(crate) const MAX_ERROR_BODY: u64 = 64 * 1024;
+
+const ERROR: &str = "Error";
+const REQUEST_ID: &str = "RequestId";
+const HOST_ID: &str = "HostId";
+
+pub(crate) async fn stamp_error_body(
+    method: &Method,
+    mut resp: HttpResponse,
+    request_id: &str,
+    host_id: &str,
+) -> Result<HttpResponse, HttpError> {
+    if !should_stamp(method, &resp) {
+        return Ok(resp);
+    }
+    let body = match resp.body_mut().take_bytes() {
+        Some(bytes) => bytes,
+        None => resp
+            .body_mut()
+            .store_all_limited(MAX_ERROR_BODY as usize)
+            .await
+            .map_err(HttpError::from_std_error)?,
+    };
+    match with_ids(&body, request_id, host_id) {
+        Some(stamped) => {
+            resp.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from(stamped.len()));
+            *resp.body_mut() = Body::from(stamped);
+        }
+        None => *resp.body_mut() = Body::from(body),
+    }
+    Ok(resp)
+}
+
+fn should_stamp(method: &Method, resp: &HttpResponse) -> bool {
+    *method != Method::HEAD
+        && resp.status().as_u16() >= 400
+        && resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("xml"))
+        && resp
+            .body()
+            .size_hint()
+            .upper()
+            .is_some_and(|n| n <= MAX_ERROR_BODY)
+}
+
+/// Streams `xml` through unchanged, except that an `Error` root gets its
+/// `RequestId`/`HostId` children replaced by the given ids, appended last.
+/// Returns `None` when the body is not a well-formed `Error` document.
+fn with_ids(xml: &[u8], request_id: &str, host_id: &str) -> Option<Vec<u8>> {
+    let mut reader = Reader::from_reader(xml);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len() + 128));
+    let mut depth = 0usize;
+    let mut skip_until: Option<usize> = None;
+    let mut saw_root = false;
+
+    loop {
+        let event = reader.read_event().ok()?;
+        match &event {
+            Event::Eof => break,
+            Event::Start(start) => {
+                depth += 1;
+                if depth == 1 {
+                    if start.name().as_ref() != ERROR {
+                        return None;
+                    }
+                    saw_root = true;
+                }
+                if skip_until.is_some() {
+                    continue;
+                }
+                if depth == 2 && is_id(start) {
+                    skip_until = Some(depth);
+                    continue;
+                }
+            }
+            Event::End(_) => {
+                let closing = depth;
+                depth = depth.checked_sub(1)?;
+                if let Some(target) = skip_until {
+                    if closing == target {
+                        skip_until = None;
+                    }
+                    continue;
+                }
+                if closing == 1 {
+                    write_ids(&mut writer, request_id, host_id)?;
+                }
+            }
+            Event::Empty(start) => {
+                if depth == 0 {
+                    if start.name().as_ref() != ERROR {
+                        return None;
+                    }
+                    saw_root = true;
+                    writer
+                        .write_event(Event::Start(BytesStart::new(ERROR)))
+                        .ok()?;
+                    write_ids(&mut writer, request_id, host_id)?;
+                    writer.write_event(Event::End(BytesEnd::new(ERROR))).ok()?;
+                    continue;
+                }
+                if skip_until.is_some() || (depth == 1 && is_id(start)) {
+                    continue;
+                }
+            }
+            _ => {
+                if skip_until.is_some() {
+                    continue;
+                }
+            }
+        }
+        writer.write_event(event).ok()?;
+    }
+
+    (saw_root && depth == 0).then(|| writer.into_inner())
+}
+
+fn is_id(start: &BytesStart<'_>) -> bool {
+    let name = start.name();
+    name.as_ref() == REQUEST_ID || name.as_ref() == HOST_ID
+}
+
+fn write_ids(writer: &mut Writer<Vec<u8>>, request_id: &str, host_id: &str) -> Option<()> {
+    for (name, value) in [(REQUEST_ID, request_id), (HOST_ID, host_id)] {
+        writer
+            .create_element(name)
+            .write_text_content(BytesText::new(value))
+            .ok()?;
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use http::StatusCode;
+
+    use super::*;
+
+    const DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+
+    fn stamp(xml: &str) -> Option<String> {
+        with_ids(xml.as_bytes(), "REQ123", "aG9zdA+/=").map(|v| String::from_utf8(v).unwrap())
+    }
+
+    #[test]
+    fn adds_both_elements() {
+        let out = stamp(&format!("{DECL}<Error><Code>NoSuchBucket</Code></Error>")).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "{DECL}<Error><Code>NoSuchBucket</Code>\
+                 <RequestId>REQ123</RequestId><HostId>aG9zdA+/=</HostId></Error>"
+            )
+        );
+    }
+
+    #[test]
+    fn preserves_unknown_children_and_escaping() {
+        let input = format!(
+            "{DECL}<Error><Code>NoSuchKey</Code><Message>a &amp; b &lt;c&gt; &quot;d&quot;</Message>\
+             <Key>k&apos;1</Key><Resource>/b/k</Resource><Nested><X a=\"1\">y</X><Z/></Nested></Error>"
+        );
+        let out = stamp(&input).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "{DECL}<Error><Code>NoSuchKey</Code><Message>a &amp; b &lt;c&gt; &quot;d&quot;</Message>\
+                 <Key>k&apos;1</Key><Resource>/b/k</Resource><Nested><X a=\"1\">y</X><Z/></Nested>\
+                 <RequestId>REQ123</RequestId><HostId>aG9zdA+/=</HostId></Error>"
+            )
+        );
+    }
+
+    #[test]
+    fn replaces_pre_existing_ids() {
+        let out = stamp(
+            "<Error><RequestId>OLD</RequestId><Code>X</Code><HostId/><Nested><RequestId>keep</RequestId></Nested></Error>",
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "<Error><Code>X</Code><Nested><RequestId>keep</RequestId></Nested>\
+             <RequestId>REQ123</RequestId><HostId>aG9zdA+/=</HostId></Error>"
+        );
+    }
+
+    #[test]
+    fn leaves_non_error_xml_untouched() {
+        assert_eq!(stamp("<ListAllMyBucketsResult/>"), None);
+        assert_eq!(stamp("<Other><Code>X</Code></Other>"), None);
+    }
+
+    #[test]
+    fn leaves_malformed_xml_untouched() {
+        assert_eq!(stamp("<Error><Code>X</Error>"), None);
+        assert_eq!(stamp("<Error><Code>X</Code>"), None);
+        assert_eq!(stamp("not xml"), None);
+    }
+
+    fn error_response(body: Vec<u8>) -> HttpResponse {
+        let mut resp = HttpResponse::new(Body::from(body));
+        *resp.status_mut() = StatusCode::NOT_FOUND;
+        resp.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+        resp
+    }
+
+    #[tokio::test]
+    async fn stamps_error_responses_and_fixes_content_length() {
+        let body = b"<Error><Code>NoSuchBucket</Code></Error>".to_vec();
+        let mut resp = error_response(body.clone());
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+        let mut resp = stamp_error_body(&Method::GET, resp, "REQ123", "aG9zdA+/=")
+            .await
+            .unwrap();
+        let out = resp.body_mut().take_bytes().unwrap();
+        assert!(out.ends_with(b"<RequestId>REQ123</RequestId><HostId>aG9zdA+/=</HostId></Error>"));
+        assert_eq!(resp.headers()[CONTENT_LENGTH], HeaderValue::from(out.len()));
+    }
+
+    #[tokio::test]
+    async fn leaves_oversized_bodies_untouched() {
+        let mut body = b"<Error><Code>X</Code><Message>".to_vec();
+        body.resize(MAX_ERROR_BODY as usize + 1, b'a');
+        body.extend_from_slice(b"</Message></Error>");
+        let mut resp = stamp_error_body(&Method::GET, error_response(body.clone()), "R", "H")
+            .await
+            .unwrap();
+        assert_eq!(resp.body_mut().take_bytes().unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn leaves_head_and_success_responses_untouched() {
+        let body = b"<Error><Code>X</Code></Error>".to_vec();
+        let mut resp = stamp_error_body(&Method::HEAD, error_response(body.clone()), "R", "H")
+            .await
+            .unwrap();
+        assert_eq!(resp.body_mut().take_bytes().unwrap(), body);
+
+        let mut ok = error_response(body.clone());
+        *ok.status_mut() = StatusCode::OK;
+        let mut resp = stamp_error_body(&Method::GET, ok, "R", "H").await.unwrap();
+        assert_eq!(resp.body_mut().take_bytes().unwrap(), body);
+    }
+}

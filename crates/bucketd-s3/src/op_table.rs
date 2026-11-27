@@ -1,0 +1,215 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Support {
+    Implemented,
+    Stubbed,
+    NotImplemented,
+}
+
+pub const OP_TABLE: &[(&str, Support)] = &[
+    ("AbortMultipartUpload", Support::NotImplemented),
+    ("CompleteMultipartUpload", Support::NotImplemented),
+    ("CopyObject", Support::NotImplemented),
+    ("CreateBucket", Support::Implemented),
+    ("CreateBucketMetadataConfiguration", Support::NotImplemented),
+    (
+        "CreateBucketMetadataTableConfiguration",
+        Support::NotImplemented,
+    ),
+    ("CreateMultipartUpload", Support::NotImplemented),
+    ("CreateSession", Support::NotImplemented),
+    ("DeleteBucket", Support::Implemented),
+    (
+        "DeleteBucketAnalyticsConfiguration",
+        Support::NotImplemented,
+    ),
+    ("DeleteBucketCors", Support::NotImplemented),
+    ("DeleteBucketEncryption", Support::NotImplemented),
+    (
+        "DeleteBucketIntelligentTieringConfiguration",
+        Support::NotImplemented,
+    ),
+    (
+        "DeleteBucketInventoryConfiguration",
+        Support::NotImplemented,
+    ),
+    ("DeleteBucketLifecycle", Support::NotImplemented),
+    ("DeleteBucketMetadataConfiguration", Support::NotImplemented),
+    (
+        "DeleteBucketMetadataTableConfiguration",
+        Support::NotImplemented,
+    ),
+    ("DeleteBucketMetricsConfiguration", Support::NotImplemented),
+    ("DeleteBucketOwnershipControls", Support::NotImplemented),
+    ("DeleteBucketPolicy", Support::NotImplemented),
+    ("DeleteBucketReplication", Support::NotImplemented),
+    ("DeleteBucketTagging", Support::NotImplemented),
+    ("DeleteBucketWebsite", Support::NotImplemented),
+    ("DeleteObject", Support::Implemented),
+    ("DeleteObjectAnnotation", Support::NotImplemented),
+    ("DeleteObjectTagging", Support::NotImplemented),
+    ("DeleteObjects", Support::NotImplemented),
+    ("DeletePublicAccessBlock", Support::NotImplemented),
+    ("GetBucketAbac", Support::NotImplemented),
+    ("GetBucketAccelerateConfiguration", Support::NotImplemented),
+    ("GetBucketAcl", Support::NotImplemented),
+    ("GetBucketAnalyticsConfiguration", Support::NotImplemented),
+    ("GetBucketCors", Support::NotImplemented),
+    ("GetBucketEncryption", Support::NotImplemented),
+    (
+        "GetBucketIntelligentTieringConfiguration",
+        Support::NotImplemented,
+    ),
+    ("GetBucketInventoryConfiguration", Support::NotImplemented),
+    ("GetBucketLifecycleConfiguration", Support::NotImplemented),
+    ("GetBucketLocation", Support::Implemented),
+    ("GetBucketLogging", Support::NotImplemented),
+    ("GetBucketMetadataConfiguration", Support::NotImplemented),
+    (
+        "GetBucketMetadataTableConfiguration",
+        Support::NotImplemented,
+    ),
+    ("GetBucketMetricsConfiguration", Support::NotImplemented),
+    (
+        "GetBucketNotificationConfiguration",
+        Support::NotImplemented,
+    ),
+    ("GetBucketOwnershipControls", Support::NotImplemented),
+    ("GetBucketPolicy", Support::NotImplemented),
+    ("GetBucketPolicyStatus", Support::NotImplemented),
+    ("GetBucketReplication", Support::NotImplemented),
+    ("GetBucketRequestPayment", Support::NotImplemented),
+    ("GetBucketTagging", Support::NotImplemented),
+    ("GetBucketVersioning", Support::NotImplemented),
+    ("GetBucketWebsite", Support::NotImplemented),
+    ("GetObject", Support::Implemented),
+    ("GetObjectAcl", Support::NotImplemented),
+    ("GetObjectAnnotation", Support::NotImplemented),
+    ("GetObjectAttributes", Support::NotImplemented),
+    ("GetObjectLegalHold", Support::NotImplemented),
+    ("GetObjectLockConfiguration", Support::NotImplemented),
+    ("GetObjectRetention", Support::NotImplemented),
+    ("GetObjectTagging", Support::NotImplemented),
+    ("GetObjectTorrent", Support::NotImplemented),
+    ("GetPublicAccessBlock", Support::NotImplemented),
+    ("HeadBucket", Support::Implemented),
+    ("HeadObject", Support::Implemented),
+    ("ListBucketAnalyticsConfigurations", Support::NotImplemented),
+    (
+        "ListBucketIntelligentTieringConfigurations",
+        Support::NotImplemented,
+    ),
+    ("ListBucketInventoryConfigurations", Support::NotImplemented),
+    ("ListBucketMetricsConfigurations", Support::NotImplemented),
+    ("ListBuckets", Support::Implemented),
+    ("ListDirectoryBuckets", Support::NotImplemented),
+    ("ListMultipartUploads", Support::NotImplemented),
+    ("ListObjectAnnotations", Support::NotImplemented),
+    ("ListObjectVersions", Support::NotImplemented),
+    ("ListObjects", Support::NotImplemented),
+    ("ListObjectsV2", Support::Implemented),
+    ("ListParts", Support::NotImplemented),
+    ("ListenBucketNotification", Support::NotImplemented),
+    ("PostObject", Support::NotImplemented),
+    ("PutBucketAbac", Support::NotImplemented),
+    ("PutBucketAccelerateConfiguration", Support::NotImplemented),
+    ("PutBucketAcl", Support::NotImplemented),
+    ("PutBucketAnalyticsConfiguration", Support::NotImplemented),
+    ("PutBucketCors", Support::NotImplemented),
+    ("PutBucketEncryption", Support::NotImplemented),
+    (
+        "PutBucketIntelligentTieringConfiguration",
+        Support::NotImplemented,
+    ),
+    ("PutBucketInventoryConfiguration", Support::NotImplemented),
+    ("PutBucketLifecycleConfiguration", Support::NotImplemented),
+    ("PutBucketLogging", Support::NotImplemented),
+    ("PutBucketMetricsConfiguration", Support::NotImplemented),
+    (
+        "PutBucketNotificationConfiguration",
+        Support::NotImplemented,
+    ),
+    ("PutBucketOwnershipControls", Support::NotImplemented),
+    ("PutBucketPolicy", Support::NotImplemented),
+    ("PutBucketReplication", Support::NotImplemented),
+    ("PutBucketRequestPayment", Support::NotImplemented),
+    ("PutBucketTagging", Support::NotImplemented),
+    ("PutBucketVersioning", Support::NotImplemented),
+    ("PutBucketWebsite", Support::NotImplemented),
+    ("PutObject", Support::Implemented),
+    ("PutObjectAcl", Support::NotImplemented),
+    ("PutObjectAnnotation", Support::NotImplemented),
+    ("PutObjectLegalHold", Support::NotImplemented),
+    ("PutObjectLockConfiguration", Support::NotImplemented),
+    ("PutObjectRetention", Support::NotImplemented),
+    ("PutObjectTagging", Support::NotImplemented),
+    ("PutPublicAccessBlock", Support::NotImplemented),
+    ("RenameObject", Support::NotImplemented),
+    ("RestoreObject", Support::NotImplemented),
+    ("SelectObjectContent", Support::NotImplemented),
+    (
+        "UpdateBucketMetadataAnnotationTableConfiguration",
+        Support::NotImplemented,
+    ),
+    (
+        "UpdateBucketMetadataInventoryTableConfiguration",
+        Support::NotImplemented,
+    ),
+    (
+        "UpdateBucketMetadataJournalTableConfiguration",
+        Support::NotImplemented,
+    ),
+    ("UpdateObjectEncryption", Support::NotImplemented),
+    ("UploadPart", Support::NotImplemented),
+    ("UploadPartCopy", Support::NotImplemented),
+    ("WriteGetObjectResponse", Support::NotImplemented),
+];
+
+pub fn support(op_name: &str) -> Option<Support> {
+    OP_TABLE
+        .binary_search_by(|(name, _)| (*name).cmp(op_name))
+        .ok()
+        .map(|i| OP_TABLE[i].1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn table_covers_exactly_the_s3s_operations() {
+        let listed: BTreeSet<&str> = include_str!("../s3s-ops.txt").lines().collect();
+        let table: BTreeSet<&str> = OP_TABLE.iter().map(|(n, _)| *n).collect();
+        assert_eq!(listed, table);
+    }
+
+    #[test]
+    fn table_is_sorted_and_unique() {
+        for pair in OP_TABLE.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "{} !< {}", pair[0].0, pair[1].0);
+        }
+    }
+
+    #[test]
+    fn plan_one_surface() {
+        for op in [
+            "CreateBucket",
+            "DeleteBucket",
+            "HeadBucket",
+            "ListBuckets",
+            "GetBucketLocation",
+            "PutObject",
+            "GetObject",
+            "HeadObject",
+            "DeleteObject",
+            "ListObjectsV2",
+        ] {
+            assert_eq!(support(op), Some(Support::Implemented), "{op}");
+        }
+        assert_eq!(
+            support("PutBucketLifecycleConfiguration"),
+            Some(Support::NotImplemented)
+        );
+    }
+}

@@ -1,0 +1,200 @@
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use bucketd_s3::{Access, BucketdS3, RootAuth};
+use bucketd_store::{Store, StoreError, StoreOptions};
+use http::{HeaderValue, Method, Request, StatusCode};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as ConnBuilder;
+use hyper_util::server::graceful::GracefulShutdown;
+use rand::Rng as _;
+use s3s::host::{DomainError, SingleDomain};
+use s3s::service::{S3Service, S3ServiceBuilder};
+use s3s::{Body, HttpError, HttpResponse};
+use tokio::net::TcpListener;
+use tracing::Instrument as _;
+
+use crate::config::Config;
+use crate::request_id::stamp_error_body;
+
+const HEALTH_PATH: &str = "/-/health";
+const REQUEST_ID_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    #[error("opening store: {0}")]
+    Store(#[from] StoreError),
+    #[error("invalid BUCKETD_DOMAIN: {0}")]
+    Domain(#[from] DomainError),
+    #[error("binding {addr}: {source}")]
+    Bind {
+        addr: SocketAddr,
+        source: std::io::Error,
+    },
+    #[error("reading local address: {0}")]
+    LocalAddr(std::io::Error),
+}
+
+pub struct Server {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    service: HttpService,
+    store: Store,
+}
+
+impl Server {
+    pub async fn bind(config: Config) -> Result<Server, ServerError> {
+        let store = Store::open(
+            &config.data_dir,
+            StoreOptions {
+                fsync: config.fsync,
+                ..StoreOptions::default()
+            },
+        )?;
+
+        let mut builder = S3ServiceBuilder::new(BucketdS3::new(store.clone(), config.region));
+        builder.set_auth(RootAuth::new(
+            config.root_access_key,
+            config.root_secret_key,
+        ));
+        builder.set_access(Access);
+        if let Some(domain) = &config.domain {
+            builder.set_host(SingleDomain::new(domain)?);
+        }
+        let service = HttpService {
+            s3: builder.build(),
+        };
+
+        let listener =
+            TcpListener::bind(config.api_addr)
+                .await
+                .map_err(|source| ServerError::Bind {
+                    addr: config.api_addr,
+                    source,
+                })?;
+        let local_addr = listener.local_addr().map_err(ServerError::LocalAddr)?;
+
+        Ok(Server {
+            listener,
+            local_addr,
+            service,
+            store,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn store(&self) -> Store {
+        self.store.clone()
+    }
+
+    pub async fn serve(
+        self,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ServerError> {
+        let http = ConnBuilder::new(TokioExecutor::new());
+        let graceful = GracefulShutdown::new();
+        let mut shutdown = std::pin::pin!(shutdown);
+
+        tracing::info!(addr = %self.local_addr, "listening");
+        loop {
+            let socket = tokio::select! {
+                res = self.listener.accept() => match res {
+                    Ok((socket, _)) => socket,
+                    Err(error) => {
+                        tracing::error!(%error, "accepting connection");
+                        continue;
+                    }
+                },
+                () = shutdown.as_mut() => break,
+            };
+            let conn = http.serve_connection(TokioIo::new(socket), self.service.clone());
+            let conn = graceful.watch(conn.into_owned());
+            tokio::spawn(async move {
+                if let Err(error) = conn.await {
+                    tracing::debug!(%error, "connection closed with error");
+                }
+            });
+        }
+
+        tokio::select! {
+            () = graceful.shutdown() => tracing::info!("server stopped"),
+            () = tokio::time::sleep(GRACEFUL_SHUTDOWN_TIMEOUT) => {
+                tracing::warn!(timeout = ?GRACEFUL_SHUTDOWN_TIMEOUT, "graceful shutdown timed out");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct HttpService {
+    s3: S3Service,
+}
+
+type ResponseFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
+
+impl hyper::service::Service<Request<Incoming>> for HttpService {
+    type Response = HttpResponse;
+    type Error = HttpError;
+    type Future = ResponseFuture;
+
+    fn call(&self, req: Request<Incoming>) -> Self::Future {
+        if req.method() == Method::GET && req.uri().path() == HEALTH_PATH {
+            return Box::pin(std::future::ready(Ok(health())));
+        }
+
+        let request_id = new_request_id();
+        let id_2 = new_id_2();
+        let span = tracing::info_span!(
+            "request",
+            request_id = %request_id,
+            method = %req.method(),
+            path = %req.uri().path(),
+        );
+        let s3 = self.s3.clone();
+        let method = req.method().clone();
+        Box::pin(
+            async move {
+                let resp = s3.call(req.map(Body::from)).await?;
+                let mut resp = stamp_error_body(&method, resp, &request_id, &id_2).await?;
+                let headers = resp.headers_mut();
+                headers.insert("x-amz-request-id", header_value(request_id));
+                headers.insert("x-amz-id-2", header_value(id_2));
+                Ok(resp)
+            }
+            .instrument(span),
+        )
+    }
+}
+
+fn health() -> HttpResponse {
+    let mut resp = HttpResponse::new(Body::from("ok".to_owned()));
+    *resp.status_mut() = StatusCode::OK;
+    resp
+}
+
+fn new_request_id() -> String {
+    let mut rng = rand::rng();
+    (0..16)
+        .map(|_| char::from(REQUEST_ID_ALPHABET[rng.random_range(0..REQUEST_ID_ALPHABET.len())]))
+        .collect()
+}
+
+fn new_id_2() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill(&mut bytes);
+    BASE64.encode(bytes)
+}
+
+fn header_value(value: String) -> HeaderValue {
+    HeaderValue::try_from(value).expect("request ids are visible ASCII")
+}

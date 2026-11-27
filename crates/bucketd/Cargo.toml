@@ -1,0 +1,26 @@
+[package]
+name = "bucketd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bucketd-s3 = { path = "../bucketd-s3" }
+bucketd-store = { path = "../bucketd-store" }
+http.workspace = true
+http-body = "1"
+hyper.workspace = true
+hyper-util.workspace = true
+quick-xml = "0.42"
+rand.workspace = true
+s3s.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true
