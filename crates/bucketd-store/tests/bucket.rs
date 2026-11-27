@@ -114,6 +114,26 @@ async fn gc_removes_orphan_bucket_dirs() {
     std::fs::write(&blob, b"x").unwrap();
     s.gc().await.unwrap();
     assert!(!orphan.exists());
-    assert!(d.path().join("blobs").join(&b.uuid).is_dir());
+    let live = d.path().join("blobs").join(&b.uuid);
+    assert_eq!(std::fs::read_dir(&live).unwrap().count(), 256);
     s.get_bucket("a").await.unwrap();
+}
+
+#[tokio::test]
+async fn new_bucket_has_all_prefix_dirs() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let dir = d.path().join("blobs").join(&b.uuid);
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            assert!(e.file_type().unwrap().is_dir());
+            e.file_name().into_string().unwrap()
+        })
+        .collect();
+    names.sort();
+    let expected: Vec<String> = (0..=255u8).map(|i| format!("{i:02x}")).collect();
+    assert_eq!(names, expected);
 }

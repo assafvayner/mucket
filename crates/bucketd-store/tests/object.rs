@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bucketd_store::{Bucket, ObjectMeta, ObjectVersion, Store, StoreError, StoreOptions};
+use bucketd_store::{
+    Bucket, ObjectMeta, ObjectVersion, PendingBlob, Store, StoreError, StoreOptions,
+};
 use tokio::io::AsyncReadExt;
 
 fn open(dir: &Path) -> Store {
@@ -279,4 +281,35 @@ async fn last_writer_wins_under_concurrency() {
     assert!(body[0] < 32);
     assert_eq!(version_rows(d.path()), 1);
     assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 1);
+}
+
+#[tokio::test]
+async fn pending_blob_held_past_grace_survives_gc() {
+    let grace = Duration::from_millis(200);
+    let d = tempfile::tempdir().unwrap();
+    let s = open_with_grace(d.path(), grace);
+    let b = s.create_bucket("a").await.unwrap();
+    let mut w = s.begin_blob().await.unwrap();
+    w.write(b"late").await.unwrap();
+    let blob = w.finish().await.unwrap();
+    std::thread::sleep(2 * grace);
+    put_with(&s, &b, "k", blob).await;
+    let files = files_under(&bucket_dir(d.path(), &b));
+    assert_eq!(files.len(), 1);
+    let age = fs::metadata(&files[0])
+        .unwrap()
+        .modified()
+        .unwrap()
+        .elapsed()
+        .unwrap_or_default();
+    assert!(age < grace, "installed blob mtime is {age:?} old");
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    assert_eq!(get_bytes(&s, &b, "k").await.1, b"late");
+}
+
+async fn put_with(store: &Store, bucket: &Bucket, key: &str, blob: PendingBlob) {
+    store
+        .put_object(bucket, key, blob, ObjectMeta::default())
+        .await
+        .unwrap();
 }

@@ -81,7 +81,7 @@ impl PendingBlob {
         &self.id
     }
 
-    /// Renames the tmp file to `dest` (inside `bucket_dir`) and makes the rename durable.
+    /// Moves the tmp file into its (pre-created) prefix dir and makes the rename durable.
     pub(crate) fn install(
         mut self,
         bucket_dir: &Path,
@@ -91,14 +91,17 @@ impl PendingBlob {
         let parent = dest
             .parent()
             .ok_or_else(|| io::Error::other("blob path has no parent"))?;
-        match fs::create_dir(parent) {
-            Ok(()) if fsync => sync_dir(bucket_dir)?,
+        File::options()
+            .write(true)
+            .open(&self.tmp.path)?
+            .set_modified(SystemTime::now())?;
+        match fs::rename(&self.tmp.path, dest) {
             Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(StoreError::NoSuchBucket),
+            Err(e) if e.kind() == ErrorKind::NotFound && !bucket_dir.exists() => {
+                return Err(StoreError::NoSuchBucket);
+            }
             Err(e) => return Err(e.into()),
         }
-        fs::rename(&self.tmp.path, dest)?;
         self.tmp.armed = false;
         if fsync && let Err(e) = sync_dir(parent) {
             remove_if_exists(dest)?;

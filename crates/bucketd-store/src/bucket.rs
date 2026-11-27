@@ -65,14 +65,18 @@ impl Store {
                 let dir = blobs.join(&bucket.uuid);
                 fs::create_dir(&dir)?;
                 let finished = (|| -> Result<(), StoreError> {
+                    for prefix in 0..=u8::MAX {
+                        fs::create_dir(dir.join(format!("{prefix:02x}")))?;
+                    }
                     if fsync {
+                        File::open(&dir)?.sync_all()?;
                         File::open(&blobs)?.sync_all()?;
                     }
                     tx.commit()?;
                     Ok(())
                 })();
                 if let Err(e) = finished {
-                    if let Err(rm) = fs::remove_dir(&dir) {
+                    if let Err(rm) = fs::remove_dir_all(&dir) {
                         tracing::warn!(uuid = %bucket.uuid, error = %rm, "failed to remove blob dir of uncreated bucket");
                     }
                     return Err(e);
