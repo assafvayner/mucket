@@ -110,6 +110,8 @@ pub struct Report {
     pub op: &'static str,
     pub object_size: u64,
     pub concurrency: usize,
+    /// Load run before measuring; requests started in it are excluded
+    pub warmup_s: f64,
     pub duration_s: f64,
     #[serde(flatten)]
     pub summary: Summary,
@@ -117,6 +119,9 @@ pub struct Report {
     pub listing: Option<Listing>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub by_op: BTreeMap<&'static str, Summary>,
+    /// Successful requests completed in each second of the measured period (the last one partial)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub per_second: Vec<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -214,10 +219,12 @@ mod tests {
             op: "put",
             object_size: 4096,
             concurrency: 8,
+            warmup_s: 0.0,
             duration_s: 1.0,
             summary: s.summary(Duration::from_secs(1)),
             listing: None,
             by_op: BTreeMap::new(),
+            per_second: vec![1],
         };
         let v: serde_json::Value = serde_json::to_value(&report).unwrap();
         for field in [
@@ -226,6 +233,7 @@ mod tests {
             "concurrency",
             "requests",
             "errors",
+            "warmup_s",
             "duration_s",
             "requests_per_s",
             "mib_per_s",
@@ -235,6 +243,7 @@ mod tests {
         for q in ["p50", "p90", "p99", "p99_9", "max"] {
             assert!(v["latency_ms"].get(q).is_some(), "missing {q}: {v}");
         }
+        assert_eq!(v["per_second"], serde_json::json!([1]));
         assert!(v.get("listing").is_none());
         assert!(v.get("by_op").is_none());
     }

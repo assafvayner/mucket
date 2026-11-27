@@ -110,6 +110,9 @@ pub struct Load {
     pub amount: Amount,
     #[arg(long, short = 'c', default_value_t = 1, value_parser = parse_concurrency)]
     pub concurrency: usize,
+    /// Run the load this long before `--duration` starts; requests started during it are not reported
+    #[arg(long, conflicts_with = "count", value_parser = parse_duration)]
+    pub warmup: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +128,10 @@ impl Load {
             (None, Some(d)) => Stop::After(d),
             (None, None) => unreachable!("clap requires --count or --duration"),
         }
+    }
+
+    pub fn warmup(&self) -> Duration {
+        self.warmup.unwrap_or_default()
     }
 }
 
@@ -281,6 +288,18 @@ mod tests {
         assert_eq!(keys, 1000);
         assert_eq!(verify_every, 16);
         assert_eq!(cli.prefix, "hc/");
+        assert_eq!(load.warmup(), Duration::ZERO);
+    }
+
+    #[test]
+    fn warmup_needs_a_duration() {
+        let cli = parse(&["put", "--size", "1", "--duration", "20s", "--warmup", "3s"]).unwrap();
+        let Command::Put { load, .. } = cli.command else {
+            panic!("not put");
+        };
+        assert_eq!(load.warmup(), Duration::from_secs(3));
+        assert_eq!(load.stop(), Stop::After(Duration::from_secs(20)));
+        assert!(parse(&["put", "--size", "1", "--count", "5", "--warmup", "3s"]).is_err());
     }
 
     #[test]
