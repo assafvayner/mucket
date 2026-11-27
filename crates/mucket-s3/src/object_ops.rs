@@ -30,7 +30,7 @@ use crate::error::to_s3_error;
 use crate::multipart_ops::valid_part_number;
 use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, ResponseOverrides, header_list, last_modified,
-    not_modified, resolve_range, write_condition,
+    not_modified, precondition_failed, resolve_range, write_condition,
 };
 use crate::storage_class::stored_storage_class;
 use crate::tagging::{TagSource, parse_tagging_header, tag_set, validate_tags};
@@ -282,6 +282,7 @@ fn check_preconditions<T>(
     if_modified_since: Option<&Timestamp>,
     if_unmodified_since: Option<&Timestamp>,
     version: &ObjectVersion,
+    version_id: Option<&str>,
 ) -> S3Result<()> {
     let if_match = header_list(&req.headers, IF_MATCH);
     let if_none_match = header_list(&req.headers, IF_NONE_MATCH);
@@ -293,8 +294,8 @@ fn check_preconditions<T>(
     };
     match conditionals.evaluate(&version.etag, &last_modified(version)) {
         Precondition::Proceed => Ok(()),
-        Precondition::NotModified => Err(not_modified(version)?),
-        Precondition::Failed => Err(s3_error!(PreconditionFailed)),
+        Precondition::NotModified => Err(not_modified(version, version_id)?),
+        Precondition::Failed => Err(precondition_failed(version_id)?),
     }
 }
 
@@ -339,11 +340,13 @@ pub(crate) async fn get_object(
         .get_object(&bucket, &req.input.key, &sel)
         .await
         .map_err(to_s3_error)?;
+    let version_id = version_header(&bucket, &version.version_id, sel.is_explicit());
     check_preconditions(
         &req,
         req.input.if_modified_since.as_ref(),
         req.input.if_unmodified_since.as_ref(),
         &version,
+        version_id.as_deref(),
     )?;
     let (range, part_checksum) = match part {
         Some(number) => (
@@ -369,11 +372,7 @@ pub(crate) async fn get_object(
             req.input.checksum_mode.as_ref(),
         )?;
     }
-    let headers = headers.with_version_id(version_header(
-        &bucket,
-        &version.version_id,
-        sel.is_explicit(),
-    ));
+    let headers = headers.with_version_id(version_id);
     Ok(S3Response::new(headers.into_get_output(body)))
 }
 
@@ -406,11 +405,13 @@ pub(crate) async fn head_object(
             None,
         ),
     };
+    let version_id = version_header(&bucket, &version.version_id, sel.is_explicit());
     check_preconditions(
         &req,
         req.input.if_modified_since.as_ref(),
         req.input.if_unmodified_since.as_ref(),
         &version,
+        version_id.as_deref(),
     )?;
     let range = match &location {
         Some(location) => Some(location.range.clone()),
@@ -430,11 +431,7 @@ pub(crate) async fn head_object(
             req.input.checksum_mode.as_ref(),
         )?;
     }
-    let headers = headers.with_version_id(version_header(
-        &bucket,
-        &version.version_id,
-        sel.is_explicit(),
-    ));
+    let headers = headers.with_version_id(version_id);
     Ok(S3Response::new(headers.into_head_output()))
 }
 

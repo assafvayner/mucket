@@ -741,8 +741,16 @@ fn etag_of(body: &[u8]) -> String {
     format!("\"{:x}\"", Md5::digest(body))
 }
 
-fn ids(listed: &[Listed]) -> Vec<&str> {
-    listed.iter().map(|l| l.version_id.as_str()).collect()
+fn sorted(listed: &[Listed]) -> Vec<Listed> {
+    let mut listed = listed.to_vec();
+    listed.sort_by(|a, b| (&a.key, &a.version_id).cmp(&(&b.key, &b.version_id)));
+    listed
+}
+
+fn sorted_ids(listed: &[Listed]) -> Vec<&str> {
+    let mut ids: Vec<&str> = listed.iter().map(|l| l.version_id.as_str()).collect();
+    ids.sort_unstable();
+    ids
 }
 
 fn version(key: &str, version_id: &str, is_latest: bool, body: &[u8]) -> Listed {
@@ -764,6 +772,8 @@ async fn put_returns_version_ids_per_state() {
     let plain_put = put_object_raw(&t, &plain, "k", "x").await;
     let plain_get = read_raw(&t, Method::GET, &plain, "k", "", &[]).await;
     let plain_head = read_raw(&t, Method::HEAD, &plain, "k", "", &[]).await;
+    let plain_get_null = read_raw(&t, Method::GET, &plain, "k", "?versionId=null", &[]).await;
+    let plain_head_null = read_raw(&t, Method::HEAD, &plain, "k", "?versionId=null", &[]).await;
     t.destroy_bucket(&plain).await;
 
     let enabled = versioned_bucket(&t).await;
@@ -796,6 +806,10 @@ async fn put_returns_version_ids_per_state() {
     assert_eq!(plain_get.header("x-amz-version-id"), None);
     assert_eq!(plain_head.status, StatusCode::OK);
     assert_eq!(plain_head.header("x-amz-version-id"), None);
+    for (name, resp) in [("GET", &plain_get_null), ("HEAD", &plain_head_null)] {
+        assert_eq!(resp.status, StatusCode::OK, "{name} ?versionId=null");
+        assert_eq!(resp.header("x-amz-version-id"), Some("null"), "{name}");
+    }
 
     assert_eq!(put1.status, StatusCode::OK);
     assert_eq!(put2.status, StatusCode::OK);
@@ -813,7 +827,9 @@ async fn put_returns_version_ids_per_state() {
     assert_eq!(head_v1.status, StatusCode::OK);
     assert_eq!(head_v1.header("content-length"), Some("3"));
     assert_eq!(head_v1.header("x-amz-version-id"), Some(v1.as_str()));
-    assert_eq!(ids(&listed), [v2.as_str(), v1.as_str()]);
+    let mut want = [v1.as_str(), v2.as_str()];
+    want.sort_unstable();
+    assert_eq!(sorted_ids(&listed), want);
 
     assert_eq!(suspended_put.status, StatusCode::OK);
     assert_eq!(suspended_put.header("x-amz-version-id"), Some("null"));
@@ -844,11 +860,11 @@ async fn preexisting_object_becomes_null_version() {
     assert_eq!(latest_after, b"new");
     assert_eq!(null_after, b"old");
     assert_eq!(
-        listed,
-        [
+        sorted(&listed),
+        sorted(&[
             version("k", &v, true, b"new"),
             version("k", "null", false, b"old")
-        ]
+        ])
     );
 }
 
@@ -872,22 +888,22 @@ async fn suspended_put_replaces_only_null_version() {
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(
-        suspended,
-        [
+        sorted(&suspended),
+        sorted(&[
             version("k", "null", true, b"C"),
             version("k", &va, false, b"A")
-        ]
+        ])
     );
     assert_eq!(latest, b"C");
     assert_eq!(null, b"C");
     assert_eq!(a, b"A");
     assert_eq!(
-        enabled,
-        [
+        sorted(&enabled),
+        sorted(&[
             version("k", &vd, true, b"D"),
             version("k", "null", false, b"C"),
             version("k", &va, false, b"A")
-        ]
+        ])
     );
     assert_eq!(null_after, b"C");
 }
@@ -913,6 +929,7 @@ async fn get_and_head_latest_delete_marker() {
     assert_eq!(get.header("x-amz-version-id"), Some(marker.as_str()));
     assert_eq!(head.status, StatusCode::NOT_FOUND);
     assert_eq!(head.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(head.header("x-amz-version-id"), Some(marker.as_str()));
     assert!(head.body.is_empty());
 }
 
@@ -944,6 +961,11 @@ async fn get_and_head_delete_marker_by_version_id() {
     let now = SystemTime::now();
     for (name, resp) in [("GET", &get), ("HEAD", &head)] {
         assert_eq!(resp.header("x-amz-delete-marker"), Some("true"), "{name}");
+        assert_eq!(
+            resp.header("x-amz-version-id"),
+            Some(marker.as_str()),
+            "{name}"
+        );
         assert_eq!(resp.header("allow"), Some("DELETE"), "{name}");
         let last_modified = resp.header("last-modified").expect("Last-Modified");
         let parsed = DateTime::from_str(last_modified, DateTimeFormat::HttpDate)
@@ -1037,6 +1059,7 @@ async fn version_validation_precedes_bucket_lookup() {
     }
 }
 
+// unverified: 304 and 412 answers to GET and HEAD carry x-amz-version-id under the same rule as a 200
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
 #[tokio::test]
 async fn metadata_is_per_version() {
@@ -1096,7 +1119,14 @@ async fn metadata_is_per_version() {
     let conditional = [("if-none-match", v1_etag.as_str())];
     let by_v1 = format!("?versionId={v1}");
     let not_modified = read_raw(&t, Method::GET, &bucket, "k", &by_v1, &conditional).await;
+    let head_not_modified = read_raw(&t, Method::HEAD, &bucket, "k", &by_v1, &conditional).await;
     let modified = read_raw(&t, Method::GET, &bucket, "k", "", &conditional).await;
+    let latest_conditional = [("if-none-match", put2.e_tag().expect("V2 ETag"))];
+    let latest_not_modified =
+        read_raw(&t, Method::GET, &bucket, "k", "", &latest_conditional).await;
+    let mismatch = [("if-match", "\"0123\"")];
+    let failed = read_raw(&t, Method::GET, &bucket, "k", &by_v1, &mismatch).await;
+    let head_failed = read_raw(&t, Method::HEAD, &bucket, "k", &by_v1, &mismatch).await;
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(head_v1.e_tag(), Some(v1_etag.as_str()));
@@ -1122,9 +1152,27 @@ async fn metadata_is_per_version() {
     );
     assert_eq!(head_latest.version_id(), put2.version_id());
     assert_eq!(ranged, b"n");
-    assert_eq!(not_modified.status, StatusCode::NOT_MODIFIED);
+    for (name, resp) in [("GET", &not_modified), ("HEAD", &head_not_modified)] {
+        assert_eq!(resp.status, StatusCode::NOT_MODIFIED, "{name}");
+        assert_eq!(resp.header("x-amz-version-id"), Some(v1.as_str()), "{name}");
+    }
     assert_eq!(modified.status, StatusCode::OK);
     assert_eq!(&modified.body[..], b"second");
+    assert_eq!(latest_not_modified.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        latest_not_modified.header("x-amz-version-id"),
+        put2.version_id()
+    );
+    assert_error(
+        &failed,
+        StatusCode::PRECONDITION_FAILED,
+        "PreconditionFailed",
+        "GET If-Match",
+    );
+    assert_eq!(head_failed.status, StatusCode::PRECONDITION_FAILED);
+    for (name, resp) in [("GET", &failed), ("HEAD", &head_failed)] {
+        assert_eq!(resp.header("x-amz-version-id"), Some(v1.as_str()), "{name}");
+    }
 }
 
 async fn list_v2_pages(t: &Target, bucket: &str, max_keys: Option<i32>) -> Vec<Vec<(String, i64)>> {

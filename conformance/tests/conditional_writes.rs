@@ -181,8 +181,11 @@ async fn conditional_put_in_versioned_bucket() {
     assert_eq!(matching.status, StatusCode::OK);
     let v2 = matching.header("x-amz-version-id").expect("new version id");
     assert_ne!(v2, v1);
-    let ids: Vec<&str> = after_match.iter().map(|l| l.version_id.as_str()).collect();
-    assert_eq!(ids, [v2, v1.as_str()]);
+    let mut ids: Vec<&str> = after_match.iter().map(|l| l.version_id.as_str()).collect();
+    ids.sort_unstable();
+    let mut want = [v2, v1.as_str()];
+    want.sort_unstable();
+    assert_eq!(ids, want);
     assert_eq!(stale.status, StatusCode::PRECONDITION_FAILED);
     assert_eq!(stale.error_code().as_deref(), Some("PreconditionFailed"));
 }

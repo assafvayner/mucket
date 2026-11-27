@@ -20,6 +20,7 @@ pub(crate) const CONTENT_LANGUAGE: &str = "content-language";
 pub(crate) const EXPIRES: &str = "expires";
 
 const AWS_CHUNKED: &str = "aws-chunked";
+const VERSION_ID: &str = "x-amz-version-id";
 
 /// `Content-Encoding` as S3 stores it: the `aws-chunked` transfer coding is removed.
 pub(crate) fn stored_content_encoding(value: &str) -> Option<String> {
@@ -144,8 +145,8 @@ pub(crate) fn http_date(ts: &Timestamp) -> S3Result<String> {
     String::from_utf8(buf).map_err(S3Error::internal_error)
 }
 
-/// The 304 answer: no body, but the validators and caching headers of the object.
-pub(crate) fn not_modified(version: &ObjectVersion) -> S3Result<S3Error> {
+/// The 304 answer: no body, but the validators, caching headers and version id of the object.
+pub(crate) fn not_modified(version: &ObjectVersion, version_id: Option<&str>) -> S3Result<S3Error> {
     let mut headers = HeaderMap::new();
     let mut insert = |name: &'static str, value: &str| -> S3Result<()> {
         let value = HeaderValue::try_from(value).map_err(S3Error::internal_error)?;
@@ -159,8 +160,24 @@ pub(crate) fn not_modified(version: &ObjectVersion) -> S3Result<S3Error> {
             insert(name, value)?;
         }
     }
+    if let Some(version_id) = version_id {
+        insert(VERSION_ID, version_id)?;
+    }
     let mut err = s3_error!(NotModified);
     err.set_headers(headers);
+    Ok(err)
+}
+
+pub(crate) fn precondition_failed(version_id: Option<&str>) -> S3Result<S3Error> {
+    let mut err = s3_error!(PreconditionFailed);
+    if let Some(version_id) = version_id {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            VERSION_ID,
+            HeaderValue::try_from(version_id).map_err(S3Error::internal_error)?,
+        );
+        err.set_headers(headers);
+    }
     Ok(err)
 }
 

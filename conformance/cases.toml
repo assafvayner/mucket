@@ -1108,6 +1108,7 @@ verified = false
 ops = ["ListObjectVersions", "DeleteObject", "GetObject", "HeadObject"]
 verified = false
 
+# unverified: 304 and 412 answers to GET and HEAD carry x-amz-version-id under the same rule as a 200
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
 [metadata_is_per_version]
 ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning"]
