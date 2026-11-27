@@ -1,9 +1,9 @@
 mod common;
 
-use std::fs;
+use std::fs::{self, File};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
@@ -298,10 +298,14 @@ async fn complete_crc32(
 
 /// (Content-Length, ETag, md5 of the body)
 async fn get(client: &Client) -> (i64, String, String) {
+    get_key(client, KEY).await
+}
+
+async fn get_key(client: &Client, key: &str) -> (i64, String, String) {
     let out = client
         .get_object()
         .bucket(BUCKET)
-        .key(KEY)
+        .key(key)
         .send()
         .await
         .unwrap();
@@ -696,4 +700,118 @@ async fn upload_part_killed_mid_body_leaves_previous_state() {
     let e2 = upload_part(&client, BUCKET, KEY, &id, 2, &p2).await;
     complete(&client, &id, &[(1, &e1), (2, &e2)]).await.unwrap();
     assert_eq!(get(&client).await.2, md5_hex(&[&p1, &p2]));
+}
+
+/// Startup GC after a SIGKILL removes an aged orphan blob but no aged blob that `parts` or
+/// `version_parts` (or `versions`) still references.
+#[tokio::test]
+async fn startup_gc_keeps_aged_referenced_blobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = Settings::new(tmp.path().join("data"));
+    let (p1, p2) = (pattern(5 * MIB, 1), pattern(MIB, 2));
+    let (d1, d2) = (pattern(5 * MIB, 5), pattern(MIB, 6));
+    let plain = pattern(MIB, 7);
+
+    let mut first = settings.start(tmp.path(), "first");
+    first.wait_healthy().await;
+    let client = settings.client(&first);
+    let id = create_upload(&client).await;
+    let e1 = upload_part(&client, BUCKET, KEY, &id, 1, &p1).await;
+    let e2 = upload_part(&client, BUCKET, KEY, &id, 2, &p2).await;
+    let done_id = client
+        .create_multipart_upload()
+        .bucket(BUCKET)
+        .key("done")
+        .send()
+        .await
+        .unwrap()
+        .upload_id()
+        .unwrap()
+        .to_owned();
+    let de1 = upload_part(&client, BUCKET, "done", &done_id, 1, &d1).await;
+    let de2 = upload_part(&client, BUCKET, "done", &done_id, 2, &d2).await;
+    let done_parts = [(1, de1), (2, de2)]
+        .into_iter()
+        .map(|(n, e)| CompletedPart::builder().part_number(n).e_tag(e).build())
+        .collect();
+    client
+        .complete_multipart_upload()
+        .bucket(BUCKET)
+        .key("done")
+        .upload_id(&done_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(done_parts))
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    client
+        .put_object()
+        .bucket(BUCKET)
+        .key("plain")
+        .body(ByteStream::from(plain.clone()))
+        .send()
+        .await
+        .unwrap();
+    let before = list_parts(&client, &id).await;
+    let mut kept = blob_files(&settings.data_dir);
+    kept.sort();
+    assert_eq!(
+        kept.len(),
+        5,
+        "two open parts, two completed parts, one plain blob"
+    );
+    drop(client);
+
+    first.signal(Signal::SIGKILL);
+    let status = first.wait_exit(Duration::from_secs(10)).await;
+    assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+    drop(first);
+
+    let orphan = kept[0]
+        .parent()
+        .unwrap()
+        .join("0123456789abcdef0123456789abcdef");
+    fs::write(&orphan, b"never committed").unwrap();
+    let aged = SystemTime::now() - Duration::from_secs(2 * 3600);
+    for f in blob_files(&settings.data_dir) {
+        File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+    }
+
+    let mut second = settings.start(tmp.path(), "second");
+    second.wait_healthy().await;
+    let gc = second
+        .wait_for_log("garbage collection finished", Duration::from_secs(30))
+        .await;
+    assert!(gc.contains("blobs_removed=1"), "{gc}");
+    assert!(!orphan.exists(), "orphan blob survived GC: {gc}");
+    let mut remaining = blob_files(&settings.data_dir);
+    remaining.sort();
+    assert_eq!(remaining, kept, "{gc}");
+
+    let client = settings.client(&second);
+    assert_eq!(list_parts(&client, &id).await, before);
+    let etag = complete(&client, &id, &[(1, &e1), (2, &e2)]).await.unwrap();
+    assert_eq!(etag, multipart_etag(&[&p1, &p2]));
+    assert_eq!(
+        get(&client).await,
+        (6 * MIB as i64, etag, md5_hex(&[&p1, &p2]))
+    );
+    assert_eq!(
+        get_key(&client, "done").await,
+        (
+            6 * MIB as i64,
+            multipart_etag(&[&d1, &d2]),
+            md5_hex(&[&d1, &d2])
+        )
+    );
+    let plain_got = get_key(&client, "plain").await;
+    assert_eq!((plain_got.0, plain_got.2), (MIB as i64, md5_hex(&[&plain])));
 }

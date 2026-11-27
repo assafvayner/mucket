@@ -190,6 +190,7 @@ pub fn free_addr() -> SocketAddr {
 pub struct Mucket {
     child: Child,
     pub addr: SocketAddr,
+    stdout: PathBuf,
     stderr: PathBuf,
 }
 
@@ -210,12 +211,32 @@ impl Mucket {
         Mucket {
             child,
             addr,
+            stdout,
             stderr,
         }
     }
 
     pub fn stderr(&self) -> String {
         fs::read_to_string(&self.stderr).unwrap()
+    }
+
+    /// The first log line containing `needle`, waiting up to `within` for the process to write it.
+    pub async fn wait_for_log(&mut self, needle: &str, within: Duration) -> String {
+        let deadline = Instant::now() + within;
+        loop {
+            let logs = fs::read_to_string(&self.stdout).unwrap() + &self.stderr();
+            if let Some(line) = logs.lines().find(|l| l.contains(needle)) {
+                return line.to_owned();
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("mucket exited with {status} before logging {needle:?}: {logs}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no {needle:?} in the logs after {within:?}: {logs}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub async fn wait_healthy(&mut self) {
