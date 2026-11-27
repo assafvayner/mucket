@@ -4,7 +4,7 @@ use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::complete_multipart_upload::builders::CompleteMultipartUploadFluentBuilder;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
-    ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart, StorageClass,
+    ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart, EncodingType, StorageClass,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -568,6 +568,18 @@ async fn multipart_unsupported_inputs_are_501() {
             .send()
             .await;
         results.push((format!("abort {name}"), r));
+    }
+    for (name, value) in [
+        ("x-amz-request-payer", "requester"),
+        ("x-amz-expected-bucket-owner", "123456789012"),
+    ] {
+        let r = t
+            .raw()
+            .request(Method::GET, &format!("/{bucket}?uploads"))
+            .header(name, value)
+            .send()
+            .await;
+        results.push((format!("list uploads {name}"), r));
     }
     let listed = t
         .client
@@ -1186,4 +1198,306 @@ async fn default_checksum_of_multipart_object() {
         Some(crc64nvme_of(&parts.concat()).as_str())
     );
     assert_eq!(head.checksum_type(), Some(&ChecksumType::FullObject));
+}
+
+type Listed = aws_sdk_s3::operation::list_multipart_uploads::ListMultipartUploadsOutput;
+
+async fn list_uploads(
+    t: &Target,
+    bucket: &str,
+    prefix: Option<&str>,
+    delimiter: Option<&str>,
+    key_marker: Option<&str>,
+    upload_id_marker: Option<&str>,
+    max: Option<i32>,
+) -> Listed {
+    t.client
+        .list_multipart_uploads()
+        .bucket(bucket)
+        .set_prefix(prefix.map(str::to_owned))
+        .set_delimiter(delimiter.map(str::to_owned))
+        .set_key_marker(key_marker.map(str::to_owned))
+        .set_upload_id_marker(upload_id_marker.map(str::to_owned))
+        .set_max_uploads(max)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("listing uploads of {bucket}: {e:?}"))
+}
+
+fn upload_pairs(listed: &Listed) -> Vec<(String, String)> {
+    listed
+        .uploads()
+        .iter()
+        .map(|u| {
+            (
+                u.key().expect("key").to_owned(),
+                u.upload_id().expect("upload id").to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn upload_keys(listed: &Listed) -> Vec<String> {
+    upload_pairs(listed).into_iter().map(|(k, _)| k).collect()
+}
+
+fn common_prefixes(listed: &Listed) -> Vec<&str> {
+    listed
+        .common_prefixes()
+        .iter()
+        .filter_map(|p| p.prefix())
+        .collect()
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+#[tokio::test]
+async fn list_uploads_order_and_shape() {
+    let t = case("list_uploads_order_and_shape").await;
+    let bucket = t.fresh_bucket().await;
+    let b = create(&t, &bucket, "b").await;
+    let a1 = create(&t, &bucket, "a").await;
+    let a2 = create(&t, &bucket, "a").await;
+    let listed = list_uploads(&t, &bucket, None, None, None, None, None).await;
+    for (key, id) in [("b", &b), ("a", &a1), ("a", &a2)] {
+        abort(&t, &bucket, key, id).await;
+    }
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        upload_pairs(&listed),
+        [
+            ("a".to_owned(), a1),
+            ("a".to_owned(), a2),
+            ("b".to_owned(), b)
+        ]
+    );
+    for upload in listed.uploads() {
+        assert!(upload.initiated().is_some());
+        assert_eq!(upload.storage_class(), Some(&StorageClass::Standard));
+        assert!(upload.owner().and_then(|o| o.id()).is_some());
+        assert!(upload.initiator().and_then(|i| i.id()).is_some());
+    }
+    assert_eq!(listed.bucket(), Some(bucket.as_str()));
+    assert_eq!(listed.max_uploads(), Some(1000));
+    assert_eq!(listed.is_truncated(), Some(false));
+    assert_eq!(listed.next_key_marker(), None);
+    assert_eq!(listed.next_upload_id_marker(), None);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+#[tokio::test]
+async fn list_uploads_pagination() {
+    let t = case("list_uploads_pagination").await;
+    let bucket = t.fresh_bucket().await;
+    let mut created = Vec::new();
+    for key in ["b", "a", "a"] {
+        created.push((key.to_owned(), create(&t, &bucket, key).await));
+    }
+    let mut seen = Vec::new();
+    let mut truncated = Vec::new();
+    let (mut key_marker, mut id_marker): (Option<String>, Option<String>) = (None, None);
+    loop {
+        let page = list_uploads(
+            &t,
+            &bucket,
+            None,
+            None,
+            key_marker.as_deref(),
+            id_marker.as_deref(),
+            Some(1),
+        )
+        .await;
+        assert_eq!(page.max_uploads(), Some(1));
+        seen.extend(upload_pairs(&page));
+        truncated.push(page.is_truncated());
+        if page.is_truncated() != Some(true) {
+            break;
+        }
+        key_marker = page.next_key_marker().map(str::to_owned);
+        id_marker = page.next_upload_id_marker().map(str::to_owned);
+    }
+    let capped = list_uploads(&t, &bucket, None, None, None, None, Some(5000)).await;
+    for (key, id) in &created {
+        abort(&t, &bucket, key, id).await;
+    }
+    t.destroy_bucket(&bucket).await;
+
+    let expected = vec![created[1].clone(), created[2].clone(), created[0].clone()];
+    assert_eq!(seen, expected);
+    assert_eq!(truncated, [Some(true), Some(true), Some(false)]);
+    assert_eq!(capped.max_uploads(), Some(1000));
+}
+
+// unverified: S3 behavior for max-uploads=0 is assumed to match ListObjects max-keys=0 (empty page, not truncated)
+#[tokio::test]
+async fn list_uploads_max_uploads_zero() {
+    let t = case("list_uploads_max_uploads_zero").await;
+    let bucket = t.fresh_bucket().await;
+    let id = create(&t, &bucket, "k").await;
+    let listed = list_uploads(&t, &bucket, None, None, None, None, Some(0)).await;
+    abort(&t, &bucket, "k", &id).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert!(listed.uploads().is_empty());
+    assert_eq!(listed.max_uploads(), Some(0));
+    assert_eq!(listed.is_truncated(), Some(false));
+    assert_eq!(listed.next_key_marker(), None);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+#[tokio::test]
+async fn list_uploads_prefix_and_delimiter() {
+    let t = case("list_uploads_prefix_and_delimiter").await;
+    let bucket = t.fresh_bucket().await;
+    let mut created = Vec::new();
+    for key in ["x/1", "x/2", "y"] {
+        created.push((key, create(&t, &bucket, key).await));
+    }
+    let grouped = list_uploads(&t, &bucket, None, Some("/"), None, None, None).await;
+    let prefixed = list_uploads(&t, &bucket, Some("x/"), None, None, None, None).await;
+    for (key, id) in &created {
+        abort(&t, &bucket, key, id).await;
+    }
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(common_prefixes(&grouped), ["x/"]);
+    assert_eq!(upload_keys(&grouped), ["y"]);
+    assert_eq!(grouped.delimiter(), Some("/"));
+    assert_eq!(upload_keys(&prefixed), ["x/1", "x/2"]);
+    assert_eq!(prefixed.prefix(), Some("x/"));
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+#[tokio::test]
+async fn key_marker_alone_skips_that_key() {
+    let t = case("key_marker_alone_skips_that_key").await;
+    let bucket = t.fresh_bucket().await;
+    let mut created = Vec::new();
+    for key in ["a", "a", "b"] {
+        created.push((key, create(&t, &bucket, key).await));
+    }
+    let alone = list_uploads(&t, &bucket, None, None, Some("a"), None, None).await;
+    let with_id = list_uploads(
+        &t,
+        &bucket,
+        None,
+        None,
+        Some("a"),
+        Some(&created[0].1),
+        None,
+    )
+    .await;
+    let id_only = list_uploads(&t, &bucket, None, None, None, Some(&created[0].1), None).await;
+    for (key, id) in &created {
+        abort(&t, &bucket, key, id).await;
+    }
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(upload_keys(&alone), ["b"]);
+    assert_eq!(alone.key_marker(), Some("a"));
+    assert_eq!(upload_keys(&with_id), ["a", "b"]);
+    assert_eq!(upload_pairs(&with_id)[0].1, created[1].1);
+    assert_eq!(upload_keys(&id_only), ["a", "a", "b"]);
+}
+
+// unverified: a common prefix at or before the key-marker is assumed to be skipped, as ListObjectsV2 start-after does
+#[tokio::test]
+async fn list_uploads_delimiter_skips_prefix_at_key_marker() {
+    let t = case("list_uploads_delimiter_skips_prefix_at_key_marker").await;
+    let bucket = t.fresh_bucket().await;
+    let mut created = Vec::new();
+    for key in ["x/1", "x/2", "y"] {
+        created.push((key, create(&t, &bucket, key).await));
+    }
+    let inside = list_uploads(&t, &bucket, None, Some("/"), Some("x/1"), None, None).await;
+    let before = list_uploads(&t, &bucket, None, Some("/"), Some("a"), None, None).await;
+    for (key, id) in &created {
+        abort(&t, &bucket, key, id).await;
+    }
+    t.destroy_bucket(&bucket).await;
+
+    assert!(common_prefixes(&inside).is_empty());
+    assert_eq!(upload_keys(&inside), ["y"]);
+    assert_eq!(common_prefixes(&before), ["x/"]);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+#[tokio::test]
+async fn list_uploads_encoding_type_url() {
+    let t = case("list_uploads_encoding_type_url").await;
+    let bucket = t.fresh_bucket().await;
+    let key = "sp ace/\u{fc}+";
+    let first = create(&t, &bucket, key).await;
+    let second = create(&t, &bucket, key).await;
+    let z = create(&t, &bucket, "sp ace/\u{fd}").await;
+    let keyed = t
+        .client
+        .list_multipart_uploads()
+        .bucket(&bucket)
+        .prefix("sp ace/")
+        .key_marker("sp ace/")
+        .max_uploads(1)
+        .encoding_type(EncodingType::Url)
+        .send()
+        .await
+        .unwrap();
+    let grouped = t
+        .client
+        .list_multipart_uploads()
+        .bucket(&bucket)
+        .prefix("sp ace/")
+        .delimiter("\u{fc}")
+        .max_uploads(1)
+        .encoding_type(EncodingType::Url)
+        .send()
+        .await
+        .unwrap();
+    for (k, id) in [(key, &first), (key, &second), ("sp ace/\u{fd}", &z)] {
+        abort(&t, &bucket, k, id).await;
+    }
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(keyed.encoding_type(), Some(&EncodingType::Url));
+    assert_eq!(keyed.prefix(), Some("sp%20ace/"));
+    assert_eq!(keyed.key_marker(), Some("sp%20ace/"));
+    assert_eq!(
+        upload_pairs(&keyed),
+        [("sp%20ace/%C3%BC%2B".to_owned(), first.clone())]
+    );
+    assert_eq!(keyed.next_key_marker(), Some("sp%20ace/%C3%BC%2B"));
+    assert_eq!(keyed.next_upload_id_marker(), Some(first.as_str()));
+
+    assert_eq!(grouped.delimiter(), Some("%C3%BC"));
+    assert_eq!(common_prefixes(&grouped), ["sp%20ace/%C3%BC"]);
+    assert_eq!(grouped.next_key_marker(), Some("sp%20ace/%C3%BC"));
+    assert_eq!(grouped.next_upload_id_marker(), None);
+}
+
+#[tokio::test]
+async fn finished_uploads_are_not_listed() {
+    let t = case("finished_uploads_are_not_listed").await;
+    let bucket = t.fresh_bucket().await;
+    let completed = create(&t, &bucket, "done").await;
+    let etag = upload_part(&t, &bucket, "done", &completed, 1, b"x".to_vec()).await;
+    t.client
+        .complete_multipart_upload()
+        .bucket(&bucket)
+        .key("done")
+        .upload_id(&completed)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .parts(CompletedPart::builder().part_number(1).e_tag(etag).build())
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    let aborted = create(&t, &bucket, "gone").await;
+    abort(&t, &bucket, "gone", &aborted).await;
+    let open = create(&t, &bucket, "open").await;
+    let listed = list_uploads(&t, &bucket, None, None, None, None, None).await;
+    abort(&t, &bucket, "open", &open).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(upload_pairs(&listed), [("open".to_owned(), open)]);
 }

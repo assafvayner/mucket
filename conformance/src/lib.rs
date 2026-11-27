@@ -220,6 +220,43 @@ impl Target {
     }
 
     pub async fn destroy_bucket(&self, name: &str) {
+        let mut open = Vec::new();
+        let (mut key_marker, mut id_marker): (Option<String>, Option<String>) = (None, None);
+        loop {
+            let page = self
+                .client
+                .list_multipart_uploads()
+                .bucket(name)
+                .set_key_marker(key_marker.take())
+                .set_upload_id_marker(id_marker.take())
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("listing uploads of {name}: {e:?}"));
+            for upload in page.uploads() {
+                open.push((
+                    upload.key().expect("listed upload has a key").to_owned(),
+                    upload
+                        .upload_id()
+                        .expect("listed upload has an id")
+                        .to_owned(),
+                ));
+            }
+            if page.is_truncated() != Some(true) {
+                break;
+            }
+            key_marker = page.next_key_marker().map(str::to_owned);
+            id_marker = page.next_upload_id_marker().map(str::to_owned);
+        }
+        for (key, id) in open {
+            self.client
+                .abort_multipart_upload()
+                .bucket(name)
+                .key(&key)
+                .upload_id(&id)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("aborting upload of {name}/{key}: {e:?}"));
+        }
         let mut pages = self
             .client
             .list_objects_v2()

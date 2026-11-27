@@ -3,8 +3,9 @@ use s3s::dto::{
     AbortMultipartUploadInput, CompleteMultipartUploadInput, CreateMultipartUploadInput,
     DeleteBucketTaggingInput, DeleteObjectInput, DeleteObjectTaggingInput, DeleteObjectsInput,
     GetBucketTaggingInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
-    ListObjectsInput, ListObjectsV2Input, ListPartsInput, ObjectCannedACL, PutBucketTaggingInput,
-    PutObjectInput, PutObjectTaggingInput, ServerSideEncryption, UploadPartInput,
+    ListMultipartUploadsInput, ListObjectsInput, ListObjectsV2Input, ListPartsInput,
+    ObjectCannedACL, PutBucketTaggingInput, PutObjectInput, PutObjectTaggingInput,
+    ServerSideEncryption, UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
 
@@ -125,6 +126,11 @@ pub fn check_upload_part(input: &UploadPartInput) -> S3Result<()> {
 pub fn check_list_parts(input: &ListPartsInput) -> S3Result<()> {
     reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject_sse_c!(input)?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")
+}
+
+pub fn check_list_multipart_uploads(input: &ListMultipartUploadsInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 

@@ -13,7 +13,7 @@ pub use blob::{BlobWriter, GcReport, PendingBlob};
 pub use bucket::Bucket;
 pub use error::StoreError;
 pub use list::{ListPage, ListQuery};
-pub use multipart::{Completion, NewPart, PartInfo, Upload};
+pub use multipart::{Completion, NewPart, PartInfo, Upload, UploadListPage, UploadListQuery};
 pub use object::{ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, WriteCondition};
 pub use open::{Store, StoreOptions};
 pub use reader::{ObjectReader, ObjectStream};

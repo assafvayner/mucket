@@ -102,7 +102,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("ListBucketMetricsConfigurations", Support::NotImplemented),
     ("ListBuckets", Support::Implemented),
     ("ListDirectoryBuckets", Support::NotImplemented),
-    ("ListMultipartUploads", Support::NotImplemented),
+    ("ListMultipartUploads", Support::Implemented),
     ("ListObjectAnnotations", Support::NotImplemented),
     ("ListObjectVersions", Support::NotImplemented),
     ("ListObjects", Support::Implemented),
@@ -228,6 +228,7 @@ mod tests {
             "UploadPart",
             "AbortMultipartUpload",
             "ListParts",
+            "ListMultipartUploads",
             "CompleteMultipartUpload",
         ] {
             assert_eq!(support(op), Some(Support::Implemented), "{op}");

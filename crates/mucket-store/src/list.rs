@@ -36,13 +36,13 @@ pub struct ListPage {
 }
 
 #[derive(Clone)]
-struct Cursor {
-    bytes: Vec<u8>,
-    inclusive: bool,
+pub(crate) struct Cursor {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) inclusive: bool,
 }
 
 impl Cursor {
-    fn after(key: &str) -> Self {
+    pub(crate) fn after(key: &str) -> Self {
         Self {
             bytes: key.as_bytes().to_vec(),
             inclusive: false,
@@ -80,7 +80,7 @@ impl Cursor {
     }
 }
 
-fn successor(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn successor(bytes: &[u8]) -> Option<Vec<u8>> {
     let end = bytes.iter().rposition(|&b| b != 0xFF)?;
     let mut out = bytes[..=end].to_vec();
     out[end] += 1;
@@ -89,7 +89,7 @@ fn successor(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// A common prefix that `after` lies at or inside is not greater than
 /// `after`, so S3 omits it: seek past its whole subtree.
-fn start_after_cursor(prefix: &str, delimiter: Option<&str>, after: &str) -> Cursor {
+pub(crate) fn start_after_cursor(prefix: &str, delimiter: Option<&str>, after: &str) -> Cursor {
     let Some(delim) = delimiter else {
         return Cursor::after(after);
     };
@@ -109,7 +109,7 @@ fn start_after_cursor(prefix: &str, delimiter: Option<&str>, after: &str) -> Cur
     }
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 

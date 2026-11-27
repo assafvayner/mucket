@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use futures_util::TryStreamExt as _;
 use mucket_store::{
     Bucket, ChecksumKind, Completion, NewPart, ObjectMeta, PartInfo, Store, StoreError,
-    StoreOptions, StoredChecksum, Upload, WriteCondition,
+    StoreOptions, StoredChecksum, Upload, UploadListQuery, WriteCondition,
 };
 
 const GRACE: Duration = Duration::from_secs(3600);
@@ -615,4 +615,185 @@ async fn reopen_between_every_step_preserves_state() {
     }
     assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
     assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 2);
+}
+
+fn upload_keys(page: &mucket_store::UploadListPage) -> Vec<&str> {
+    page.uploads.iter().map(|u| u.key.as_str()).collect()
+}
+
+#[tokio::test]
+async fn list_uploads_orders_and_pages() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let mut ids = Vec::new();
+    for key in ["b", "a", "a", "x/1", "x/2"] {
+        ids.push(create(&s, &b, key).await.upload_id);
+    }
+    let all = s
+        .list_uploads(
+            &b,
+            UploadListQuery {
+                max_uploads: 1000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_keys(&all), ["a", "a", "b", "x/1", "x/2"]);
+    let listed: Vec<&str> = all.uploads.iter().map(|u| u.upload_id.as_str()).collect();
+    assert_eq!(listed, [&ids[1], &ids[2], &ids[0], &ids[3], &ids[4]]);
+    assert!(!all.is_truncated);
+    assert!(all.next_key_marker.is_none() && all.next_upload_id_marker.is_none());
+
+    let mut seen = Vec::new();
+    let (mut key_marker, mut id_marker) = (None, None);
+    loop {
+        let page = s
+            .list_uploads(
+                &b,
+                UploadListQuery {
+                    key_marker: key_marker.clone(),
+                    upload_id_marker: id_marker.clone(),
+                    max_uploads: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        seen.extend(page.uploads.iter().map(|u| u.upload_id.clone()));
+        if !page.is_truncated {
+            break;
+        }
+        key_marker = page.next_key_marker;
+        id_marker = page.next_upload_id_marker;
+    }
+    assert_eq!(seen, [1, 2, 0, 3, 4].map(|i| ids[i].clone()));
+
+    let grouped = s
+        .list_uploads(
+            &b,
+            UploadListQuery {
+                delimiter: Some("/".to_owned()),
+                max_uploads: 1000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_keys(&grouped), ["a", "a", "b"]);
+    assert_eq!(grouped.common_prefixes, ["x/"]);
+}
+
+#[tokio::test]
+async fn list_uploads_markers_and_prefix_skip() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let mut ids = Vec::new();
+    for key in ["a", "a", "b", "x/1", "x/2", "y"] {
+        ids.push(create(&s, &b, key).await.upload_id);
+    }
+    let query =
+        |key_marker: &str, id_marker: Option<&str>, delimiter: Option<&str>| UploadListQuery {
+            key_marker: Some(key_marker.to_owned()),
+            upload_id_marker: id_marker.map(str::to_owned),
+            delimiter: delimiter.map(str::to_owned),
+            max_uploads: 1000,
+            ..Default::default()
+        };
+
+    let page = s.list_uploads(&b, query("a", None, None)).await.unwrap();
+    assert_eq!(upload_keys(&page), ["b", "x/1", "x/2", "y"]);
+
+    let page = s
+        .list_uploads(&b, query("a", Some(&ids[0]), None))
+        .await
+        .unwrap();
+    assert_eq!(upload_keys(&page), ["a", "b", "x/1", "x/2", "y"]);
+    assert_eq!(page.uploads[0].upload_id, ids[1]);
+
+    let alone = UploadListQuery {
+        upload_id_marker: Some(ids[0].clone()),
+        max_uploads: 1000,
+        ..Default::default()
+    };
+    assert_eq!(
+        upload_keys(&s.list_uploads(&b, alone).await.unwrap()).len(),
+        6
+    );
+
+    let page = s
+        .list_uploads(&b, query("x/1", None, Some("/")))
+        .await
+        .unwrap();
+    assert_eq!(upload_keys(&page), ["y"]);
+    assert!(page.common_prefixes.is_empty());
+
+    let page = s
+        .list_uploads(&b, query("b", None, Some("/")))
+        .await
+        .unwrap();
+    assert_eq!(upload_keys(&page), ["y"]);
+    assert_eq!(page.common_prefixes, ["x/"]);
+}
+
+#[tokio::test]
+async fn list_uploads_prefix_pages_and_zero() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    for key in ["a", "x/1", "x/2", "x/3", "y/1", "y/2"] {
+        create(&s, &b, key).await;
+    }
+    let page = s
+        .list_uploads(
+            &b,
+            UploadListQuery {
+                delimiter: Some("/".to_owned()),
+                max_uploads: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_keys(&page), ["a"]);
+    assert_eq!(page.common_prefixes, ["x/"]);
+    assert!(page.is_truncated);
+    assert_eq!(page.next_key_marker.as_deref(), Some("x/"));
+    assert_eq!(page.next_upload_id_marker, None);
+
+    let page = s
+        .list_uploads(
+            &b,
+            UploadListQuery {
+                delimiter: Some("/".to_owned()),
+                key_marker: page.next_key_marker,
+                max_uploads: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.common_prefixes, ["y/"]);
+    assert!(!page.is_truncated);
+
+    let page = s
+        .list_uploads(
+            &b,
+            UploadListQuery {
+                prefix: "x/".to_owned(),
+                max_uploads: 1000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_keys(&page), ["x/1", "x/2", "x/3"]);
+
+    let page = s
+        .list_uploads(&b, UploadListQuery::default())
+        .await
+        .unwrap();
+    assert!(page.uploads.is_empty() && !page.is_truncated);
 }

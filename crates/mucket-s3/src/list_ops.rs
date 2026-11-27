@@ -13,7 +13,7 @@ use crate::{MucketS3, OWNER_DISPLAY_NAME, OWNER_ID};
 
 const MAX_KEYS_LIMIT: i32 = 1000;
 
-fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for byte in s.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
@@ -44,7 +44,7 @@ fn list_object(version: ObjectVersion, owner: Option<&Owner>, encode: bool) -> O
     }
 }
 
-fn parse_encoding(encoding_type: Option<&EncodingType>) -> S3Result<bool> {
+pub(crate) fn parse_encoding(encoding_type: Option<&EncodingType>) -> S3Result<bool> {
     match encoding_type.map(EncodingType::as_str) {
         None => Ok(false),
         Some(EncodingType::URL) => Ok(true),

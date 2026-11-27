@@ -523,10 +523,49 @@ verified = false
 ops = ["CreateMultipartUpload", "UploadPart", "DeleteBucket"]
 verified = false
 
-[multipart_unsupported_inputs_are_501]
-ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload"]
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+[list_uploads_order_and_shape]
+ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
-deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for x-amz-checksum-algorithm and x-amz-checksum-type, SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on CompleteMultipartUpload for part and object checksums, and on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer; AWS applies them"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+[list_uploads_pagination]
+ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
+verified = false
+
+# unverified: S3 behavior for max-uploads=0 is assumed to match ListObjects max-keys=0 (empty page, not truncated)
+[list_uploads_max_uploads_zero]
+ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+[list_uploads_prefix_and_delimiter]
+ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+[key_marker_alone_skips_that_key]
+ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
+verified = false
+
+# unverified: a common prefix at or before the key-marker is assumed to be skipped, as ListObjectsV2 start-after does
+[list_uploads_delimiter_skips_prefix_at_key_marker]
+ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+[list_uploads_encoding_type_url]
+ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
+verified = false
+
+[finished_uploads_are_not_listed]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
+verified = false
+
+[multipart_unsupported_inputs_are_501]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload", "ListMultipartUploads"]
+verified = false
+deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for x-amz-checksum-algorithm and x-amz-checksum-type, SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on CompleteMultipartUpload for part and object checksums, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them"
 
 [complete_and_read_back]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject", "ListObjectsV2", "ListParts"]

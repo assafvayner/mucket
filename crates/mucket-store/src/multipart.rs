@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use crate::blob::{PendingBlob, blob_path, blocking};
 use crate::bucket::{Bucket, ensure_bucket, now_ms};
 use crate::error::StoreError;
+use crate::list::{Cursor, find, start_after_cursor, successor};
 use crate::object::{
     COLUMNS, ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, VersionRow, WriteCondition,
     check_condition, from_ms, from_row, hex, insert_version, json_map, next_seq, remove_latest,
@@ -36,6 +37,89 @@ pub struct PartInfo {
     pub checksum: Option<String>,
     /// Base64 CRC64NVME of the part, always computed.
     pub crc64nvme: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UploadListQuery {
+    pub prefix: String,
+    pub delimiter: Option<String>,
+    pub key_marker: Option<String>,
+    pub upload_id_marker: Option<String>,
+    pub max_uploads: u32,
+}
+
+#[derive(Debug)]
+pub struct UploadListPage {
+    pub uploads: Vec<Upload>,
+    pub common_prefixes: Vec<String>,
+    pub is_truncated: bool,
+    pub next_key_marker: Option<String>,
+    pub next_upload_id_marker: Option<String>,
+}
+
+const UPLOAD_ID_COLUMN: usize = 8;
+const KEY_COLUMN: usize = 9;
+const FIRST_UPLOAD_BATCH: usize = 2;
+const MAX_UPLOAD_BATCH: usize = 256;
+
+enum UploadEntry {
+    Upload(Box<Upload>),
+    Prefix(String),
+}
+
+/// Rows strictly after `(key, upload_id)` when `upload_id` is set, else as the cursor says.
+struct UploadLower {
+    cursor: Cursor,
+    upload_id: Option<String>,
+}
+
+fn utf8_column(row: &Row<'_>, idx: usize, ty: Type) -> rusqlite::Result<String> {
+    let bytes: Vec<u8> = row.get(idx)?;
+    String::from_utf8(bytes)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(idx, ty, Box::new(e)))
+}
+
+fn fetch_uploads(
+    conn: &Connection,
+    bucket_id: i64,
+    lower: &UploadLower,
+    upper: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<Upload>, StoreError> {
+    let bound = match (&lower.upload_id, lower.cursor.inclusive) {
+        (Some(_), _) => "(key, upload_id) > (:lower, :after_id)",
+        (None, true) => "key >= :lower",
+        (None, false) => "key > :lower",
+    };
+    let range = if upper.is_some() {
+        "AND key < :upper"
+    } else {
+        ""
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {UPLOAD_COLUMNS}, upload_id, key FROM uploads INDEXED BY uploads_by_key \
+         WHERE bucket_id = :bucket AND {bound} {range} ORDER BY key, upload_id LIMIT :limit"
+    ))?;
+    let limit = limit as i64;
+    let mut named: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+        (":bucket", &bucket_id),
+        (":lower", &lower.cursor.bytes),
+        (":limit", &limit),
+    ];
+    if let Some(id) = &lower.upload_id {
+        named.push((":after_id", id));
+    }
+    if let Some(upper) = &upper {
+        named.push((":upper", upper));
+    }
+    let mut rows = stmt.query(named.as_slice())?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(UPLOAD_ID_COLUMN)?;
+        let key = utf8_column(row, KEY_COLUMN, Type::Blob)?;
+        out.push(upload_from_row(&id, &key, row)?);
+    }
+    Ok(out)
 }
 
 pub struct NewPart {
@@ -344,6 +428,138 @@ impl Store {
         }
         tracing::debug!(bucket = %bucket.name, key, upload_id, parts = blob_ids.len(), "multipart upload aborted");
         Ok(())
+    }
+
+    /// Uploads in `(key, upload id)` order, which is initiation order within a key. Uploads and
+    /// common prefixes together are limited to `q.max_uploads`; rows are read in small batches
+    /// and a common prefix is skipped without scanning its children.
+    pub async fn list_uploads(
+        &self,
+        bucket: &Bucket,
+        q: UploadListQuery,
+    ) -> Result<UploadListPage, StoreError> {
+        let mut page = UploadListPage {
+            uploads: Vec::new(),
+            common_prefixes: Vec::new(),
+            is_truncated: false,
+            next_key_marker: None,
+            next_upload_id_marker: None,
+        };
+        if q.max_uploads == 0 {
+            return Ok(page);
+        }
+        let delimiter = q.delimiter.clone().filter(|d| !d.is_empty());
+        let mut lower = match &q.key_marker {
+            Some(marker) => {
+                let cursor = start_after_cursor(&q.prefix, delimiter.as_deref(), marker);
+                let upload_id = q
+                    .upload_id_marker
+                    .clone()
+                    .filter(|_| !cursor.inclusive && cursor.bytes == marker.as_bytes());
+                UploadLower { cursor, upload_id }
+            }
+            None => UploadLower {
+                cursor: Cursor {
+                    bytes: Vec::new(),
+                    inclusive: true,
+                },
+                upload_id: None,
+            },
+        };
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let name = bucket.name.clone();
+        let page = self
+            .inner
+            .db
+            .read(move |conn| {
+                let prefix = q.prefix.as_bytes();
+                if lower.cursor.bytes.as_slice() < prefix {
+                    lower = UploadLower {
+                        cursor: Cursor {
+                            bytes: prefix.to_vec(),
+                            inclusive: true,
+                        },
+                        upload_id: None,
+                    };
+                }
+                let upper = successor(prefix);
+                let tx = conn.transaction()?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
+                let max = q.max_uploads as usize;
+                let mut emitted = 0usize;
+                let mut last: Option<(String, Option<String>)> = None;
+                'scan: loop {
+                    let batch = ((emitted + 1) * 2).clamp(FIRST_UPLOAD_BATCH, MAX_UPLOAD_BATCH);
+                    let rows = fetch_uploads(&tx, bucket_id, &lower, upper.as_deref(), batch)?;
+                    let exhausted = rows.len() < batch;
+                    let mut reseek = None;
+                    for upload in rows {
+                        let entry = match &delimiter {
+                            Some(delim) => {
+                                match find(&upload.key.as_bytes()[prefix.len()..], delim.as_bytes())
+                                {
+                                    Some(at) => UploadEntry::Prefix(
+                                        upload.key[..prefix.len() + at + delim.len()].to_owned(),
+                                    ),
+                                    None => UploadEntry::Upload(Box::new(upload)),
+                                }
+                            }
+                            None => UploadEntry::Upload(Box::new(upload)),
+                        };
+                        if emitted == max {
+                            page.is_truncated = true;
+                            if let Some((key, id)) = last.take() {
+                                page.next_key_marker = Some(key);
+                                page.next_upload_id_marker = id;
+                            }
+                            break 'scan;
+                        }
+                        emitted += 1;
+                        match entry {
+                            UploadEntry::Upload(u) => {
+                                lower = UploadLower {
+                                    cursor: Cursor::after(&u.key),
+                                    upload_id: Some(u.upload_id.clone()),
+                                };
+                                last = Some((u.key.clone(), Some(u.upload_id.clone())));
+                                page.uploads.push(*u);
+                            }
+                            UploadEntry::Prefix(cp) => {
+                                let next = successor(cp.as_bytes())
+                                    .ok_or(StoreError::InvalidContinuationToken)?;
+                                last = Some((cp.clone(), None));
+                                page.common_prefixes.push(cp);
+                                reseek = Some(next);
+                                break;
+                            }
+                        }
+                    }
+                    match reseek {
+                        Some(bytes) => {
+                            lower = UploadLower {
+                                cursor: Cursor {
+                                    bytes,
+                                    inclusive: true,
+                                },
+                                upload_id: None,
+                            };
+                        }
+                        None if exhausted => break,
+                        None => {}
+                    }
+                }
+                Ok(page)
+            })
+            .await?;
+        tracing::debug!(
+            bucket = %name,
+            uploads = page.uploads.len(),
+            common_prefixes = page.common_prefixes.len(),
+            truncated = page.is_truncated,
+            "listed multipart uploads"
+        );
+        Ok(page)
     }
 
     /// Up to `max` parts numbered above `after`, in order; the flag says whether more follow.

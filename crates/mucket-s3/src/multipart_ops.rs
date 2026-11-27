@@ -4,31 +4,34 @@ use std::fmt::Write as _;
 use http::header::HOST;
 use mucket_store::{
     Bucket, ChecksumKind, Completion, NewPart, ObjectVersion, PartInfo, StoreError, StoredChecksum,
+    Upload, UploadListQuery,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use s3s::crypto::{Checksum as _, Md5};
 use s3s::dto::{
-    AbortMultipartUploadInput, AbortMultipartUploadOutput, CompleteMultipartUploadInput,
-    CompleteMultipartUploadOutput, CreateMultipartUploadInput, CreateMultipartUploadOutput, ETag,
-    Initiator, ListPartsInput, ListPartsOutput, Part, StorageClass, UploadPartInput,
-    UploadPartOutput,
+    AbortMultipartUploadInput, AbortMultipartUploadOutput, ChecksumAlgorithm, ChecksumType,
+    CommonPrefix, CompleteMultipartUploadInput, CompleteMultipartUploadOutput,
+    CreateMultipartUploadInput, CreateMultipartUploadOutput, ETag, Initiator,
+    ListMultipartUploadsInput, ListMultipartUploadsOutput, ListPartsInput, ListPartsOutput,
+    MultipartUpload, Part, StorageClass, UploadPartInput, UploadPartOutput,
 };
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
 use crate::checksum::{self, Algo, HeaderChecksums, set_output_checksum};
 use crate::error::to_s3_error;
-use crate::list_ops::bucket_owner;
+use crate::list_ops::{bucket_owner, parse_encoding, url_encode};
 use crate::object_headers::{ObjectHeaders, whole_seconds, write_condition};
 use crate::object_ops::{Ingested, MAX_KEY_LEN, header_tags, ingest_body, object_meta};
 use crate::storage_class::stored_storage_class;
 use crate::unsupported::{
     check_abort_multipart_upload, check_complete_multipart_upload, check_create_multipart_upload,
-    check_list_parts, check_upload_part,
+    check_list_multipart_uploads, check_list_parts, check_upload_part,
 };
 
 const MAX_PART_NUMBER: u32 = 10_000;
 const MAX_PARTS: i32 = 1000;
+const MAX_UPLOADS: i32 = 1000;
 const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
 const MAX_OBJECT_SIZE: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 
@@ -222,6 +225,99 @@ pub(crate) async fn list_parts(
             parts
                 .into_iter()
                 .map(|part| listed_part(part, algo))
+                .collect(),
+        ),
+        ..Default::default()
+    }))
+}
+
+fn listed_upload(upload: Upload, encode: bool) -> MultipartUpload {
+    let owner = bucket_owner();
+    MultipartUpload {
+        checksum_algorithm: upload
+            .checksum
+            .as_ref()
+            .map(|(algo, _)| ChecksumAlgorithm::from(algo.clone())),
+        checksum_type: upload
+            .checksum
+            .as_ref()
+            .map(|(_, kind)| ChecksumType::from(kind.as_str().to_owned())),
+        initiated: Some(whole_seconds(upload.initiated)),
+        initiator: Some(Initiator {
+            display_name: owner.display_name.clone(),
+            id: owner.id.clone(),
+        }),
+        key: Some(if encode {
+            url_encode(&upload.key)
+        } else {
+            upload.key
+        }),
+        owner: Some(owner),
+        storage_class: Some(StorageClass::from(
+            upload
+                .meta
+                .storage_class
+                .unwrap_or_else(|| StorageClass::STANDARD.to_owned()),
+        )),
+        upload_id: Some(upload.upload_id),
+    }
+}
+
+pub(crate) async fn list_multipart_uploads(
+    s3: &MucketS3,
+    req: S3Request<ListMultipartUploadsInput>,
+) -> S3Result<S3Response<ListMultipartUploadsOutput>> {
+    let input = req.input;
+    check_list_multipart_uploads(&input)?;
+    let encode = parse_encoding(input.encoding_type.as_ref())?;
+    let max_uploads = non_negative(input.max_uploads, MAX_UPLOADS, "max-uploads")?.min(MAX_UPLOADS);
+    let bucket = s3
+        .store
+        .get_bucket(&input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    let prefix = input.prefix.unwrap_or_default();
+    let delimiter = input.delimiter.filter(|d| !d.is_empty());
+    let key_marker = input.key_marker.filter(|m| !m.is_empty());
+    let upload_id_marker = input.upload_id_marker.filter(|m| !m.is_empty());
+    let page = s3
+        .store
+        .list_uploads(
+            &bucket,
+            UploadListQuery {
+                prefix: prefix.clone(),
+                delimiter: delimiter.clone(),
+                key_marker: key_marker.clone(),
+                upload_id_marker: upload_id_marker.clone(),
+                max_uploads: max_uploads as u32,
+            },
+        )
+        .await
+        .map_err(to_s3_error)?;
+    let text = |s: String| if encode { url_encode(&s) } else { s };
+    Ok(S3Response::new(ListMultipartUploadsOutput {
+        bucket: Some(input.bucket),
+        prefix: Some(text(prefix)),
+        delimiter: delimiter.map(text),
+        key_marker: Some(text(key_marker.unwrap_or_default())),
+        upload_id_marker: Some(upload_id_marker.unwrap_or_default()),
+        next_key_marker: page.next_key_marker.map(text),
+        next_upload_id_marker: page.next_upload_id_marker,
+        max_uploads: Some(max_uploads),
+        is_truncated: Some(page.is_truncated),
+        encoding_type: input.encoding_type,
+        uploads: Some(
+            page.uploads
+                .into_iter()
+                .map(|u| listed_upload(u, encode))
+                .collect(),
+        ),
+        common_prefixes: Some(
+            page.common_prefixes
+                .into_iter()
+                .map(|p| CommonPrefix {
+                    prefix: Some(text(p)),
+                })
                 .collect(),
         ),
         ..Default::default()
