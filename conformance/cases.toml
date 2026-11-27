@@ -463,14 +463,19 @@ verified = false
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning", "DeleteObject"]
 verified = false
 
-# unverified: a malformed versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
+# unverified: a malformed or empty versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
 [tagging_version_id_errors]
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning"]
 verified = false
 
 # unverified: in a never-versioned bucket x-amz-version-id is absent unless versionId=null was sent
 [tagging_in_unversioned_bucket_with_null]
-ops = ["PutObjectTagging", "GetObjectTagging", "PutObject"]
+ops = ["PutObjectTagging", "GetObjectTagging", "DeleteObjectTagging", "PutObject"]
+verified = false
+
+# unverified: in a Suspended bucket every tagging response on the null version carries x-amz-version-id: null, with or without versionId=null
+[tagging_null_version_in_suspended_bucket]
+ops = ["PutObjectTagging", "GetObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
@@ -844,7 +849,7 @@ verified = false
 ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning", "DeleteObject"]
 verified = false
 
-# unverified: a malformed versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
+# unverified: a malformed or empty versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
 [attributes_version_id_errors]
 ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning"]
 verified = false
@@ -1001,7 +1006,7 @@ verified = false
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
 
-# unverified: IllegalVersioningConfigurationException for a missing Status, MalformedXML for an unknown, empty or lowercase one, MissingRequestBodyError for an empty body
+# unverified: AWS is assumed to answer 400 IllegalVersioningConfigurationException for a missing Status, 400 MalformedXML for an unknown, empty or lowercase (enabled) Status, and 400 MissingRequestBodyError (the code s3s gives) for an empty body
 [versioning_invalid_configurations]
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
@@ -1122,9 +1127,9 @@ ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
 deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
-# unverified: whether S3 reads a trailing checksum on PutBucketVersioning and PutBucketTagging; Mucket answers 501
+# unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging and DeleteObjects; Mucket answers 501
 [xml_body_trailer_is_501]
-ops = ["PutBucketVersioning", "PutBucketTagging", "GetBucketVersioning", "GetBucketTagging"]
+ops = ["PutBucketVersioning", "PutBucketTagging", "PutObjectTagging", "DeleteObjects", "GetBucketVersioning", "GetBucketTagging", "GetObjectTagging", "PutObject", "HeadObject"]
 verified = false
 deviation = "xml-body-trailer-unsupported: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging and DeleteObjects (trailing checksums on XML request bodies are not implemented); S3 behavior unverified"
 
@@ -1190,8 +1195,13 @@ ops = ["PutObject", "PutBucketVersioning", "DeleteObject", "ListObjectVersions"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-# unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned
+# unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned; only a literal ?versionId= after the key selects a version, so bkt/k?x=1&versionId=V names the key k?x=1&versionId=V
 [copy_specific_source_version]
+ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning"]
+verified = false
+
+# unverified: x-amz-copy-source-if-match is checked against the version named by the source versionId, not the latest
+[copy_source_conditionals_use_the_addressed_version]
 ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning"]
 verified = false
 
@@ -1206,7 +1216,7 @@ ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning", "ListObjec
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectCOPY.html
-# unverified: 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed versionId
+# unverified: 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed or empty versionId
 [copy_source_delete_marker]
 ops = ["PutObject", "CopyObject", "DeleteObject", "HeadObject", "PutBucketVersioning", "ListObjectVersions"]
 verified = false
@@ -1227,7 +1237,7 @@ verified = false
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
 verified = false
 
-# unverified: a retried Complete answers the ETag and version id of the version the first Complete created, even after a newer version, and creates no version
+# unverified: a retried Complete answers the ETag and version id of the version the first Complete created, even after a newer version, and creates no version; its x-amz-version-id presence follows the bucket's current state, so a retry after versioning was enabled answers null where the first answer had no header
 [retried_complete_in_versioned_bucket]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
 verified = false

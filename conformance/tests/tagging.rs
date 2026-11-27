@@ -1,10 +1,12 @@
 use std::collections::BTreeSet;
+use std::time::Duration;
 
-use aws_sdk_s3::types::{Tag, Tagging};
+use aws_sdk_s3::types::{BucketVersioningStatus, Tag, Tagging};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{
-    Listed, RawResponse, Target, all_versions, case, put, put_version, versioned_bucket,
+    Listed, RawResponse, Target, all_versions, case, put, put_version, set_versioning,
+    versioned_bucket,
 };
 use http::{HeaderMap, Method, StatusCode};
 use mucket_s3::digest_body;
@@ -457,15 +459,15 @@ async fn tagging_addresses_a_version() {
     let v1 = put_version(&t, &bucket, "k", b"one").await;
     let v2 = put_version(&t, &bucket, "k", b"two").await;
     let before = all_versions(&t, &bucket).await;
+    let v1_path = format!("/{bucket}/k?versionId={v1}");
+    let head_before = t.raw().request(Method::HEAD, &v1_path).send().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let tagging_v1 = format!("/{bucket}/k?tagging&versionId={v1}");
     let put = put_tagging(&t, &tagging_v1, &[("a", "1")]).await;
+    let head_after = t.raw().request(Method::HEAD, &v1_path).send().await;
     let tagged_v1 = version_tags(&t, &bucket, "k", Some(&v1)).await;
     let latest = version_tags(&t, &bucket, "k", None).await;
-    let get_v1 = t
-        .raw()
-        .request(Method::GET, &format!("/{bucket}/k?versionId={v1}"))
-        .send()
-        .await;
+    let get_v1 = t.raw().request(Method::GET, &v1_path).send().await;
     let get_latest = t
         .raw()
         .request(Method::GET, &format!("/{bucket}/k"))
@@ -481,6 +483,13 @@ async fn tagging_addresses_a_version() {
     assert_eq!(tagged_v1, (pairs(&[("a", "1")]), Some(v1.clone())));
     assert_eq!(latest, (BTreeSet::new(), Some(v2.clone())));
     assert_eq!(get_v1.header("x-amz-tagging-count"), Some("1"));
+    assert_eq!(head_after.status, StatusCode::OK);
+    assert_eq!(head_after.header("x-amz-tagging-count"), None);
+    assert!(head_before.header("last-modified").is_some());
+    assert_eq!(
+        head_after.header("last-modified"),
+        head_before.header("last-modified")
+    );
     assert_eq!(get_latest.header("x-amz-tagging-count"), None);
     assert_eq!(delete.status, StatusCode::NO_CONTENT);
     assert_eq!(delete.header("x-amz-version-id"), Some(v1.as_str()));
@@ -549,7 +558,7 @@ async fn tagging_on_delete_marker() {
     }
 }
 
-// unverified: a malformed versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
+// unverified: a malformed or empty versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
 #[tokio::test]
 async fn tagging_version_id_errors() {
     let t = case("tagging_version_id_errors").await;
@@ -557,19 +566,27 @@ async fn tagging_version_id_errors() {
     put(&t, &bucket, "k", b"data").await;
     let other_id = put_version(&t, &bucket, "other", b"y").await;
     let malformed = format!("/{bucket}/k?tagging&versionId=abc");
+    let empty = format!("/{bucket}/k?tagging&versionId=");
     let foreign = format!("/{bucket}/k?tagging&versionId={other_id}");
     let mut results = Vec::new();
     for method in [Method::GET, Method::PUT, Method::DELETE] {
         let bad = tagging_raw(&t, method.clone(), &malformed).await;
+        let blank = tagging_raw(&t, method.clone(), &empty).await;
         let unknown = tagging_raw(&t, method.clone(), &foreign).await;
-        results.push((method, bad, unknown));
+        results.push((method, bad, blank, unknown));
     }
     t.destroy_bucket(&bucket).await;
 
-    for (method, bad, unknown) in results {
+    for (method, bad, blank, unknown) in results {
         assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{method}");
         assert_eq!(
             bad.error_code().as_deref(),
+            Some("InvalidArgument"),
+            "{method}"
+        );
+        assert_eq!(blank.status, StatusCode::BAD_REQUEST, "{method}");
+        assert_eq!(
+            blank.error_code().as_deref(),
             Some("InvalidArgument"),
             "{method}"
         );
@@ -589,13 +606,12 @@ async fn tagging_in_unversioned_bucket_with_null() {
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"data").await;
     let plain = put_tagging(&t, &format!("/{bucket}/k?tagging"), &[("a", "1")]).await;
-    let null = put_tagging(
-        &t,
-        &format!("/{bucket}/k?tagging&versionId=null"),
-        &[("b", "2")],
-    )
-    .await;
+    let null_path = format!("/{bucket}/k?tagging&versionId=null");
+    let null = put_tagging(&t, &null_path, &[("b", "2")]).await;
     let tags = object_tags(&t, &bucket, "k").await;
+    let get_null = version_tags(&t, &bucket, "k", Some("null")).await;
+    let delete_null = t.raw().request(Method::DELETE, &null_path).send().await;
+    let after_delete = object_tags(&t, &bucket, "k").await;
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(plain.status, StatusCode::OK);
@@ -603,4 +619,33 @@ async fn tagging_in_unversioned_bucket_with_null() {
     assert_eq!(null.status, StatusCode::OK);
     assert_eq!(null.header("x-amz-version-id"), Some("null"));
     assert_eq!(tags, pairs(&[("b", "2")]));
+    assert_eq!(get_null, (pairs(&[("b", "2")]), Some("null".to_owned())));
+    assert_eq!(delete_null.status, StatusCode::NO_CONTENT);
+    assert_eq!(delete_null.header("x-amz-version-id"), Some("null"));
+    assert!(after_delete.is_empty());
+}
+
+// unverified: in a Suspended bucket every tagging response on the null version carries x-amz-version-id: null, with or without versionId=null
+#[tokio::test]
+async fn tagging_null_version_in_suspended_bucket() {
+    let t = case("tagging_null_version_in_suspended_bucket").await;
+    let bucket = t.fresh_bucket().await;
+    set_versioning(&t, &bucket, BucketVersioningStatus::Suspended).await;
+    put(&t, &bucket, "k", b"data").await;
+    let mut results = Vec::new();
+    for path in [
+        format!("/{bucket}/k?tagging"),
+        format!("/{bucket}/k?tagging&versionId=null"),
+    ] {
+        for method in [Method::PUT, Method::GET, Method::DELETE] {
+            let resp = tagging_raw(&t, method.clone(), &path).await;
+            results.push((format!("{method} {path}"), resp));
+        }
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (what, resp) in results {
+        assert!(resp.status.is_success(), "{what}: {}", resp.status);
+        assert_eq!(resp.header("x-amz-version-id"), Some("null"), "{what}");
+    }
 }

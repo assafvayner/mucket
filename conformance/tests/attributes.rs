@@ -454,17 +454,29 @@ async fn attributes_of_a_version() {
         .expect("multipart version id")
         .to_owned();
     put_version(&t, &bucket, "m", b"plain").await;
-    let parts_of = |version_id: Option<String>| {
+    let plain_id = put_version(&t, &bucket, "r", b"plain").await;
+    multipart_put(
+        &t,
+        &bucket,
+        "r",
+        &[filled(5 * MIB, b'a'), filled(5 * MIB, b'b'), vec![b'c']],
+    )
+    .await;
+    let parts_of = |key: &'static str, version_id: Option<String>| {
         t.client
             .get_object_attributes()
             .bucket(&bucket)
-            .key("m")
+            .key(key)
             .set_version_id(version_id)
             .object_attributes(ObjectAttributes::ObjectParts)
+            .object_attributes(ObjectAttributes::ObjectSize)
+            .object_attributes(ObjectAttributes::Etag)
             .send()
     };
-    let parts_of_version = parts_of(Some(multipart_id.clone())).await;
-    let parts_of_latest = parts_of(None).await;
+    let parts_of_version = parts_of("m", Some(multipart_id.clone())).await;
+    let parts_of_latest = parts_of("m", None).await;
+    let plain_behind_multipart = parts_of("r", Some(plain_id.clone())).await;
+    let multipart_latest = parts_of("r", None).await;
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(old.status, StatusCode::OK);
@@ -482,8 +494,29 @@ async fn attributes_of_a_version() {
         Some(3)
     );
     assert_eq!(parts_of_version.version_id(), Some(multipart_id.as_str()));
+    assert_eq!(
+        parts_of_version.object_size(),
+        Some(i64::try_from(10 * MIB + 1).unwrap())
+    );
+    let multipart_etag = parts_of_version.e_tag().expect("multipart etag");
+    assert!(multipart_etag.ends_with("-3"), "{multipart_etag}");
     let parts_of_latest = parts_of_latest.expect("attributes of the latest version");
     assert!(parts_of_latest.object_parts().is_none());
+    assert_eq!(parts_of_latest.object_size(), Some(5));
+    assert_ne!(parts_of_latest.e_tag(), Some(multipart_etag));
+
+    let plain_behind_multipart =
+        plain_behind_multipart.expect("attributes of the single-part version");
+    assert!(plain_behind_multipart.object_parts().is_none());
+    assert_eq!(plain_behind_multipart.object_size(), Some(5));
+    assert_eq!(plain_behind_multipart.version_id(), Some(plain_id.as_str()));
+    let multipart_latest = multipart_latest.expect("attributes of the multipart latest");
+    assert_eq!(
+        multipart_latest
+            .object_parts()
+            .and_then(|parts| parts.total_parts_count()),
+        Some(3)
+    );
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
@@ -514,7 +547,7 @@ async fn attributes_on_delete_marker() {
     assert_eq!(by_id.header("x-amz-delete-marker"), Some("true"));
 }
 
-// unverified: a malformed versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
+// unverified: a malformed or empty versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
 #[tokio::test]
 async fn attributes_version_id_errors() {
     let t = case("attributes_version_id_errors").await;
@@ -523,10 +556,13 @@ async fn attributes_version_id_errors() {
     let other_id = put_version(&t, &bucket, "other", b"y").await;
     let malformed = version_attributes(&t, &bucket, "k", Some("abc"), "ETag").await;
     let unknown = version_attributes(&t, &bucket, "k", Some(&other_id), "ETag").await;
+    let empty = version_attributes(&t, &bucket, "k", Some(""), "ETag").await;
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
     assert_eq!(malformed.error_code().as_deref(), Some("InvalidArgument"));
+    assert_eq!(empty.status, StatusCode::BAD_REQUEST);
+    assert_eq!(empty.error_code().as_deref(), Some("InvalidArgument"));
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert_eq!(unknown.error_code().as_deref(), Some("NoSuchVersion"));
 }

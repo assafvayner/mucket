@@ -1493,7 +1493,7 @@ fn sorted(mut listed: Vec<Listed>) -> Vec<Listed> {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-// unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned
+// unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned; only a literal ?versionId= after the key selects a version, so bkt/k?x=1&versionId=V names the key k?x=1&versionId=V
 #[tokio::test]
 async fn copy_specific_source_version() {
     let t = case("copy_specific_source_version").await;
@@ -1523,6 +1523,45 @@ async fn copy_specific_source_version() {
     );
     assert_eq!(latest.header("x-amz-version-id"), None);
     assert_eq!(latest_body, b"second");
+}
+
+// unverified: x-amz-copy-source-if-match is checked against the version named by the source versionId, not the latest
+#[tokio::test]
+async fn copy_source_conditionals_use_the_addressed_version() {
+    let t = case("copy_source_conditionals_use_the_addressed_version").await;
+    let bucket = versioned_bucket(&t).await;
+    let v1 = put_version(&t, &bucket, "k", b"one").await;
+    put_version(&t, &bucket, "k", b"second").await;
+    let source = format!("{}?versionId={v1}", copy_source(&bucket, "k"));
+    let copy_if_match = |etag: String| {
+        t.raw()
+            .request(Method::PUT, &format!("/{bucket}/dest"))
+            .header("x-amz-copy-source", &source)
+            .header("x-amz-copy-source-if-match", &etag)
+            .send()
+    };
+    let v1_etag = copy_if_match(etag_of(b"one")).await;
+    let dest = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/dest"))
+        .send()
+        .await;
+    let v2_etag = copy_if_match(etag_of(b"second")).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(v1_etag.status, StatusCode::OK, "{:?}", v1_etag.error_code());
+    assert_eq!(
+        v1_etag.header("x-amz-copy-source-version-id"),
+        Some(v1.as_str())
+    );
+    assert_eq!(dest.status, StatusCode::OK);
+    assert_eq!(&dest.body[..], b"one");
+    assert_error(
+        &v2_etag,
+        StatusCode::PRECONDITION_FAILED,
+        "PreconditionFailed",
+        "latest's etag",
+    );
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
@@ -1603,7 +1642,7 @@ async fn copy_restores_old_version_onto_same_key() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectCOPY.html
-// unverified: 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed versionId
+// unverified: 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed or empty versionId
 #[tokio::test]
 async fn copy_source_delete_marker() {
     let t = case("copy_source_delete_marker").await;
@@ -1624,6 +1663,7 @@ async fn copy_source_delete_marker() {
     let by_marker = copy_raw(&t, &bucket, "dest", &format!("{source}?versionId={marker}")).await;
     let foreign = copy_raw(&t, &bucket, "dest", &format!("{source}?versionId={other}")).await;
     let malformed = copy_raw(&t, &bucket, "dest", &format!("{source}?versionId=abc")).await;
+    let empty = copy_raw(&t, &bucket, "dest", &format!("{source}?versionId=")).await;
     let dest = t
         .raw()
         .request(Method::HEAD, &format!("/{bucket}/dest"))
@@ -1657,6 +1697,12 @@ async fn copy_source_delete_marker() {
         StatusCode::BAD_REQUEST,
         "InvalidArgument",
         "malformed versionId",
+    );
+    assert_error(
+        &empty,
+        StatusCode::BAD_REQUEST,
+        "InvalidArgument",
+        "empty versionId",
     );
     assert_eq!(dest.status, StatusCode::NOT_FOUND);
     assert!(
@@ -1695,7 +1741,7 @@ async fn upload_part_copy_from_version() {
     let t = case("upload_part_copy_from_version").await;
     let bucket = versioned_bucket(&t).await;
     let v1 = put_bytes_version(&t, &bucket, "src", filled(6 * MIB, b'a')).await;
-    let v2 = put_bytes_version(&t, &bucket, "src", filled(6 * MIB, b'b')).await;
+    let v2 = put_bytes_version(&t, &bucket, "src", filled(MIB, b'b')).await;
     let gone = put_version(&t, &bucket, "gone", b"gone").await;
     let deleted = t
         .raw()
@@ -1745,6 +1791,12 @@ async fn upload_part_copy_from_version() {
     let (status, code) = failure(&from_marker);
     assert_eq!(status, Some(400), "marker versionId");
     assert_eq!(code.as_deref(), Some("InvalidRequest"), "marker versionId");
+    assert_eq!(
+        from_marker.as_ref().err().and_then(|e| e.message()),
+        Some(
+            "The source of a copy request may not specifically refer to a delete marker by version id."
+        )
+    );
     assert_eq!(
         failure(&unknown),
         (Some(404), Some("NoSuchVersion".to_owned()))

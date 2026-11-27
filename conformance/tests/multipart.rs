@@ -2007,7 +2007,7 @@ async fn complete_creates_a_version_per_state() {
     assert_eq!(body, b"4");
 }
 
-// unverified: a retried Complete answers the ETag and version id of the version the first Complete created, even after a newer version, and creates no version
+// unverified: a retried Complete answers the ETag and version id of the version the first Complete created, even after a newer version, and creates no version; its x-amz-version-id presence follows the bucket's current state, so a retry after versioning was enabled answers null where the first answer had no header
 #[tokio::test]
 async fn retried_complete_in_versioned_bucket() {
     let t = case("retried_complete_in_versioned_bucket").await;

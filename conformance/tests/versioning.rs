@@ -174,7 +174,7 @@ async fn suspend_never_versioned_bucket() {
     assert_eq!(state.status(), Some(&BucketVersioningStatus::Suspended));
 }
 
-// unverified: IllegalVersioningConfigurationException for a missing Status, MalformedXML for an unknown, empty or lowercase one, MissingRequestBodyError for an empty body
+// unverified: AWS is assumed to answer 400 IllegalVersioningConfigurationException for a missing Status, 400 MalformedXML for an unknown, empty or lowercase (enabled) Status, and 400 MissingRequestBodyError (the code s3s gives) for an empty body
 #[tokio::test]
 async fn versioning_invalid_configurations() {
     let t = case("versioning_invalid_configurations").await;
@@ -394,7 +394,7 @@ async fn versioning_unsupported_checksums_are_501() {
     assert_eq!(state.status(), None);
 }
 
-// unverified: whether S3 reads a trailing checksum on PutBucketVersioning and PutBucketTagging; Mucket answers 501
+// unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging and DeleteObjects; Mucket answers 501
 #[tokio::test]
 async fn xml_body_trailer_is_501() {
     let t = case("xml_body_trailer_is_501").await;
@@ -402,29 +402,69 @@ async fn xml_body_trailer_is_501() {
         return;
     }
     let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"data").await;
     let versioning = versioning_xml("<Status>Enabled</Status>");
     let tagging = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";
+    let delete = "<Delete><Object><Key>k</Key></Object></Delete>";
     let mut results = Vec::new();
-    for (query, body) in [("versioning", versioning.as_str()), ("tagging", tagging)] {
+    for (what, method, path, body) in [
+        (
+            "PutBucketVersioning",
+            Method::PUT,
+            format!("/{bucket}?versioning"),
+            versioning.as_str(),
+        ),
+        (
+            "PutBucketTagging",
+            Method::PUT,
+            format!("/{bucket}?tagging"),
+            tagging,
+        ),
+        (
+            "PutObjectTagging",
+            Method::PUT,
+            format!("/{bucket}/k?tagging"),
+            tagging,
+        ),
+        (
+            "DeleteObjects",
+            Method::POST,
+            format!("/{bucket}?delete"),
+            delete,
+        ),
+    ] {
         let resp = t
             .raw()
-            .request(Method::PUT, &format!("/{bucket}?{query}"))
+            .request(method, &path)
             .header("content-md5", &content_md5(body))
             .header("x-amz-trailer", "x-amz-checksum-crc32")
             .body(body.to_owned())
             .send()
             .await;
-        results.push((query, resp));
+        results.push((what, resp));
     }
     let state = get_versioning(&t, &bucket).await;
     let tags = t.client.get_bucket_tagging().bucket(&bucket).send().await;
+    let object_tags = t
+        .client
+        .get_object_tagging()
+        .bucket(&bucket)
+        .key("k")
+        .send()
+        .await;
+    let head = t.client.head_object().bucket(&bucket).key("k").send().await;
     t.destroy_bucket(&bucket).await;
 
-    for (query, resp) in results {
-        assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", query);
+    for (what, resp) in results {
+        assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", what);
     }
     assert_eq!(state.status(), None);
     assert!(tags.is_err(), "{tags:?}");
+    assert!(
+        object_tags.expect("object tagging").tag_set().is_empty(),
+        "object tagged"
+    );
+    assert!(head.is_ok(), "object deleted: {head:?}");
 }
 
 // The page documents the MfaDelete element and the x-amz-mfa and x-amz-expected-bucket-owner

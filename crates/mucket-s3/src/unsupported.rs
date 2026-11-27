@@ -124,7 +124,7 @@ pub fn check_copy_object(input: &CopyObjectInput) -> S3Result<()> {
     )
 }
 
-/// A copy source other than a plain `bucket/key`, with or without a `versionId`.
+/// An access point or Outposts ARN copy source.
 pub fn check_copy_source(source: &CopySource) -> S3Result<()> {
     match source {
         CopySource::Bucket { .. } => Ok(()),
