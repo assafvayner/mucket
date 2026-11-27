@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Regenerates crates/bucketd-s3/s3s-ops.txt from the s3s S3 trait.
+# Regenerates crates/mucket-s3/s3s-ops.txt from the s3s S3 trait.
 set -euo pipefail
 
 S3S_VERSION="0.17.0"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-out="$repo_root/crates/bucketd-s3/s3s-ops.txt"
+out="$repo_root/crates/mucket-s3/s3s-ops.txt"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 
 trait_file="$(find "$cargo_home/registry/src" -path "*/s3s-$S3S_VERSION/src/s3_trait.rs" -print 2>/dev/null | sort | head -n 1)"

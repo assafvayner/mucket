@@ -1,0 +1,19 @@
+[package]
+name = "mucket-s3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+mucket-store = { path = "../mucket-store" }
+futures-util.workspace = true
+http.workspace = true
+s3s.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

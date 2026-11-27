@@ -13,16 +13,16 @@ use aws_sigv4::http_request::{
     UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
-use bucketd::{Config, Server};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use mucket::{Config, Server};
 use rand::Rng as _;
 use serde::Deserialize;
 use tempfile::TempDir;
 
 const CASES_TOML: &str = include_str!("../cases.toml");
-const TEST_ACCESS_KEY: &str = "bucketdtestkey";
-const TEST_SECRET_KEY: &str = "bucketdtestsecret";
+const TEST_ACCESS_KEY: &str = "muckettestkey";
+const TEST_SECRET_KEY: &str = "muckettestsecret";
 const TEST_REGION: &str = "us-east-1";
 
 #[derive(Clone, Debug, Deserialize)]
@@ -46,9 +46,9 @@ pub async fn case(name: &str) -> Target {
         "conformance case {name:?} is missing from conformance/cases.toml"
     );
     match std::env::var("CONFORMANCE_TARGET").as_deref() {
-        Ok("bucketd") | Err(std::env::VarError::NotPresent) => Target::bucketd(),
+        Ok("mucket") | Err(std::env::VarError::NotPresent) => Target::mucket(),
         Ok("aws") => Target::aws().await,
-        Ok(other) => panic!("CONFORMANCE_TARGET={other:?}: expected bucketd or aws"),
+        Ok(other) => panic!("CONFORMANCE_TARGET={other:?}: expected mucket or aws"),
         Err(e) => panic!("CONFORMANCE_TARGET: {e}"),
     }
 }
@@ -58,7 +58,7 @@ pub fn random_bucket_name() -> String {
     let suffix: String = (0..20)
         .map(|_| char::from_digit(rng.random_range(0..16), 16).expect("digit below 16"))
         .collect();
-    format!("bkd-{suffix}")
+    format!("mucket-{suffix}")
 }
 
 pub async fn put(t: &Target, bucket: &str, key: &str, body: &'static [u8]) {
@@ -95,7 +95,7 @@ pub struct Target {
 }
 
 impl Target {
-    fn bucketd() -> Target {
+    fn mucket() -> Target {
         let endpoint = format!("http://{}", in_process_server());
         let sdk_config = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
@@ -224,7 +224,7 @@ fn start_in_process_server() -> InProcess {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
-        .name("bucketd-conformance".to_owned())
+        .name("mucket-conformance".to_owned())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

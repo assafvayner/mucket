@@ -1,28 +1,28 @@
-# bucketd
+# Mucket
 
-bucketd is a small, single-node, S3-compatible object store written in Rust that keeps its data on the local filesystem.
+Mucket is a small, single-node, S3-compatible object store written in Rust that keeps its data on the local filesystem.
 Its goal is fidelity to real AWS S3 behavior on the surface it implements, with every deviation written down.
 
 ## Running
 
 ```bash
-BUCKETD_ROOT_ACCESS_KEY=admin \
-BUCKETD_ROOT_SECRET_KEY=change-me \
-BUCKETD_DATA_DIR=./data \
-cargo run --release -p bucketd
+MUCKET_ROOT_ACCESS_KEY=admin \
+MUCKET_ROOT_SECRET_KEY=change-me \
+MUCKET_DATA_DIR=./data \
+cargo run --release -p mucket
 ```
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BUCKETD_ROOT_ACCESS_KEY` | required | Root access key |
-| `BUCKETD_ROOT_SECRET_KEY` | required | Root secret key |
-| `BUCKETD_DATA_DIR` | `/data` | Data directory; all state lives here, and the directory can be moved and reused with a different region or root keys |
-| `BUCKETD_REGION` | `us-east-1` | Region accepted in the SigV4 scope and reported by `GetBucketLocation` |
-| `BUCKETD_DOMAIN` | unset | Base domain for virtual-host addressing; unset means path-style only |
-| `BUCKETD_API_ADDR` | `0.0.0.0:9000` | Listen address |
-| `BUCKETD_FSYNC` | `on` | `off` skips fsyncs, for throwaway test runs |
-| `BUCKETD_LOG_FORMAT` | `text` | `text` or `json` |
-| `RUST_LOG` | `warn,bucketd=info,bucketd_s3=info,bucketd_store=info,s3s=off` | Log filter; bucketd logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
+| `MUCKET_ROOT_ACCESS_KEY` | required | Root access key |
+| `MUCKET_ROOT_SECRET_KEY` | required | Root secret key |
+| `MUCKET_DATA_DIR` | `/data` | Data directory; all state lives here, and the directory can be moved and reused with a different region or root keys |
+| `MUCKET_REGION` | `us-east-1` | Region accepted in the SigV4 scope and reported by `GetBucketLocation` |
+| `MUCKET_DOMAIN` | unset | Base domain for virtual-host addressing; unset means path-style only |
+| `MUCKET_API_ADDR` | `0.0.0.0:9000` | Listen address |
+| `MUCKET_FSYNC` | `on` | `off` skips fsyncs, for throwaway test runs |
+| `MUCKET_LOG_FORMAT` | `text` | `text` or `json` |
+| `RUST_LOG` | `warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off` | Log filter; Mucket logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
 
 The server speaks HTTP/1.1 only (no HTTP/2, including h2c); a connection that does not deliver complete request headers within 30 seconds, including an idle keep-alive connection, is closed, and at most 1024 connections are served at once.
 
@@ -42,21 +42,21 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp README.md s3://demo/readme
 cargo test --workspace
 ```
 
-The conformance suite in `conformance/` runs against an in-process bucketd by default. To run it against real AWS S3, provide AWS credentials and a region through the usual AWS environment or profile, and select the target:
+The conformance suite in `conformance/` runs against an in-process Mucket by default. To run it against real AWS S3, provide AWS credentials and a region through the usual AWS environment or profile, and select the target:
 
 ```bash
 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance
 ```
 
-Each case in `conformance/cases.toml` lists the operations it covers, whether it has been verified against AWS, and, where bucketd intentionally differs from AWS, a deviation id and explanation.
+Each case in `conformance/cases.toml` lists the operations it covers, whether it has been verified against AWS, and, where Mucket intentionally differs from AWS, a deviation id and explanation.
 
 ## Design
 
-See the [design spec](docs/superpowers/specs/2026-11-27-bucketd-design.md).
+See the [design spec](docs/superpowers/specs/2026-11-27-mucket-design.md).
 
 ## Status
 
-Implemented operations (from `OP_TABLE` in `crates/bucketd-s3/src/op_table.rs`):
+Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 
 - CreateBucket
 - DeleteBucket
@@ -75,16 +75,16 @@ No conformance case has been verified against real AWS S3 yet: every case in `co
 
 Known deviations so far (from the `deviation` entries in `conformance/cases.toml`):
 
-- `health-endpoint`: bucketd answers GET and HEAD /-/health without authentication; AWS has no such endpoint
-- `unsupported-operations`: bucketd answers 501 NotImplemented for operations it does not implement
-- `create-bucket-unsupported-inputs`: bucketd answers 501 NotImplemented for CreateBucket with a non-private ACL or any grant header, x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them
-- `expected-bucket-owner`: bucketd answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner
-- `unsupported-object-headers`: bucketd answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, tagging, non-STANDARD storage-class, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers and If-Match or If-None-Match on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them
+- `health-endpoint`: Mucket answers GET and HEAD /-/health without authentication; AWS has no such endpoint
+- `unsupported-operations`: Mucket answers 501 NotImplemented for operations it does not implement
+- `create-bucket-unsupported-inputs`: Mucket answers 501 NotImplemented for CreateBucket with a non-private ACL or any grant header, x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them
+- `expected-bucket-owner`: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner
+- `unsupported-object-headers`: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, tagging, non-STANDARD storage-class, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers and If-Match or If-None-Match on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them
 - `sse-s3-label`: SSE-S3 is reported but data is not encrypted at rest; S3 encrypts
 - `post-object-unsupported`: POST Object (browser form upload) answers 501 until implemented; S3 supports it
 - `range-unparseable`: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object
-- `conditional-date-invalid`: bucketd answers 400 InvalidArgument for an If-Modified-Since or If-Unmodified-Since value that is not an HTTP date; S3 is believed to ignore the header and serve the object (S3 behavior unverified)
-- `if-match-unquoted`: bucketd answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified
-- `meta-repeated`: bucketd answers 400 InvalidRequest when an x-amz-meta-* header appears more than once and stores nothing; S3 is believed to join the values with a comma (S3 behavior unverified)
-- `checksum-extra-algorithms`: bucketd answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer or x-amz-sdk-checksum-algorithm); S3 support for them unverified
-- `list-unsupported-inputs`: bucketd answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjectsV2; S3 honors them
+- `conditional-date-invalid`: Mucket answers 400 InvalidArgument for an If-Modified-Since or If-Unmodified-Since value that is not an HTTP date; S3 is believed to ignore the header and serve the object (S3 behavior unverified)
+- `if-match-unquoted`: Mucket answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified
+- `meta-repeated`: Mucket answers 400 InvalidRequest when an x-amz-meta-* header appears more than once and stores nothing; S3 is believed to join the values with a comma (S3 behavior unverified)
+- `checksum-extra-algorithms`: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer or x-amz-sdk-checksum-algorithm); S3 support for them unverified
+- `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjectsV2; S3 honors them

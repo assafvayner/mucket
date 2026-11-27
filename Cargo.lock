@@ -608,66 +608,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bucketd"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aws-credential-types",
- "aws-sdk-s3",
- "aws-sigv4",
- "base64 0.22.1",
- "bucketd-s3",
- "bucketd-store",
- "bytes",
- "futures-util",
- "http 1.5.0",
- "http-body 1.1.0",
- "http-body-util",
- "hyper 1.13.0",
- "hyper-util",
- "mime",
- "nix",
- "quick-xml",
- "rand 0.9.5",
- "s3s",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "bucketd-s3"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bucketd-store",
- "futures-util",
- "http 1.5.0",
- "s3s",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "bucketd-store"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "md-5 0.10.6",
- "rusqlite",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -766,10 +706,10 @@ dependencies = [
  "aws-sdk-s3",
  "aws-sigv4",
  "aws-smithy-checksums",
- "bucketd",
- "bucketd-s3",
  "bytes",
  "http 1.5.0",
+ "mucket",
+ "mucket-s3",
  "rand 0.9.5",
  "reqwest",
  "roxmltree",
@@ -1765,6 +1705,66 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mucket"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-credential-types",
+ "aws-sdk-s3",
+ "aws-sigv4",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "http 1.5.0",
+ "http-body 1.1.0",
+ "http-body-util",
+ "hyper 1.13.0",
+ "hyper-util",
+ "mime",
+ "mucket-s3",
+ "mucket-store",
+ "nix",
+ "quick-xml",
+ "rand 0.9.5",
+ "s3s",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "mucket-s3"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures-util",
+ "http 1.5.0",
+ "mucket-store",
+ "s3s",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "mucket-store"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "md-5 0.10.6",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,215 @@
+mod common;
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use mucket::Server;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+
+const ACCESS_KEY: &str = "hardeningkey";
+const SECRET_KEY: &str = "hardeningsecret";
+
+async fn start() -> (SocketAddr, TempDir) {
+    start_with(|_| {}).await
+}
+
+async fn start_with(tune: impl FnOnce(&mut Server)) -> (SocketAddr, TempDir) {
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut server = Server::bind(common::config(data_dir.path(), ACCESS_KEY, SECRET_KEY))
+        .await
+        .unwrap();
+    tune(&mut server);
+    (common::spawn(server), data_dir)
+}
+
+async fn health_request(stream: &mut TcpStream) {
+    stream
+        .write_all(b"GET /-/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+}
+
+/// Fails unless the server closes `stream` within `within`, discarding anything it sends first.
+async fn assert_closed_by_server(mut stream: TcpStream, within: Duration) {
+    let mut sink = Vec::new();
+    let _read_result = tokio::time::timeout(within, stream.read_to_end(&mut sink))
+        .await
+        .expect("server kept the connection open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_connection_is_closed_after_header_timeout() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_header_read_timeout(Duration::from_millis(200))).await;
+    let stream = TcpStream::connect(addr).await.unwrap();
+    assert_closed_by_server(stream, Duration::from_secs(3)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_request_line_is_closed_after_header_timeout() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_header_read_timeout(Duration::from_millis(200))).await;
+    for prefix in [&b"GET /-/hea"[..], b"PRI * HT"] {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(prefix).await.unwrap();
+        assert_closed_by_server(stream, Duration::from_secs(3)).await;
+    }
+
+    let mut kept_alive = TcpStream::connect(addr).await.unwrap();
+    health_request(&mut kept_alive).await;
+    let resp = common::read_response(&mut kept_alive, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+    kept_alive.write_all(b"GET /-/hea").await.unwrap();
+    assert_closed_by_server(kept_alive, Duration::from_secs(3)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h2c_prior_knowledge_is_refused() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+        .await
+        .expect("server kept the h2c connection open");
+    if read.is_ok() && !response.is_empty() {
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 4"), "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_keep_alive_connection_is_closed_after_header_timeout() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_header_read_timeout(Duration::from_millis(200))).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    health_request(&mut stream).await;
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+    assert_closed_by_server(stream, Duration::from_secs(3)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_beyond_the_cap_wait_for_a_free_slot() {
+    let (addr, _data_dir) = start_with(|s| s.set_max_connections(2)).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        health_request(&mut stream).await;
+        let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        held.push(stream);
+    }
+
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    health_request(&mut third).await;
+    let mut buf = [0u8; 64];
+    let early = tokio::time::timeout(Duration::from_millis(500), third.read(&mut buf)).await;
+    assert!(
+        early.is_err(),
+        "third connection served while two were open"
+    );
+
+    drop(held.pop());
+    let resp = common::read_response(&mut third, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn head_health_is_ok_without_a_body() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"HEAD /-/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut raw))
+        .await
+        .expect("no response in time")
+        .unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+    assert!(raw.ends_with("\r\n\r\n"), "HEAD response has a body: {raw}");
+}
+
+/// Sends only the head of a chunked POST with the given raw `Content-Type`
+/// header lines and asserts an immediate 501 S3 error: the server must answer
+/// without waiting for any of the body.
+async fn assert_post_rejected_unread(content_types: &[&[u8]]) {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut head = format!("POST /nosuchbucketxyz HTTP/1.1\r\nHost: {addr}\r\n").into_bytes();
+    for value in content_types {
+        head.extend_from_slice(b"Content-Type: ");
+        head.extend_from_slice(value);
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+    stream.write_all(&head).await.unwrap();
+
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 501 Not Implemented");
+    let request_id = resp.header("x-amz-request-id").expect("request id");
+    assert!(resp.header("x-amz-id-2").is_some());
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(body.contains("<Code>NotImplemented</Code>"), "{body}");
+    assert!(
+        body.contains(&format!("<RequestId>{request_id}</RequestId>")),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_is_rejected_without_reading_the_body() {
+    assert_post_rejected_unread(&[b"multipart/form-data; boundary=b0und4ry"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_mixed_case_is_rejected() {
+    assert_post_rejected_unread(&[b"Multipart/Form-Data; boundary=b0und4ry"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_with_space_before_semicolon_is_rejected() {
+    assert_post_rejected_unread(&[b"multipart/form-data ; boundary=b0und4ry"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_with_extra_parameters_is_rejected() {
+    assert_post_rejected_unread(&[b"multipart/form-data; charset=utf-8; boundary=b0und4ry; x=y"])
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_with_non_ascii_parameter_is_rejected() {
+    assert_post_rejected_unread(&["multipart/form-data; boundary=b; x=\"é\"".as_bytes()]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_with_subtype_suffix_is_rejected() {
+    assert_post_rejected_unread(&[b"multipart/form-data+x; boundary=b"]).await;
+    assert_post_rejected_unread(&[b"multipart/form-data+"]).await;
+}
+
+/// The gate rejects any POST mentioning `multipart`, not only form uploads; no
+/// implemented S3 operation sends such a body, so the over-rejection is intended.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_multipart_post_is_rejected() {
+    assert_post_rejected_unread(&[b"Multipart/Mixed; boundary=b"]).await;
+    assert_post_rejected_unread(&[b"application/x-multipart-thing"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_in_a_repeated_content_type_is_rejected() {
+    assert_post_rejected_unread(&[
+        b"application/xml",
+        b"multipart/form-data; boundary=b0und4ry",
+    ])
+    .await;
+}

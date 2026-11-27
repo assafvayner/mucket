@@ -116,7 +116,7 @@ async fn unusable_ranges_are_ignored() {
     }
 }
 
-async fn bucketd_get_statuses(
+async fn mucket_get_statuses(
     case_name: &str,
     requests: &[(&str, &str)],
 ) -> Option<Vec<(String, RawResponse)>> {
@@ -146,7 +146,7 @@ fn assert_all_invalid_argument(results: Vec<(String, RawResponse)>) {
 
 #[tokio::test]
 async fn unusable_ranges_current_behavior() {
-    let Some(results) = bucketd_get_statuses(
+    let Some(results) = mucket_get_statuses(
         "unusable_ranges_current_behavior",
         &[("range", "bytes=0-1,3-4"), ("range", "garbage")],
     )
@@ -159,7 +159,7 @@ async fn unusable_ranges_current_behavior() {
 
 #[tokio::test]
 async fn invalid_conditional_date_current_behavior() {
-    let Some(results) = bucketd_get_statuses(
+    let Some(results) = mucket_get_statuses(
         "invalid_conditional_date_current_behavior",
         &[
             ("if-modified-since", "not a date"),
@@ -175,7 +175,7 @@ async fn invalid_conditional_date_current_behavior() {
 
 #[tokio::test]
 async fn unquoted_if_match_list_current_behavior() {
-    let Some(results) = bucketd_get_statuses(
+    let Some(results) = mucket_get_statuses(
         "unquoted_if_match_list_current_behavior",
         &[("if-match", "5eb63bbbe01eeed093cb22bb8f5acdc3, abc")],
     )

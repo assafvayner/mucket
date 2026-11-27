@@ -1,0 +1,316 @@
+# Mucket — design
+
+Status: draft for approval · 2026-11-27 · project name: Mucket
+
+Items marked **[call]** were decided by the design author, not by the owner; they are open to correction.
+
+## 1. Intent
+
+A small, single-node, S3-compatible object store, written in Rust, shipped as a Docker image, storing data on the local filesystem. It replaces MinIO for personal/dev/test use. MinIO is no longer maintained and differs from real S3 in ways that leak into applications; this project's reason to exist is **fidelity to real AWS S3 behavior** on the surface it implements, with every deviation written down.
+
+Primary use: plain object storage (put/get/multipart). Secondary use: a target for test apps that exercise presigned URLs, scoped temporary credentials, versioning, CORS, browser form uploads and static website hosting.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**
+
+- Behave like AWS S3 for the supported surface: status codes, error codes, XML shapes, headers, ETags, checksums, list ordering, pagination, conditional semantics, authorization outcomes.
+- Real S3 is ground truth. Where AWS docs and AWS behavior disagree, match behavior.
+- One static binary, one container, one data volume. Zero required config beyond root credentials.
+- A deviations document that cannot drift from the code.
+- **Defaults rule (owner):** the binary's default behavior is S3's default behavior. The shipped container configuration may relax defaults for convenience; every such relaxation is an explicit setting, listed in §11.
+
+**Non-goals (v1)**
+
+- Clustering, replication, erasure coding, HA.
+- Real encryption at rest; SSE-KMS and SSE-C (SSE-S3 is accepted as a no-op, §5).
+- Importing existing MinIO data (owner) — start empty; copy in with any S3 client.
+- Object lock, retention, legal hold, MFA delete.
+- Lifecycle, notifications, inventory, analytics, metrics config, access logging.
+- Real storage tiering; `RestoreObject`.
+- S3 Select, torrent, accelerate, request payment, directory buckets / S3 Express (incl. append, rename), access points, Object Lambda.
+- ACL writes (S3's own default is ACLs disabled).
+- SigV2.
+- Web console; MinIO admin API (`mc admin`) compatibility.
+- Built-in TLS **[call]** — run behind a proxy if needed.
+- Performance tuning beyond "comfortable with millions of objects per bucket on one disk".
+
+**Anti-goals** — these make the project a failure even if it works
+
+- Accepting a request for an unsupported feature and silently ignoring it.
+- Matching MinIO's behavior where it differs from AWS.
+- A deviations doc maintained by hand.
+
+## 3. Constraints
+
+- Rust, stable toolchain; `s3s` 0.17 needs Rust ≥ 1.96.
+- Storage: local filesystem only. Linux is the supported runtime.
+- Single process owns the data directory.
+- Personal project: prefer fewer moving parts over configurability.
+
+## 4. Approaches considered
+
+### Protocol layer
+
+| Option | Trade-off |
+|---|---|
+| **`s3s` crate — chosen** | S3 DTOs, XML, routing, SigV4 generated from the AWS Smithy model. Full surface quickly; unimplemented operations return `NotImplemented` by default. Fidelity bugs may sit in the dependency → fix upstream or carry a fork. |
+| Hand-rolled on `hyper`/`axum` | Total control; months of XML and signature work before the first useful test. |
+| Own codegen from Smithy | Control and coverage, but rebuilds `s3s`. |
+
+Checked against `s3s` at `81dccd0` (v0.17.0, 2026-11-24):
+
+- Has: `S3` trait per operation; `S3Auth` (access key → secret key); `S3Access` (general `check` plus per-operation hooks, called for anonymous requests too); `S3Route` (custom endpoints ahead of S3 routing — its own doc example is STS `AssumeRole`); `S3Host` (virtual-host parsing); SigV4 header + presigned with expiry and max-expiry enforcement; `aws-chunked` streaming with trailers; POST Object form parsing and `post_policy`; CRC64NVME; `PutBucketWebsite` etc. as DTOs; `s3s-policy` crate with the policy JSON model and wildcard matcher.
+- Lacks, so we build: session-token validation, policy **evaluation**, CORS preflight/response headers, the website endpoint, IAM/STS services.
+
+### Storage layout
+
+| Option | Trade-off |
+|---|---|
+| Keys mirrored as paths | Browsable data dir. Cannot hold `a` and `a/b` together, 255-byte component limit vs 1024-byte keys, case-folding host mounts; versions and metadata bolted on via sidecars/xattrs. |
+| **Opaque blobs + SQLite index — chosen** | Exact S3 ordering and pagination from an ordered index; atomic conditional writes and version flips in a transaction. Data dir is not human-readable; one writer at a time. |
+| Opaque blobs + sidecar files, no DB | No DB dependency; listing is walk-and-sort, atomic conditionals need custom locking, version listing slow. |
+
+SQLite over a pure-Rust KV store (`redb`, `fjall`): version and prefix queries are relational, and state is inspectable with `sqlite3` while debugging.
+
+The owner picked `s3s` + opaque blobs/SQLite.
+
+## 5. Supported surface
+
+### Implemented faithfully
+
+- **Bucket:** `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListBuckets`, `GetBucketLocation`.
+- **Object:** `PutObject`, `GetObject` (range, conditionals, `partNumber`, `response-*` overrides), `HeadObject`, `DeleteObject`, `DeleteObjects`, `CopyObject`, `ListObjectsV2`, `ListObjects`, `GetObjectAttributes`.
+- **Multipart:** `CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts`, `ListMultipartUploads`.
+- **Versioning:** `PutBucketVersioning`, `GetBucketVersioning`, `ListObjectVersions`; `versionId` on Get/Head/Delete/Copy-source/tagging/attributes; delete markers; suspended-state `null` version semantics.
+- **Tagging:** object tagging (Get/Put/Delete, `x-amz-tagging`, `x-amz-tagging-count`); bucket tagging **[call]**.
+- **Policy:** `PutBucketPolicy`, `GetBucketPolicy`, `DeleteBucketPolicy`, `GetBucketPolicyStatus`.
+- **Block Public Access:** `PutPublicAccessBlock`, `GetPublicAccessBlock`, `DeletePublicAccessBlock`, enforced as S3 does: `BlockPublicPolicy` rejects a public policy on `PutBucketPolicy`; `RestrictPublicBuckets` denies anonymous access under a public policy. The two ACL flags are stored and returned; with ACLs absent they have nothing to act on. New buckets get all four flags **on**, as on AWS, unless `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off` (§11).
+- **Default encryption (label only):** new buckets report SSE-S3 from `GetBucketEncryption`; object responses carry `x-amz-server-side-encryption: AES256`; a request header `x-amz-server-side-encryption: AES256` is accepted. Bytes on disk are plaintext — a listed deviation. `PutBucketEncryption` accepts only the `AES256` rule. `aws:kms`, `aws:kms:dsse` and SSE-C → `NotImplemented`.
+- **CORS:** `PutBucketCors`, `GetBucketCors`, `DeleteBucketCors`, preflight and actual-request headers.
+- **Website:** `PutBucketWebsite`, `GetBucketWebsite`, `DeleteBucketWebsite`, plus the website endpoint (§10).
+- **POST Object** (browser form upload) with signed policy document.
+- **Integrity:** `Content-MD5`; CRC32, CRC32C, CRC64NVME, SHA1, SHA256 as headers or trailers; composite vs full-object multipart checksums; S3's ETag format (`md5` for single-part, `md5(md5s)-N` for multipart).
+- **Conditional writes:** `If-None-Match: *` and `If-Match` on `PutObject` and `CompleteMultipartUpload`; copy-source conditionals.
+- **Auth:** SigV4 header, presigned URL, streaming chunked (signed and unsigned, with trailers), `UNSIGNED-PAYLOAD`, anonymous where policy allows.
+- **Addressing:** path-style and virtual-host-style.
+
+### Storage classes (faked)
+
+- Accept any valid S3 storage class on `PutObject`, `CreateMultipartUpload`, `CopyObject`, POST. Invalid value → `InvalidStorageClass`.
+- Store it; return it wherever S3 does (S3 omits the `x-amz-storage-class` response header for `STANDARD`; list responses always carry `StorageClass`).
+- No transitions, no pricing behavior. **[call]** Archive classes (`GLACIER`, `DEEP_ARCHIVE`, …) stay immediately readable; no `InvalidObjectState`, no `RestoreObject`. Listed as a deviation.
+
+### Stubbed with S3's default answer
+
+Clients probe these. They return what a fresh AWS bucket returns:
+
+- `GetBucketAcl`, `GetObjectAcl` → owner `FULL_CONTROL`.
+- `GetBucketOwnershipControls` → `BucketOwnerEnforced` **[call]** (AWS's default, and true of this server).
+- `GetBucketLifecycleConfiguration`, `GetBucketReplication`, `GetObjectLockConfiguration`, `GetBucketNotificationConfiguration`, `GetBucketLogging`, `GetBucketAccelerateConfiguration`, `GetBucketRequestPayment` → what a fresh AWS bucket returns for each. Exact answers are confirmed against real S3 by the conformance suite (§12), not taken from memory.
+
+### Everything else
+
+`501 NotImplemented` in a standard S3 error body. Request headers that select an unsupported feature on a supported operation (KMS and SSE-C headers, object-lock headers, ACL grant headers other than the no-op `private` / `bucket-owner-full-control`) are also rejected with `NotImplemented` **[call]**, never ignored.
+
+## 6. Architecture
+
+One binary, two listeners:
+
+```
+:9000  API listener
+        ├─ CORS wrapper (preflight answered here; headers added to responses)
+        ├─ s3s S3Service
+        │    ├─ S3Host    path-style + virtual-host
+        │    ├─ S3Auth    access key → secret (long-term + STS)
+        │    ├─ S3Access  session token check → policy evaluation
+        │    ├─ S3Route   IAM + STS query-protocol handlers
+        │    └─ S3        operations → Store
+        └─ GET /-/health  (bucket names cannot start with '-')
+:9001  Website listener → website handler → policy evaluation as anonymous → Store
+```
+
+Suggested crate split (builder may merge):
+
+- `mucket` — binary: config, listeners, wiring, shutdown.
+- `mucket-store` — blob files + SQLite metadata. No HTTP or S3 types beyond plain structs.
+- `mucket-s3` — `s3s` trait impls, CORS wrapper, website handler.
+- `mucket-iam` — identities, credentials, policy evaluator, IAM/STS handlers.
+- `conformance` — test suite (§12).
+
+IAM and STS requests arrive on the API listener and are told apart from S3 by the service name in the SigV4 credential scope (`iam`, `sts`).
+
+## 7. Storage
+
+### On disk
+
+```
+/data/meta.sqlite        (WAL mode)
+/data/blobs/<bucket-uuid>/<hh>/<blob-uuid>
+/data/tmp/
+```
+
+- Blobs are immutable. A blob is one `PutObject` body or one multipart part.
+- **Write:** stream body to `/data/tmp` while computing MD5 and any requested checksum → verify declared digests and length → fsync → rename into `blobs/` → fsync dir → SQLite transaction (conditional checks, version bookkeeping, insert). A failed check deletes the blob.
+- **Delete / overwrite:** transaction first, unlink after commit. A crash leaves an orphan blob, never a row pointing at nothing.
+- **GC:** at startup and periodically, remove `tmp` leftovers and blobs with no referencing row older than a grace period.
+- **Reads** hold an open file descriptor, so a concurrent delete does not break an in-flight `GetObject`.
+- `MUCKET_FSYNC=off` skips fsyncs for throwaway test runs **[call]**. Default on.
+- Copies (`CopyObject`, `UploadPartCopy`) physically copy bytes (`copy_file_range`); no shared-blob refcounting **[call]**.
+
+### Metadata
+
+`rusqlite` (bundled SQLite), one writer connection, a small reader pool, calls made off the async runtime. Tables, in outline:
+
+- `buckets` — name, uuid, created, versioning state, and one column per stored config document (policy, cors, website, tags).
+- `versions` — bucket, key (BLOB; SQLite's default BLOB ordering is byte order = S3's UTF-8 binary order), version id, monotonic sequence, is-latest, is-delete-marker, size, ETag, checksums + checksum type, storage class, system headers (`Content-Type`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`, website redirect), user metadata, tags, last-modified, and either one blob id or a part manifest.
+- `uploads`, `parts` — in-progress multipart state.
+- `users`, `access_keys`, `user_policies`, `roles`, `role_policies`, `sts_sessions`.
+
+**Restart and volume attach (owner):** data must survive container restarts, and a volume must work when attached to a new container.
+
+- All state lives under the data dir: objects, versions, in-progress multipart uploads, bucket config, users, access keys, roles, policies, unexpired STS sessions. Nothing is kept only in memory or elsewhere in the container.
+- Nothing in the data dir depends on the container: no absolute paths, hostnames, or addresses are stored; blob paths are derived relative to the data dir.
+- Region, account id and domains come from the environment at each start; a volume attached under different values keeps working (ARNs and locations are rendered from current config, not stored).
+- Root credentials come from the environment and are not stored, so they can change between attachments. Bootstrap is create-if-absent and never overwrites existing state.
+- A lock file in the data dir stops two processes using one volume at once.
+- Startup after an unclean stop: SQLite WAL recovery, then the GC sweep above. Kill-during-write and restart are tested (§12).
+- At startup the server checks the data dir is writable by its user and fails with a clear message otherwise (the usual cause when a volume moves between images).
+
+**Format stability [call]:** the database carries a format version. The server refuses to start on a version it does not know. Before the first tagged release, a format change means wiping the data dir; from the first release on, each change ships a forward migration. No downgrade path.
+
+Version ids are opaque random strings; order comes from the sequence column. Unversioned and suspended writes use the literal version id `null`.
+
+### Semantics that fall out
+
+- Strong read-after-write and list-after-write consistency, as S3 has.
+- Concurrent writers to one key: last commit wins; conditional writes are decided inside the transaction.
+- **Listing:** index range scan. With a delimiter, after emitting a common prefix the scan seeks past it instead of walking its contents. Continuation tokens are opaque. `max-keys` capped at 1000. `encoding-type=url` supported. `ListObjectVersions` pages on (key, version) markers.
+- **Multipart:** re-uploading a part number replaces it. `Complete` validates part order, ETags, and the 5 MiB minimum on all but the last part, then stores a manifest of part blobs — no concatenation. Ranged and `partNumber` reads walk the manifest. S3's limits apply: 10,000 parts, 5 GiB per part or single PUT, 5 TiB per object.
+
+## 8. Identity, credentials, authorization
+
+### Identities
+
+- **Root:** one access key pair from environment. Always allowed, except where a bucket policy explicitly denies.
+- **Users:** long-term access keys, inline policies.
+- **Roles:** trust policy + inline policies; assumed through STS.
+- One fixed account id (default `000000000000`, configurable). ARNs are well-formed: `arn:aws:iam::<acct>:user/<name>`, `arn:aws:sts::<acct>:assumed-role/<role>/<session>`.
+
+No groups, no managed policies, no permission boundaries.
+
+### IAM API subset (query protocol, so `aws iam …` works)
+
+`CreateUser`, `GetUser`, `DeleteUser`, `ListUsers`, `CreateAccessKey`, `DeleteAccessKey`, `ListAccessKeys`, `PutUserPolicy`, `GetUserPolicy`, `DeleteUserPolicy`, `ListUserPolicies`, `CreateRole`, `GetRole`, `DeleteRole`, `ListRoles`, `PutRolePolicy`, `GetRolePolicy`, `DeleteRolePolicy`, `ListRolePolicies`.
+
+**[call]** Only root may call IAM. Other IAM actions → `NotImplemented`-equivalent IAM error.
+
+**Fidelity bar for IAM and STS is lower than for S3 (owner agreed):** the stock `aws iam` / `aws sts` CLI and the AWS SDKs must work, with correct success shapes and the common errors (`NoSuchEntity`, `EntityAlreadyExists`, `DeleteConflict`, `MalformedPolicyDocument`, `AccessDenied`). Exhaustive parity with IAM's validation rules, limits and pagination is not a goal. S3 *authorization outcomes* produced by these identities and policies are held to the full S3 bar.
+
+### STS subset
+
+- `GetCallerIdentity`.
+- `GetSessionToken` — temporary credentials for the calling user.
+- `AssumeRole` — checks the role's trust policy; honors `DurationSeconds`, `RoleSessionName`, and an inline session `Policy`.
+
+Temporary credentials are an `ASIA…` key, a secret, and a session token, stored with expiry. No web-identity, SAML, or federation-token flows.
+
+### Request authentication
+
+- `S3Auth` returns the secret for long-term or temporary keys; `s3s` verifies the signature.
+- For a temporary key, `S3Access` then requires the matching `X-Amz-Security-Token` (header or query) → otherwise `InvalidToken`; past expiry → `ExpiredToken`.
+- Presigned URLs: `X-Amz-Expires` enforced, 7-day maximum, signed headers must be present and match. A URL signed with temporary credentials stops working when those credentials expire, even if `X-Amz-Expires` is later.
+
+### Policy evaluation (owner chose "core policy engine")
+
+Inputs: principal, action, resource ARN, request context. Policies in play: identity policies (user or role), session policy (if any), bucket policy.
+
+- Any matching explicit `Deny` → denied.
+- Otherwise allowed if the identity policies **or** the bucket policy allow (single account, so same-account rules).
+- A session policy can only narrow: the identity side must be allowed by both role policy and session policy.
+- Anonymous requests are allowed only by a bucket policy statement whose principal is `*`.
+- Supported elements: `Effect`, `Principal` / `NotPrincipal`, `Action` / `NotAction`, `Resource` / `NotResource`, wildcards `*` and `?`, `Condition`.
+- Condition operators: `StringEquals`, `StringNotEquals`, `StringLike`, `StringNotLike`, `Bool`, `IpAddress`, `NotIpAddress`, `NumericLessThanEquals` and siblings, with `IfExists` and `Null`.
+- Condition keys: `s3:prefix`, `s3:delimiter`, `s3:max-keys`, `s3:x-amz-storage-class`, `s3:VersionId`, `aws:SourceIp`, `aws:SecureTransport`, `aws:username`, `aws:PrincipalArn`. Policy variable `${aws:username}`.
+- **A policy using an unsupported operator, key, or variable is rejected when written** (`MalformedPolicy`). Nothing is stored that the engine would not fully evaluate.
+- `aws:SecureTransport` is false unless `MUCKET_TRUST_FORWARDED_PROTO=1` and the proxy says HTTPS **[call]**.
+
+Operation → action mapping follows AWS's service authorization reference, including the non-obvious cases: `HeadObject` → `s3:GetObject`; `ListObjects*` → `s3:ListBucket`; reads with `versionId` → `s3:GetObjectVersion`; multipart writes → `s3:PutObject`; `CopyObject` → read on source and write on destination; `DeleteObjects` is authorized per key with per-key errors in the response body. A missing key returns `404` only when the caller holds `s3:ListBucket`, else `403`, as on AWS.
+
+## 9. CORS and POST
+
+- **CORS** is a wrapper around the S3 service, because preflight `OPTIONS` requests are unauthenticated and need answering before auth. Rules come from the bucket's CORS config; matching follows S3 (origin wildcard, method, requested headers, `ExposeHeaders`, `MaxAgeSeconds`). No matching rule → S3's `403` CORS error. Actual requests carrying `Origin` get the matching response headers.
+- **POST Object** uses `s3s`'s form parser and policy-document support. Signature and conditions (`eq`, `starts-with`, `content-length-range`, expiration) are verified; `success_action_status` and `success_action_redirect` honored. Authorized as `s3:PutObject` for the signing principal, or anonymous if bucket policy allows.
+
+## 10. Website endpoint
+
+- Separate listener. Bucket chosen by `Host`: `<bucket>.<MUCKET_WEBSITE_DOMAIN>` (default `s3-website.localhost`; browsers resolve `*.localhost` to loopback).
+- `GET` and `HEAD` only; always anonymous; every read goes through the policy engine as `s3:GetObject` — so public-read is granted the real way, by bucket policy.
+- Index document suffix, error document, `RedirectAllRequestsTo`, routing rules (`KeyPrefixEquals`, `HttpErrorCodeReturnedEquals`, all redirect fields), per-object `x-amz-website-redirect-location`.
+- HTML error pages, the `302` for a "directory" requested without trailing slash, and the 403-vs-404 distinction match S3's website endpoint.
+- A bucket without a website config → `NoSuchWebsiteConfiguration`.
+
+## 11. Configuration and packaging
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MUCKET_ROOT_ACCESS_KEY`, `MUCKET_ROOT_SECRET_KEY` | required | Root credentials |
+| `MUCKET_DATA_DIR` | `/data` | Data directory |
+| `MUCKET_REGION` | `us-east-1` | Region accepted in SigV4 scope and reported |
+| `MUCKET_DOMAIN` | unset | Base domain for virtual-host addressing; unset = path-style only |
+| `MUCKET_WEBSITE_DOMAIN` | `s3-website.localhost` | Base domain for the website endpoint |
+| `MUCKET_API_ADDR`, `MUCKET_WEBSITE_ADDR` | `0.0.0.0:9000`, `0.0.0.0:9001` | Listeners |
+| `MUCKET_BOOTSTRAP` | unset | Path to a file declaring buckets, users, keys, roles and policies to create at startup if absent |
+| `MUCKET_ACCOUNT_ID` | `000000000000` | Account id in ARNs |
+| `MUCKET_FSYNC` | `on` | See §7 |
+| `MUCKET_TRUST_FORWARDED_PROTO` | `0` | See §8 |
+| `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK` | `on` | Block Public Access flags applied to new buckets |
+
+Defaults above are the binary's and follow S3. **Container relaxations [call]:** the image sets `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off`, so a public bucket policy works without first calling `DeletePublicAccessBlock`. This is the only relaxation at design time; any added later goes in this paragraph and in `DEVIATIONS.md`.
+
+- Image: static musl binary on a minimal base, non-root user, `VOLUME /data`, `HEALTHCHECK` on `/-/health`.
+- Logs: `tracing`, text or JSON. Every response carries `x-amz-request-id` and `x-amz-id-2`; the request id appears in logs and error bodies.
+- Graceful shutdown on SIGTERM: stop accepting, drain in-flight requests, checkpoint WAL.
+- Failures: metadata or disk errors → `500 InternalError`, logged with request id; a failed write never leaves a visible partial object.
+
+## 12. Fidelity and the deviations document
+
+- **Conformance suite:** a Rust crate using the official AWS SDK, pointed at an endpoint by environment. The same tests run against `mucket` and against real AWS S3. A test is only trusted once it has passed against AWS. Running against AWS is manual/opt-in (needs an account; costs cents).
+- **AWS credentials arrive later (owner).** Until then every test carries an `unverified` mark: its expectations come from AWS documentation and prior knowledge. Build steps gate on tests passing against `mucket`. When credentials arrive, one verification pass runs the whole suite against AWS, fixes wrong expectations and the server behavior behind them, and clears the marks. `DEVIATIONS.md` states how many tests are still unverified. The suite is written for both targets from day one (unique resource names, cleanup, tolerance for IAM propagation delay, endpoint and website-host abstraction) so that pass needs no rewrite.
+- Credentials needed for full verification: S3, IAM user/role creation, STS, and permission to turn off Block Public Access on test buckets. S3-only credentials leave the IAM, website and anonymous tests unverified.
+- Raw-HTTP tests alongside SDK tests, for what SDKs hide: malformed signatures, header edge cases, exact error bodies, chunked-encoding edge cases.
+- **Operation table:** one source-of-truth table listing every S3 operation as `implemented` / `stubbed` / `not-implemented`. A test asserts it matches what the server actually does for every operation.
+- **Deviations:** a test where `mucket` intentionally differs from AWS is annotated with a deviation id and a sentence of explanation. `DEVIATIONS.md` is generated from the operation table plus those annotations, and CI fails if the committed file is stale.
+- **Secondary signals:** Ceph `s3-tests` with a tracked expected-failures list; smoke runs with `aws` CLI, `boto3`, and `rclone`.
+- Unit tests where logic is dense: policy evaluator, list/delimiter/pagination, version state machine, crash recovery of the store.
+
+Known deviations at design time:
+
+1. Storage classes are labels only; archive classes are readable; no `RestoreObject`.
+2. Single account, single region; no cross-account behavior.
+3. IAM: inline policies only; root-only IAM administration; reduced condition-key set (unsupported → rejected at write).
+4. Unsupported features return `NotImplemented` (lists in §2 and §5).
+5. No eventual-consistency or throttling behavior (`SlowDown`), no request-rate limits.
+6. SSE-S3 is reported but data is not encrypted at rest.
+7. The container image creates buckets with Block Public Access off; the binary's default matches AWS.
+8. IAM and STS APIs are a working subset, not an exact replica.
+
+## 13. Suggested build order
+
+Each step ends with conformance tests green against `mucket` for its surface. AWS verification is a separate pass once credentials exist (§12).
+
+1. Store, buckets, basic object ops, root-credential SigV4, conformance harness. Schema is versioning-aware from the start.
+2. Multipart, checksums, conditionals, copy, listing edge cases, tagging, storage classes.
+3. Versioning.
+4. IAM, STS, policy engine, bucket policy, Block Public Access, presigned URLs with temporary credentials.
+5. CORS, POST Object, website endpoint.
+6. Docker image, bootstrap file, generated `DEVIATIONS.md`, Ceph `s3-tests`.
+7. When AWS credentials arrive: verification pass.
+
+## 14. Left to the builder
+
+- Final crate boundaries and exact SQL schema.
+- GC interval and grace period; reader pool size.
+- Bootstrap file format (YAML or JSON) and its schema.
+- Whether to run `s3s` from crates.io or a pinned git revision; when to fork.
+- Shape of the deviation annotation (attribute macro vs registry call).

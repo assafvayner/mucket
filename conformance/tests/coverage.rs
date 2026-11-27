@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use bucketd_s3::{OP_TABLE, Support};
+use mucket_s3::{OP_TABLE, Support};
 
 #[test]
 fn every_implemented_operation_has_a_case() {

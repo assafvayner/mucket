@@ -1,0 +1,112 @@
+mod access;
+mod auth;
+mod bucket_ops;
+mod checksum;
+mod error;
+mod list_ops;
+mod object_headers;
+mod object_ops;
+mod op_table;
+mod unsupported;
+
+use mucket_store::Store;
+use s3s::dto::{
+    CreateBucketInput, CreateBucketOutput, DeleteBucketInput, DeleteBucketOutput,
+    DeleteObjectInput, DeleteObjectOutput, GetBucketLocationInput, GetBucketLocationOutput,
+    GetObjectInput, GetObjectOutput, HeadBucketInput, HeadBucketOutput, HeadObjectInput,
+    HeadObjectOutput, ListBucketsInput, ListBucketsOutput, ListObjectsV2Input, ListObjectsV2Output,
+    PutObjectInput, PutObjectOutput,
+};
+use s3s::{S3Request, S3Response, S3Result};
+
+pub use access::Access;
+pub use auth::RootAuth;
+pub use error::to_s3_error;
+pub use op_table::{OP_TABLE, Support, support};
+
+pub const OWNER_ID: &str = "bd5a1c0e7f3b4d6892a0c1e3f5b7d9a1c3e5f7092b4d6f8a0c2e4a6c8e0b2d4f";
+pub const OWNER_DISPLAY_NAME: &str = "mucket";
+
+pub struct MucketS3 {
+    pub(crate) store: Store,
+    pub(crate) region: String,
+}
+
+impl MucketS3 {
+    pub fn new(store: Store, region: String) -> Self {
+        Self { store, region }
+    }
+}
+
+#[async_trait::async_trait]
+impl s3s::S3 for MucketS3 {
+    async fn create_bucket(
+        &self,
+        req: S3Request<CreateBucketInput>,
+    ) -> S3Result<S3Response<CreateBucketOutput>> {
+        bucket_ops::create_bucket(self, req).await
+    }
+
+    async fn head_bucket(
+        &self,
+        req: S3Request<HeadBucketInput>,
+    ) -> S3Result<S3Response<HeadBucketOutput>> {
+        bucket_ops::head_bucket(self, req).await
+    }
+
+    async fn delete_bucket(
+        &self,
+        req: S3Request<DeleteBucketInput>,
+    ) -> S3Result<S3Response<DeleteBucketOutput>> {
+        bucket_ops::delete_bucket(self, req).await
+    }
+
+    async fn list_buckets(
+        &self,
+        req: S3Request<ListBucketsInput>,
+    ) -> S3Result<S3Response<ListBucketsOutput>> {
+        bucket_ops::list_buckets(self, req).await
+    }
+
+    async fn get_bucket_location(
+        &self,
+        req: S3Request<GetBucketLocationInput>,
+    ) -> S3Result<S3Response<GetBucketLocationOutput>> {
+        bucket_ops::get_bucket_location(self, req).await
+    }
+
+    async fn put_object(
+        &self,
+        req: S3Request<PutObjectInput>,
+    ) -> S3Result<S3Response<PutObjectOutput>> {
+        object_ops::put_object(self, req).await
+    }
+
+    async fn get_object(
+        &self,
+        req: S3Request<GetObjectInput>,
+    ) -> S3Result<S3Response<GetObjectOutput>> {
+        object_ops::get_object(self, req).await
+    }
+
+    async fn head_object(
+        &self,
+        req: S3Request<HeadObjectInput>,
+    ) -> S3Result<S3Response<HeadObjectOutput>> {
+        object_ops::head_object(self, req).await
+    }
+
+    async fn delete_object(
+        &self,
+        req: S3Request<DeleteObjectInput>,
+    ) -> S3Result<S3Response<DeleteObjectOutput>> {
+        object_ops::delete_object(self, req).await
+    }
+
+    async fn list_objects_v2(
+        &self,
+        req: S3Request<ListObjectsV2Input>,
+    ) -> S3Result<S3Response<ListObjectsV2Output>> {
+        list_ops::list_objects_v2(self, req).await
+    }
+}

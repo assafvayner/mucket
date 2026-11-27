@@ -1,0 +1,26 @@
+use mucket_store::StoreError;
+use s3s::{S3Error, s3_error};
+
+pub fn to_s3_error(e: StoreError) -> S3Error {
+    match e {
+        StoreError::NoSuchBucket => s3_error!(NoSuchBucket),
+        StoreError::NoSuchKey => s3_error!(NoSuchKey),
+        StoreError::BucketNotEmpty => s3_error!(BucketNotEmpty),
+        StoreError::BucketAlreadyExists => s3_error!(BucketAlreadyOwnedByYou),
+        StoreError::InvalidContinuationToken => {
+            s3_error!(
+                InvalidArgument,
+                "The continuation token provided is incorrect"
+            )
+        }
+        e @ (StoreError::Io(_)
+        | StoreError::MissingBlob { .. }
+        | StoreError::Db(_)
+        | StoreError::NotWritable(..)
+        | StoreError::Locked
+        | StoreError::UnknownFormat { .. }) => {
+            tracing::error!(error = %e, "store error");
+            s3_error!(InternalError)
+        }
+    }
+}
