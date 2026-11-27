@@ -416,12 +416,41 @@ async fn delete_bucket_with_upload_in_progress() {
     let bucket = t.fresh_bucket().await;
     let id = create(&t, &bucket, "k").await;
     upload_part(&t, &bucket, "k", &id, 1, b"x".to_vec()).await;
-    let deleted = t.client.delete_bucket().bucket(&bucket).send().await;
-    if deleted.is_err() {
+    let deleted = t
+        .raw()
+        .request(Method::DELETE, &format!("/{bucket}"))
+        .send()
+        .await;
+    if deleted.status != StatusCode::NO_CONTENT {
         abort(&t, &bucket, "k", &id).await;
         t.destroy_bucket(&bucket).await;
     }
-    assert_eq!(failure(&deleted), (Some(200), None));
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn list_parts_max_parts_zero() {
+    let t = case("list_parts_max_parts_zero").await;
+    let bucket = t.fresh_bucket().await;
+    let id = create(&t, &bucket, "k").await;
+    upload_part(&t, &bucket, "k", &id, 1, b"x".to_vec()).await;
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("k")
+        .upload_id(&id)
+        .max_parts(0)
+        .send()
+        .await;
+    abort(&t, &bucket, "k", &id).await;
+    t.destroy_bucket(&bucket).await;
+
+    let listed = listed.unwrap();
+    assert!(listed.parts().is_empty());
+    assert_eq!(listed.max_parts(), Some(0));
+    assert_eq!(listed.is_truncated(), Some(false));
+    assert_eq!(listed.next_part_number_marker(), None);
 }
 
 #[tokio::test]
@@ -512,6 +541,34 @@ async fn multipart_unsupported_inputs_are_501() {
         "complete part checksum".to_owned(),
         complete_raw(&t, &bucket, "k", &id, part_checksum).await,
     ));
+    let upload_path = format!("/{bucket}/k?uploadId={id}");
+    let mut sse_c_list = t.raw().request(Method::GET, &upload_path);
+    for (name, value) in sse_c {
+        sse_c_list = sse_c_list.header(name, value);
+    }
+    results.push(("list parts SSE-C".to_owned(), sse_c_list.send().await));
+    let payer_list = t
+        .raw()
+        .request(Method::GET, &upload_path)
+        .header("x-amz-request-payer", "requester")
+        .send()
+        .await;
+    results.push(("list parts x-amz-request-payer".to_owned(), payer_list));
+    for (name, value) in [
+        (
+            "x-amz-if-match-initiated-time",
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+        ),
+        ("x-amz-request-payer", "requester"),
+    ] {
+        let r = t
+            .raw()
+            .request(Method::DELETE, &upload_path)
+            .header(name, value)
+            .send()
+            .await;
+        results.push((format!("abort {name}"), r));
+    }
     let listed = t
         .client
         .list_parts()

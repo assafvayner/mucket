@@ -375,6 +375,9 @@ async fn list_parts_pages() {
     let (_, page, truncated) = s.list_parts(&b, "k", &up.upload_id, 4, 2).await.unwrap();
     assert_eq!(numbers(&page), [5]);
     assert!(!truncated);
+    let (_, page, truncated) = s.list_parts(&b, "k", &up.upload_id, 0, 0).await.unwrap();
+    assert!(page.is_empty());
+    assert!(!truncated);
 }
 
 #[tokio::test]

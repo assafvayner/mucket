@@ -365,6 +365,9 @@ impl Store {
                 let tx = conn.transaction()?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
                 let upload = find_upload(&tx, bucket_id, &key, &id)?;
+                if max == 0 {
+                    return Ok((upload, Vec::new(), false));
+                }
                 let mut parts = tx
                     .prepare_cached(&format!(
                         "SELECT {PART_COLUMNS} FROM parts WHERE upload_id = ?1 \

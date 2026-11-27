@@ -499,7 +499,7 @@ ops = ["CreateMultipartUpload", "UploadPart", "AbortMultipartUpload"]
 verified = false
 
 [upload_part_digests]
-ops = ["UploadPart", "ListParts"]
+ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
 verified = false
 
 [sdk_default_upload_part_checksum]
@@ -511,7 +511,12 @@ ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload
 verified = false
 
 [truncated_upload_part_keeps_previous_part]
-ops = ["UploadPart", "ListParts"]
+ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
+verified = false
+
+# unverified: S3 behavior for max-parts=0 is assumed to match ListObjects max-keys=0 (empty page, not truncated)
+[list_parts_max_parts_zero]
+ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
 verified = false
 
 [delete_bucket_with_upload_in_progress]
@@ -519,9 +524,9 @@ ops = ["CreateMultipartUpload", "UploadPart", "DeleteBucket"]
 verified = false
 
 [multipart_unsupported_inputs_are_501]
-ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload"]
 verified = false
-deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for x-amz-checksum-algorithm and x-amz-checksum-type, SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, and on CompleteMultipartUpload for part and object checksums; AWS applies them"
+deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for x-amz-checksum-algorithm and x-amz-checksum-type, SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on CompleteMultipartUpload for part and object checksums, and on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer; AWS applies them"
 
 [complete_and_read_back]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject", "ListObjectsV2", "ListParts"]
