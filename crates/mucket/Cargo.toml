@@ -10,6 +10,7 @@ base64.workspace = true
 bytes = "1"
 mucket-s3 = { path = "../mucket-s3" }
 mucket-store = { path = "../mucket-store" }
+percent-encoding = "2"
 http.workspace = true
 http-body = "1"
 hyper.workspace = true

@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,9 +16,10 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use mucket_s3::{Access, BodyDigestSlot, BodyHasher, MucketS3, RootAuth, StatusOverride};
 use mucket_store::{Store, StoreError, StoreOptions};
+use percent_encoding::percent_decode_str;
 use rand::Rng as _;
 use s3s::config::{S3Config, StaticConfigProvider};
-use s3s::host::{DomainError, SingleDomain};
+use s3s::host::{DomainError, S3Host as _, SingleDomain};
 use s3s::region::{InvalidRegion, Region};
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, HttpError, HttpResponse};
@@ -108,11 +109,16 @@ impl Server {
             config.root_secret_key,
         ));
         builder.set_access(Access);
-        if let Some(domain) = &config.domain {
-            builder.set_host(SingleDomain::new(domain)?);
-        }
+        let host = match &config.domain {
+            Some(domain) => {
+                builder.set_host(SingleDomain::new(domain)?);
+                Some(Arc::new(SingleDomain::new(domain)?))
+            }
+            None => None,
+        };
         let service = HttpService {
             s3: builder.build(),
+            host,
         };
 
         let (listener, socket_buffers) = bind_listener(config.api_addr, config.socket_buffer)
@@ -308,6 +314,8 @@ fn log_connection_end(res: Result<(), JoinError>) {
 #[derive(Clone)]
 struct HttpService {
     s3: S3Service,
+    /// The same host parser s3s routes with, so the XML-body gate agrees with routing.
+    host: Option<Arc<SingleDomain>>,
 }
 
 type ResponseFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
@@ -335,12 +343,13 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             path = %path,
         );
         let s3 = self.s3.clone();
+        let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers(), req.uri());
         Box::pin(async move {
             let started = Instant::now();
             let result = async {
                 let mut resp = if is_post_object(req.method(), req.headers()) {
                     post_object_not_implemented()
-                } else if needs_body_digest(req.method(), req.uri()) {
+                } else if needs_body_digest(req.method(), req.uri(), vh_bucket.as_deref()) {
                     if declared_length(req.headers()).is_some_and(|len| len > XML_BODY_LIMIT as u64)
                     {
                         message_too_large()
@@ -442,18 +451,62 @@ fn post_object_not_implemented() -> HttpResponse {
 
 /// s3s drops the raw bytes of an XML body after parsing it, so `Content-MD5` and `x-amz-checksum-*`
 /// can only be checked against a digest computed while s3s reads the body. The body is wrapped
-/// for every PUT whose query, decoded the way s3s decodes it, names `tagging` or `versioning` and
-/// every POST whose query names `delete`, so the wrapper cannot disagree with routing about
-/// percent-encoded keys.
-fn needs_body_digest(method: &Method, uri: &Uri) -> bool {
-    let keys: &[&str] = match *method {
-        Method::PUT => &["tagging", "versioning"],
-        Method::POST => &["delete"],
-        _ => return false,
+/// for every PUT whose query, decoded the way s3s decodes it, names `tagging`, every PUT to a
+/// bucket (not an object: that is a PutObject) whose query names `versioning`, and every POST whose
+/// query names `delete`, so the wrapper cannot disagree with routing about percent-encoded keys.
+fn needs_body_digest(method: &Method, uri: &Uri, vh_bucket: Option<&str>) -> bool {
+    let has_key = |key: &str| {
+        uri.query()
+            .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())
+            .is_some_and(|pairs| pairs.iter().any(|(k, _)| k == key))
     };
-    uri.query()
-        .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())
-        .is_some_and(|pairs| pairs.iter().any(|(k, _)| keys.contains(&k.as_str())))
+    match *method {
+        Method::PUT => {
+            has_key("tagging") || (has_key("versioning") && is_bucket_path(uri, vh_bucket))
+        }
+        Method::POST => has_key("delete"),
+        _ => false,
+    }
+}
+
+/// Whether s3s routes `uri` to a bucket rather than the service root or an object
+/// (`s3s::path::parse_virtual_hosted_style`, without its name validation).
+fn is_bucket_path(uri: &Uri, vh_bucket: Option<&str>) -> bool {
+    let Ok(path) = percent_decode_str(uri.path()).decode_utf8() else {
+        return false;
+    };
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
+    match vh_bucket {
+        Some(_) => path.is_empty(),
+        None => match path.split_once('/') {
+            None => !path.is_empty(),
+            Some((bucket, key)) => !bucket.is_empty() && key.is_empty(),
+        },
+    }
+}
+
+/// The bucket s3s takes from the `Host` header (or the HTTP/2 authority) under `MUCKET_DOMAIN`.
+fn virtual_host_bucket(
+    host: Option<&SingleDomain>,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Option<String> {
+    let host = host?;
+    let mut values = headers.get_all(http::header::HOST).iter();
+    let name = match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok()?,
+        (Some(_), Some(_)) => return None,
+        (None, _) => uri.authority()?.as_str(),
+    };
+    if name.parse::<SocketAddr>().is_ok() || name.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    host.parse_host_header(name)
+        .ok()?
+        .bucket()
+        .map(str::to_owned)
 }
 
 fn declared_length(headers: &HeaderMap) -> Option<u64> {
@@ -566,27 +619,78 @@ mod tests {
     #[test]
     fn body_digest_applies_to_xml_bodies_only() {
         let uri = |s: &str| s.parse::<Uri>().unwrap();
-        assert!(needs_body_digest(&Method::PUT, &uri("/b?tagging")));
+        assert!(needs_body_digest(&Method::PUT, &uri("/b?tagging"), None));
         assert!(needs_body_digest(
             &Method::PUT,
-            &uri("/b/k?versionId=1&tagging=")
+            &uri("/b/k?versionId=1&tagging="),
+            None
         ));
-        assert!(needs_body_digest(&Method::POST, &uri("/b?delete")));
-        assert!(!needs_body_digest(&Method::PUT, &uri("/b/k")));
+        assert!(needs_body_digest(&Method::POST, &uri("/b?delete"), None));
+        assert!(!needs_body_digest(&Method::PUT, &uri("/b/k"), None));
         assert!(!needs_body_digest(
             &Method::PUT,
-            &uri("/b/k?x-id=PutObject")
+            &uri("/b/k?x-id=PutObject"),
+            None
         ));
-        assert!(!needs_body_digest(&Method::GET, &uri("/b?tagging")));
-        assert!(needs_body_digest(&Method::PUT, &uri("/b?%74agging")));
-        assert!(!needs_body_digest(&Method::POST, &uri("/b?%74aggingx")));
-        assert!(!needs_body_digest(&Method::PUT, &uri("/b?taggingx")));
-        assert!(!needs_body_digest(&Method::PUT, &uri("/b/k?delete")));
-        assert!(!needs_body_digest(&Method::POST, &uri("/b/k?tagging")));
-        assert!(needs_body_digest(&Method::POST, &uri("/b?%64elete")));
-        assert!(needs_body_digest(&Method::PUT, &uri("/b?versioning")));
-        assert!(!needs_body_digest(&Method::GET, &uri("/b?versioning")));
-        assert!(!needs_body_digest(&Method::PUT, &uri("/b/k?versionId=1")));
+        assert!(!needs_body_digest(&Method::GET, &uri("/b?tagging"), None));
+        assert!(needs_body_digest(&Method::PUT, &uri("/b?%74agging"), None));
+        assert!(!needs_body_digest(
+            &Method::POST,
+            &uri("/b?%74aggingx"),
+            None
+        ));
+        assert!(!needs_body_digest(&Method::PUT, &uri("/b?taggingx"), None));
+        assert!(!needs_body_digest(&Method::PUT, &uri("/b/k?delete"), None));
+        assert!(!needs_body_digest(
+            &Method::POST,
+            &uri("/b/k?tagging"),
+            None
+        ));
+        assert!(needs_body_digest(&Method::POST, &uri("/b?%64elete"), None));
+        assert!(needs_body_digest(&Method::PUT, &uri("/b?versioning"), None));
+        assert!(!needs_body_digest(
+            &Method::GET,
+            &uri("/b?versioning"),
+            None
+        ));
+        assert!(!needs_body_digest(
+            &Method::PUT,
+            &uri("/b/k?versionId=1"),
+            None
+        ));
+    }
+
+    #[test]
+    fn versioning_digest_only_at_bucket_level() {
+        let put = |path: &str, vh_bucket: Option<&str>| {
+            needs_body_digest(&Method::PUT, &path.parse::<Uri>().unwrap(), vh_bucket)
+        };
+        assert!(put("/b?versioning", None));
+        assert!(put("/b/?versioning", None));
+        assert!(!put("/b/k?versioning", None));
+        assert!(!put("/b%2Fk?versioning", None));
+        assert!(!put("/?versioning", None));
+        assert!(put("/?versioning", Some("b")));
+        assert!(!put("/k?versioning", Some("b")));
+        assert!(put("/b/k?tagging", None));
+        assert!(put("/k?tagging", Some("b")));
+    }
+
+    #[test]
+    fn virtual_host_bucket_follows_the_domain() {
+        let domain = SingleDomain::new("s3.example.com").unwrap();
+        let bucket = |domain: Option<&SingleDomain>, host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
+            virtual_host_bucket(domain, &headers, &"/k".parse::<Uri>().unwrap())
+        };
+        assert_eq!(
+            bucket(Some(&domain), "b.s3.example.com").as_deref(),
+            Some("b")
+        );
+        assert_eq!(bucket(Some(&domain), "s3.example.com:9000"), None);
+        assert_eq!(bucket(Some(&domain), "127.0.0.1:9000"), None);
+        assert_eq!(bucket(None, "b.s3.example.com"), None);
     }
 
     #[test]

@@ -179,25 +179,27 @@ async fn declared_length_over_the_limit_is_rejected_immediately() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn object_put_with_delete_query_is_not_capped() {
+async fn object_put_with_delete_or_versioning_query_is_not_capped() {
     let (addr, _dir) = start().await;
-    let path = format!("/{BUCKET}/k?delete");
-    let headers = signed_headers(addr, "PUT", &path, &[], None);
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    let framing = format!("content-length: {}", XML_LIMIT + 1);
-    stream
-        .write_all(&head("PUT", &path, &headers, &framing))
-        .await
-        .unwrap();
-    stream.write_all(&vec![b'x'; XML_LIMIT + 1]).await.unwrap();
-    let resp = common::read_response(&mut stream, WAIT).await;
-    assert_ne!(
-        code(&resp),
-        "MaxMessageLengthExceeded",
-        "{}",
-        resp.status_line
-    );
-    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+    for query in ["delete", "versioning"] {
+        let path = format!("/{BUCKET}/k?{query}");
+        let headers = signed_headers(addr, "PUT", &path, &[], None);
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let framing = format!("content-length: {}", XML_LIMIT + 1);
+        stream
+            .write_all(&head("PUT", &path, &headers, &framing))
+            .await
+            .unwrap();
+        stream.write_all(&vec![b'x'; XML_LIMIT + 1]).await.unwrap();
+        let resp = common::read_response(&mut stream, WAIT).await;
+        assert_ne!(
+            code(&resp),
+            "MaxMessageLengthExceeded",
+            "{query}: {}",
+            resp.status_line
+        );
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK", "{query}");
+    }
 }
 
 /// With SigV4 header auth and an `UNSIGNED-PAYLOAD` or hex payload hash, s3s answers 411 for an

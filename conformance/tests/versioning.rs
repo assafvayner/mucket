@@ -31,6 +31,30 @@ async fn put_raw(t: &Target, bucket: &str, body: &str, headers: &[(&str, &str)])
     req.body(body.to_owned()).send().await
 }
 
+async fn put_without_md5(
+    t: &Target,
+    bucket: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> RawResponse {
+    let mut req = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}?versioning"));
+    for (name, value) in headers {
+        req = req.header(name, value);
+    }
+    req.body(body.to_owned()).send().await
+}
+
+fn crc32_of(body: &str) -> String {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-amz-checksum-crc32", "AAAAAA==".parse().unwrap());
+    digest_body(&headers, body.as_bytes())
+        .checksum
+        .expect("crc32 digest")
+        .1
+}
+
 async fn get_versioning(t: &Target, bucket: &str) -> GetBucketVersioningOutput {
     t.client
         .get_bucket_versioning()
@@ -147,12 +171,21 @@ async fn suspend_never_versioned_bucket() {
     assert_eq!(state.status(), Some(&BucketVersioningStatus::Suspended));
 }
 
-// unverified: IllegalVersioningConfigurationException for a missing Status, MalformedXML for an unknown one
+// unverified: IllegalVersioningConfigurationException for a missing Status, MalformedXML for an unknown, empty or lowercase one, MissingRequestBodyError for an empty body
 #[tokio::test]
 async fn versioning_invalid_configurations() {
     let t = case("versioning_invalid_configurations").await;
     let bucket = t.fresh_bucket().await;
     let missing = put_raw(&t, &bucket, &versioning_xml(""), &[]).await;
+    let empty_body = put_raw(&t, &bucket, "", &[]).await;
+    let empty_status = put_raw(&t, &bucket, &versioning_xml("<Status></Status>"), &[]).await;
+    let lowercase = put_raw(
+        &t,
+        &bucket,
+        &versioning_xml("<Status>enabled</Status>"),
+        &[],
+    )
+    .await;
     let disabled = put_raw(
         &t,
         &bucket,
@@ -185,6 +218,24 @@ async fn versioning_invalid_configurations() {
     );
     assert_error(&not_xml, StatusCode::BAD_REQUEST, "MalformedXML", "not xml");
     assert_error(
+        &empty_body,
+        StatusCode::BAD_REQUEST,
+        "MissingRequestBodyError",
+        "empty body",
+    );
+    assert_error(
+        &empty_status,
+        StatusCode::BAD_REQUEST,
+        "MalformedXML",
+        "empty Status",
+    );
+    assert_error(
+        &lowercase,
+        StatusCode::BAD_REQUEST,
+        "MalformedXML",
+        "Status enabled",
+    );
+    assert_error(
         &bad_digest,
         StatusCode::BAD_REQUEST,
         "BadDigest",
@@ -215,6 +266,166 @@ async fn versioning_missing_bucket() {
     assert_error(&get, StatusCode::NOT_FOUND, "NoSuchBucket", "get");
 }
 
+// unverified: Content-MD5 and x-amz-checksum-* are optional and verified when present; x-amz-sdk-checksum-algorithm must name the checksum header sent (400 InvalidRequest), as on PutObject
+#[tokio::test]
+async fn versioning_checksum_headers() {
+    let t = case("versioning_checksum_headers").await;
+    let bucket = t.fresh_bucket().await;
+    let enabled = versioning_xml("<Status>Enabled</Status>");
+    let crc = crc32_of(&enabled);
+    let sdk_without_value = put_raw(
+        &t,
+        &bucket,
+        &enabled,
+        &[("x-amz-sdk-checksum-algorithm", "CRC32")],
+    )
+    .await;
+    let sdk_disagrees = put_without_md5(
+        &t,
+        &bucket,
+        &enabled,
+        &[
+            ("x-amz-sdk-checksum-algorithm", "SHA256"),
+            ("x-amz-checksum-crc32", &crc),
+        ],
+    )
+    .await;
+    let crc_mismatch = put_without_md5(
+        &t,
+        &bucket,
+        &enabled,
+        &[("x-amz-checksum-crc32", "AAAAAA==")],
+    )
+    .await;
+    let unknown_sdk = put_without_md5(
+        &t,
+        &bucket,
+        &enabled,
+        &[
+            ("x-amz-sdk-checksum-algorithm", "BOGUS"),
+            ("x-amz-checksum-crc32", &crc),
+        ],
+    )
+    .await;
+    let after_errors = get_versioning(&t, &bucket).await;
+    let no_digest = put_without_md5(
+        &t,
+        &bucket,
+        &versioning_xml("<Status>Suspended</Status>"),
+        &[],
+    )
+    .await;
+    let after_no_digest = get_versioning(&t, &bucket).await;
+    let with_crc = put_without_md5(
+        &t,
+        &bucket,
+        &enabled,
+        &[
+            ("x-amz-sdk-checksum-algorithm", "CRC32"),
+            ("x-amz-checksum-crc32", &crc),
+        ],
+    )
+    .await;
+    let after_crc = get_versioning(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_error(
+        &sdk_without_value,
+        StatusCode::BAD_REQUEST,
+        "InvalidRequest",
+        "x-amz-sdk-checksum-algorithm without x-amz-checksum-crc32",
+    );
+    assert_error(
+        &sdk_disagrees,
+        StatusCode::BAD_REQUEST,
+        "InvalidRequest",
+        "x-amz-sdk-checksum-algorithm SHA256 with x-amz-checksum-crc32",
+    );
+    assert_error(
+        &crc_mismatch,
+        StatusCode::BAD_REQUEST,
+        "BadDigest",
+        "x-amz-checksum-crc32 mismatch",
+    );
+    assert_error(
+        &unknown_sdk,
+        StatusCode::BAD_REQUEST,
+        "InvalidRequest",
+        "unknown x-amz-sdk-checksum-algorithm",
+    );
+    assert_eq!(after_errors.status(), None);
+    assert_eq!(no_digest.status, StatusCode::OK);
+    assert_eq!(
+        after_no_digest.status(),
+        Some(&BucketVersioningStatus::Suspended)
+    );
+    assert_eq!(with_crc.status, StatusCode::OK);
+    assert_eq!(after_crc.status(), Some(&BucketVersioningStatus::Enabled));
+}
+
+// unverified: S3's support for SHA512 and XXHASH3 checksums on PutBucketVersioning; Mucket answers 501
+#[tokio::test]
+async fn versioning_unsupported_checksums_are_501() {
+    let t = case("versioning_unsupported_checksums_are_501").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let enabled = versioning_xml("<Status>Enabled</Status>");
+    let mut results = Vec::new();
+    for (name, value) in [
+        ("x-amz-checksum-sha512", "AAAA"),
+        ("x-amz-sdk-checksum-algorithm", "XXHASH3"),
+    ] {
+        results.push((
+            name,
+            put_without_md5(&t, &bucket, &enabled, &[(name, value)]).await,
+        ));
+    }
+    let state = get_versioning(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    for (name, resp) in results {
+        assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", name);
+    }
+    assert_eq!(state.status(), None);
+}
+
+// unverified: whether S3 reads a trailing checksum on PutBucketVersioning and PutBucketTagging; Mucket answers 501
+#[tokio::test]
+async fn xml_body_trailer_is_501() {
+    let t = case("xml_body_trailer_is_501").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let versioning = versioning_xml("<Status>Enabled</Status>");
+    let tagging = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";
+    let mut results = Vec::new();
+    for (query, body) in [("versioning", versioning.as_str()), ("tagging", tagging)] {
+        let resp = t
+            .raw()
+            .request(Method::PUT, &format!("/{bucket}?{query}"))
+            .header("content-md5", &content_md5(body))
+            .header("x-amz-trailer", "x-amz-checksum-crc32")
+            .body(body.to_owned())
+            .send()
+            .await;
+        results.push((query, resp));
+    }
+    let state = get_versioning(&t, &bucket).await;
+    let tags = t.client.get_bucket_tagging().bucket(&bucket).send().await;
+    t.destroy_bucket(&bucket).await;
+
+    for (query, resp) in results {
+        assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", query);
+    }
+    assert_eq!(state.status(), None);
+    assert!(tags.is_err(), "{tags:?}");
+}
+
+// The page documents the MfaDelete element and the x-amz-mfa and x-amz-expected-bucket-owner
+// headers; the 501 is Mucket's deviation.
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketVersioning.html
 #[tokio::test]
 async fn versioning_unsupported_inputs_are_501() {

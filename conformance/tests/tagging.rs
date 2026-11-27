@@ -314,6 +314,44 @@ async fn bucket_tagging_requires_content_md5() {
     assert_eq!(good_md5.status, StatusCode::NO_CONTENT);
 }
 
+// unverified: x-amz-sdk-checksum-algorithm must name the checksum header sent (400 InvalidRequest), as on PutObject
+#[tokio::test]
+async fn bucket_tagging_sdk_checksum_algorithm() {
+    let t = case("bucket_tagging_sdk_checksum_algorithm").await;
+    let bucket = t.fresh_bucket().await;
+    let path = format!("/{bucket}?tagging");
+    let body = tagging_xml(&[("a", "1")]);
+    let mut crc_headers = HeaderMap::new();
+    crc_headers.insert("x-amz-checksum-crc32", "AAAAAA==".parse().unwrap());
+    let crc = digest_body(&crc_headers, body.as_bytes())
+        .checksum
+        .expect("crc32 digest")
+        .1;
+    let md5_only = t
+        .raw()
+        .request(Method::PUT, &path)
+        .header("content-md5", &content_md5(&body))
+        .header("x-amz-sdk-checksum-algorithm", "CRC32")
+        .body(body.clone())
+        .send()
+        .await;
+    let tags_after_error = t.client.get_bucket_tagging().bucket(&bucket).send().await;
+    let matching = t
+        .raw()
+        .request(Method::PUT, &path)
+        .header("x-amz-sdk-checksum-algorithm", "CRC32")
+        .header("x-amz-checksum-crc32", &crc)
+        .body(body.clone())
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(md5_only.status, StatusCode::BAD_REQUEST);
+    assert_eq!(md5_only.error_code().as_deref(), Some("InvalidRequest"));
+    assert!(tags_after_error.is_err(), "{tags_after_error:?}");
+    assert_eq!(matching.status, StatusCode::NO_CONTENT);
+}
+
 #[tokio::test]
 async fn tagging_unsupported_inputs_are_501() {
     let t = case("tagging_unsupported_inputs_are_501").await;

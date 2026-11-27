@@ -443,6 +443,11 @@ verified = false
 ops = ["PutBucketTagging"]
 verified = false
 
+# unverified: x-amz-sdk-checksum-algorithm must name the checksum header sent (400 InvalidRequest), as on PutObject
+[bucket_tagging_sdk_checksum_algorithm]
+ops = ["PutBucketTagging", "GetBucketTagging"]
+verified = false
+
 [tagging_unsupported_inputs_are_501]
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "GetBucketTagging", "PutBucketTagging", "DeleteBucketTagging"]
 verified = false
@@ -911,7 +916,7 @@ verified = false
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
 
-# unverified: IllegalVersioningConfigurationException for a missing Status, MalformedXML for an unknown one
+# unverified: IllegalVersioningConfigurationException for a missing Status, MalformedXML for an unknown, empty or lowercase one, MissingRequestBodyError for an empty body
 [versioning_invalid_configurations]
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
@@ -921,6 +926,7 @@ verified = false
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
 
+# the page documents the MfaDelete element and the x-amz-mfa and x-amz-expected-bucket-owner headers; the 501 is Mucket's deviation
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketVersioning.html
 [versioning_unsupported_inputs_are_501]
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
@@ -1019,3 +1025,20 @@ verified = false
 [delete_null_version_in_unversioned_bucket]
 ops = ["PutObject", "DeleteObject", "ListObjectVersions"]
 verified = false
+
+# unverified: Content-MD5 and x-amz-checksum-* are optional and verified when present; x-amz-sdk-checksum-algorithm must name the checksum header sent (400 InvalidRequest), as on PutObject
+[versioning_checksum_headers]
+ops = ["PutBucketVersioning", "GetBucketVersioning"]
+verified = false
+
+# unverified: S3's support for SHA512 and XXHASH3 checksums on PutBucketVersioning; Mucket answers 501
+[versioning_unsupported_checksums_are_501]
+ops = ["PutBucketVersioning", "GetBucketVersioning"]
+verified = false
+deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
+
+# unverified: whether S3 reads a trailing checksum on PutBucketVersioning and PutBucketTagging; Mucket answers 501
+[xml_body_trailer_is_501]
+ops = ["PutBucketVersioning", "PutBucketTagging", "GetBucketVersioning", "GetBucketTagging"]
+verified = false
+deviation = "xml-body-trailer-unsupported: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging and DeleteObjects (trailing checksums on XML request bodies are not implemented); S3 behavior unverified"

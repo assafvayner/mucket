@@ -437,16 +437,22 @@ pub fn requested(
         (None, Some(algo)) => Some((algo, None)),
         (None, None) => None,
     };
-    match (sdk, &claimed) {
+    check_sdk_algorithm(sdk, claimed.as_ref().map(|(algo, _)| *algo))?;
+    Ok(claimed)
+}
+
+/// `x-amz-sdk-checksum-algorithm` must name the algorithm of the checksum header or trailer sent.
+fn check_sdk_algorithm(sdk: Option<Algo>, claimed: Option<Algo>) -> S3Result<()> {
+    match (sdk, claimed) {
         (Some(_), None) => Err(s3_error!(
             InvalidRequest,
             "x-amz-sdk-checksum-algorithm specified, but no corresponding x-amz-checksum-* or x-amz-trailer headers were found."
         )),
-        (Some(sdk), Some((algo, _))) if sdk != *algo => Err(s3_error!(
+        (Some(sdk), Some(algo)) if sdk != algo => Err(s3_error!(
             InvalidRequest,
             "Value for x-amz-sdk-checksum-algorithm header is invalid."
         )),
-        _ => Ok(claimed),
+        _ => Ok(()),
     }
 }
 
@@ -581,7 +587,9 @@ pub(crate) fn body_digest(extensions: &http::Extensions) -> Option<&BodyDigest> 
 }
 
 /// Checks `Content-MD5` and `x-amz-checksum-*` of an XML-bodied request against the body digest
-/// computed by the server. With `required`, one of the two must be present.
+/// computed by the server, and that `x-amz-sdk-checksum-algorithm` names the checksum header sent.
+/// With `required`, `Content-MD5` or a checksum header must be present. A trailing checksum
+/// (`x-amz-trailer`) is not implemented for XML bodies.
 pub(crate) fn verify_body_digest(
     headers: &HeaderMap,
     digest: Option<&BodyDigest>,
@@ -590,12 +598,20 @@ pub(crate) fn verify_body_digest(
     if let Some((header, _)) = UNSUPPORTED.iter().find(|(h, _)| headers.contains_key(*h)) {
         return Err(s3_error!(NotImplemented, "{header} is not supported"));
     }
+    if headers.contains_key(TRAILER) {
+        return Err(s3_error!(
+            NotImplemented,
+            "x-amz-trailer is not supported on this operation"
+        ));
+    }
+    let sdk = sdk_algorithm(headers)?;
     let content_md5 = headers.get(CONTENT_MD5);
     let mut algos = named_algorithms(headers);
     let algo = algos.next();
     if algos.next().is_some() {
         return Err(multiple_checksums());
     }
+    check_sdk_algorithm(sdk, algo)?;
     if content_md5.is_none() && algo.is_none() {
         return if required {
             Err(s3_error!(
@@ -1076,5 +1092,35 @@ mod tests {
         assert!(verify_body_digest(&crc, Some(&d), true).is_ok());
         let d = digest_body(&crc, b"other");
         assert_eq!(code(verify_body_digest(&crc, Some(&d), true)), "BadDigest");
+    }
+
+    #[test]
+    fn body_digest_gate_checks_sdk_algorithm_and_trailer() {
+        let body = b"<Tagging/>";
+        let mut hasher = Hasher::new(Algo::Crc32);
+        hasher.update(body);
+        let crc = HeaderValue::from_str(&hasher.finish_base64()).unwrap();
+        let md5 = HeaderValue::from_str(&BASE64.encode(Md5::checksum(body))).unwrap();
+        let check = |mut map: HeaderMap, crc_value: bool, md5_value: bool| {
+            if crc_value {
+                map.insert("x-amz-checksum-crc32", crc.clone());
+            }
+            if md5_value {
+                map.insert("content-md5", md5.clone());
+            }
+            let d = digest_body(&map, body);
+            verify_body_digest(&map, Some(&d), false)
+        };
+        let sdk = |value: &'static str| headers(&[("x-amz-sdk-checksum-algorithm", value)]);
+        assert!(check(sdk("CRC32"), true, false).is_ok());
+        assert!(check(sdk("crc32"), true, true).is_ok());
+        assert_eq!(code(check(sdk("CRC32"), false, false)), "InvalidRequest");
+        assert_eq!(code(check(sdk("CRC32"), false, true)), "InvalidRequest");
+        assert_eq!(code(check(sdk("SHA256"), true, false)), "InvalidRequest");
+        assert_eq!(code(check(sdk("BOGUS"), true, false)), "InvalidRequest");
+        assert_eq!(code(check(sdk("XXHASH3"), false, false)), "NotImplemented");
+        let trailer = headers(&[("x-amz-trailer", "x-amz-checksum-crc32")]);
+        assert_eq!(code(check(trailer.clone(), false, true)), "NotImplemented");
+        assert_eq!(code(check(trailer, true, false)), "NotImplemented");
     }
 }
