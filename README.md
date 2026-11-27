@@ -1,5 +1,7 @@
 # Mucket
 
+[![CI](https://github.com/assafvayner/mucket/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/assafvayner/mucket/actions/workflows/ci.yml)
+
 Mucket is a small, single-node, S3-compatible object store written in Rust that keeps its data on the local filesystem.
 Its goal is fidelity to real AWS S3 behavior on the surface it implements, with every deviation written down.
 
@@ -104,6 +106,8 @@ The conformance suite in `conformance/` runs against an in-process Mucket by def
 ```bash
 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance
 ```
+
+CI (GitHub Actions, Ubuntu) runs the nightly format check, clippy with `-D warnings`, the workspace build and tests, per-package isolated `cargo check`s plus a release build, and the Docker image build, smoke test and export (uploaded as a workflow artifact).
 
 Each case in `conformance/cases.toml` lists the operations it covers, whether it has been verified against AWS, and, where Mucket intentionally differs from AWS, a deviation id and explanation.
 
