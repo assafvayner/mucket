@@ -536,3 +536,83 @@ async fn completed_object_survives_reopen() {
     );
     assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
 }
+
+#[tokio::test]
+async fn reopen_between_every_step_preserves_state() {
+    let d = tempfile::tempdir().unwrap();
+    let reopen = |s: Store| {
+        drop(s);
+        open_with_grace(d.path(), GRACE)
+    };
+    let s = open_with_grace(d.path(), GRACE);
+    let b = s.create_bucket("a").await.unwrap();
+    let id = create(&s, &b, "k").await.upload_id;
+
+    let s = reopen(s);
+    let (up, listed, _) = s.list_parts(&b, "k", &id, 0, 1000).await.unwrap();
+    assert_eq!(up.upload_id, id);
+    assert!(listed.is_empty());
+
+    let p1 = upload(&s, &b, "k", &id, 1, b"part-one").await;
+    let s = reopen(s);
+    let listed = parts(&s, &b, "k", &id).await;
+    assert_eq!(numbers(&listed), [1]);
+    assert_eq!(listed[0].etag, p1.etag);
+    assert_eq!(listed[0].size, p1.size);
+    assert_eq!(listed[0].crc64nvme, p1.crc64nvme);
+
+    let p2 = upload(&s, &b, "k", &id, 2, b"part-two").await;
+    let s = reopen(s);
+    assert_eq!(
+        etags(&parts(&s, &b, "k", &id).await),
+        [p1.etag.clone(), p2.etag.clone()]
+    );
+
+    let p2b = upload(&s, &b, "k", &id, 2, b"part-two-replaced").await;
+    assert_ne!(p2b.etag, p2.etag);
+    let s = reopen(s);
+    let listed = parts(&s, &b, "k", &id).await;
+    assert_eq!(numbers(&listed), [1, 2]);
+    assert_eq!(etags(&listed), [p1.etag.clone(), p2b.etag.clone()]);
+    assert_eq!(listed[1].size, p2b.size);
+    assert_eq!(listed[1].crc64nvme, p2b.crc64nvme);
+    assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 2);
+
+    let done = s
+        .complete_upload(
+            &b,
+            "k",
+            &id,
+            completion(&[(1, &p1.etag), (2, &p2b.etag)], 0),
+        )
+        .await
+        .unwrap();
+    let s = reopen(s);
+    assert_eq!(read_all(&s, &b, "k").await, b"part-onepart-two-replaced");
+    let completed = s.completed_version(&b, "k", &id).await.unwrap().unwrap();
+    assert_eq!(completed.etag, done.etag);
+    assert!(matches!(
+        s.list_parts(&b, "k", &id, 0, 1000).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    for f in files_under(&bucket_dir(d.path(), &b)) {
+        age(&f, 2 * GRACE);
+    }
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+
+    let second = create(&s, &b, "k").await.upload_id;
+    upload(&s, &b, "k", &second, 1, b"abandoned").await;
+    s.abort_upload(&b, "k", &second).await.unwrap();
+    let s = reopen(s);
+    assert!(matches!(
+        s.list_parts(&b, "k", &second, 0, 1000).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    assert_eq!(read_all(&s, &b, "k").await, b"part-onepart-two-replaced");
+    assert_eq!(s.head_object(&b, "k").await.unwrap().etag, done.etag);
+    for f in files_under(&bucket_dir(d.path(), &b)) {
+        age(&f, 2 * GRACE);
+    }
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 2);
+}
