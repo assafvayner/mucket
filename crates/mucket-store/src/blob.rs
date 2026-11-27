@@ -297,16 +297,9 @@ fn remove_orphan_bucket_dirs(
     }
 }
 
-fn remove_unreferenced(
-    candidates: &[Candidate],
-    referenced: &HashSet<String>,
-    pinned: &HashSet<String>,
-) -> u64 {
+fn remove_blobs(candidates: &[Candidate]) -> u64 {
     let mut removed = 0;
-    for c in candidates
-        .iter()
-        .filter(|c| !referenced.contains(&c.id) && !pinned.contains(&c.id))
-    {
+    for c in candidates {
         match fs::remove_file(&c.path) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -409,8 +402,20 @@ impl Store {
             .db
             .read(move |conn| referenced_blob_ids(conn, &ids))
             .await?;
-        let pinned = self.inner.pins.pinned_blob_ids();
-        blocking(move || Ok(remove_unreferenced(&candidates, &referenced, &pinned))).await
+        let mut unreferenced: Vec<Candidate> = candidates
+            .into_iter()
+            .filter(|c| !referenced.contains(&c.id))
+            .collect();
+        if unreferenced.is_empty() {
+            return Ok(0);
+        }
+        self.inner
+            .pins
+            .retain_unpinned(&mut unreferenced, |c| c.id.as_str());
+        if unreferenced.is_empty() {
+            return Ok(0);
+        }
+        blocking(move || Ok(remove_blobs(&unreferenced))).await
     }
 }
 

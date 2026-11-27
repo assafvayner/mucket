@@ -79,11 +79,16 @@ impl ReadPins {
         }
     }
 
-    pub(crate) fn pinned_blob_ids(&self) -> HashSet<String> {
-        self.lock()
+    pub(crate) fn retain_unpinned<T>(&self, items: &mut Vec<T>, blob_id: impl Fn(&T) -> &str) {
+        let pins = self.lock();
+        if pins.is_empty() {
+            return;
+        }
+        let pinned: HashSet<&str> = pins
             .values()
-            .flat_map(|p| p.blob_ids.iter().cloned())
-            .collect()
+            .flat_map(|p| p.blob_ids.iter().map(String::as_str))
+            .collect();
+        items.retain(|item| !pinned.contains(blob_id(item)));
     }
 
     /// Uuids of the buckets that hold pinned blobs.
