@@ -1,0 +1,272 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::ErrorKind;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::types::Type;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+
+use crate::blob::{PendingBlob, blob_path, blocking};
+use crate::bucket::{Bucket, now_ms};
+use crate::error::StoreError;
+use crate::open::Store;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObjectMeta {
+    pub content_type: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub user_meta: BTreeMap<String, String>,
+    pub checksum: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectVersion {
+    pub key: String,
+    pub version_id: String,
+    pub size: u64,
+    pub etag: String,
+    pub last_modified: SystemTime,
+    pub meta: ObjectMeta,
+}
+
+const COLUMNS: &str = "version_id, size, etag, blob_id, last_modified_ms, content_type, \
+                       headers, user_meta, checksum_algo, checksum_value";
+
+fn json_map(row: &Row<'_>, idx: usize) -> rusqlite::Result<BTreeMap<String, String>> {
+    let s: String = row.get(idx)?;
+    serde_json::from_str(&s)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(idx, Type::Text, Box::new(e)))
+}
+
+fn to_json(map: &BTreeMap<String, String>) -> Result<String, StoreError> {
+    serde_json::to_string(map)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)).into())
+}
+
+fn from_row(key: &str, row: &Row<'_>) -> rusqlite::Result<(ObjectVersion, Option<String>)> {
+    let size: i64 = row.get(1)?;
+    let last_modified_ms: i64 = row.get(4)?;
+    let algo: Option<String> = row.get(8)?;
+    let value: Option<String> = row.get(9)?;
+    let version = ObjectVersion {
+        key: key.to_owned(),
+        version_id: row.get(0)?,
+        size: size.max(0) as u64,
+        etag: row.get(2)?,
+        last_modified: from_ms(last_modified_ms),
+        meta: ObjectMeta {
+            content_type: row.get(5)?,
+            headers: json_map(row, 6)?,
+            user_meta: json_map(row, 7)?,
+            checksum: algo.zip(value),
+        },
+    };
+    Ok((version, row.get(3)?))
+}
+
+fn from_ms(ms: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)
+}
+
+fn latest(
+    conn: &Connection,
+    bucket_id: i64,
+    key: &str,
+) -> rusqlite::Result<Option<(ObjectVersion, Option<String>)>> {
+    conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM versions \
+         WHERE bucket_id = ?1 AND key = ?2 AND is_latest = 1 AND is_delete_marker = 0"
+    ))?
+    .query_row(params![bucket_id, key.as_bytes()], |r| from_row(key, r))
+    .optional()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+impl Store {
+    pub async fn put_object(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        blob: PendingBlob,
+        meta: ObjectMeta,
+    ) -> Result<ObjectVersion, StoreError> {
+        let data_dir = &self.inner.data_dir;
+        let fsync = self.inner.opts.fsync;
+        let blob_id = blob.id().to_owned();
+        let size = blob.size;
+        let etag = hex(&blob.md5);
+        let dest = blob_path(data_dir, &bucket.uuid, &blob_id);
+        let bucket_dir = data_dir.join("blobs").join(&bucket.uuid);
+        blocking(move || blob.install(&bucket_dir, &dest, fsync)).await?;
+
+        let last_modified_ms = now_ms();
+        let headers = to_json(&meta.headers)?;
+        let user_meta = to_json(&meta.user_meta)?;
+        let (algo, value) = meta.checksum.clone().unzip();
+        let bucket_id = bucket.id;
+        let key_bytes = key.as_bytes().to_vec();
+        let row_etag = etag.clone();
+        let row_blob_id = blob_id.clone();
+        let content_type = meta.content_type.clone();
+        let committed = self
+            .inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let bucket_exists: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM buckets WHERE id = ?1)",
+                    [bucket_id],
+                    |r| r.get(0),
+                )?;
+                if !bucket_exists {
+                    return Err(StoreError::NoSuchBucket);
+                }
+                let seq: i64 = tx.query_row(
+                    "UPDATE counters SET value = value + 1 WHERE name = 'seq' RETURNING value",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let old: Option<Option<String>> = tx
+                    .query_row(
+                        "DELETE FROM versions WHERE bucket_id = ?1 AND key = ?2 AND is_latest = 1 \
+                         RETURNING blob_id",
+                        params![bucket_id, key_bytes],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                tx.execute(
+                    "INSERT INTO versions (bucket_id, key, seq, version_id, is_latest, size, etag, \
+                     blob_id, last_modified_ms, content_type, headers, user_meta, checksum_algo, \
+                     checksum_value) \
+                     VALUES (?1, ?2, ?3, 'null', 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        bucket_id,
+                        key_bytes,
+                        seq,
+                        size as i64,
+                        row_etag,
+                        row_blob_id,
+                        last_modified_ms,
+                        content_type,
+                        headers,
+                        user_meta,
+                        algo,
+                        value,
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(old.flatten())
+            })
+            .await;
+
+        let old_blob = match committed {
+            Ok(old) => old,
+            Err(e) => {
+                self.unlink_blob(&bucket.uuid, &blob_id).await;
+                return Err(e);
+            }
+        };
+        if let Some(old) = old_blob {
+            self.unlink_blob(&bucket.uuid, &old).await;
+        }
+        tracing::debug!(bucket = %bucket.name, key, size, blob_id, "object put");
+        Ok(ObjectVersion {
+            key: key.to_owned(),
+            version_id: "null".to_owned(),
+            size,
+            etag,
+            last_modified: from_ms(last_modified_ms),
+            meta,
+        })
+    }
+
+    pub async fn head_object(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+    ) -> Result<ObjectVersion, StoreError> {
+        let bucket_id = bucket.id;
+        let key = key.to_owned();
+        self.inner
+            .db
+            .read(move |conn| {
+                latest(conn, bucket_id, &key)?
+                    .map(|(v, _)| v)
+                    .ok_or(StoreError::NoSuchKey)
+            })
+            .await
+    }
+
+    pub async fn get_object(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+    ) -> Result<(ObjectVersion, tokio::fs::File), StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let key = key.to_owned();
+        let data_dir = self.inner.data_dir.clone();
+        let (version, file) = self
+            .inner
+            .db
+            .read(move |conn| {
+                let mut missing: Option<String> = None;
+                for _ in 0..2 {
+                    let Some((version, Some(blob_id))) = latest(conn, bucket_id, &key)? else {
+                        return Err(StoreError::NoSuchKey);
+                    };
+                    if missing.as_deref() == Some(blob_id.as_str()) {
+                        break;
+                    }
+                    match fs::File::open(blob_path(&data_dir, &uuid, &blob_id)) {
+                        Ok(f) => return Ok((version, f)),
+                        Err(e) if e.kind() == ErrorKind::NotFound => missing = Some(blob_id),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                tracing::warn!(bucket_uuid = %uuid, key, blob_id = ?missing, "referenced blob file is missing");
+                Err(StoreError::NoSuchKey)
+            })
+            .await?;
+        Ok((version, tokio::fs::File::from_std(file)))
+    }
+
+    pub async fn delete_object(&self, bucket: &Bucket, key: &str) -> Result<bool, StoreError> {
+        let bucket_id = bucket.id;
+        let key_bytes = key.as_bytes().to_vec();
+        let removed: Option<Option<String>> = self
+            .inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let removed = tx
+                    .query_row(
+                        "DELETE FROM versions WHERE bucket_id = ?1 AND key = ?2 AND is_latest = 1 \
+                         RETURNING blob_id",
+                        params![bucket_id, key_bytes],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                tx.commit()?;
+                Ok(removed)
+            })
+            .await?;
+        let Some(blob_id) = removed else {
+            return Ok(false);
+        };
+        if let Some(blob_id) = blob_id {
+            self.unlink_blob(&bucket.uuid, &blob_id).await;
+        }
+        tracing::debug!(bucket = %bucket.name, key, "object deleted");
+        Ok(true)
+    }
+}
