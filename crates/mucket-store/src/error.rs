@@ -20,6 +20,8 @@ pub enum StoreError {
     BucketNotEmpty,
     #[error("no such key")]
     NoSuchKey,
+    #[error("no such upload")]
+    NoSuchUpload,
     #[error("precondition failed")]
     PreconditionFailed,
     #[error("blob file {blob_id} of the latest version is missing")]

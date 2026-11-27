@@ -39,6 +39,32 @@ CREATE TABLE versions (
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX versions_latest ON versions (bucket_id, key) WHERE is_latest = 1;
 CREATE INDEX versions_blob ON versions (blob_id) WHERE blob_id IS NOT NULL;
+CREATE TABLE uploads (
+  upload_id TEXT PRIMARY KEY,
+  bucket_id INTEGER NOT NULL REFERENCES buckets(id),
+  key BLOB NOT NULL,
+  initiated_ms INTEGER NOT NULL,
+  content_type TEXT,
+  headers TEXT NOT NULL,
+  user_meta TEXT NOT NULL,
+  tags TEXT NOT NULL,
+  storage_class TEXT,
+  checksum_algo TEXT,
+  checksum_type TEXT
+) WITHOUT ROWID;
+CREATE INDEX uploads_by_key ON uploads (bucket_id, key, upload_id);
+CREATE TABLE parts (
+  upload_id TEXT NOT NULL REFERENCES uploads(upload_id) ON DELETE CASCADE,
+  part_number INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  etag TEXT NOT NULL,
+  blob_id TEXT NOT NULL,
+  last_modified_ms INTEGER NOT NULL,
+  checksum_value TEXT,
+  crc64nvme TEXT NOT NULL,
+  PRIMARY KEY (upload_id, part_number)
+) WITHOUT ROWID;
+CREATE INDEX parts_blob ON parts (blob_id);
 CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 INSERT INTO counters VALUES ('seq', 0);
 ";

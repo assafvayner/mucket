@@ -216,6 +216,12 @@ impl Store {
                 if has_versions {
                     return Err(StoreError::BucketNotEmpty);
                 }
+                tx.execute(
+                    "DELETE FROM parts WHERE upload_id IN \
+                     (SELECT upload_id FROM uploads WHERE bucket_id = ?1)",
+                    [bucket.id],
+                )?;
+                tx.execute("DELETE FROM uploads WHERE bucket_id = ?1", [bucket.id])?;
                 tx.execute("DELETE FROM buckets WHERE id = ?1", [bucket.id])?;
                 tx.commit()?;
                 Ok(bucket)

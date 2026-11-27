@@ -1,0 +1,391 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use mucket_store::{
+    Bucket, NewPart, ObjectMeta, PartInfo, Store, StoreError, StoreOptions, Upload,
+};
+
+const GRACE: Duration = Duration::from_secs(3600);
+
+fn open(dir: &Path) -> Store {
+    Store::open(dir, StoreOptions::default()).unwrap()
+}
+
+fn open_with_grace(dir: &Path, gc_grace: Duration) -> Store {
+    Store::open(
+        dir,
+        StoreOptions {
+            gc_grace,
+            ..StoreOptions::default()
+        },
+    )
+    .unwrap()
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for e in entries {
+        let e = e.unwrap();
+        let ft = e.file_type().unwrap();
+        if ft.is_dir() {
+            out.extend(files_under(&e.path()));
+        } else if ft.is_file() {
+            out.push(e.path());
+        }
+    }
+    out.sort();
+    out
+}
+
+fn bucket_dir(root: &Path, b: &Bucket) -> PathBuf {
+    root.join("blobs").join(&b.uuid)
+}
+
+fn tmp_entries(root: &Path) -> usize {
+    fs::read_dir(root.join("tmp")).unwrap().count()
+}
+
+fn age(path: &Path, by: Duration) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - by)
+        .unwrap();
+}
+
+fn count_rows(root: &Path, table: &str) -> i64 {
+    let conn = rusqlite::Connection::open(root.join("meta.sqlite")).unwrap();
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+async fn create(s: &Store, b: &Bucket, key: &str) -> Upload {
+    s.create_upload(b, key, ObjectMeta::default(), None)
+        .await
+        .unwrap()
+}
+
+async fn new_part(s: &Store, bytes: &[u8]) -> NewPart {
+    let mut w = s.begin_blob().await.unwrap();
+    w.write(bytes).await.unwrap();
+    NewPart {
+        blob: w.finish().await.unwrap(),
+        checksum: None,
+        crc64nvme: format!("crc-of-{}", String::from_utf8_lossy(bytes)),
+    }
+}
+
+async fn upload(s: &Store, b: &Bucket, key: &str, id: &str, n: u32, bytes: &[u8]) -> PartInfo {
+    let part = new_part(s, bytes).await;
+    s.upload_part(b, key, id, n, part).await.unwrap()
+}
+
+async fn parts(s: &Store, b: &Bucket, key: &str, id: &str) -> Vec<PartInfo> {
+    s.list_parts(b, key, id, 0, 1000).await.unwrap().1
+}
+
+fn numbers(parts: &[PartInfo]) -> Vec<u32> {
+    parts.iter().map(|p| p.part_number).collect()
+}
+
+fn etags(parts: &[PartInfo]) -> Vec<String> {
+    parts.iter().map(|p| p.etag.clone()).collect()
+}
+
+#[tokio::test]
+async fn upload_survives_reopen() {
+    let d = tempfile::tempdir().unwrap();
+    let (b, id, before) = {
+        let s = open(d.path());
+        let b = s.create_bucket("a").await.unwrap();
+        let mut meta = ObjectMeta {
+            content_type: Some("text/plain".to_owned()),
+            storage_class: Some("GLACIER".to_owned()),
+            ..ObjectMeta::default()
+        };
+        meta.user_meta.insert("k".to_owned(), "v".to_owned());
+        meta.tags.insert("t".to_owned(), "1".to_owned());
+        let up = s.create_upload(&b, "key", meta, None).await.unwrap();
+        let info = upload(&s, &b, "key", &up.upload_id, 1, b"hello").await;
+        assert_eq!(info.etag, "5d41402abc4b2a76b9719d911017c592");
+        assert_eq!(info.size, 5);
+        (b, up.upload_id, info)
+    };
+    let s = open(d.path());
+    let (up, listed, truncated) = s.list_parts(&b, "key", &id, 0, 1000).await.unwrap();
+    assert!(!truncated);
+    assert_eq!(up.upload_id, id);
+    assert_eq!(up.key, "key");
+    assert_eq!(up.meta.content_type.as_deref(), Some("text/plain"));
+    assert_eq!(up.meta.storage_class.as_deref(), Some("GLACIER"));
+    assert_eq!(up.meta.user_meta.get("k").map(String::as_str), Some("v"));
+    assert_eq!(up.meta.tags.get("t").map(String::as_str), Some("1"));
+    assert_eq!(listed.len(), 1);
+    let after = &listed[0];
+    assert_eq!(after.part_number, 1);
+    assert_eq!(after.etag, before.etag);
+    assert_eq!(after.size, before.size);
+    assert_eq!(after.crc64nvme, before.crc64nvme);
+    assert_eq!(after.checksum, before.checksum);
+    assert_eq!(after.last_modified, before.last_modified);
+}
+
+#[tokio::test]
+async fn reupload_replaces_and_unlinks_old_part() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let up = create(&s, &b, "k").await;
+    upload(&s, &b, "k", &up.upload_id, 2, b"first").await;
+    let second = upload(&s, &b, "k", &up.upload_id, 2, b"second").await;
+    let listed = parts(&s, &b, "k", &up.upload_id).await;
+    assert_eq!(numbers(&listed), [2]);
+    assert_eq!(listed[0].etag, second.etag);
+    assert_eq!(count_rows(d.path(), "parts"), 1);
+    let files = files_under(&bucket_dir(d.path(), &b));
+    assert_eq!(files.len(), 1);
+    assert_eq!(fs::read(&files[0]).unwrap(), b"second");
+}
+
+#[tokio::test]
+async fn abort_unlinks_part_blobs() {
+    let d = tempfile::tempdir().unwrap();
+    let (b, id) = {
+        let s = open(d.path());
+        let b = s.create_bucket("a").await.unwrap();
+        let up = create(&s, &b, "k").await;
+        for n in 1..=3 {
+            upload(&s, &b, "k", &up.upload_id, n, b"part").await;
+        }
+        assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 3);
+        s.abort_upload(&b, "k", &up.upload_id).await.unwrap();
+        assert_eq!(
+            files_under(&bucket_dir(d.path(), &b)),
+            Vec::<PathBuf>::new()
+        );
+        assert!(matches!(
+            s.list_parts(&b, "k", &up.upload_id, 0, 1000).await,
+            Err(StoreError::NoSuchUpload)
+        ));
+        (b, up.upload_id)
+    };
+    let s = open(d.path());
+    assert!(matches!(
+        s.list_parts(&b, "k", &id, 0, 1000).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    assert_eq!(count_rows(d.path(), "parts"), 0);
+}
+
+#[tokio::test]
+async fn upload_part_after_abort_leaves_no_blob() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let up = create(&s, &b, "k").await;
+    s.abort_upload(&b, "k", &up.upload_id).await.unwrap();
+    let part = new_part(&s, b"late").await;
+    assert!(matches!(
+        s.upload_part(&b, "k", &up.upload_id, 1, part).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    assert_eq!(
+        files_under(&bucket_dir(d.path(), &b)),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(tmp_entries(d.path()), 0);
+}
+
+#[tokio::test]
+async fn wrong_key_is_no_such_upload() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let up = create(&s, &b, "k").await;
+    let other = s.create_bucket("b").await.unwrap();
+
+    let part = new_part(&s, b"x").await;
+    assert!(matches!(
+        s.upload_part(&b, "other", &up.upload_id, 1, part).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    assert!(matches!(
+        s.list_parts(&b, "other", &up.upload_id, 0, 1000).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    assert!(matches!(
+        s.abort_upload(&b, "other", &up.upload_id).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    assert!(matches!(
+        s.list_parts(&other, "k", &up.upload_id, 0, 1000).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    assert_eq!(
+        files_under(&bucket_dir(d.path(), &b)),
+        Vec::<PathBuf>::new()
+    );
+
+    assert!(parts(&s, &b, "k", &up.upload_id).await.is_empty());
+    s.abort_upload(&b, "k", &up.upload_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn gc_keeps_aged_blobs_of_open_upload() {
+    let d = tempfile::tempdir().unwrap();
+    let (b, id, before) = {
+        let s = open_with_grace(d.path(), GRACE);
+        let b = s.create_bucket("a").await.unwrap();
+        let up = create(&s, &b, "k").await;
+        upload(&s, &b, "k", &up.upload_id, 1, b"one").await;
+        upload(&s, &b, "k", &up.upload_id, 2, b"two").await;
+        let files = files_under(&bucket_dir(d.path(), &b));
+        assert_eq!(files.len(), 2);
+        for f in &files {
+            age(f, 2 * GRACE);
+        }
+        assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+        assert!(files.iter().all(|f| f.exists()));
+        let before = parts(&s, &b, "k", &up.upload_id).await;
+        (b, up.upload_id, before)
+    };
+    let s = open_with_grace(d.path(), GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 2);
+    let after = parts(&s, &b, "k", &id).await;
+    assert_eq!(numbers(&after), [1, 2]);
+    assert_eq!(etags(&after), etags(&before));
+}
+
+#[tokio::test]
+async fn crash_after_part_install_leaves_unlisted_orphan() {
+    let d = tempfile::tempdir().unwrap();
+    let (b, id, part1, orphan) = {
+        let s = open_with_grace(d.path(), GRACE);
+        let b = s.create_bucket("a").await.unwrap();
+        let up = create(&s, &b, "k").await;
+        upload(&s, &b, "k", &up.upload_id, 1, b"one").await;
+        let part1 = files_under(&bucket_dir(d.path(), &b));
+        assert_eq!(part1.len(), 1);
+
+        let mut w = s.begin_blob().await.unwrap();
+        w.write(b"orphan").await.unwrap();
+        let pending = w.finish().await.unwrap();
+        let id = pending
+            .tmp_path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let prefix = bucket_dir(d.path(), &b).join(&id[..2]);
+        fs::create_dir_all(&prefix).unwrap();
+        let orphan = prefix.join(&id);
+        fs::rename(pending.tmp_path(), &orphan).unwrap();
+        drop(pending);
+        (b, up.upload_id, part1[0].clone(), orphan)
+    };
+
+    let s = open_with_grace(d.path(), GRACE);
+    assert_eq!(numbers(&parts(&s, &b, "k", &id).await), [1]);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    assert!(orphan.exists());
+
+    age(&orphan, 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 1);
+    assert!(!orphan.exists());
+    assert!(part1.exists());
+
+    age(&part1, 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    assert!(part1.exists());
+    assert_eq!(numbers(&parts(&s, &b, "k", &id).await), [1]);
+}
+
+#[tokio::test]
+async fn abort_leftover_blobs_are_collected() {
+    let d = tempfile::tempdir().unwrap();
+    let (b, id, saved) = {
+        let s = open(d.path());
+        let b = s.create_bucket("a").await.unwrap();
+        let up = create(&s, &b, "k").await;
+        upload(&s, &b, "k", &up.upload_id, 1, b"one").await;
+        upload(&s, &b, "k", &up.upload_id, 2, b"two").await;
+        let saved: Vec<(PathBuf, Vec<u8>)> = files_under(&bucket_dir(d.path(), &b))
+            .into_iter()
+            .map(|f| {
+                let bytes = fs::read(&f).unwrap();
+                (f, bytes)
+            })
+            .collect();
+        assert_eq!(saved.len(), 2);
+        s.abort_upload(&b, "k", &up.upload_id).await.unwrap();
+        for (path, bytes) in &saved {
+            assert!(!path.exists());
+            fs::write(path, bytes).unwrap();
+        }
+        (b, up.upload_id, saved)
+    };
+
+    let s = open_with_grace(d.path(), GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    for (path, _) in &saved {
+        age(path, 2 * GRACE);
+    }
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 2);
+    assert!(saved.iter().all(|(path, _)| !path.exists()));
+    assert!(matches!(
+        s.list_parts(&b, "k", &id, 0, 1000).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+}
+
+#[tokio::test]
+async fn delete_bucket_discards_uploads() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let up = create(&s, &b, "k").await;
+    upload(&s, &b, "k", &up.upload_id, 1, b"one").await;
+    s.delete_bucket("a").await.unwrap();
+    assert_eq!(count_rows(d.path(), "uploads"), 0);
+    assert_eq!(count_rows(d.path(), "parts"), 0);
+    assert!(!bucket_dir(d.path(), &b).exists());
+}
+
+#[tokio::test]
+async fn list_parts_pages() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let up = create(&s, &b, "k").await;
+    for n in 1..=5 {
+        upload(&s, &b, "k", &up.upload_id, n, &[b'0' + n as u8]).await;
+    }
+    let (_, page, truncated) = s.list_parts(&b, "k", &up.upload_id, 2, 2).await.unwrap();
+    assert_eq!(numbers(&page), [3, 4]);
+    assert!(truncated);
+    let (_, page, truncated) = s.list_parts(&b, "k", &up.upload_id, 4, 2).await.unwrap();
+    assert_eq!(numbers(&page), [5]);
+    assert!(!truncated);
+}
+
+#[tokio::test]
+async fn upload_ids_sort_in_initiation_order() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(create(&s, &b, "k").await.upload_id);
+    }
+    assert!(ids.iter().all(|id| id.len() == 48));
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(sorted, ids);
+}

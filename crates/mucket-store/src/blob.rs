@@ -265,9 +265,11 @@ pub(crate) fn referenced_blob_ids(
     for chunk in candidates.chunks(REFERENCE_QUERY_BATCH) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let mut stmt = conn.prepare(&format!(
-            "SELECT blob_id FROM versions WHERE blob_id IN ({placeholders})"
+            "SELECT blob_id FROM versions WHERE blob_id IN ({placeholders}) \
+             UNION ALL SELECT blob_id FROM parts WHERE blob_id IN ({placeholders})"
         ))?;
-        for id in stmt.query_map(params_from_iter(chunk), |r| r.get::<_, String>(0))? {
+        let args = chunk.iter().chain(chunk);
+        for id in stmt.query_map(params_from_iter(args), |r| r.get::<_, String>(0))? {
             referenced.insert(id?);
         }
     }
@@ -423,5 +425,24 @@ mod tests {
         }
         assert!(candidates.len() > 2 * REFERENCE_QUERY_BATCH);
         assert_eq!(referenced_blob_ids(&conn, &candidates).unwrap(), expected);
+    }
+
+    #[test]
+    fn referenced_blob_ids_includes_parts() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO buckets (id, uuid, name, created_ms) VALUES (1, 'u', 'b', 0);
+             INSERT INTO uploads (upload_id, bucket_id, key, initiated_ms, headers, user_meta, tags)
+               VALUES ('up', 1, x'6b', 0, '{}', '{}', '{}');
+             INSERT INTO parts (upload_id, part_number, size, etag, blob_id, last_modified_ms,
+               crc64nvme) VALUES ('up', 1, 0, '', 'p1', 0, '');",
+        )
+        .unwrap();
+        let candidates = vec!["p1".to_owned(), "p2".to_owned()];
+        assert_eq!(
+            referenced_blob_ids(&conn, &candidates).unwrap(),
+            HashSet::from(["p1".to_owned()])
+        );
     }
 }
