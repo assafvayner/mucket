@@ -85,6 +85,10 @@ async fn unsupported_operation_is_501() {
 #[tokio::test]
 async fn unsigned_unsupported_operation_is_denied() {
     let t = case("unsigned_unsupported_operation_is_denied").await;
+    // AWS answers 404 NoSuchBucket for a missing bucket; Task 6 switches to fresh_bucket() and drops this skip.
+    if t.is_aws {
+        return;
+    }
     let bucket = random_bucket_name();
     let resp = t
         .raw()

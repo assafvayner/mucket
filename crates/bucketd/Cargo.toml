@@ -20,6 +20,9 @@ tokio = { workspace = true, features = ["net", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+bytes = "1"
+futures-util = { version = "0.3", default-features = false }
+http-body-util = "0.1"
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]

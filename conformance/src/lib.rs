@@ -327,7 +327,9 @@ impl RawRequest {
             } => Some(Credentials::new(
                 access_key,
                 secret_key,
-                None,
+                (*access_key == self.client.access_key)
+                    .then(|| self.client.session_token.clone())
+                    .flatten(),
                 None,
                 "conformance",
             )),

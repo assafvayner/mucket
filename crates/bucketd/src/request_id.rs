@@ -21,21 +21,18 @@ pub(crate) async fn stamp_error_body(
     if !should_stamp(method, &resp) {
         return Ok(resp);
     }
-    let body = match resp.body_mut().take_bytes() {
-        Some(bytes) => bytes,
-        None => resp
-            .body_mut()
-            .store_all_limited(MAX_ERROR_BODY as usize)
-            .await
-            .map_err(HttpError::from_std_error)?,
-    };
-    match with_ids(&body, request_id, host_id) {
-        Some(stamped) => {
-            resp.headers_mut()
-                .insert(CONTENT_LENGTH, HeaderValue::from(stamped.len()));
-            *resp.body_mut() = Body::from(stamped);
-        }
-        None => *resp.body_mut() = Body::from(body),
+    // `should_stamp` admits only bodies whose size hint is bounded by the
+    // limit, so this read cannot exceed it; on success s3s stores the bytes
+    // back into the body, which is what a non-Error document is sent with.
+    let body = resp
+        .body_mut()
+        .store_all_limited(MAX_ERROR_BODY as usize)
+        .await
+        .map_err(HttpError::from_std_error)?;
+    if let Some(stamped) = with_ids(&body, request_id, host_id) {
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(stamped.len()));
+        *resp.body_mut() = Body::from(stamped);
     }
     Ok(resp)
 }
@@ -144,7 +141,10 @@ fn write_ids(writer: &mut Writer<Vec<u8>>, request_id: &str, host_id: &str) -> O
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use http::StatusCode;
+    use http_body::Frame;
+    use http_body_util::{BodyExt as _, Full, StreamBody};
 
     use super::*;
 
@@ -254,5 +254,58 @@ mod tests {
         *ok.status_mut() = StatusCode::OK;
         let mut resp = stamp_error_body(&Method::GET, ok, "R", "H").await.unwrap();
         assert_eq!(resp.body_mut().take_bytes().unwrap(), body);
+    }
+
+    fn streaming_error_response(body: Body) -> HttpResponse {
+        let mut resp = error_response(Vec::new());
+        *resp.body_mut() = body;
+        resp
+    }
+
+    async fn collect(resp: HttpResponse) -> Bytes {
+        resp.into_body().collect().await.unwrap().to_bytes()
+    }
+
+    #[tokio::test]
+    async fn stamps_small_streaming_bodies() {
+        let body = Body::http_body(Full::new(Bytes::from_static(
+            b"<Error><Code>NoSuchBucket</Code></Error>",
+        )));
+        assert!(body.bytes().is_none(), "test body must not be buffered");
+        let resp = stamp_error_body(&Method::GET, streaming_error_response(body), "R", "H")
+            .await
+            .unwrap();
+        let expected =
+            b"<Error><Code>NoSuchBucket</Code><RequestId>R</RequestId><HostId>H</HostId></Error>";
+        assert_eq!(
+            resp.headers()[CONTENT_LENGTH],
+            HeaderValue::from(expected.len())
+        );
+        assert_eq!(&collect(resp).await[..], expected);
+    }
+
+    #[tokio::test]
+    async fn leaves_large_streaming_bodies_intact() {
+        let mut bytes = b"<Error><Code>X</Code><Message>".to_vec();
+        bytes.resize(MAX_ERROR_BODY as usize + 1, b'a');
+        bytes.extend_from_slice(b"</Message></Error>");
+        let body = Body::http_body(Full::new(Bytes::from(bytes.clone())));
+        let resp = stamp_error_body(&Method::GET, streaming_error_response(body), "R", "H")
+            .await
+            .unwrap();
+        assert_eq!(collect(resp).await, bytes);
+    }
+
+    #[tokio::test]
+    async fn leaves_streaming_bodies_of_unknown_size_intact() {
+        let bytes = Bytes::from_static(b"<Error><Code>X</Code></Error>");
+        let frames = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(Frame::data(
+            bytes.clone(),
+        ))]);
+        let body = Body::http_body(StreamBody::new(frames));
+        let resp = stamp_error_body(&Method::GET, streaming_error_response(body), "R", "H")
+            .await
+            .unwrap();
+        assert_eq!(collect(resp).await, bytes);
     }
 }
