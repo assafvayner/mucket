@@ -66,7 +66,7 @@ fn parse_max_keys(max_keys: Option<i32>) -> S3Result<i32> {
     }
 }
 
-fn bucket_owner() -> Owner {
+pub(crate) fn bucket_owner() -> Owner {
     Owner {
         display_name: Some(OWNER_DISPLAY_NAME.to_owned()),
         id: Some(OWNER_ID.to_owned()),

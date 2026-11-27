@@ -1,5 +1,5 @@
 use std::ops;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 use mucket_store::{ChecksumKind, ObjectVersion, WriteCondition};
@@ -125,8 +125,12 @@ pub(crate) fn resolve_range(range: Option<&Range>, size: u64) -> S3Result<Option
 
 /// Last-Modified at the one-second precision S3 exposes and compares with.
 pub(crate) fn last_modified(version: &ObjectVersion) -> Timestamp {
-    let secs = version
-        .last_modified
+    whole_seconds(version.last_modified)
+}
+
+/// S3 reports times at second precision.
+pub(crate) fn whole_seconds(time: SystemTime) -> Timestamp {
+    let secs = time
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();

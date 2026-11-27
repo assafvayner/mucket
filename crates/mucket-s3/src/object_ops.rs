@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::StreamExt as _;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
-use mucket_store::{ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum};
+use mucket_store::{ChecksumKind, ObjectVersion, PendingBlob, Store, StoredChecksum};
 use s3s::dto::{
     DeleteObjectInput, DeleteObjectOutput, DeleteObjectTaggingInput, DeleteObjectTaggingOutput,
     DeleteObjectsInput, DeleteObjectsOutput, DeletedObject, ETag, Error as DeleteError,
@@ -23,12 +23,13 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio_util::io::ReaderStream;
 
 use crate::MucketS3;
-use crate::checksum::{self, Algo, Hasher, body_digest, set_output_checksum, verify_body_digest};
+use crate::checksum::{
+    self, Algo, Hasher, HeaderChecksums, body_digest, set_output_checksum, verify_body_digest,
+};
 use crate::error::to_s3_error;
 use crate::object_headers::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, Conditionals, EXPIRES,
-    ObjectHeaders, Precondition, ResponseOverrides, header_list, last_modified, not_modified,
-    resolve_range, stored_content_encoding, write_condition,
+    Conditionals, ObjectHeaders, Precondition, ResponseOverrides, header_list, last_modified,
+    not_modified, resolve_range, write_condition,
 };
 use crate::storage_class::stored_storage_class;
 use crate::tagging::{TagSource, parse_tagging_header, tag_set, validate_tags};
@@ -37,7 +38,7 @@ use crate::unsupported::{
     check_get_object_tagging, check_head_object, check_put_object, check_put_object_tagging,
 };
 
-const MAX_KEY_LEN: usize = 1024;
+pub(crate) const MAX_KEY_LEN: usize = 1024;
 const MAX_DELETE_KEYS: usize = 1000;
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -71,41 +72,116 @@ fn parse_content_md5(value: &str) -> S3Result<[u8; 16]> {
         .ok_or_else(|| s3_error!(InvalidDigest))
 }
 
-fn object_meta(
-    input: &mut PutObjectInput,
-    storage_class: Option<String>,
-    tags: BTreeMap<String, String>,
-) -> ObjectMeta {
-    let mut headers = BTreeMap::new();
-    let mut keep = |name: &str, value: Option<String>| {
-        if let Some(value) = value {
-            headers.insert(name.to_owned(), value);
+/// Builds the stored `ObjectMeta` from the object headers of a `PutObjectInput` or
+/// `CreateMultipartUploadInput`, taking them out of the input.
+macro_rules! object_meta {
+    ($input:expr, $storage_class:expr, $tags:expr) => {{
+        let input = &mut $input;
+        let mut headers = ::std::collections::BTreeMap::new();
+        let mut keep = |name: &str, value: Option<String>| {
+            if let Some(value) = value {
+                headers.insert(name.to_owned(), value);
+            }
+        };
+        keep(
+            $crate::object_headers::CACHE_CONTROL,
+            input.cache_control.take(),
+        );
+        keep(
+            $crate::object_headers::CONTENT_DISPOSITION,
+            input.content_disposition.take(),
+        );
+        keep(
+            $crate::object_headers::CONTENT_ENCODING,
+            input
+                .content_encoding
+                .take()
+                .and_then(|e| $crate::object_headers::stored_content_encoding(&e)),
+        );
+        keep(
+            $crate::object_headers::CONTENT_LANGUAGE,
+            input.content_language.take(),
+        );
+        keep($crate::object_headers::EXPIRES, input.expires.take());
+        ::mucket_store::ObjectMeta {
+            content_type: input.content_type.take(),
+            headers,
+            user_meta: input
+                .metadata
+                .take()
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            checksum: None,
+            storage_class: $storage_class,
+            tags: $tags,
         }
-    };
-    keep(CACHE_CONTROL, input.cache_control.take());
-    keep(CONTENT_DISPOSITION, input.content_disposition.take());
-    keep(
-        CONTENT_ENCODING,
-        input
-            .content_encoding
-            .take()
-            .and_then(|e| stored_content_encoding(&e)),
-    );
-    keep(CONTENT_LANGUAGE, input.content_language.take());
-    keep(EXPIRES, input.expires.take());
-    ObjectMeta {
-        content_type: input.content_type.take(),
-        headers,
-        user_meta: input
-            .metadata
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
-        checksum: None,
-        storage_class,
-        tags,
+    }};
+}
+pub(crate) use object_meta;
+
+/// A request body streamed into a pending blob, its digests verified against the request.
+pub(crate) struct Ingested {
+    pub blob: PendingBlob,
+    /// The algorithm the request claimed (header or trailer) and the body's digest in it, which
+    /// matched the claim.
+    pub checksum: Option<(Algo, String)>,
+    /// Base64 CRC64NVME of the body, always computed.
+    pub crc64nvme: String,
+}
+
+/// Streams `body` into a new blob in bounded chunks while computing its size, MD5, CRC64NVME and
+/// the `requested` algorithm, then checks the declared `content_length`, `content_md5` and the
+/// claimed checksum (from the headers or `trailing_headers`). The blob is not installed; on any
+/// error its tmp file is removed.
+pub(crate) async fn ingest_body(
+    store: &Store,
+    body: Option<StreamingBlob>,
+    content_length: Option<i64>,
+    content_md5: Option<&str>,
+    requested: Option<&(Algo, Option<String>)>,
+    trailing_headers: Option<&TrailingHeaders>,
+) -> S3Result<Ingested> {
+    let expected_md5 = content_md5.map(parse_content_md5).transpose()?;
+    let algo = requested.map(|(algo, _)| *algo);
+    let mut claimed_hasher = algo.filter(|a| *a != Algo::Crc64Nvme).map(Hasher::new);
+    let mut crc64nvme = Hasher::new(Algo::Crc64Nvme);
+
+    let mut writer = store.begin_blob().await.map_err(to_s3_error)?;
+    if let Some(mut body) = body {
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(body_error)?;
+            if let Some(hasher) = &mut claimed_hasher {
+                hasher.update(&chunk);
+            }
+            crc64nvme.update(&chunk);
+            writer.write(&chunk).await.map_err(to_s3_error)?;
+        }
     }
+    let blob = writer.finish().await.map_err(to_s3_error)?;
+
+    if content_length.is_some_and(|declared| u64::try_from(declared).ok() != Some(blob.size)) {
+        return Err(s3_error!(IncompleteBody));
+    }
+    let trailers = trailing_headers.and_then(TrailingHeaders::take);
+    let claimed = checksum::claimed(requested, trailers.as_ref())?;
+    if expected_md5.is_some_and(|md5| md5 != blob.md5) {
+        return Err(s3_error!(BadDigest));
+    }
+    let crc64nvme = crc64nvme.finish_base64();
+    let checksum = match (algo, claimed_hasher) {
+        (Some(algo), Some(hasher)) => Some((algo, hasher.finish_base64())),
+        (Some(algo), None) => Some((algo, crc64nvme.clone())),
+        (None, _) => None,
+    };
+    if let Some((algo, computed)) = &checksum {
+        checksum::verify(*algo, claimed.as_deref(), computed)?;
+    }
+    Ok(Ingested {
+        blob,
+        checksum,
+        crc64nvme,
+    })
 }
 
 pub(crate) fn header_tags(value: Option<&str>) -> S3Result<BTreeMap<String, String>> {
@@ -133,45 +209,23 @@ pub(crate) async fn put_object(
     if input.key.len() > MAX_KEY_LEN {
         return Err(s3_error!(KeyTooLongError));
     }
-    let expected_md5 = input
-        .content_md5
-        .as_deref()
-        .map(parse_content_md5)
-        .transpose()?;
-    let requested = checksum::requested(&input, &req.headers)?;
-    let algo = requested
-        .as_ref()
-        .map_or(Algo::Crc64Nvme, |(algo, _)| *algo);
-    let mut hasher = Hasher::new(algo);
+    let requested = checksum::requested(&HeaderChecksums::from(&input), &req.headers)?;
+    let Ingested {
+        blob,
+        checksum,
+        crc64nvme,
+    } = ingest_body(
+        &s3.store,
+        input.body.take(),
+        input.content_length,
+        input.content_md5.as_deref(),
+        requested.as_ref(),
+        req.trailing_headers.as_ref(),
+    )
+    .await?;
+    let (algo, computed) = checksum.unwrap_or((Algo::Crc64Nvme, crc64nvme));
 
-    let mut writer = s3.store.begin_blob().await.map_err(to_s3_error)?;
-    if let Some(mut body) = input.body.take() {
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(body_error)?;
-            hasher.update(&chunk);
-            writer.write(&chunk).await.map_err(to_s3_error)?;
-        }
-    }
-    let blob = writer.finish().await.map_err(to_s3_error)?;
-
-    if input
-        .content_length
-        .is_some_and(|declared| u64::try_from(declared).ok() != Some(blob.size))
-    {
-        return Err(s3_error!(IncompleteBody));
-    }
-    let trailers = req
-        .trailing_headers
-        .as_ref()
-        .and_then(TrailingHeaders::take);
-    let claimed = checksum::claimed(requested.as_ref(), trailers.as_ref())?;
-    if expected_md5.is_some_and(|md5| md5 != blob.md5) {
-        return Err(s3_error!(BadDigest));
-    }
-    let computed = hasher.finish_base64();
-    checksum::verify(algo, claimed.as_deref(), &computed)?;
-
-    let mut meta = object_meta(&mut input, storage_class, tags);
+    let mut meta = object_meta!(input, storage_class, tags);
     meta.checksum = Some(StoredChecksum {
         algo: algo.s3_name().to_owned(),
         value: computed.clone(),

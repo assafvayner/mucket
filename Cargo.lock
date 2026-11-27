@@ -811,6 +811,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "http 1.5.0",
+ "md-5 0.10.6",
  "mucket",
  "mucket-s3",
  "rand 0.9.5",

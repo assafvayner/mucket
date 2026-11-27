@@ -4,7 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::{HeaderMap, HeaderName};
 use s3s::crypto::{Checksum as _, Crc32, Crc32c, Crc64Nvme, Md5, Sha1, Sha256};
-use s3s::dto::PutObjectInput;
+use s3s::dto::{PutObjectInput, UploadPartInput};
 use s3s::{S3Result, s3_error};
 
 const SDK_CHECKSUM_ALGORITHM: HeaderName = HeaderName::from_static("x-amz-sdk-checksum-algorithm");
@@ -131,9 +131,9 @@ impl Hasher {
     }
 }
 
-/// Sets the checksum and its type on a PutObject, GetObject or HeadObject output.
+/// Sets the checksum (and, given a kind, its type) on an operation output.
 macro_rules! set_output_checksum {
-    ($out:expr, $algo:expr, $value:expr, $kind:expr) => {{
+    ($out:expr, $algo:expr, $value:expr) => {{
         let value = Some($value);
         match $algo {
             $crate::checksum::Algo::Crc32 => $out.checksum_crc32 = value,
@@ -142,6 +142,9 @@ macro_rules! set_output_checksum {
             $crate::checksum::Algo::Sha1 => $out.checksum_sha1 = value,
             $crate::checksum::Algo::Sha256 => $out.checksum_sha256 = value,
         }
+    }};
+    ($out:expr, $algo:expr, $value:expr, $kind:expr) => {{
+        $crate::checksum::set_output_checksum!($out, $algo, $value);
         $out.checksum_type = Some(::s3s::dto::ChecksumType::from($kind.as_str().to_owned()));
     }};
 }
@@ -224,22 +227,56 @@ fn multiple_checksums() -> s3s::S3Error {
     )
 }
 
+/// The `x-amz-checksum-*` request headers s3s parsed into an operation's input.
+pub struct HeaderChecksums<'a> {
+    pub crc32: Option<&'a str>,
+    pub crc32c: Option<&'a str>,
+    pub crc64nvme: Option<&'a str>,
+    pub sha1: Option<&'a str>,
+    pub sha256: Option<&'a str>,
+    /// Presence of md5, sha512, xxhash64, xxhash3, xxhash128, in `UNSUPPORTED` order.
+    pub unsupported: [bool; 5],
+}
+
+macro_rules! header_checksums {
+    ($input:expr) => {{
+        let input = $input;
+        HeaderChecksums {
+            crc32: input.checksum_crc32.as_deref(),
+            crc32c: input.checksum_crc32c.as_deref(),
+            crc64nvme: input.checksum_crc64nvme.as_deref(),
+            sha1: input.checksum_sha1.as_deref(),
+            sha256: input.checksum_sha256.as_deref(),
+            unsupported: [
+                input.checksum_md5.is_some(),
+                input.checksum_sha512.is_some(),
+                input.checksum_xxhash64.is_some(),
+                input.checksum_xxhash3.is_some(),
+                input.checksum_xxhash128.is_some(),
+            ],
+        }
+    }};
+}
+
+impl<'a> From<&'a PutObjectInput> for HeaderChecksums<'a> {
+    fn from(input: &'a PutObjectInput) -> Self {
+        header_checksums!(input)
+    }
+}
+
+impl<'a> From<&'a UploadPartInput> for HeaderChecksums<'a> {
+    fn from(input: &'a UploadPartInput) -> Self {
+        header_checksums!(input)
+    }
+}
+
 /// Which algorithm the request asks for and the value its headers claim. A `None` value means the
 /// value is declared in `x-amz-trailer` and arrives after the body (see [`claimed`]).
 pub fn requested(
-    input: &PutObjectInput,
+    claims: &HeaderChecksums<'_>,
     headers: &HeaderMap,
 ) -> S3Result<Option<(Algo, Option<String>)>> {
-    for (present, (header, _)) in [
-        input.checksum_md5.is_some(),
-        input.checksum_sha512.is_some(),
-        input.checksum_xxhash64.is_some(),
-        input.checksum_xxhash3.is_some(),
-        input.checksum_xxhash128.is_some(),
-    ]
-    .into_iter()
-    .zip(UNSUPPORTED)
-    {
+    for (present, (header, _)) in claims.unsupported.into_iter().zip(UNSUPPORTED) {
         if present {
             return Err(s3_error!(NotImplemented, "{header} is not supported"));
         }
@@ -248,14 +285,14 @@ pub fn requested(
     let trailer = declared_trailer(headers)?;
 
     let mut supplied = [
-        (Algo::Crc32, &input.checksum_crc32),
-        (Algo::Crc32c, &input.checksum_crc32c),
-        (Algo::Crc64Nvme, &input.checksum_crc64nvme),
-        (Algo::Sha1, &input.checksum_sha1),
-        (Algo::Sha256, &input.checksum_sha256),
+        (Algo::Crc32, claims.crc32),
+        (Algo::Crc32c, claims.crc32c),
+        (Algo::Crc64Nvme, claims.crc64nvme),
+        (Algo::Sha1, claims.sha1),
+        (Algo::Sha256, claims.sha256),
     ]
     .into_iter()
-    .filter_map(|(algo, value)| value.as_deref().map(|v| (algo, v)));
+    .filter_map(|(algo, value)| value.map(|v| (algo, v)));
     let header = supplied.next();
     if supplied.next().is_some() || (header.is_some() && trailer.is_some()) {
         return Err(multiple_checksums());
@@ -537,10 +574,42 @@ mod tests {
         };
         let sdk = headers(&[("x-amz-sdk-checksum-algorithm", "CRC32")]);
         let expected = Some((Algo::Crc32, Some("DUoRhQ==".to_owned())));
-        assert_eq!(requested(&input, &HeaderMap::new()).unwrap(), expected);
-        assert_eq!(requested(&input, &sdk).unwrap(), expected);
+        assert_eq!(
+            requested(&HeaderChecksums::from(&input), &HeaderMap::new()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            requested(&HeaderChecksums::from(&input), &sdk).unwrap(),
+            expected
+        );
         let other = headers(&[("x-amz-sdk-checksum-algorithm", "SHA256")]);
-        assert_eq!(code(requested(&input, &other)), "InvalidRequest");
+        assert_eq!(
+            code(requested(&HeaderChecksums::from(&input), &other)),
+            "InvalidRequest"
+        );
+    }
+
+    #[test]
+    fn requested_from_upload_part_headers() {
+        let input = UploadPartInput {
+            checksum_sha1: Some("Kq5sNclPz7QV2+lfQIuc6R7oRu0=".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            requested(&HeaderChecksums::from(&input), &HeaderMap::new()).unwrap(),
+            Some((Algo::Sha1, Some("Kq5sNclPz7QV2+lfQIuc6R7oRu0=".to_owned())))
+        );
+        let unsupported = UploadPartInput {
+            checksum_xxhash3: Some("x".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            code(requested(
+                &HeaderChecksums::from(&unsupported),
+                &HeaderMap::new()
+            )),
+            "NotImplemented"
+        );
     }
 
     #[test]
@@ -551,21 +620,33 @@ mod tests {
             ("x-amz-trailer", "x-amz-checksum-crc32c"),
         ]);
         assert_eq!(
-            requested(&input, &trailer).unwrap(),
+            requested(&HeaderChecksums::from(&input), &trailer).unwrap(),
             Some((Algo::Crc32c, None))
         );
         let meta = headers(&[("x-amz-trailer", "x-amz-meta-foo")]);
-        assert_eq!(code(requested(&input, &meta)), "InvalidRequest");
+        assert_eq!(
+            code(requested(&HeaderChecksums::from(&input), &meta)),
+            "InvalidRequest"
+        );
         let two = headers(&[("x-amz-trailer", "x-amz-checksum-crc32, x-amz-checksum-sha1")]);
-        assert_eq!(code(requested(&input, &two)), "InvalidRequest");
+        assert_eq!(
+            code(requested(&HeaderChecksums::from(&input), &two)),
+            "InvalidRequest"
+        );
     }
 
     #[test]
     fn requested_nothing() {
         let input = PutObjectInput::default();
-        assert_eq!(requested(&input, &HeaderMap::new()).unwrap(), None);
+        assert_eq!(
+            requested(&HeaderChecksums::from(&input), &HeaderMap::new()).unwrap(),
+            None
+        );
         let sdk = headers(&[("x-amz-sdk-checksum-algorithm", "CRC32")]);
-        assert_eq!(code(requested(&input, &sdk)), "InvalidRequest");
+        assert_eq!(
+            code(requested(&HeaderChecksums::from(&input), &sdk)),
+            "InvalidRequest"
+        );
     }
 
     #[test]
@@ -575,14 +656,20 @@ mod tests {
             checksum_sha1: Some("Kq5sNclPz7QV2+lfQIuc6R7oRu0=".to_owned()),
             ..Default::default()
         };
-        assert_eq!(code(requested(&two, &HeaderMap::new())), "InvalidRequest");
+        assert_eq!(
+            code(requested(&HeaderChecksums::from(&two), &HeaderMap::new())),
+            "InvalidRequest"
+        );
         let header_and_trailer = PutObjectInput {
             checksum_crc32: Some("DUoRhQ==".to_owned()),
             ..Default::default()
         };
         let trailer = headers(&[("x-amz-trailer", "x-amz-checksum-crc32")]);
         assert_eq!(
-            code(requested(&header_and_trailer, &trailer)),
+            code(requested(
+                &HeaderChecksums::from(&header_and_trailer),
+                &trailer
+            )),
             "InvalidRequest"
         );
     }
@@ -595,7 +682,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                code(requested(&input, &HeaderMap::new())),
+                code(requested(&HeaderChecksums::from(&input), &HeaderMap::new())),
                 "InvalidRequest",
                 "{value}"
             );
@@ -608,16 +695,25 @@ mod tests {
             checksum_sha512: Some("x".to_owned()),
             ..Default::default()
         };
-        assert_eq!(code(requested(&input, &HeaderMap::new())), "NotImplemented");
+        assert_eq!(
+            code(requested(&HeaderChecksums::from(&input), &HeaderMap::new())),
+            "NotImplemented"
+        );
         let empty = PutObjectInput::default();
         for pairs in [
             [("x-amz-sdk-checksum-algorithm", "XXHASH64")],
             [("x-amz-trailer", "x-amz-checksum-md5")],
         ] {
-            assert_eq!(code(requested(&empty, &headers(&pairs))), "NotImplemented");
+            assert_eq!(
+                code(requested(&HeaderChecksums::from(&empty), &headers(&pairs))),
+                "NotImplemented"
+            );
         }
         let unknown = headers(&[("x-amz-sdk-checksum-algorithm", "CRC16")]);
-        assert_eq!(code(requested(&empty, &unknown)), "InvalidRequest");
+        assert_eq!(
+            code(requested(&HeaderChecksums::from(&empty), &unknown)),
+            "InvalidRequest"
+        );
     }
 
     #[test]

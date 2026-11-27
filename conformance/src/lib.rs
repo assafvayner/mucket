@@ -25,6 +25,12 @@ const TEST_ACCESS_KEY: &str = "muckettestkey";
 const TEST_SECRET_KEY: &str = "muckettestsecret";
 const TEST_REGION: &str = "us-east-1";
 
+pub const MIB: usize = 1 << 20;
+
+pub fn filled(len: usize, byte: u8) -> Vec<u8> {
+    vec![byte; len]
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaseInfo {

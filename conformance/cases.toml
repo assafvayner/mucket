@@ -484,3 +484,41 @@ verified = false
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = false
 deviation = "delete-objects-unsupported-inputs: Mucket answers 501 NotImplemented for DeleteObjects entries with VersionId, ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention, x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html
+[create_upload_part_abort]
+ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload", "HeadObject"]
+verified = false
+
+[upload_part_number_bounds]
+ops = ["CreateMultipartUpload", "UploadPart", "AbortMultipartUpload"]
+verified = false
+
+[upload_to_wrong_key_or_id]
+ops = ["CreateMultipartUpload", "UploadPart", "AbortMultipartUpload"]
+verified = false
+
+[upload_part_digests]
+ops = ["UploadPart", "ListParts"]
+verified = false
+
+[sdk_default_upload_part_checksum]
+ops = ["CreateMultipartUpload", "UploadPart", "AbortMultipartUpload"]
+verified = false
+
+[list_parts_pagination]
+ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
+verified = false
+
+[truncated_upload_part_keeps_previous_part]
+ops = ["UploadPart", "ListParts"]
+verified = false
+
+[delete_bucket_with_upload_in_progress]
+ops = ["CreateMultipartUpload", "UploadPart", "DeleteBucket"]
+verified = false
+
+[multipart_unsupported_inputs_are_501]
+ops = ["CreateMultipartUpload", "UploadPart"]
+verified = false
+deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for x-amz-checksum-algorithm and x-amz-checksum-type, SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer; AWS applies them"

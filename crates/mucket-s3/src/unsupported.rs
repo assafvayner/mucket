@@ -1,9 +1,10 @@
 use http::HeaderMap;
 use s3s::dto::{
-    DeleteBucketTaggingInput, DeleteObjectInput, DeleteObjectTaggingInput, DeleteObjectsInput,
-    GetBucketTaggingInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
-    ListObjectsInput, ListObjectsV2Input, ObjectCannedACL, PutBucketTaggingInput, PutObjectInput,
-    PutObjectTaggingInput, ServerSideEncryption,
+    AbortMultipartUploadInput, CreateMultipartUploadInput, DeleteBucketTaggingInput,
+    DeleteObjectInput, DeleteObjectTaggingInput, DeleteObjectsInput, GetBucketTaggingInput,
+    GetObjectInput, GetObjectTaggingInput, HeadObjectInput, ListObjectsInput, ListObjectsV2Input,
+    ListPartsInput, ObjectCannedACL, PutBucketTaggingInput, PutObjectInput, PutObjectTaggingInput,
+    ServerSideEncryption, UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
 
@@ -24,66 +25,116 @@ fn reject(present: bool, header: &str) -> S3Result<()> {
     Ok(())
 }
 
+/// Headers PutObject and CreateMultipartUpload share that Mucket does not implement.
+macro_rules! check_object_write_input {
+    ($input:expr) => {{
+        let input = $input;
+        reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+        reject(
+            input.acl.as_ref().is_some_and(|a| {
+                a.as_str() != ObjectCannedACL::PRIVATE
+                    && a.as_str() != ObjectCannedACL::BUCKET_OWNER_FULL_CONTROL
+            }),
+            "x-amz-acl",
+        )?;
+        reject(
+            input.grant_full_control.is_some(),
+            "x-amz-grant-full-control",
+        )?;
+        reject(input.grant_read.is_some(), "x-amz-grant-read")?;
+        reject(input.grant_read_acp.is_some(), "x-amz-grant-read-acp")?;
+        reject(input.grant_write_acp.is_some(), "x-amz-grant-write-acp")?;
+        reject(
+            input
+                .server_side_encryption
+                .as_ref()
+                .is_some_and(|e| e.as_str() != ServerSideEncryption::AES256),
+            "x-amz-server-side-encryption other than AES256",
+        )?;
+        reject(
+            input.ssekms_key_id.is_some(),
+            "x-amz-server-side-encryption-aws-kms-key-id",
+        )?;
+        reject(
+            input.ssekms_encryption_context.is_some(),
+            "x-amz-server-side-encryption-context",
+        )?;
+        reject(
+            input.bucket_key_enabled.is_some(),
+            "x-amz-server-side-encryption-bucket-key-enabled",
+        )?;
+        reject(
+            input.sse_customer_algorithm.is_some()
+                || input.sse_customer_key.is_some()
+                || input.sse_customer_key_md5.is_some(),
+            "x-amz-server-side-encryption-customer-*",
+        )?;
+        reject(input.object_lock_mode.is_some(), "x-amz-object-lock-mode")?;
+        reject(
+            input.object_lock_retain_until_date.is_some(),
+            "x-amz-object-lock-retain-until-date",
+        )?;
+        reject(
+            input.object_lock_legal_hold_status.is_some(),
+            "x-amz-object-lock-legal-hold",
+        )?;
+        reject(
+            input.website_redirect_location.is_some(),
+            "x-amz-website-redirect-location",
+        )?;
+        reject(input.request_payer.is_some(), "x-amz-request-payer")?;
+        Ok::<(), s3s::S3Error>(())
+    }};
+}
+
 pub fn check_put_object(input: &PutObjectInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
-    reject(
-        input.acl.as_ref().is_some_and(|a| {
-            a.as_str() != ObjectCannedACL::PRIVATE
-                && a.as_str() != ObjectCannedACL::BUCKET_OWNER_FULL_CONTROL
-        }),
-        "x-amz-acl",
-    )?;
-    reject(
-        input.grant_full_control.is_some(),
-        "x-amz-grant-full-control",
-    )?;
-    reject(input.grant_read.is_some(), "x-amz-grant-read")?;
-    reject(input.grant_read_acp.is_some(), "x-amz-grant-read-acp")?;
-    reject(input.grant_write_acp.is_some(), "x-amz-grant-write-acp")?;
-    reject(
-        input
-            .server_side_encryption
-            .as_ref()
-            .is_some_and(|e| e.as_str() != ServerSideEncryption::AES256),
-        "x-amz-server-side-encryption other than AES256",
-    )?;
-    reject(
-        input.ssekms_key_id.is_some(),
-        "x-amz-server-side-encryption-aws-kms-key-id",
-    )?;
-    reject(
-        input.ssekms_encryption_context.is_some(),
-        "x-amz-server-side-encryption-context",
-    )?;
-    reject(
-        input.bucket_key_enabled.is_some(),
-        "x-amz-server-side-encryption-bucket-key-enabled",
-    )?;
-    reject(
-        input.sse_customer_algorithm.is_some()
-            || input.sse_customer_key.is_some()
-            || input.sse_customer_key_md5.is_some(),
-        "x-amz-server-side-encryption-customer-*",
-    )?;
-    reject(input.object_lock_mode.is_some(), "x-amz-object-lock-mode")?;
-    reject(
-        input.object_lock_retain_until_date.is_some(),
-        "x-amz-object-lock-retain-until-date",
-    )?;
-    reject(
-        input.object_lock_legal_hold_status.is_some(),
-        "x-amz-object-lock-legal-hold",
-    )?;
-    reject(
-        input.website_redirect_location.is_some(),
-        "x-amz-website-redirect-location",
-    )?;
-    reject(input.request_payer.is_some(), "x-amz-request-payer")?;
+    check_object_write_input!(input)?;
     reject(
         input.write_offset_bytes.is_some(),
         "x-amz-write-offset-bytes",
+    )
+}
+
+pub fn check_create_multipart_upload(input: &CreateMultipartUploadInput) -> S3Result<()> {
+    check_object_write_input!(input)?;
+    reject(
+        input.checksum_algorithm.is_some(),
+        "x-amz-checksum-algorithm",
     )?;
-    Ok(())
+    reject(input.checksum_type.is_some(), "x-amz-checksum-type")
+}
+
+macro_rules! reject_sse_c {
+    ($input:expr) => {{
+        let input = $input;
+        reject(
+            input.sse_customer_algorithm.is_some()
+                || input.sse_customer_key.is_some()
+                || input.sse_customer_key_md5.is_some(),
+            "x-amz-server-side-encryption-customer-*",
+        )
+    }};
+}
+
+pub fn check_upload_part(input: &UploadPartInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+    reject_sse_c!(input)?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")
+}
+
+pub fn check_list_parts(input: &ListPartsInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+    reject_sse_c!(input)?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")
+}
+
+pub fn check_abort_multipart_upload(input: &AbortMultipartUploadInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+    reject(
+        input.if_match_initiated_time.is_some(),
+        "x-amz-if-match-initiated-time",
+    )?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 
 macro_rules! check_read_input {

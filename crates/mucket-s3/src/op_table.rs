@@ -6,7 +6,7 @@ pub enum Support {
 }
 
 pub const OP_TABLE: &[(&str, Support)] = &[
-    ("AbortMultipartUpload", Support::NotImplemented),
+    ("AbortMultipartUpload", Support::Implemented),
     ("CompleteMultipartUpload", Support::NotImplemented),
     ("CopyObject", Support::NotImplemented),
     ("CreateBucket", Support::Implemented),
@@ -15,7 +15,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
         "CreateBucketMetadataTableConfiguration",
         Support::NotImplemented,
     ),
-    ("CreateMultipartUpload", Support::NotImplemented),
+    ("CreateMultipartUpload", Support::Implemented),
     ("CreateSession", Support::NotImplemented),
     ("DeleteBucket", Support::Implemented),
     (
@@ -107,7 +107,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("ListObjectVersions", Support::NotImplemented),
     ("ListObjects", Support::Implemented),
     ("ListObjectsV2", Support::Implemented),
-    ("ListParts", Support::NotImplemented),
+    ("ListParts", Support::Implemented),
     ("ListenBucketNotification", Support::NotImplemented),
     ("PostObject", Support::NotImplemented),
     ("PutBucketAbac", Support::NotImplemented),
@@ -159,7 +159,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
         Support::NotImplemented,
     ),
     ("UpdateObjectEncryption", Support::NotImplemented),
-    ("UploadPart", Support::NotImplemented),
+    ("UploadPart", Support::Implemented),
     ("UploadPartCopy", Support::NotImplemented),
     ("WriteGetObjectResponse", Support::NotImplemented),
 ];
@@ -224,6 +224,10 @@ mod tests {
             "DeleteBucketTagging",
             "DeleteObjects",
             "ListObjects",
+            "CreateMultipartUpload",
+            "UploadPart",
+            "AbortMultipartUpload",
+            "ListParts",
         ] {
             assert_eq!(support(op), Some(Support::Implemented), "{op}");
         }
