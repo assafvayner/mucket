@@ -3,20 +3,38 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use mucket::{Config, LogFormat, Server};
+use mucket::{Config, ConfigError, Loaded, LogFormat, Server, healthcheck, probe_addr};
 use mucket_store::Store;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_LOG_FILTER: &str = "warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off";
 const GC_INTERVAL: Duration = Duration::from_secs(3600);
+const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(3);
+const USAGE: &str = "usage: mucket [healthcheck]";
 
 fn main() -> ExitCode {
-    let loaded = match Config::load(
+    let mut args = std::env::args_os().skip(1);
+    match (args.next(), args.next()) {
+        (None, _) => serve_main(),
+        (Some(command), None) if command == "healthcheck" => healthcheck_main(),
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn load_config() -> Result<Loaded, ConfigError> {
+    Config::load(
         |k| std::env::var(k).ok(),
         |p| std::fs::read_to_string(p),
         Path::exists,
-    ) {
+    )
+}
+
+fn serve_main() -> ExitCode {
+    let loaded = match load_config() {
         Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("mucket: {error}");
@@ -34,6 +52,27 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn healthcheck_main() -> ExitCode {
+    match check_health() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("mucket healthcheck: {error:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn check_health() -> anyhow::Result<()> {
+    let config = load_config()?.config;
+    let addr = probe_addr(config.api_addr);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime")?
+        .block_on(healthcheck(addr, HEALTHCHECK_TIMEOUT))?;
+    Ok(())
 }
 
 fn init_tracing(format: LogFormat) {

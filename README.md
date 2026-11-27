@@ -37,7 +37,7 @@ fsync = true
 
 The server speaks HTTP/1.1 only (no HTTP/2, including h2c); a connection that does not deliver complete request headers within 30 seconds, including an idle keep-alive connection, is closed, and at most 1024 connections are served at once.
 
-`GET /-/health` answers `200 ok` (and `HEAD /-/health` a bodiless `200`) without authentication. SIGTERM or SIGINT stops accepting connections, drains in-flight requests (at most 30 seconds), checkpoints the metadata database and exits 0. Exit code 2 means invalid configuration; exit code 1 means a startup failure, such as a data directory that is in use by another process, not writable, or written by a newer version.
+`GET /-/health` answers `200 ok` (and `HEAD /-/health` a bodiless `200`) without authentication. `mucket healthcheck` loads the same configuration, sends `GET /-/health` to the configured API port (on loopback when the listen address is `0.0.0.0` or `::`), and exits 0 on a `200` within 3 seconds, 1 otherwise. Any other argument prints a usage message and exits 2. SIGTERM or SIGINT stops accepting connections, drains in-flight requests (at most 30 seconds), checkpoints the metadata database and exits 0. Exit code 2 means invalid configuration; exit code 1 means a startup failure, such as a data directory that is in use by another process, not writable, or written by a newer version.
 
 Example with the AWS CLI:
 
