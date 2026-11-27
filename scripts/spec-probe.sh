@@ -13,6 +13,10 @@
 #   CPU_MEM     MiB for the CPU comparison (default: smallest limit where every workload passed)
 #   CPU_LIST    --cpus values to compare (default "0.25 0.5 1 2")
 #   OUT         output directory
+#   MAX_MINUTES hard time box (default 30). A probe whose estimated length (WORKLOAD_EST_S) no longer
+#               fits is not run and is recorded with status "skip" and reason "MAX_MINUTES deadline";
+#               each mucket-bench step is killed at the deadline. The full default set takes about 2 h:
+#               raise MAX_MINUTES deliberately, or subset with MEM_LIMITS, WORKLOADS and PHASES.
 #
 # Memory is read from the container's cgroup v2 directory on the host (the image is `scratch`, so
 # nothing can be read from inside): memory.peak (exact, but includes page cache and the runtime's
@@ -37,6 +41,8 @@ LARGE_MIN_FREE_KB=$((3 * 1000 * 1000))
 STEP_TIMEOUT=1800
 BENCH="${ROOT}/target/release/mucket-bench"
 RESULTS="${OUT}/results.jsonl"
+MAX_MINUTES="${MAX_MINUTES:-30}"
+declare -A WORKLOAD_EST_S=([idle]=40 [small]=150 [medium]=30 [large]=60 [highconc]=50 [listing]=600)
 
 # shellcheck source=lib/container.sh
 source "${ROOT}/scripts/lib/container.sh"
@@ -114,7 +120,8 @@ step() {
     local out="${DIR}/$(printf '%02d' "${n}")-${label}"
     STEPS+=("${label}")
     MUCKET_BENCH_ENDPOINT="${EP}" MUCKET_BENCH_ACCESS_KEY="${ACCESS_KEY}" \
-        MUCKET_BENCH_SECRET_KEY="${SECRET_KEY}" timeout "${STEP_TIMEOUT}" \
+        MUCKET_BENCH_SECRET_KEY="${SECRET_KEY}" \
+        timeout "$(step_timeout "${STEP_TIMEOUT}")" \
         "${BENCH}" --timeout 300s "$@" >"${out}.json" 2>"${out}.err" || rc=$?
     if [[ -s "${out}.json" ]]; then
         log "  ${label}: $(jq -r '"\(.ok)/\(.requests) ok, \(.requests_per_s | floor) req/s, \(.mib_per_s * 10 | floor / 10) MiB/s, p99 \(.latency_ms.p99) ms, errors \(.errors)"' "${out}.json")"
@@ -286,6 +293,17 @@ w_restart() {
 # probe WORKLOAD MEM CPUS PHASE : one run; returns 0 if it passed (or was skipped).
 probe() {
     local workload="$1" status
+    if ! fits "${WORKLOAD_EST_S[${workload}]}"; then
+        WORKLOAD="${workload}" MEM="$2" RUN_CPUS="$3" PHASE="$4"
+        DIR="${OUT}/${PHASE}-${workload}-${MEM}m-${RUN_CPUS//./_}c"
+        mkdir -p "${DIR}"
+        SAMPLES="${DIR}/samples-${workload}"
+        : >"${SAMPLES}"
+        STATUS=skip REASON="MAX_MINUTES deadline" PEAK=0 CPU_USEC=0 OOM_EVENTS=0 EXTRA='{}' STEPS=()
+        log "${PHASE} ${workload} at ${MEM} MiB, ${RUN_CPUS} CPU: skipped, deadline"
+        record "${workload}" false 0 0 0
+        return 0
+    fi
     if run_begin "$@"; then
         "w_${workload}" || true
     fi
@@ -307,6 +325,7 @@ probe() {
 
 mkdir -p "${OUT}"
 : >"${RESULTS}"
+deadline_init "${MAX_MINUTES}"
 ensure_image_and_bench
 environment_info | tee "${OUT}/environment.txt"
 

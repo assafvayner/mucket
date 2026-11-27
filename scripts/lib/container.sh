@@ -38,6 +38,22 @@ now_ms() { date +%s%3N; }
 
 free_kb() { df --output=avail -k / | tail -n 1 | tr -d ' '; }
 
+# Time box: deadline_init MINUTES sets the deadline; remaining_s and fits SECONDS read it.
+deadline_init() { DEADLINE_S=$(($(date +%s) + $1 * 60)); }
+
+remaining_s() { echo $((DEADLINE_S - $(date +%s))); }
+
+fits() { (($(remaining_s) >= $1)); }
+
+# step_timeout CAP : seconds a step may run, at most CAP and never past the deadline (at least 1).
+step_timeout() {
+    local r
+    r="$(remaining_s)"
+    ((r < $1)) || r="$1"
+    ((r > 1)) || r=1
+    echo "${r}"
+}
+
 # ensure_image_and_bench : builds TAG if missing and mucket-bench in release mode.
 ensure_image_and_bench() {
     if ! docker image inspect "${TAG}" >/dev/null 2>&1; then

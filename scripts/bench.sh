@@ -1,42 +1,48 @@
 #!/usr/bin/env bash
 # PUT/GET throughput and latency of the Mucket container at given specs, measured with mucket-bench.
-# Results go to dist/bench-<UTC time>/: results.jsonl (one line per measured run), results.csv,
-# summary.csv (runs grouped by cell: median and spread over repeats), per-run mucket-bench JSON and
-# 0.2 s server samples under runs/, and a printed summary table. Sizes are given in bytes (or with a
-# KiB/MiB/GiB suffix); objects of LARGE_THRESHOLD bytes or more run count-based, others for DURATION.
+# Results go to dist/bench-<UTC time>/: results.jsonl (one line per cell, measured or skipped),
+# results.csv, summary.csv (cells grouped: median and spread over repeats, skipped counts), per-run
+# mucket-bench JSON and 0.2 s server samples under runs/, and a printed summary table. Sizes are in
+# bytes (or with a KiB/MiB/GiB suffix); objects of LARGE_THRESHOLD bytes or more run count-based.
 #
-# PHASES selects what runs (default "A S M B D C MP", the plan in docs/benchmarks.md):
-#   A   MEM/CPUS, fsync on: 5 KB and 5 MB x 1,8,32,128 x put/get/cold/mixed; 64 MB x 1,4,16 x
-#       put/get; 1 GB x 1,4 x put/get
-#   S   sustained writes, SUSTAIN long: 5 KB c32, 5 MB c16, 64 MB c4; 1 GB c2 x SUSTAIN_GB_COUNT;
-#       keys wrap (overwrite, which unlinks the old blob) at LIVE_BYTES, at 4 keys for 1 GB
-#   M   size mix SIZE_MIX at c16: writes only for SUSTAIN, then READ_RATIO reads for SUSTAIN
-#   B   fsync off: 5 KB and 5 MB x 8,32 x put/get
-#   D   REPEATS-1 more repeats of A's concurrency-32 cells (5 KB and 5 MB)
-#   C   each of SPECS, REPEATS times (repeat-major): 5 KB and 5 MB c32 put/get/mixed, 1 GB put+get
-#   MP  one 1 GB multipart PUT with MULTIPART_PART_SIZE parts (expected to fail until supported)
+# Time box: the whole run ends within MAX_MINUTES (default 30). Before each container and each
+# measured step the driver compares an estimate of the step with the time left; a step that does not
+# fit is not run and is recorded with status "skipped_deadline", and every mucket-bench invocation is
+# killed at the deadline. The default PHASES fit in about 25 minutes, most valuable first.
+#
+# PHASES (default "R M B C"):
+#   R   recommended spec MEM/CPUS, fsync on: 5 KB and 5 MB put/get at c32, one 1 GB put and get
+#   M   size mix SIZE_MIX at c16, MIX_KEYS keys: writes only for MIX_DURATION, then READ_RATIO reads
+#   B   fsync off at MEM/CPUS: 5 KB and 5 MB put at c32
+#   C   each of SPECS: 5 KB and 5 MB x LADDER_OPS at c32 (plus 1 GB put+get if LADDER_LARGE=1)
+#   A   (opt-in, long) the full matrix at MEM/CPUS: 5 KB and 5 MB x 1,8,32,128 x put/get/cold/mixed;
+#       64 MB x 1,4,16 x put/get; 1 GB x 1,4 x put/get
+#   D   (opt-in) REPEATS-1 more repeats of A's concurrency-32 cells
+#   S   (opt-in, long) sustained writes for SUSTAIN: 5 KB c32, 5 MB c16, 64 MB c4; 1 GB c2 x
+#       SUSTAIN_GB_COUNT; keys wrap (overwrite, which unlinks the old blob) at LIVE_BYTES, at 4 for 1 GB
+#   MP  (opt-in) one 1 GB multipart PUT with MULTIPART_PART_SIZE parts (fails until supported)
 #   custom  each of SPECS with FSYNC, SIZES, CONCURRENCIES, OPS, REPEATS as given
 #
 # Environment (all optional):
+#   MAX_MINUTES    hard time box of the whole run (default 30)
 #   TAG            image (default mucket:dev; built with scripts/docker-build.sh if missing)
-#   MEM, CPUS      spec of A, S, M, B, D, MP (default 256 and 1)
-#   SPECS          "MiB:cpus ..." for C and custom (default "128:0.25 128:0.5 256:0.5 256:1 512:1 512:2 1024:4")
+#   MEM, CPUS      spec of R, M, B, A, D, S, MP (default 256 and 1)
+#   SPECS          "MiB:cpus ..." for C and custom (default "256:0.5 512:1 128:0.25 128:0.5 512:2 1024:4")
+#   LADDER_OPS     subset of "put get mixed" for C (default "put get"); LADDER_LARGE 1 adds 1 GB
 #   FSYNC, SIZES, CONCURRENCIES, OPS   for custom; OPS is a subset of "put get cold mixed":
 #                  get = cache-warm reads; cold = container stopped, the volume's files evicted from
 #                  the page cache, restarted, then every key read once; mixed = READ_RATIO GETs, the
 #                  rest overwriting PUTs
 #   DURATION, WARMUP   measured time and the warm-up before it (default 20s and 3s)
-#   SUSTAIN        length of S and M runs (default 180s); SUSTAIN_INTERVAL their sample length (5s)
-#   SUSTAIN_GB_COUNT   1 GB objects written in S (default 12)
-#   SIZE_MIX       M's weights by request count (default 5000:70,5000000:25,64000000:4,1000000000:1)
-#   MIX_KEYS       distinct keys of M (default 500)
+#   MIX_DURATION   length of each M run (default 60s); SIZE_MIX its weights by request count (default
+#                  5000:70,5000000:25,64000000:4,1000000000:1); MIX_KEYS distinct keys (default 200)
+#   SUSTAIN, SUSTAIN_INTERVAL, SUSTAIN_GB_COUNT   S's length (180s), sample length (5s), 1 GB count (12)
 #   READ_RATIO     GET fraction of mixed runs (default 0.8)
 #   WORKING_SET    bytes of distinct keys written for reads: keys = WORKING_SET / size clamped to
-#                  [32, 5000] (default 128MiB); large objects: max(4, concurrency) keys and PUTs
-#                  per run in A, one in C
+#                  [32, 5000] (default 128MiB); large objects: max(LARGE_OBJECTS, concurrency)
 #   LIVE_BYTES     cap on live bytes of one overwrite-wrapping write run (default 10 GB)
 #   LARGE_THRESHOLD    bytes from which runs are count-based (default 256MiB)
-#   REPEATS        repeats of D, C and custom (default 3)
+#   REPEATS        repeats of D, C and custom (default 1)
 #   MULTIPART_PART_SIZE   (default 8MiB)
 #   EVICT          1 evicts with `sudo -n` (posix_fadvise DONTNEED on the volume's files) before
 #                  cold reads, 0 only restarts; default 1 if passwordless sudo works
@@ -52,11 +58,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAG="${TAG:-mucket:dev}"
-PHASES="${PHASES:-A S M B D C MP}"
+PHASES="${PHASES:-R M B C}"
+MAX_MINUTES="${MAX_MINUTES:-30}"
 MEM="${MEM:-256}"
 CPUS="${CPUS:-1}"
 FSYNC="${FSYNC:-on}"
-SPECS="${SPECS:-128:0.25 128:0.5 256:0.5 256:1 512:1 512:2 1024:4}"
+SPECS="${SPECS:-256:0.5 512:1 128:0.25 128:0.5 512:2 1024:4}"
+LADDER_OPS="${LADDER_OPS:-put get}"
+LADDER_LARGE="${LADDER_LARGE:-0}"
 SIZES="${SIZES:-5000 5000000}"
 CONCURRENCIES="${CONCURRENCIES:-1 8 32 128}"
 OPS="${OPS:-put get cold mixed}"
@@ -66,12 +75,13 @@ SUSTAIN="${SUSTAIN:-180s}"
 SUSTAIN_INTERVAL="${SUSTAIN_INTERVAL:-5s}"
 SUSTAIN_GB_COUNT="${SUSTAIN_GB_COUNT:-12}"
 SIZE_MIX="${SIZE_MIX:-5000:70,5000000:25,64000000:4,1000000000:1}"
-MIX_KEYS="${MIX_KEYS:-500}"
+MIX_KEYS="${MIX_KEYS:-200}"
+MIX_DURATION="${MIX_DURATION:-60s}"
 READ_RATIO="${READ_RATIO:-0.8}"
 WORKING_SET="${WORKING_SET:-$((128 << 20))}"
 LIVE_BYTES="${LIVE_BYTES:-10000000000}"
 LARGE_THRESHOLD="${LARGE_THRESHOLD:-$((256 << 20))}"
-REPEATS="${REPEATS:-3}"
+REPEATS="${REPEATS:-1}"
 MULTIPART_PART_SIZE="${MULTIPART_PART_SIZE:-8MiB}"
 MIN_FREE_GB="${MIN_FREE_GB:-15}"
 OUT="${SUMMARIZE:-${OUT:-${ROOT}/dist/bench-$(date -u +%Y%m%dT%H%M%SZ)}}"
@@ -103,7 +113,8 @@ require_tools docker jq curl awk /usr/bin/time
 
 RUN_N=0
 LARGE_OBJECTS=4
-G_NAME="" G_VOL="" G_FAILED=0 CG="" COLD_EVICTED=""
+G_NAME="" G_VOL="" G_FAILED=0 G_SKIP=0 CG="" COLD_EVICTED=""
+MIB_PER_S_ESTIMATE=100
 
 size_bytes() {
     local s="$1" n unit
@@ -117,6 +128,37 @@ size_bytes() {
         G | GiB) echo $((n << 30)) ;;
         *) echo "unknown size ${s}" >&2; exit 1 ;;
     esac
+}
+
+# seconds DURATION : a duration like 20s, 3m or 500ms in whole seconds (rounded up).
+seconds() {
+    local n="${1%%[!0-9]*}"
+    case "${1#"${n}"}" in
+        ms) echo $(((n + 999) / 1000)) ;;
+        "" | s) echo "${n}" ;;
+        m) echo $((n * 60)) ;;
+        h) echo $((n * 3600)) ;;
+        *) echo "unknown duration $1" >&2; exit 1 ;;
+    esac
+}
+
+# est_bytes BYTES : seconds to move BYTES at the disk-bound rate, plus overhead.
+est_bytes() { echo $(($1 / (MIB_PER_S_ESTIMATE << 20) + 5)); }
+
+# est_load SIZE COUNT : seconds of a run of `amount SIZE COUNT`.
+est_load() {
+    if is_large "$1"; then
+        est_bytes "$(($(size_bytes "$1") * $2))"
+    else
+        echo $(($(seconds "${DURATION}") + $(seconds "${WARMUP}") + 5))
+    fi
+}
+
+# est_populate SIZE KEYS : seconds to write KEYS objects (small PUTs are fsync-bound at ~200/s).
+est_populate() {
+    local b
+    b="$(size_bytes "$1")"
+    if ((b < 1 << 20)); then echo $(($2 / 200 + 5)); else est_bytes "$((b * $2))"; fi
 }
 
 is_large() { (($(size_bytes "$1") >= LARGE_THRESHOLD)); }
@@ -169,8 +211,12 @@ container_up() {
 # group_begin LABEL MEM CPUS FSYNC : fresh volume and container for one group of runs.
 group_begin() {
     check_disk
-    G_NAME="${PREFIX}-$1" G_MEM="$2" G_CPUS="$3" G_FSYNC="$4" G_FAILED=0 G_NOTE="" CG=""
+    G_NAME="${PREFIX}-$1" G_MEM="$2" G_CPUS="$3" G_FSYNC="$4" G_FAILED=0 G_SKIP=0 G_NOTE="" CG=""
     G_VOL="${G_NAME}"
+    if ! fits 20; then
+        G_SKIP=1
+        return 0
+    fi
     docker volume create "${G_VOL}" >/dev/null
     VOLUMES+=("${G_VOL}")
     start_container "${G_NAME}" "${G_VOL}" "${G_MEM}" "${G_CPUS}" --env MUCKET_FSYNC="${G_FSYNC}"
@@ -183,6 +229,10 @@ group_begin() {
 # group_end : clean stop (exit 0 expected), logs kept on failure, container and volume removed.
 group_end() {
     local code oom label="${G_NAME#"${PREFIX}-"}"
+    if ((G_SKIP)); then
+        jq -c -n --arg group "${label}" '{group: $group, skipped_deadline: true}' >>"${GROUPS_LOG}"
+        return 0
+    fi
     docker stop --time 35 "${G_NAME}" >/dev/null 2>&1 || true
     code="$(docker inspect --format '{{.State.ExitCode}}' "${G_NAME}" 2>/dev/null || echo -1)"
     oom="$(docker inspect --format '{{.State.OOMKilled}}' "${G_NAME}" 2>/dev/null || echo unknown)"
@@ -206,6 +256,7 @@ group_end() {
 # cold_restart : stop, evict the volume's files from the page cache, start again.
 cold_restart() {
     local code mp evicted=0
+    ((!G_SKIP)) && fits 30 || return 0
     docker stop --time 35 "${G_NAME}" >/dev/null 2>&1 || true
     code="$(docker inspect --format '{{.State.ExitCode}}' "${G_NAME}")"
     if [[ "${code}" != 0 ]]; then
@@ -220,17 +271,23 @@ cold_restart() {
     container_up || { G_FAILED=1 G_NOTE="${G_NOTE:+${G_NOTE}; }not healthy after restart"; return 1; }
 }
 
-# run OP CACHE CONCURRENCY KEYS BENCH_ARGS... : one measured mucket-bench invocation; sets RUN_OK.
+# run OP CACHE CONCURRENCY KEYS EST_SECONDS BENCH_ARGS... : one measured mucket-bench invocation,
+# or a "skipped_deadline" record if EST_SECONDS does not fit in the time box; sets RUN_OK.
 run() {
-    local op="$1" cache="$2" conc="$3" keys="$4"
-    shift 4
+    local op="$1" cache="$2" conc="$3" keys="$4" est="$5"
+    shift 5
     RUN_N=$((RUN_N + 1))
     RUN_OK=0
     local base
     base="${OUT}/runs/$(printf '%04d' "${RUN_N}")-${PHASE}-r${REP}-${G_MEM}m-${G_CPUS}c-fsync_${G_FSYNC}-${SIZE}-${op}-${cache}-c${conc}"
     local rc=0 cpu0=0 cpu1=0 io0="0 0" io1="0 0" t0 wall_ms alive=true status=ok
     : >"${base}.samples"
-    if ((G_FAILED)) || ! running "${G_NAME}"; then
+    if ((G_SKIP)) || ! fits "${est}"; then
+        status=skipped_deadline
+        echo '{}' >"${base}.json"
+        echo "0 0 0" >"${base}.time"
+        wall_ms=0
+    elif ((G_FAILED)) || ! running "${G_NAME}"; then
         status=skipped
         echo '{}' >"${base}.json"
         echo "0 0 0" >"${base}.time"
@@ -243,7 +300,7 @@ run() {
         MUCKET_BENCH_ENDPOINT="${EP}" MUCKET_BENCH_ACCESS_KEY="${ACCESS_KEY}" \
             MUCKET_BENCH_SECRET_KEY="${SECRET_KEY}" \
             /usr/bin/time -f '%e %U %S' -o "${base}.time" \
-            timeout "${RUN_TIMEOUT}" "${BENCH}" --timeout 300s "$@" >"${base}.json" 2>"${base}.err" || rc=$?
+            timeout "$(step_timeout "${RUN_TIMEOUT}")" "${BENCH}" --timeout 300s "$@" >"${base}.json" 2>"${base}.err" || rc=$?
         wall_ms=$(($(now_ms) - t0))
         stop_sampler
         cpu1="$(cpu_usec)"
@@ -261,7 +318,7 @@ run() {
         --arg phase "${PHASE}" --argjson rep "${REP}" --argjson mem "${G_MEM}" --arg cpus "${G_CPUS}" \
         --arg fsync "${G_FSYNC}" --arg size "${SIZE}" --argjson size_bytes "$(size_bytes "${SIZE}")" \
         --arg op "${op}" --arg cache "${cache}" --argjson conc "${conc}" --argjson keys "${keys}" \
-        --arg status "${status}" --argjson wall_ms "${wall_ms}" \
+        --arg status "${status}" --argjson wall_ms "${wall_ms}" --argjson est "${est}" \
         --argjson cpu_usec "$((cpu1 - cpu0))" \
         --argjson rbytes "$((${io1% *} - ${io0% *}))" --argjson wbytes "$((${io1#* } - ${io0#* }))" \
         --arg time "$(tail -n 1 "${base}.time")" --arg evicted "${COLD_EVICTED}" \
@@ -276,7 +333,7 @@ run() {
            size: $size, size_bytes: $size_bytes, size_mix: ($b.size_mix // null),
            multipart_part_size: ($b.multipart_part_size // null),
            op: $op, cache: $cache, concurrency: $conc,
-           keys: $keys, status: (if $status == "ok" and ($b.error_count // 1) > 0 then "errors" else $status end),
+           keys: $keys, estimate_s: $est, status: (if $status == "ok" and ($b.error_count // 1) > 0 then "errors" else $status end),
            requests: ($b.requests // 0), ok: ($b.ok // 0), error_count: ($b.error_count // 0),
            errors: ($b.errors // {}), warmup_s: ($b.warmup_s // 0), duration_s: ($b.duration_s // 0),
            req_per_s: ($b.requests_per_s // 0), mib_per_s: ($b.mib_per_s // 0),
@@ -313,7 +370,7 @@ amount() {
 # matrix PHASE MEM CPUS FSYNC REP "SIZES" "CONCURRENCIES" "OPS"
 matrix() {
     PHASE="$1" REP="$5"
-    local mem="$2" cpus="$3" fsync="$4" sizes="$6" concs="$7" ops=" $8 " c keys tag
+    local mem="$2" cpus="$3" fsync="$4" sizes="$6" concs="$7" ops=" $8 " c n keys tag
     for SIZE in ${sizes}; do
         # shellcheck disable=SC2086
         keys="$(keys_for "${SIZE}" "$(max_of ${concs})")"
@@ -323,8 +380,9 @@ matrix() {
                 log "${PHASE} rep ${REP}: ${mem} MiB, ${cpus} CPU, fsync ${fsync}, ${SIZE} put c${c}"
                 group_begin "${tag}-put-c${c}" "${mem}" "${cpus}" "${fsync}"
                 # shellcheck disable=SC2046
-                run put - "${c}" 0 --prefix put/ put --size "${SIZE}" -c "${c}" \
-                    $(amount "${SIZE}" "$((c > LARGE_OBJECTS ? c : LARGE_OBJECTS))")
+                n=$((c > LARGE_OBJECTS ? c : LARGE_OBJECTS))
+                run put - "${c}" 0 "$(est_load "${SIZE}" "${n}")" --prefix put/ put --size "${SIZE}" -c "${c}" \
+                    $(amount "${SIZE}" "${n}")
                 group_end
             done
         fi
@@ -332,25 +390,25 @@ matrix() {
         log "${PHASE} rep ${REP}: ${mem} MiB, ${cpus} CPU, fsync ${fsync}, ${SIZE} reads over ${keys} keys"
         group_begin "${tag}-read" "${mem}" "${cpus}" "${fsync}"
         c=$((keys < 32 ? keys : 32))
-        run populate - "${c}" "${keys}" --prefix obj/ put --size "${SIZE}" --count "${keys}" -c "${c}"
+        run populate - "${c}" "${keys}" "$(est_populate "${SIZE}" "${keys}")" --prefix obj/ put --size "${SIZE}" --count "${keys}" -c "${c}"
         if [[ "${ops}" == *" get "* ]]; then
             for c in ${concs}; do
                 # shellcheck disable=SC2046
-                run get warm "${c}" "${keys}" --prefix obj/ get --size "${SIZE}" --keys "${keys}" -c "${c}" \
+                run get warm "${c}" "${keys}" "$(est_load "${SIZE}" "${keys}")" --prefix obj/ get --size "${SIZE}" --keys "${keys}" -c "${c}" \
                     $(amount "${SIZE}" "${keys}")
             done
         fi
         if [[ "${ops}" == *" cold "* ]]; then
             for c in ${concs}; do
                 ((G_FAILED)) || cold_restart || true
-                run get cold "${c}" "${keys}" --prefix obj/ get --size "${SIZE}" --keys "${keys}" -c "${c}" \
+                run get cold "${c}" "${keys}" "$(est_populate "${SIZE}" "${keys}")" --prefix obj/ get --size "${SIZE}" --keys "${keys}" -c "${c}" \
                     --count "${keys}"
             done
         fi
         if [[ "${ops}" == *" mixed "* ]]; then
             for c in ${concs}; do
                 # shellcheck disable=SC2046
-                run mixed warm "${c}" "${keys}" --prefix obj/ mixed --size "${SIZE}" --keys "${keys}" \
+                run mixed warm "${c}" "${keys}" "$(est_load "${SIZE}" "$((2 * keys))")" --prefix obj/ mixed --size "${SIZE}" --keys "${keys}" \
                     --read-ratio "${READ_RATIO}" -c "${c}" $(amount "${SIZE}" "$((2 * keys))")
             done
         fi
@@ -367,10 +425,11 @@ sustained() {
     log "S: ${MEM} MiB, ${CPUS} CPU, sustained ${SIZE} put c${c}, keys wrap at ${wrap}"
     group_begin "S-${MEM}m-${CPUS//./_}c-${SIZE}-sustained-c${c}" "${MEM}" "${CPUS}" on
     if is_large "${SIZE}"; then
-        run put - "${c}" "${wrap}" --prefix sus/ --interval 10s put --size "${SIZE}" -c "${c}" \
+        run put - "${c}" "${wrap}" "$(est_bytes "$(($(size_bytes "${SIZE}") * SUSTAIN_GB_COUNT))")" \
+            --prefix sus/ --interval 10s put --size "${SIZE}" -c "${c}" \
             --keys "${wrap}" --count "${SUSTAIN_GB_COUNT}"
     else
-        run put - "${c}" "${wrap}" --prefix sus/ --interval "${SUSTAIN_INTERVAL}" put --size "${SIZE}" \
+        run put - "${c}" "${wrap}" "$(($(seconds "${SUSTAIN}") + 10))" --prefix sus/ --interval "${SUSTAIN_INTERVAL}" put --size "${SIZE}" \
             -c "${c}" --keys "${wrap}" --duration "${SUSTAIN}"
     fi
     group_end
@@ -381,14 +440,16 @@ size_mix() {
     PHASE=M REP=1 SIZE=mix
     log "M: ${MEM} MiB, ${CPUS} CPU, size mix ${SIZE_MIX} over ${MIX_KEYS} keys, c16"
     group_begin "M-${MEM}m-${CPUS//./_}c-mix" "${MEM}" "${CPUS}" on
-    run put - 16 "${MIX_KEYS}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" put --size-mix "${SIZE_MIX}" \
-        -c 16 --keys "${MIX_KEYS}" --duration "${SUSTAIN}"
+    local est=$(($(seconds "${MIX_DURATION}") + 60))
+    run put - 16 "${MIX_KEYS}" "${est}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" put \
+        --size-mix "${SIZE_MIX}" -c 16 --keys "${MIX_KEYS}" --duration "${MIX_DURATION}"
     if ((RUN_OK < MIX_KEYS)); then
-        run populate - 16 "${MIX_KEYS}" --prefix mix/ put --size-mix "${SIZE_MIX}" -c 16 \
+        run populate - 16 "${MIX_KEYS}" "${est}" --prefix mix/ put --size-mix "${SIZE_MIX}" -c 16 \
             --count "$((MIX_KEYS - RUN_OK))" --offset "${RUN_OK}"
     fi
-    run mixed warm 16 "${MIX_KEYS}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" mixed \
-        --size-mix "${SIZE_MIX}" --keys "${MIX_KEYS}" --read-ratio "${READ_RATIO}" -c 16 --duration "${SUSTAIN}"
+    run mixed warm 16 "${MIX_KEYS}" "${est}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" mixed \
+        --size-mix "${SIZE_MIX}" --keys "${MIX_KEYS}" --read-ratio "${READ_RATIO}" -c 16 \
+        --duration "${MIX_DURATION}"
     group_end
 }
 
@@ -396,7 +457,7 @@ multipart() {
     PHASE=MP REP=1 SIZE=1000000000
     log "MP: ${MEM} MiB, ${CPUS} CPU, 1 GB multipart put, ${MULTIPART_PART_SIZE} parts"
     group_begin "MP-${MEM}m-${CPUS//./_}c-multipart" "${MEM}" "${CPUS}" on
-    run put-multipart - 1 1 --prefix mp/ put --size "${SIZE}" --count 1 --multipart \
+    run put-multipart - 1 1 "$(est_bytes 1000000000)" --prefix mp/ put --size "${SIZE}" --count 1 --multipart \
         --part-size "${MULTIPART_PART_SIZE}"
     group_end
 }
@@ -430,10 +491,10 @@ summarize() {
                ($ok | map(.latency_ms.p99) | median | r(100)), ($ok | map(.latency_ms.max) | max // 0 | r(100)),
                (map(.error_count) | add),
                ($ok | map(.server_cpu_util) | median | r(1000)), ($ok | map(.client_cores) | median | r(1000)),
-               (map(.anon_peak_mib) | max | r(10)),
+               (map(.anon_peak_mib) | max | r(10)), (map(select(.status == "skipped_deadline")) | length),
                ($ok | map(.disk_read_mib / (.wall_s + 0.001)) | median | r(10))])
         | .[] | @csv' "${RESULTS}" \
-        | sed '1i "phase","mem_mib","cpus","fsync","size","op","cache","concurrency","runs","ok_runs","req_per_s","mib_per_s","spread_pct","p50_ms","p90_ms","p99_ms","max_ms","errors","server_cpu_util","client_cores","anon_peak_mib","disk_read_mib_per_s"' \
+        | sed '1i "phase","mem_mib","cpus","fsync","size","op","cache","concurrency","runs","ok_runs","req_per_s","mib_per_s","spread_pct","p50_ms","p90_ms","p99_ms","max_ms","errors","server_cpu_util","client_cores","anon_peak_mib","skipped_deadline","disk_read_mib_per_s"' \
             >"${OUT}/summary.csv"
     echo
     echo "results: ${OUT}"
@@ -451,6 +512,7 @@ fi
 if [[ -z "${EVICT:-}" ]]; then
     if sudo -n true 2>/dev/null; then EVICT=1; else EVICT=0; fi
 fi
+deadline_init "${MAX_MINUTES}"
 mkdir -p "${OUT}/runs" "${OUT}/logs"
 : >"${RESULTS}"
 : >"${GROUPS_LOG}"
@@ -459,11 +521,18 @@ ensure_image_and_bench
     environment_info
     echo "vm.dirty_ratio $(cat /proc/sys/vm/dirty_ratio), vm.dirty_background_ratio $(cat /proc/sys/vm/dirty_background_ratio)"
     echo "cold-read eviction: $( ((EVICT)) && echo "posix_fadvise DONTNEED via sudo" || echo "restart only")"
+    echo "time box: ${MAX_MINUTES} minutes"
     echo "phases: ${PHASES}; duration ${DURATION} after ${WARMUP} warm-up; sustained ${SUSTAIN}; working set ${WORKING_SET} bytes; repeats ${REPEATS}"
 } | tee "${OUT}/environment.txt"
 
 for phase in ${PHASES}; do
     case "${phase}" in
+        R)
+            matrix R "${MEM}" "${CPUS}" on 1 "5000 5000000" 32 "put get"
+            LARGE_OBJECTS=1
+            matrix R "${MEM}" "${CPUS}" on 1 1000000000 1 "put get"
+            LARGE_OBJECTS=4
+            ;;
         A)
             matrix A "${MEM}" "${CPUS}" on 1 "5000 5000000" "1 8 32 128" "put get cold mixed"
             matrix A "${MEM}" "${CPUS}" on 1 64000000 "1 4 16" "put get"
@@ -476,7 +545,7 @@ for phase in ${PHASES}; do
             sustained 1000000000 2
             ;;
         M) size_mix ;;
-        B) matrix B "${MEM}" "${CPUS}" off 1 "5000 5000000" "8 32" "put get" ;;
+        B) matrix B "${MEM}" "${CPUS}" off 1 "5000 5000000" 32 put ;;
         D)
             for ((rep = 2; rep <= REPEATS; rep++)); do
                 matrix D "${MEM}" "${CPUS}" on "${rep}" "5000 5000000" 32 "put get cold mixed"
@@ -486,10 +555,12 @@ for phase in ${PHASES}; do
             for ((rep = 1; rep <= REPEATS; rep++)); do
                 for spec in ${SPECS}; do
                     if [[ "${phase}" == C ]]; then
-                        matrix C "${spec%%:*}" "${spec#*:}" on "${rep}" "5000 5000000" 32 "put get mixed"
-                        LARGE_OBJECTS=1
-                        matrix C "${spec%%:*}" "${spec#*:}" on "${rep}" 1000000000 1 "put get"
-                        LARGE_OBJECTS=4
+                        matrix C "${spec%%:*}" "${spec#*:}" on "${rep}" "5000 5000000" 32 "${LADDER_OPS}"
+                        if ((LADDER_LARGE)); then
+                            LARGE_OBJECTS=1
+                            matrix C "${spec%%:*}" "${spec#*:}" on "${rep}" 1000000000 1 "put get"
+                            LARGE_OBJECTS=4
+                        fi
                     else
                         matrix custom "${spec%%:*}" "${spec#*:}" "${FSYNC}" "${rep}" "${SIZES}" "${CONCURRENCIES}" "${OPS}"
                     fi
