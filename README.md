@@ -1,0 +1,85 @@
+# bucketd
+
+bucketd is a small, single-node, S3-compatible object store written in Rust that keeps its data on the local filesystem.
+Its goal is fidelity to real AWS S3 behavior on the surface it implements, with every deviation written down.
+
+## Running
+
+```bash
+BUCKETD_ROOT_ACCESS_KEY=admin \
+BUCKETD_ROOT_SECRET_KEY=change-me \
+BUCKETD_DATA_DIR=./data \
+cargo run --release -p bucketd
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BUCKETD_ROOT_ACCESS_KEY` | required | Root access key |
+| `BUCKETD_ROOT_SECRET_KEY` | required | Root secret key |
+| `BUCKETD_DATA_DIR` | `/data` | Data directory; all state lives here, and the directory can be moved and reused with a different region or root keys |
+| `BUCKETD_REGION` | `us-east-1` | Region accepted in the SigV4 scope and reported by `GetBucketLocation` |
+| `BUCKETD_DOMAIN` | unset | Base domain for virtual-host addressing; unset means path-style only |
+| `BUCKETD_API_ADDR` | `0.0.0.0:9000` | Listen address |
+| `BUCKETD_FSYNC` | `on` | `off` skips fsyncs, for throwaway test runs |
+| `BUCKETD_LOG_FORMAT` | `text` | `text` or `json` |
+| `RUST_LOG` | `info` | Log filter |
+
+`GET /-/health` answers `200 ok` without authentication. SIGTERM or SIGINT stops accepting connections, drains in-flight requests (at most 30 seconds), checkpoints the metadata database and exits 0. Exit code 2 means invalid configuration; exit code 1 means a startup failure, such as a data directory that is in use by another process, not writable, or written by a newer version.
+
+Example with the AWS CLI:
+
+```bash
+export AWS_ACCESS_KEY_ID=admin AWS_SECRET_ACCESS_KEY=change-me AWS_DEFAULT_REGION=us-east-1
+aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://demo
+aws --endpoint-url http://127.0.0.1:9000 s3 cp README.md s3://demo/readme
+```
+
+## Testing
+
+```bash
+cargo test --workspace
+```
+
+The conformance suite in `conformance/` runs against an in-process bucketd by default. To run it against real AWS S3, provide AWS credentials and a region through the usual AWS environment or profile, and select the target:
+
+```bash
+CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance
+```
+
+Each case in `conformance/cases.toml` lists the operations it covers, whether it has been verified against AWS, and, where bucketd intentionally differs from AWS, a deviation id and explanation.
+
+## Design
+
+See the [design spec](docs/superpowers/specs/2026-11-27-bucketd-design.md).
+
+## Status
+
+Implemented operations (from `OP_TABLE` in `crates/bucketd-s3/src/op_table.rs`):
+
+- CreateBucket
+- DeleteBucket
+- DeleteObject
+- GetBucketLocation
+- GetObject
+- HeadBucket
+- HeadObject
+- ListBuckets
+- ListObjectsV2
+- PutObject
+
+Every other S3 operation answers `501 NotImplemented`.
+
+No conformance case has been verified against real AWS S3 yet: every case in `conformance/cases.toml` is `verified = false`, and its expectations come from AWS documentation and prior knowledge.
+
+Known deviations so far (from the `deviation` entries in `conformance/cases.toml`):
+
+- `health-endpoint`: bucketd answers GET /-/health without authentication; AWS has no such endpoint
+- `unsupported-operations`: bucketd answers 501 NotImplemented for operations it does not implement
+- `expected-bucket-owner`: bucketd answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner
+- `unsupported-object-headers`: bucketd answers 501 NotImplemented for SSE, object-lock, tagging, non-STANDARD storage-class and non-private ACL headers; AWS applies them
+- `range-unparseable`: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object
+- `conditional-date-invalid`: bucketd answers 400 InvalidArgument for an If-Modified-Since or If-Unmodified-Since value that is not an HTTP date; S3 is believed to ignore the header and serve the object (S3 behavior unverified)
+- `if-match-unquoted`: bucketd answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified
+- `meta-repeated`: bucketd answers 400 InvalidRequest when an x-amz-meta-* header appears more than once and stores nothing; S3 is believed to join the values with a comma (S3 behavior unverified)
+- `checksum-extra-algorithms`: bucketd answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer or x-amz-sdk-checksum-algorithm); S3 support for them unverified
+- `list-unsupported-inputs`: bucketd answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjectsV2; S3 honors them

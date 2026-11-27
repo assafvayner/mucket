@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::error::StoreError;
+use crate::open::Store;
 
 const READERS: usize = 4;
 
@@ -60,5 +61,28 @@ impl Db {
         let i = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
         let conn = self.readers[i].clone();
         join(tokio::task::spawn_blocking(move || f(&mut lock(&conn))).await)
+    }
+
+    pub(crate) async fn checkpoint(&self) -> Result<(), StoreError> {
+        let busy = self
+            .write(|conn| {
+                Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    r.get::<_, i64>(0)
+                })?)
+            })
+            .await?;
+        if busy != 0 {
+            return Err(StoreError::Io(std::io::Error::other(
+                "WAL checkpoint could not complete: database busy",
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Copies the WAL into the database file and truncates the WAL.
+    pub async fn checkpoint(&self) -> Result<(), StoreError> {
+        self.inner.db.checkpoint().await
     }
 }

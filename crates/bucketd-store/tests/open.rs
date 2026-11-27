@@ -75,3 +75,17 @@ fn tmp_is_emptied_on_open() {
     Store::open(d.path(), StoreOptions::default()).unwrap();
     assert!(!leftover.exists());
 }
+
+#[tokio::test]
+async fn checkpoint_empties_the_wal() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+    store.create_bucket("photos").await.unwrap();
+    let wal = d.path().join("meta.sqlite-wal");
+    assert!(fs::metadata(&wal).unwrap().len() > 0);
+
+    store.checkpoint().await.unwrap();
+
+    assert_eq!(fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+    store.get_bucket("photos").await.unwrap();
+}

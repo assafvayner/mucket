@@ -25,17 +25,20 @@ const TEST_ACCESS_KEY: &str = "bucketdtestkey";
 const TEST_SECRET_KEY: &str = "bucketdtestsecret";
 const TEST_REGION: &str = "us-east-1";
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(dead_code, reason = "parsed to validate cases.toml; not yet read")]
-struct CaseEntry {
-    ops: Vec<String>,
-    verified: bool,
-    deviation: Option<String>,
+pub struct CaseInfo {
+    pub ops: Vec<String>,
+    pub verified: bool,
+    pub deviation: Option<String>,
 }
 
-static CASES: LazyLock<BTreeMap<String, CaseEntry>> =
+static CASES: LazyLock<BTreeMap<String, CaseInfo>> =
     LazyLock::new(|| toml::from_str(CASES_TOML).expect("cases.toml is malformed"));
+
+pub fn cases() -> BTreeMap<String, CaseInfo> {
+    CASES.clone()
+}
 
 pub async fn case(name: &str) -> Target {
     assert!(
