@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use mucket_store::{ListQuery, ObjectMeta, Store, StoreError, StoreOptions};
+use mucket_store::{ListQuery, ObjectMeta, Store, StoreError, StoreOptions, VersionSelector};
 
 fn open(dir: &std::path::Path) -> Store {
     Store::open(dir, StoreOptions::default()).unwrap()
@@ -177,7 +177,7 @@ async fn stale_bucket_handle_never_reaches_a_new_bucket() {
             )
             .await;
         assert!(matches!(list, Err(StoreError::NoSuchBucket)), "{list:?}");
-        let delete = s.delete_object(handle, "k").await;
+        let delete = s.delete_object(handle, "k", &VersionSelector::Latest).await;
         assert!(
             matches!(delete, Err(StoreError::NoSuchBucket)),
             "{delete:?}"

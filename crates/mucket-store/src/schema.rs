@@ -13,7 +13,8 @@ CREATE TABLE buckets (
   uuid TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL UNIQUE,
   created_ms INTEGER NOT NULL,
-  versioning TEXT NOT NULL DEFAULT 'unversioned',
+  versioning TEXT NOT NULL DEFAULT 'unversioned'
+    CHECK (versioning IN ('unversioned', 'enabled', 'suspended')),
   tags TEXT
 );
 CREATE TABLE versions (
@@ -37,9 +38,11 @@ CREATE TABLE versions (
   tags TEXT NOT NULL DEFAULT '{}',
   parts_count INTEGER,
   upload_id TEXT,
-  PRIMARY KEY (bucket_id, key, seq)
+  PRIMARY KEY (bucket_id, key, seq DESC)
 ) WITHOUT ROWID;
-CREATE UNIQUE INDEX versions_latest ON versions (bucket_id, key) WHERE is_latest = 1;
+CREATE UNIQUE INDEX versions_current ON versions (bucket_id, key)
+  WHERE is_latest = 1 AND is_delete_marker = 0;
+CREATE UNIQUE INDEX versions_upload ON versions (upload_id) WHERE upload_id IS NOT NULL;
 CREATE INDEX versions_blob ON versions (blob_id) WHERE blob_id IS NOT NULL;
 CREATE TABLE version_parts (
   seq INTEGER NOT NULL,

@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::types::Type;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::blob::blocking;
@@ -10,15 +11,54 @@ use crate::error::StoreError;
 use crate::object::to_json;
 use crate::open::Store;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Versioning {
+    Unversioned,
+    Enabled,
+    Suspended,
+}
+
+impl Versioning {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unversioned => "unversioned",
+            Self::Enabled => "enabled",
+            Self::Suspended => "suspended",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "unversioned" => Some(Self::Unversioned),
+            "enabled" => Some(Self::Enabled),
+            "suspended" => Some(Self::Suspended),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Bucket {
     pub id: i64,
     pub uuid: String,
     pub name: String,
     pub created: SystemTime,
+    /// Versioning state as of the read that produced this handle.
+    pub versioning: Versioning,
 }
 
-const COLUMNS: &str = "id, uuid, name, created_ms";
+const COLUMNS: &str = "id, uuid, name, created_ms, versioning";
+
+fn versioning_at(row: &Row<'_>, idx: usize) -> rusqlite::Result<Versioning> {
+    let s: String = row.get(idx)?;
+    Versioning::parse(&s).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            Type::Text,
+            format!("unknown versioning state {s:?}").into(),
+        )
+    })
+}
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Bucket> {
     let created_ms: i64 = row.get(3)?;
@@ -27,6 +67,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Bucket> {
         uuid: row.get(1)?,
         name: row.get(2)?,
         created: UNIX_EPOCH + Duration::from_millis(created_ms.max(0) as u64),
+        versioning: versioning_at(row, 4)?,
     })
 }
 
@@ -45,6 +86,19 @@ pub(crate) fn ensure_bucket(
     } else {
         Err(StoreError::NoSuchBucket)
     }
+}
+
+/// The current versioning state of the bucket a handle was read as; `NoSuchBucket` if it is gone.
+/// Run it inside the write transaction that depends on the state.
+pub(crate) fn bucket_state(
+    conn: &Connection,
+    bucket_id: i64,
+    uuid: &str,
+) -> Result<Versioning, StoreError> {
+    conn.prepare_cached("SELECT versioning FROM buckets WHERE id = ?1 AND uuid = ?2")?
+        .query_row(params![bucket_id, uuid], |r| versioning_at(r, 0))
+        .optional()?
+        .ok_or(StoreError::NoSuchBucket)
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -178,6 +232,35 @@ impl Store {
             })
             .await?;
         tracing::debug!(bucket = %bucket.name, "bucket tags set");
+        Ok(())
+    }
+
+    pub async fn set_bucket_versioning(
+        &self,
+        bucket: &Bucket,
+        enabled: bool,
+    ) -> Result<(), StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let state = if enabled {
+            Versioning::Enabled
+        } else {
+            Versioning::Suspended
+        };
+        self.inner
+            .db
+            .write(move |conn| {
+                let updated = conn.execute(
+                    "UPDATE buckets SET versioning = ?3 WHERE id = ?1 AND uuid = ?2",
+                    params![bucket_id, uuid, state.as_str()],
+                )?;
+                if updated == 0 {
+                    return Err(StoreError::NoSuchBucket);
+                }
+                Ok(())
+            })
+            .await?;
+        tracing::info!(bucket = %bucket.name, versioning = state.as_str(), "bucket versioning set");
         Ok(())
     }
 

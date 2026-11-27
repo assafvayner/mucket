@@ -6,13 +6,12 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::blob::{PendingBlob, blob_path, blocking};
-use crate::bucket::{Bucket, ensure_bucket, now_ms};
+use crate::bucket::{Bucket, bucket_state, ensure_bucket, now_ms};
 use crate::error::StoreError;
 use crate::list::{Cursor, find, start_after_cursor, successor};
 use crate::object::{
     COLUMNS, ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, VersionRow, WriteCondition,
-    check_condition, from_ms, from_row, hex, insert_version, json_map, latest, next_seq,
-    remove_latest, to_json,
+    check_condition, from_ms, from_row, hex, json_map, latest, next_seq, push_version, to_json,
 };
 use crate::open::Store;
 
@@ -727,7 +726,7 @@ impl Store {
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                ensure_bucket(&tx, bucket_id, &uuid)?;
+                let state = bucket_state(&tx, bucket_id, &uuid)?;
                 let upload = find_upload(&tx, bucket_id, &key_owned, &id)?;
                 let mut stored = stored_parts(&tx, &id)?;
                 let listed = &completion.parts;
@@ -750,7 +749,6 @@ impl Store {
                 check_condition(&tx, bucket_id, key_bytes, &completion.cond)?;
 
                 let seq = next_seq(&tx)?;
-                let removed = remove_latest(&tx, bucket_id, key_bytes)?;
                 let mut offset = 0u64;
                 {
                     let mut insert = tx.prepare_cached(
@@ -780,8 +778,9 @@ impl Store {
                     .initiated
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as i64);
-                insert_version(
+                let pushed = push_version(
                     &tx,
+                    state,
                     VersionRow {
                         bucket_id,
                         key: key_bytes,
@@ -793,6 +792,7 @@ impl Store {
                         meta: &meta,
                         parts_count: Some(parts_count),
                         upload_id: Some(&id),
+                        is_delete_marker: false,
                     },
                 )?;
                 tx.execute("DELETE FROM parts WHERE upload_id = ?1", [&id])?;
@@ -800,15 +800,17 @@ impl Store {
                 tx.commit()?;
                 let version = ObjectVersion {
                     key: key_owned,
-                    version_id: "null".to_owned(),
+                    version_id: pushed.version_id,
                     size: offset,
                     etag: completion.etag,
                     last_modified: from_ms(last_modified_ms),
                     meta,
                     parts_count: Some(parts_count),
+                    is_latest: true,
+                    is_delete_marker: false,
                 };
                 let unlisted: Vec<String> = stored.into_values().map(|p| p.blob_id).collect();
-                Ok((version, unlisted, removed))
+                Ok((version, unlisted, pushed.removed))
             })
             .await?;
         for blob_id in &unlisted {
@@ -821,6 +823,7 @@ impl Store {
             bucket = %bucket.name,
             key,
             upload_id,
+            version_id = version.version_id,
             parts = version.parts_count,
             size = version.size,
             unlisted = unlisted.len(),
@@ -830,8 +833,8 @@ impl Store {
     }
 
     /// The version a previous Complete of `upload_id` produced, for a retried Complete listing
-    /// `parts`: `None` if the upload produced no current version, `InvalidPart` if that version
-    /// was completed from other parts.
+    /// `parts`: `None` if no version of the upload is left, `InvalidPart` if that version was
+    /// completed from other parts.
     pub async fn retried_completion(
         &self,
         bucket: &Bucket,
@@ -856,7 +859,7 @@ impl Store {
         }))
     }
 
-    /// The latest version of `key` produced by `upload_id`, with its manifest's
+    /// The version of `key` produced by `upload_id`, current or not, with its manifest's
     /// `(part number, ETag, checksum value)` list.
     async fn completed(
         &self,
@@ -875,8 +878,8 @@ impl Store {
                 ensure_bucket(&tx, bucket_id, &uuid)?;
                 let found = tx
                     .prepare_cached(&format!(
-                        "SELECT {COLUMNS} FROM versions WHERE bucket_id = ?1 AND key = ?2 \
-                         AND is_latest = 1 AND is_delete_marker = 0 AND upload_id = ?3"
+                        "SELECT {COLUMNS} FROM versions INDEXED BY versions_upload \
+                         WHERE upload_id = ?3 AND bucket_id = ?1 AND key = ?2"
                     ))?
                     .query_row(params![bucket_id, key.as_bytes(), id], |r| {
                         from_row(&key, r)

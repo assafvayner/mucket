@@ -155,7 +155,7 @@ impl Scan<'_> {
             ""
         };
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {COLUMNS}, key FROM versions INDEXED BY versions_latest \
+            "SELECT {COLUMNS}, key FROM versions INDEXED BY versions_current \
              WHERE bucket_id = :bucket AND is_latest = 1 AND is_delete_marker = 0 \
              AND key {op} :lower {range} ORDER BY key LIMIT :limit"
         ))?;

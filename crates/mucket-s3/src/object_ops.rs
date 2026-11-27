@@ -5,7 +5,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{Stream, StreamExt as _, stream};
 use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
-use mucket_store::{ChecksumKind, ObjectVersion, PendingBlob, Store, StoredChecksum};
+use mucket_store::{
+    ChecksumKind, ObjectVersion, PendingBlob, Store, StoredChecksum, VersionSelector,
+};
 use s3s::dto::{
     DeleteObjectInput, DeleteObjectOutput, DeleteObjectTaggingInput, DeleteObjectTaggingOutput,
     DeleteObjectsInput, DeleteObjectsOutput, DeletedObject, ETag, Error as DeleteError,
@@ -433,7 +435,7 @@ pub(crate) async fn delete_object(
         .await
         .map_err(to_s3_error)?;
     s3.store
-        .delete_object(&bucket, &req.input.key)
+        .delete_object(&bucket, &req.input.key, &VersionSelector::Latest)
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(DeleteObjectOutput::default()))
@@ -455,16 +457,16 @@ pub(crate) async fn delete_objects(
         return Err(s3_error!(MalformedXML));
     }
     let quiet = delete.quiet.unwrap_or(false);
-    let (keys, positions): (Vec<String>, Vec<usize>) = delete
+    let (targets, positions): (Vec<(String, VersionSelector)>, Vec<usize>) = delete
         .objects
         .iter()
         .enumerate()
         .filter(|(_, object)| object.key.len() <= MAX_KEY_LEN)
-        .map(|(i, object)| (object.key.clone(), i))
+        .map(|(i, object)| ((object.key.clone(), VersionSelector::Latest), i))
         .unzip();
     let removed = s3
         .store
-        .delete_objects(&bucket, keys)
+        .delete_objects(&bucket, targets)
         .await
         .map_err(to_s3_error)?;
     debug_assert_eq!(removed.len(), positions.len());

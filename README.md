@@ -28,7 +28,7 @@ cargo run --release -p mucket
 | `MUCKET_CONFIG` | | `/etc/mucket/mucket.toml` | Path of the TOML config file |
 | `RUST_LOG` | | `warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off` | Log filter; Mucket logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
 
-A data directory created by a build before the storage-class change is refused at startup with the stale-schema message (`data directory was created by an older pre-release build with a different schema; remove it and start empty`) and must be emptied.
+A data directory created by a build before the versioning change is refused at startup with the stale-schema message (`data directory was created by an older pre-release build with a different schema; remove it and start empty`) and must be emptied.
 
 Each setting comes from its environment variable if that is set and non-empty, otherwise from the config file, otherwise from the default. The config file is the one named by `MUCKET_CONFIG` (it must exist and be readable), or else `/etc/mucket/mucket.toml` if that file exists. An unknown key, a value of the wrong type or an invalid value in the file is a startup error naming the file and the key, even when the environment overrides that key. At startup Mucket logs which config file it loaded and, for each setting, whether it came from `env`, `file` or `default` (never the values of the credentials).
 

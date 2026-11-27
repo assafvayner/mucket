@@ -20,6 +20,10 @@ pub enum StoreError {
     BucketNotEmpty,
     #[error("no such key")]
     NoSuchKey,
+    #[error("invalid version id")]
+    InvalidVersionId,
+    #[error("no such version")]
+    NoSuchVersion,
     #[error("no such upload")]
     NoSuchUpload,
     #[error("a listed part was not uploaded or its ETag does not match")]

@@ -6,6 +6,12 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
         StoreError::NoSuchBucket => s3_error!(NoSuchBucket),
         StoreError::NoSuchKey => s3_error!(NoSuchKey),
         StoreError::NoSuchUpload => s3_error!(NoSuchUpload),
+        StoreError::InvalidVersionId => {
+            s3_error!(InvalidArgument, "Invalid version id specified")
+        }
+        StoreError::NoSuchVersion => {
+            s3_error!(NoSuchVersion, "The specified version does not exist.")
+        }
         StoreError::PreconditionFailed => s3_error!(PreconditionFailed),
         StoreError::InvalidPart => s3_error!(InvalidPart),
         StoreError::InvalidPartOrder => s3_error!(InvalidPartOrder),

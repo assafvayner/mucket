@@ -540,6 +540,8 @@ mod tests {
             last_modified: UNIX_EPOCH + Duration::from_millis(1_999),
             meta: Default::default(),
             parts_count: None,
+            is_latest: true,
+            is_delete_marker: false,
         };
         assert_eq!(last_modified(&version), ts(1));
     }

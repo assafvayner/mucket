@@ -8,10 +8,11 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::blob::{PendingBlob, blob_path, blocking};
-use crate::bucket::{Bucket, ensure_bucket, now_ms};
+use crate::bucket::{Bucket, Versioning, bucket_state, ensure_bucket, now_ms};
 use crate::error::StoreError;
 use crate::open::Store;
 use crate::reader::{ManifestPart, ObjectReader, VersionRef};
+use crate::version_id::{NULL_VERSION_ID, new_version_id, version_seq};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChecksumKind {
@@ -63,13 +64,56 @@ pub struct ObjectVersion {
     pub meta: ObjectMeta,
     /// Number of parts of an object completed from a multipart upload; `None` for a single blob.
     pub parts_count: Option<u32>,
+    pub is_latest: bool,
+    pub is_delete_marker: bool,
+}
+
+/// Which version of a key a request addresses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionSelector {
+    Latest,
+    Null,
+    Id { seq: i64, id: String },
+}
+
+impl VersionSelector {
+    pub fn parse(version_id: Option<&str>) -> Result<Self, StoreError> {
+        match version_id {
+            None => Ok(Self::Latest),
+            Some(NULL_VERSION_ID) => Ok(Self::Null),
+            Some(id) => version_seq(id)
+                .map(|seq| Self::Id {
+                    seq,
+                    id: id.to_owned(),
+                })
+                .ok_or(StoreError::InvalidVersionId),
+        }
+    }
+
+    pub fn is_explicit(&self) -> bool {
+        *self != Self::Latest
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deletion {
+    /// Simple delete in an Unversioned bucket.
+    Plain { existed: bool },
+    /// Simple delete in an Enabled (`<id>`) or Suspended (`null`) bucket.
+    MarkerCreated { version_id: String },
+    /// Delete of a version named by `versionId`.
+    VersionRemoved {
+        version_id: String,
+        found: bool,
+        was_marker: bool,
+    },
 }
 
 const GET_ATTEMPTS: usize = 8;
 
 pub(crate) const COLUMNS: &str = "version_id, size, etag, blob_id, last_modified_ms, content_type, \
                        headers, user_meta, checksum_algo, checksum_value, checksum_type, \
-                       storage_class, tags, parts_count, seq";
+                       storage_class, tags, parts_count, seq, is_latest, is_delete_marker";
 
 pub(crate) const COLUMN_COUNT: usize = {
     let bytes = COLUMNS.as_bytes();
@@ -135,6 +179,8 @@ pub(crate) fn from_row(key: &str, row: &Row<'_>) -> rusqlite::Result<(ObjectVers
             tags: json_map(row, 12)?,
         },
         parts_count: row.get(13)?,
+        is_latest: row.get(15)?,
+        is_delete_marker: row.get(16)?,
     };
     let stored = Stored {
         seq: row.get(14)?,
@@ -147,17 +193,43 @@ pub(crate) fn from_ms(ms: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)
 }
 
+/// The version `sel` names, delete markers included.
+pub(crate) fn find_version(
+    conn: &Connection,
+    bucket_id: i64,
+    key: &str,
+    sel: &VersionSelector,
+) -> rusqlite::Result<Option<(ObjectVersion, Stored)>> {
+    let select = |filter: &str| {
+        conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM versions WHERE bucket_id = ?1 AND key = ?2 {filter}"
+        ))
+    };
+    let key_bytes = key.as_bytes();
+    match sel {
+        VersionSelector::Latest => select("ORDER BY seq DESC LIMIT 1")?
+            .query_row(params![bucket_id, key_bytes], |r| from_row(key, r))
+            .optional(),
+        VersionSelector::Null => select("AND version_id = 'null'")?
+            .query_row(params![bucket_id, key_bytes], |r| from_row(key, r))
+            .optional(),
+        VersionSelector::Id { seq, id } => Ok(select("AND seq = ?3")?
+            .query_row(params![bucket_id, key_bytes, seq], |r| from_row(key, r))
+            .optional()?
+            .filter(|(version, _)| version.version_id == *id)),
+    }
+}
+
+/// The latest version of the key unless it is a delete marker.
 pub(crate) fn latest(
     conn: &Connection,
     bucket_id: i64,
     key: &str,
 ) -> rusqlite::Result<Option<(ObjectVersion, Stored)>> {
-    conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM versions \
-         WHERE bucket_id = ?1 AND key = ?2 AND is_latest = 1 AND is_delete_marker = 0"
-    ))?
-    .query_row(params![bucket_id, key.as_bytes()], |r| from_row(key, r))
-    .optional()
+    Ok(
+        find_version(conn, bucket_id, key, &VersionSelector::Latest)?
+            .filter(|(version, _)| !version.is_delete_marker),
+    )
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -178,7 +250,8 @@ pub enum WriteCondition {
     IfMatch(String),
 }
 
-/// Fails the write unless `cond` holds for the current latest version of the key.
+/// Fails the write unless `cond` holds for the current latest version of the key; a latest
+/// delete marker counts as absent.
 pub(crate) fn check_condition(
     tx: &Transaction<'_>,
     bucket_id: i64,
@@ -188,13 +261,15 @@ pub(crate) fn check_condition(
     if *cond == WriteCondition::Always {
         return Ok(());
     }
-    let current: Option<String> = tx
+    let current: Option<(String, bool)> = tx
         .query_row(
-            "SELECT etag FROM versions WHERE bucket_id = ?1 AND key = ?2 AND is_latest = 1",
+            "SELECT etag, is_delete_marker FROM versions WHERE bucket_id = ?1 AND key = ?2 \
+             ORDER BY seq DESC LIMIT 1",
             params![bucket_id, key],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+    let current = current.and_then(|(etag, marker)| (!marker).then_some(etag));
     match (cond, current) {
         (WriteCondition::IfAbsent, Some(_)) => Err(StoreError::PreconditionFailed),
         (WriteCondition::IfMatch(_), None) => Err(StoreError::NoSuchKey),
@@ -219,22 +294,29 @@ pub(crate) struct Removed {
     pub blob_ids: Vec<String>,
 }
 
-/// Deletes the latest version of the key and its `version_parts` rows.
-pub(crate) fn remove_latest(
+struct DeletedRow {
+    removed: Removed,
+    was_marker: bool,
+    was_latest: bool,
+}
+
+/// Deletes one version row and its `version_parts` rows; `is_latest` of other rows is untouched.
+fn delete_row(
     tx: &Transaction<'_>,
     bucket_id: i64,
     key: &[u8],
-) -> Result<Option<Removed>, StoreError> {
-    let removed: Option<(i64, Option<String>, Option<u32>)> = tx
+    seq: i64,
+) -> Result<Option<DeletedRow>, StoreError> {
+    let deleted: Option<(Option<String>, Option<u32>, bool, bool)> = tx
         .prepare_cached(
-            "DELETE FROM versions WHERE bucket_id = ?1 AND key = ?2 AND is_latest = 1 \
-             RETURNING seq, blob_id, parts_count",
+            "DELETE FROM versions WHERE bucket_id = ?1 AND key = ?2 AND seq = ?3 \
+             RETURNING blob_id, parts_count, is_delete_marker, is_latest",
         )?
-        .query_row(params![bucket_id, key], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        .query_row(params![bucket_id, key, seq], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .optional()?;
-    let Some((seq, blob_id, parts_count)) = removed else {
+    let Some((blob_id, parts_count, was_marker, was_latest)) = deleted else {
         return Ok(None);
     };
     let mut blob_ids: Vec<String> = blob_id.into_iter().collect();
@@ -245,7 +327,42 @@ pub(crate) fn remove_latest(
             blob_ids.push(id?);
         }
     }
-    Ok(Some(Removed { seq, blob_ids }))
+    Ok(Some(DeletedRow {
+        removed: Removed { seq, blob_ids },
+        was_marker,
+        was_latest,
+    }))
+}
+
+fn set_first_row_latest(
+    tx: &Transaction<'_>,
+    bucket_id: i64,
+    key: &[u8],
+    is_latest: bool,
+) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "UPDATE versions SET is_latest = ?3 WHERE bucket_id = ?1 AND key = ?2 AND seq = \
+         (SELECT seq FROM versions WHERE bucket_id = ?1 AND key = ?2 ORDER BY seq DESC LIMIT 1)",
+    )?
+    .execute(params![bucket_id, key, is_latest])?;
+    Ok(())
+}
+
+/// Permanently deletes version `seq` of the key; if it was the latest, the key's next newest
+/// row becomes the latest. The flag says whether the removed row was a delete marker.
+pub(crate) fn remove_version(
+    tx: &Transaction<'_>,
+    bucket_id: i64,
+    key: &[u8],
+    seq: i64,
+) -> Result<Option<(Removed, bool)>, StoreError> {
+    let Some(deleted) = delete_row(tx, bucket_id, key, seq)? else {
+        return Ok(None);
+    };
+    if deleted.was_latest {
+        set_first_row_latest(tx, bucket_id, key, true)?;
+    }
+    Ok(Some((deleted.removed, deleted.was_marker)))
 }
 
 pub(crate) struct VersionRow<'a> {
@@ -259,9 +376,51 @@ pub(crate) struct VersionRow<'a> {
     pub meta: &'a ObjectMeta,
     pub parts_count: Option<u32>,
     pub upload_id: Option<&'a str>,
+    pub is_delete_marker: bool,
 }
 
-pub(crate) fn insert_version(tx: &Transaction<'_>, row: VersionRow<'_>) -> Result<(), StoreError> {
+pub(crate) struct Pushed {
+    pub version_id: String,
+    pub removed: Option<Removed>,
+}
+
+/// Inserts `row` as the new latest version of its key. In the Unversioned and Suspended states
+/// the key's `null` version is deleted first and returned, its blobs to be freed after commit.
+pub(crate) fn push_version(
+    tx: &Transaction<'_>,
+    state: Versioning,
+    row: VersionRow<'_>,
+) -> Result<Pushed, StoreError> {
+    let (version_id, removed) = match state {
+        Versioning::Enabled => (new_version_id(row.seq), None),
+        Versioning::Unversioned | Versioning::Suspended => {
+            let null_seq: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT seq FROM versions WHERE bucket_id = ?1 AND key = ?2 \
+                     AND version_id = 'null'",
+                )?
+                .query_row(params![row.bucket_id, row.key], |r| r.get(0))
+                .optional()?;
+            let removed = match null_seq {
+                Some(seq) => delete_row(tx, row.bucket_id, row.key, seq)?.map(|d| d.removed),
+                None => None,
+            };
+            (NULL_VERSION_ID.to_owned(), removed)
+        }
+    };
+    set_first_row_latest(tx, row.bucket_id, row.key, false)?;
+    insert_version(tx, &row, &version_id)?;
+    Ok(Pushed {
+        version_id,
+        removed,
+    })
+}
+
+fn insert_version(
+    tx: &Transaction<'_>,
+    row: &VersionRow<'_>,
+    version_id: &str,
+) -> Result<(), StoreError> {
     let meta = row.meta;
     let (algo, value, kind) = match &meta.checksum {
         Some(c) => (
@@ -272,16 +431,18 @@ pub(crate) fn insert_version(tx: &Transaction<'_>, row: VersionRow<'_>) -> Resul
         None => (None, None, None),
     };
     tx.prepare_cached(
-        "INSERT INTO versions (bucket_id, key, seq, version_id, is_latest, size, etag, \
-         blob_id, last_modified_ms, content_type, headers, user_meta, checksum_algo, \
+        "INSERT INTO versions (bucket_id, key, seq, version_id, is_latest, is_delete_marker, \
+         size, etag, blob_id, last_modified_ms, content_type, headers, user_meta, checksum_algo, \
          checksum_value, checksum_type, storage_class, tags, parts_count, upload_id) \
-         VALUES (?1, ?2, ?3, 'null', 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-         ?16, ?17)",
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+         ?18, ?19)",
     )?
     .execute(params![
         row.bucket_id,
         row.key,
         row.seq,
+        version_id,
+        row.is_delete_marker,
         row.size as i64,
         row.etag,
         row.blob_id,
@@ -298,6 +459,66 @@ pub(crate) fn insert_version(tx: &Transaction<'_>, row: VersionRow<'_>) -> Resul
         row.upload_id,
     ])?;
     Ok(())
+}
+
+/// Applies one delete request inside the caller's transaction.
+fn delete_version(
+    tx: &Transaction<'_>,
+    bucket_id: i64,
+    state: Versioning,
+    key: &str,
+    sel: &VersionSelector,
+) -> Result<(Deletion, Option<Removed>), StoreError> {
+    let remove = |sel: &VersionSelector| -> Result<Option<(Removed, bool)>, StoreError> {
+        match find_version(tx, bucket_id, key, sel)? {
+            Some((_, stored)) => remove_version(tx, bucket_id, key.as_bytes(), stored.seq),
+            None => Ok(None),
+        }
+    };
+    match (sel, state) {
+        (VersionSelector::Latest, Versioning::Unversioned) => {
+            let removed = remove(&VersionSelector::Null)?;
+            let existed = removed.is_some();
+            Ok((Deletion::Plain { existed }, removed.map(|(r, _)| r)))
+        }
+        (VersionSelector::Latest, Versioning::Enabled | Versioning::Suspended) => {
+            let meta = ObjectMeta::default();
+            let pushed = push_version(
+                tx,
+                state,
+                VersionRow {
+                    bucket_id,
+                    key: key.as_bytes(),
+                    seq: next_seq(tx)?,
+                    size: 0,
+                    etag: "",
+                    blob_id: None,
+                    last_modified_ms: now_ms(),
+                    meta: &meta,
+                    parts_count: None,
+                    upload_id: None,
+                    is_delete_marker: true,
+                },
+            )?;
+            let deletion = Deletion::MarkerCreated {
+                version_id: pushed.version_id,
+            };
+            Ok((deletion, pushed.removed))
+        }
+        (VersionSelector::Null | VersionSelector::Id { .. }, _) => {
+            let removed = remove(sel)?;
+            let version_id = match sel {
+                VersionSelector::Id { id, .. } => id.clone(),
+                _ => NULL_VERSION_ID.to_owned(),
+            };
+            let deletion = Deletion::VersionRemoved {
+                version_id,
+                found: removed.is_some(),
+                was_marker: removed.as_ref().is_some_and(|(_, marker)| *marker),
+            };
+            Ok((deletion, removed.map(|(r, _)| r)))
+        }
+    }
 }
 
 fn version_exists(
@@ -380,12 +601,12 @@ impl Store {
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                ensure_bucket(&tx, bucket_id, &bucket_uuid)?;
+                let state = bucket_state(&tx, bucket_id, &bucket_uuid)?;
                 check_condition(&tx, bucket_id, &key_bytes, &cond)?;
                 let seq = next_seq(&tx)?;
-                let removed = remove_latest(&tx, bucket_id, &key_bytes)?;
-                insert_version(
+                let pushed = push_version(
                     &tx,
+                    state,
                     VersionRow {
                         bucket_id,
                         key: &key_bytes,
@@ -397,15 +618,19 @@ impl Store {
                         meta: &row_meta,
                         parts_count: None,
                         upload_id: None,
+                        is_delete_marker: false,
                     },
                 )?;
                 tx.commit()?;
-                Ok(removed)
+                Ok(pushed)
             })
             .await;
 
-        let removed = match committed {
-            Ok(removed) => removed,
+        let Pushed {
+            version_id,
+            removed,
+        } = match committed {
+            Ok(pushed) => pushed,
             Err(e) => {
                 self.unlink_blob(&bucket.uuid, &blob_id).await;
                 return Err(e);
@@ -414,15 +639,17 @@ impl Store {
         if let Some(removed) = removed {
             self.release(&bucket.uuid, removed).await;
         }
-        tracing::debug!(bucket = %bucket.name, key, size, blob_id, "object put");
+        tracing::debug!(bucket = %bucket.name, key, size, blob_id, version_id, "object put");
         Ok(ObjectVersion {
             key: key.to_owned(),
-            version_id: "null".to_owned(),
+            version_id,
             size,
             etag,
             last_modified: from_ms(last_modified_ms),
             meta,
             parts_count: None,
+            is_latest: true,
+            is_delete_marker: false,
         })
     }
 
@@ -587,60 +814,77 @@ impl Store {
         Ok(())
     }
 
-    pub async fn delete_object(&self, bucket: &Bucket, key: &str) -> Result<bool, StoreError> {
-        let bucket_id = bucket.id;
-        let uuid = bucket.uuid.clone();
-        let key_bytes = key.as_bytes().to_vec();
-        let removed = self
-            .inner
-            .db
-            .write(move |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                ensure_bucket(&tx, bucket_id, &uuid)?;
-                let removed = remove_latest(&tx, bucket_id, &key_bytes)?;
-                tx.commit()?;
-                Ok(removed)
-            })
+    pub async fn delete_object(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        sel: &VersionSelector,
+    ) -> Result<Deletion, StoreError> {
+        let mut deletions = self
+            .delete_objects(bucket, vec![(key.to_owned(), sel.clone())])
             .await?;
-        let Some(removed) = removed else {
-            return Ok(false);
-        };
-        self.release(&bucket.uuid, removed).await;
-        tracing::debug!(bucket = %bucket.name, key, "object deleted");
-        Ok(true)
+        Ok(deletions.remove(0))
     }
 
-    /// Deletes every key in one write transaction, then frees the blobs. Result `i` says whether
-    /// key `i` had a row at that point, so a repeated key reports `false` the second time.
+    /// Applies every delete in one write transaction, then frees the blobs. Result `i` is for
+    /// target `i`, each seeing the effect of the ones before it.
     pub async fn delete_objects(
         &self,
         bucket: &Bucket,
-        keys: Vec<String>,
-    ) -> Result<Vec<bool>, StoreError> {
+        targets: Vec<(String, VersionSelector)>,
+    ) -> Result<Vec<Deletion>, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
-        let removed: Vec<Option<Removed>> = self
+        let results: Vec<(Deletion, Option<Removed>)> = self
             .inner
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                ensure_bucket(&tx, bucket_id, &uuid)?;
-                let removed = keys
+                let state = bucket_state(&tx, bucket_id, &uuid)?;
+                let results = targets
                     .iter()
-                    .map(|key| remove_latest(&tx, bucket_id, key.as_bytes()))
+                    .map(|(key, sel)| delete_version(&tx, bucket_id, state, key, sel))
                     .collect::<Result<Vec<_>, _>>()?;
                 tx.commit()?;
-                Ok(removed)
+                Ok(results)
             })
             .await?;
-        let mut deleted = Vec::with_capacity(removed.len());
-        for removed in removed {
-            deleted.push(removed.is_some());
+        let mut deletions = Vec::with_capacity(results.len());
+        for (deletion, removed) in results {
             if let Some(removed) = removed {
                 self.release(&bucket.uuid, removed).await;
             }
+            deletions.push(deletion);
         }
-        tracing::debug!(bucket = %bucket.name, count = deleted.len(), "objects deleted");
-        Ok(deleted)
+        tracing::debug!(bucket = %bucket.name, count = deletions.len(), "objects deleted");
+        Ok(deletions)
+    }
+
+    /// Number of violations of the version invariant across all keys. Test instrumentation:
+    /// it scans every version row.
+    #[doc(hidden)]
+    pub async fn version_invariant_violations(&self) -> Result<u64, StoreError> {
+        self.inner
+            .db
+            .read(|conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT \
+                     (SELECT COUNT(*) FROM (SELECT 1 FROM versions GROUP BY bucket_id, key \
+                        HAVING SUM(is_latest) != 1 OR SUM(version_id = 'null') > 1)) \
+                     + (SELECT COUNT(*) FROM versions v WHERE is_latest = 1 AND EXISTS \
+                        (SELECT 1 FROM versions w WHERE w.bucket_id = v.bucket_id \
+                         AND w.key = v.key AND w.seq > v.seq)) \
+                     + (SELECT COUNT(*) FROM versions WHERE is_delete_marker = 1 \
+                        AND (blob_id IS NOT NULL OR parts_count IS NOT NULL)) \
+                     + (SELECT COUNT(*) FROM versions WHERE is_delete_marker = 0 \
+                        AND (blob_id IS NULL) = (parts_count IS NULL)) \
+                     + (SELECT COUNT(*) FROM version_parts p WHERE NOT EXISTS \
+                        (SELECT 1 FROM versions v WHERE v.seq = p.seq))",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(count.max(0) as u64)
+            })
+            .await
     }
 }

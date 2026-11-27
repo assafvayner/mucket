@@ -179,7 +179,7 @@ IAM and STS requests arrive on the API listener and are told apart from S3 by th
 
 **Format stability [call]:** the database carries a format version. The server refuses to start on a version it does not know. Before the first tagged release, a format change means wiping the data dir; from the first release on, each change ships a forward migration. No downgrade path.
 
-Version ids are opaque random strings; order comes from the sequence column. Unversioned and suspended writes use the literal version id `null`.
+Version ids are 32 characters of `[A-Za-z0-9._]`: 16 random bytes (CSPRNG) followed by the row's sequence number XORed with the first 8 of them, base64url-encoded without padding with `-` replaced by `.`. They are unguessable and look opaque to clients, but are not purely random: whoever knows the scheme can recover the sequence number, which lets a list marker naming a since-deleted version still resolve to its position. Order comes from the sequence column. Unversioned and suspended writes use the literal version id `null`.
 
 ### Semantics that fall out
 

@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::TryStreamExt as _;
 use mucket_store::{
-    Bucket, ChecksumKind, Completion, NewPart, ObjectMeta, PartInfo, Store, StoreError,
-    StoreOptions, StoredChecksum, Upload, UploadListQuery, WriteCondition,
+    Bucket, ChecksumKind, Completion, NewPart, ObjectMeta, ObjectVersion, PartInfo, Store,
+    StoreError, StoreOptions, StoredChecksum, Upload, UploadListQuery, WriteCondition,
 };
 
 const GRACE: Duration = Duration::from_secs(3600);
@@ -977,4 +977,101 @@ async fn object_parts_pages() {
     let (version, parts, truncated) = s.object_parts(&b, "single", 0, 1000).await.unwrap();
     assert_eq!(version.parts_count, None);
     assert!(parts.is_empty() && !truncated);
+}
+
+async fn put_bytes(s: &Store, b: &Bucket, key: &str, bytes: &[u8]) -> ObjectVersion {
+    let mut w = s.begin_blob().await.unwrap();
+    w.write(bytes).await.unwrap();
+    s.put_object(b, key, w.finish().await.unwrap(), ObjectMeta::default())
+        .await
+        .unwrap()
+}
+
+async fn complete_two(
+    s: &Store,
+    b: &Bucket,
+    key: &str,
+    bodies: [&[u8]; 2],
+) -> (String, ObjectVersion, Vec<(u32, String)>) {
+    let up = create(s, b, key).await;
+    let p1 = upload(s, b, key, &up.upload_id, 1, bodies[0]).await;
+    let p2 = upload(s, b, key, &up.upload_id, 2, bodies[1]).await;
+    let c = completion(&[(1, &p1.etag), (2, &p2.etag)], 0);
+    let v = s.complete_upload(b, key, &up.upload_id, c).await.unwrap();
+    (up.upload_id, v, vec![(1, p1.etag), (2, p2.etag)])
+}
+
+fn version_ids(root: &Path, key: &str) -> Vec<(String, bool)> {
+    let conn = rusqlite::Connection::open(root.join("meta.sqlite")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT version_id, is_latest FROM versions WHERE key = ?1 ORDER BY seq DESC")
+        .unwrap();
+    stmt.query_map([key.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn complete_upload_per_state() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    s.set_bucket_versioning(&b, true).await.unwrap();
+    let v1 = put_bytes(&s, &b, "k", b"v1").await;
+    let (_, u1, _) = complete_two(&s, &b, "k", [b"u1-a", b"u1-b"]).await;
+    assert_ne!(u1.version_id, "null");
+    assert_eq!(
+        version_ids(d.path(), "k"),
+        [
+            (u1.version_id.clone(), true),
+            (v1.version_id.clone(), false)
+        ]
+    );
+    s.set_bucket_versioning(&b, false).await.unwrap();
+    let (_, u2, _) = complete_two(&s, &b, "k", [b"u2-a", b"u2-b"]).await;
+    assert_eq!(u2.version_id, "null");
+    assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 5);
+    assert_eq!(count_rows(d.path(), "version_parts"), 4);
+    let (_, u3, _) = complete_two(&s, &b, "k", [b"u3-a", b"u3-b"]).await;
+    assert_eq!(u3.version_id, "null");
+    assert_eq!(
+        version_ids(d.path(), "k"),
+        [
+            ("null".to_owned(), true),
+            (u1.version_id.clone(), false),
+            (v1.version_id.clone(), false)
+        ]
+    );
+    assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 5);
+    assert_eq!(count_rows(d.path(), "version_parts"), 4);
+    assert_eq!(read_all(&s, &b, "k").await, b"u3-au3-b");
+    assert_eq!(s.version_invariant_violations().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn retried_completion_finds_noncurrent_version() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    s.set_bucket_versioning(&b, true).await.unwrap();
+    let (id, v, listed) = complete_two(&s, &b, "k", [b"a", b"b"]).await;
+    put_bytes(&s, &b, "k", b"over").await;
+    let r = s
+        .retried_completion(&b, "k", &id, &listed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.version.version_id, v.version_id);
+
+    let plain = s.create_bucket("plain").await.unwrap();
+    let (id, _, listed) = complete_two(&s, &plain, "k", [b"a", b"b"]).await;
+    put_bytes(&s, &plain, "k", b"over").await;
+    assert!(
+        s.retried_completion(&plain, "k", &id, &listed)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(s.version_invariant_violations().await.unwrap(), 0);
 }

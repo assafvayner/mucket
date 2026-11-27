@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::TryStreamExt as _;
 use mucket_store::{
-    Bucket, ChecksumKind, ObjectMeta, ObjectReader, ObjectVersion, PendingBlob, Store, StoreError,
-    StoreOptions, StoredChecksum, WriteCondition,
+    Bucket, ChecksumKind, Deletion, ObjectMeta, ObjectReader, ObjectVersion, PendingBlob, Store,
+    StoreError, StoreOptions, StoredChecksum, VersionSelector, WriteCondition,
 };
 
 fn open(dir: &Path) -> Store {
@@ -146,7 +146,12 @@ async fn delete_then_get_is_no_such_key() {
     let b = s.create_bucket("a").await.unwrap();
     put(&s, &b, "k", b"x").await;
     assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 1);
-    assert!(s.delete_object(&b, "k").await.unwrap());
+    assert_eq!(
+        s.delete_object(&b, "k", &VersionSelector::Latest)
+            .await
+            .unwrap(),
+        Deletion::Plain { existed: true }
+    );
     assert!(matches!(
         s.get_object(&b, "k").await,
         Err(StoreError::NoSuchKey)
@@ -155,7 +160,12 @@ async fn delete_then_get_is_no_such_key() {
         s.head_object(&b, "k").await,
         Err(StoreError::NoSuchKey)
     ));
-    assert!(!s.delete_object(&b, "k").await.unwrap());
+    assert_eq!(
+        s.delete_object(&b, "k", &VersionSelector::Latest)
+            .await
+            .unwrap(),
+        Deletion::Plain { existed: false }
+    );
     assert!(files_under(&bucket_dir(d.path(), &b)).is_empty());
 }
 
@@ -166,10 +176,12 @@ async fn delete_objects_one_transaction() {
     let b = s.create_bucket("a").await.unwrap();
     put(&s, &b, "a", b"1").await;
     put(&s, &b, "b", b"2").await;
-    let keys = ["a", "b", "missing", "a"].map(String::from).to_vec();
+    let targets = ["a", "b", "missing", "a"]
+        .map(|k| (k.to_owned(), VersionSelector::Latest))
+        .to_vec();
     assert_eq!(
-        s.delete_objects(&b, keys).await.unwrap(),
-        [true, true, false, false]
+        s.delete_objects(&b, targets).await.unwrap(),
+        [true, true, false, false].map(|existed| Deletion::Plain { existed })
     );
     assert!(files_under(&bucket_dir(d.path(), &b)).is_empty());
     assert_eq!(version_rows(d.path()), 0);
@@ -184,7 +196,12 @@ async fn open_reader_survives_overwrite_and_delete() {
     put(&s, &b, "k", &vec![0x01; LEN]).await;
     let (_, reader) = s.get_object(&b, "k").await.unwrap();
     put(&s, &b, "k", &vec![0x02; LEN]).await;
-    assert!(s.delete_object(&b, "k").await.unwrap());
+    assert_eq!(
+        s.delete_object(&b, "k", &VersionSelector::Latest)
+            .await
+            .unwrap(),
+        Deletion::Plain { existed: true }
+    );
     let buf = read_all(reader).await;
     assert_eq!(buf.len(), LEN);
     assert!(buf.iter().all(|&x| x == 0x01));

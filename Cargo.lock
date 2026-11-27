@@ -1911,6 +1911,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "md-5 0.10.6",
+ "rand 0.9.5",
  "rusqlite",
  "serde_json",
  "tempfile",

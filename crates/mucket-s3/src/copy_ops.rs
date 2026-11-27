@@ -388,7 +388,7 @@ mod tests {
     use std::time::Duration;
 
     use futures_util::TryStreamExt as _;
-    use mucket_store::{Completion, NewPart, StoreOptions};
+    use mucket_store::{Completion, Deletion, NewPart, StoreOptions, VersionSelector};
 
     use super::*;
 
@@ -580,7 +580,13 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(store.delete_object(&src, key).await.unwrap());
+            assert_eq!(
+                store
+                    .delete_object(&src, key, &VersionSelector::Latest)
+                    .await
+                    .unwrap(),
+                Deletion::Plain { existed: true }
+            );
         }
         store.delete_bucket("src").await.unwrap();
 
