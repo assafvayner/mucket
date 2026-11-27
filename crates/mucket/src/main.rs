@@ -1,3 +1,4 @@
+use std::io::IsTerminal as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -77,7 +78,9 @@ fn check_health() -> anyhow::Result<()> {
 
 fn init_tracing(format: LogFormat) {
     let filter = log_filter(std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref());
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::stdout().is_terminal());
     match format {
         LogFormat::Text => builder.init(),
         LogFormat::Json => builder.json().init(),
