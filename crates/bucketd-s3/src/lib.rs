@@ -1,19 +1,25 @@
 mod access;
 mod auth;
+mod bucket_ops;
 mod error;
 mod op_table;
 
 use bucketd_store::Store;
+use s3s::dto::{
+    CreateBucketInput, CreateBucketOutput, DeleteBucketInput, DeleteBucketOutput,
+    GetBucketLocationInput, GetBucketLocationOutput, HeadBucketInput, HeadBucketOutput,
+    ListBucketsInput, ListBucketsOutput,
+};
+use s3s::{S3Request, S3Response, S3Result};
 
 pub use access::Access;
 pub use auth::RootAuth;
 pub use error::to_s3_error;
 pub use op_table::{OP_TABLE, Support, support};
 
-#[expect(
-    dead_code,
-    reason = "fields are read by the operations added in Tasks 6-9"
-)]
+pub const OWNER_ID: &str = "bd5a1c0e7f3b4d6892a0c1e3f5b7d9a1c3e5f7092b4d6f8a0c2e4a6c8e0b2d4f";
+pub const OWNER_DISPLAY_NAME: &str = "bucketd";
+
 pub struct BucketdS3 {
     pub(crate) store: Store,
     pub(crate) region: String,
@@ -26,4 +32,39 @@ impl BucketdS3 {
 }
 
 #[async_trait::async_trait]
-impl s3s::S3 for BucketdS3 {}
+impl s3s::S3 for BucketdS3 {
+    async fn create_bucket(
+        &self,
+        req: S3Request<CreateBucketInput>,
+    ) -> S3Result<S3Response<CreateBucketOutput>> {
+        bucket_ops::create_bucket(self, req).await
+    }
+
+    async fn head_bucket(
+        &self,
+        req: S3Request<HeadBucketInput>,
+    ) -> S3Result<S3Response<HeadBucketOutput>> {
+        bucket_ops::head_bucket(self, req).await
+    }
+
+    async fn delete_bucket(
+        &self,
+        req: S3Request<DeleteBucketInput>,
+    ) -> S3Result<S3Response<DeleteBucketOutput>> {
+        bucket_ops::delete_bucket(self, req).await
+    }
+
+    async fn list_buckets(
+        &self,
+        req: S3Request<ListBucketsInput>,
+    ) -> S3Result<S3Response<ListBucketsOutput>> {
+        bucket_ops::list_buckets(self, req).await
+    }
+
+    async fn get_bucket_location(
+        &self,
+        req: S3Request<GetBucketLocationInput>,
+    ) -> S3Result<S3Response<GetBucketLocationOutput>> {
+        bucket_ops::get_bucket_location(self, req).await
+    }
+}

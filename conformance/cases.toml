@@ -31,3 +31,35 @@ verified = false
 [request_ids_are_present_and_consistent]
 ops = ["GetBucketLocation"]
 verified = false
+
+[create_head_delete]
+ops = ["CreateBucket", "HeadBucket", "DeleteBucket"]
+verified = false
+
+[list_buckets_sorted_with_creation_date]
+ops = ["ListBuckets"]
+verified = false
+
+[get_location_us_east_1_is_empty]
+ops = ["GetBucketLocation"]
+verified = false
+
+[recreate_own_bucket_in_us_east_1_succeeds]
+ops = ["CreateBucket"]
+verified = false
+
+[wrong_location_constraint]
+ops = ["CreateBucket"]
+verified = false
+
+[invalid_names]
+ops = ["CreateBucket"]
+verified = false
+
+[delete_missing_bucket]
+ops = ["DeleteBucket"]
+verified = false
+
+[head_missing_bucket_has_no_body]
+ops = ["HeadBucket"]
+verified = false
