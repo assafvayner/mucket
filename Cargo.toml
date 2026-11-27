@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/bucketd-store"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+s3s = "=0.17.0"
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+tracing = "0.1"
+tempfile = "3"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
