@@ -1,10 +1,10 @@
 use http::HeaderMap;
 use s3s::dto::{
-    AbortMultipartUploadInput, CreateMultipartUploadInput, DeleteBucketTaggingInput,
-    DeleteObjectInput, DeleteObjectTaggingInput, DeleteObjectsInput, GetBucketTaggingInput,
-    GetObjectInput, GetObjectTaggingInput, HeadObjectInput, ListObjectsInput, ListObjectsV2Input,
-    ListPartsInput, ObjectCannedACL, PutBucketTaggingInput, PutObjectInput, PutObjectTaggingInput,
-    ServerSideEncryption, UploadPartInput,
+    AbortMultipartUploadInput, CompleteMultipartUploadInput, CreateMultipartUploadInput,
+    DeleteBucketTaggingInput, DeleteObjectInput, DeleteObjectTaggingInput, DeleteObjectsInput,
+    GetBucketTaggingInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
+    ListObjectsInput, ListObjectsV2Input, ListPartsInput, ObjectCannedACL, PutBucketTaggingInput,
+    PutObjectInput, PutObjectTaggingInput, ServerSideEncryption, UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
 
@@ -135,6 +135,46 @@ pub fn check_abort_multipart_upload(input: &AbortMultipartUploadInput) -> S3Resu
         "x-amz-if-match-initiated-time",
     )?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")
+}
+
+pub fn check_complete_multipart_upload(input: &CompleteMultipartUploadInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+    reject_sse_c!(input)?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")?;
+    reject(
+        input.checksum_crc32.is_some()
+            || input.checksum_crc32c.is_some()
+            || input.checksum_crc64nvme.is_some()
+            || input.checksum_md5.is_some()
+            || input.checksum_sha1.is_some()
+            || input.checksum_sha256.is_some()
+            || input.checksum_sha512.is_some()
+            || input.checksum_xxhash64.is_some()
+            || input.checksum_xxhash3.is_some()
+            || input.checksum_xxhash128.is_some()
+            || input.checksum_type.is_some(),
+        "x-amz-checksum-* on CompleteMultipartUpload",
+    )?;
+    let parts = input
+        .multipart_upload
+        .as_ref()
+        .and_then(|m| m.parts.as_deref())
+        .unwrap_or_default();
+    reject(
+        parts.iter().any(|p| {
+            p.checksum_crc32.is_some()
+                || p.checksum_crc32c.is_some()
+                || p.checksum_crc64nvme.is_some()
+                || p.checksum_md5.is_some()
+                || p.checksum_sha1.is_some()
+                || p.checksum_sha256.is_some()
+                || p.checksum_sha512.is_some()
+                || p.checksum_xxhash64.is_some()
+                || p.checksum_xxhash3.is_some()
+                || p.checksum_xxhash128.is_some()
+        }),
+        "part checksums in CompleteMultipartUpload",
+    )
 }
 
 macro_rules! check_read_input {

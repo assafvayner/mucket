@@ -150,6 +150,43 @@ macro_rules! set_output_checksum {
 }
 pub(crate) use set_output_checksum;
 
+/// The full-object checksum of a concatenation, from each part's base64 checksum and length.
+/// Only the CRC algorithms combine.
+pub fn combine(algo: Algo, parts: &[(&str, u64)]) -> S3Result<String> {
+    let crc = match algo {
+        Algo::Crc32 => crc_fast::CrcAlgorithm::Crc32IsoHdlc,
+        Algo::Crc32c => crc_fast::CrcAlgorithm::Crc32Iscsi,
+        Algo::Crc64Nvme => crc_fast::CrcAlgorithm::Crc64Nvme,
+        Algo::Sha1 | Algo::Sha256 => {
+            return Err(s3s::S3Error::internal_error(std::io::Error::other(
+                format!("{} checksums cannot be combined", algo.s3_name()),
+            )));
+        }
+    };
+    let width = algo.digest_len();
+    let decode = |value: &str| -> S3Result<u64> {
+        let bytes = BASE64
+            .decode(value)
+            .ok()
+            .filter(|b| b.len() == width)
+            .ok_or_else(|| {
+                s3s::S3Error::internal_error(std::io::Error::other(format!(
+                    "stored {} value {value:?} is malformed",
+                    algo.s3_name()
+                )))
+            })?;
+        Ok(bytes.iter().fold(0u64, |acc, b| acc << 8 | u64::from(*b)))
+    };
+    let (first, rest) = parts.split_first().ok_or_else(|| {
+        s3s::S3Error::internal_error(std::io::Error::other("no checksums to combine"))
+    })?;
+    let mut acc = decode(first.0)?;
+    for (value, len) in rest {
+        acc = crc_fast::checksum_combine(crc, acc, decode(value)?, *len);
+    }
+    Ok(BASE64.encode(&acc.to_be_bytes()[8 - width..]))
+}
+
 /// The checksum value in canonical base64, or `InvalidRequest` if it cannot be one for `algo`.
 fn canonical_value(algo: Algo, value: &str) -> S3Result<String> {
     BASE64
@@ -540,6 +577,30 @@ mod tests {
                 "{algo:?}"
             );
         }
+    }
+
+    #[test]
+    fn combine_matches_whole_digest() {
+        let parts: [&[u8]; 4] = [b"hello", b"", b" ", b"world"];
+        for algo in [Algo::Crc32, Algo::Crc32c, Algo::Crc64Nvme] {
+            let digests: Vec<String> = parts.iter().map(|p| digest(algo, &[p])).collect();
+            let listed: Vec<(&str, u64)> = digests
+                .iter()
+                .zip(parts)
+                .map(|(d, p)| (d.as_str(), p.len() as u64))
+                .collect();
+            assert_eq!(
+                combine(algo, &listed).unwrap(),
+                digest(algo, &[HELLO]),
+                "{algo:?}"
+            );
+            assert_eq!(
+                combine(algo, &listed[..1]).unwrap(),
+                digest(algo, &[b"hello"])
+            );
+        }
+        assert!(combine(Algo::Sha256, &[("x", 1)]).is_err());
+        assert!(combine(Algo::Crc32, &[]).is_err());
     }
 
     #[test]

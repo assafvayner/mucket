@@ -7,7 +7,9 @@ use aws_credential_types::Credentials;
 use aws_credential_types::provider::ProvideCredentials as _;
 use aws_sdk_s3::config::{BehaviorVersion, Region};
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
+use aws_sdk_s3::types::{
+    BucketLocationConstraint, CompletedMultipartUpload, CompletedPart, CreateBucketConfiguration,
+};
 use aws_sigv4::http_request::{
     PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
     UriPathNormalizationMode, sign,
@@ -88,6 +90,57 @@ pub async fn get_body(t: &Target, bucket: &str, key: &str) -> Vec<u8> {
         .await
         .unwrap_or_else(|e| panic!("getting {bucket}/{key}: {e:?}"));
     out.body.collect().await.expect("reading body").to_vec()
+}
+
+/// Uploads `parts` as parts 1.. of a new multipart upload of `key` and completes it; returns the
+/// quoted ETag of the object.
+pub async fn multipart_put(t: &Target, bucket: &str, key: &str, parts: &[Vec<u8>]) -> String {
+    let id = t
+        .client
+        .create_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("creating upload for {bucket}/{key}: {e:?}"))
+        .upload_id()
+        .expect("upload id")
+        .to_owned();
+    let mut completed = Vec::with_capacity(parts.len());
+    for (i, body) in parts.iter().enumerate() {
+        let n = i32::try_from(i + 1).expect("part number fits i32");
+        let etag = t
+            .client
+            .upload_part()
+            .bucket(bucket)
+            .key(key)
+            .upload_id(&id)
+            .part_number(n)
+            .body(ByteStream::from(body.clone()))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("uploading part {n} of {bucket}/{key}: {e:?}"))
+            .e_tag()
+            .expect("part etag")
+            .to_owned();
+        completed.push(CompletedPart::builder().part_number(n).e_tag(etag).build());
+    }
+    t.client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(&id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(completed))
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("completing upload of {bucket}/{key}: {e:?}"))
+        .e_tag()
+        .expect("object etag")
+        .to_owned()
 }
 
 pub struct Target {

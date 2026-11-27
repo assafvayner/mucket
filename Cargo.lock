@@ -1888,6 +1888,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "crc-fast",
  "futures-util",
  "http 1.5.0",
  "mucket-store",

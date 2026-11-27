@@ -1,25 +1,44 @@
-use mucket_store::{NewPart, PartInfo};
-use s3s::dto::{
-    AbortMultipartUploadInput, AbortMultipartUploadOutput, CreateMultipartUploadInput,
-    CreateMultipartUploadOutput, ETag, Initiator, ListPartsInput, ListPartsOutput, Part,
-    StorageClass, UploadPartInput, UploadPartOutput,
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use http::header::HOST;
+use mucket_store::{
+    Bucket, ChecksumKind, Completion, NewPart, ObjectVersion, PartInfo, StoreError, StoredChecksum,
 };
-use s3s::{S3Request, S3Response, S3Result, s3_error};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use s3s::crypto::{Checksum as _, Md5};
+use s3s::dto::{
+    AbortMultipartUploadInput, AbortMultipartUploadOutput, CompleteMultipartUploadInput,
+    CompleteMultipartUploadOutput, CreateMultipartUploadInput, CreateMultipartUploadOutput, ETag,
+    Initiator, ListPartsInput, ListPartsOutput, Part, StorageClass, UploadPartInput,
+    UploadPartOutput,
+};
+use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
 use crate::checksum::{self, Algo, HeaderChecksums, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::list_ops::bucket_owner;
-use crate::object_headers::{ObjectHeaders, whole_seconds};
+use crate::object_headers::{ObjectHeaders, whole_seconds, write_condition};
 use crate::object_ops::{Ingested, MAX_KEY_LEN, header_tags, ingest_body, object_meta};
 use crate::storage_class::stored_storage_class;
 use crate::unsupported::{
-    check_abort_multipart_upload, check_create_multipart_upload, check_list_parts,
-    check_upload_part,
+    check_abort_multipart_upload, check_complete_multipart_upload, check_create_multipart_upload,
+    check_list_parts, check_upload_part,
 };
 
 const MAX_PART_NUMBER: u32 = 10_000;
 const MAX_PARTS: i32 = 1000;
+const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
+const MAX_OBJECT_SIZE: u64 = 5 * 1024 * 1024 * 1024 * 1024;
+
+/// Characters of a key escaped in the `Location` of a completed upload: all but RFC 3986
+/// unreserved ones.
+const LOCATION_KEY: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 pub(crate) async fn create_multipart_upload(
     s3: &MucketS3,
@@ -207,4 +226,218 @@ pub(crate) async fn list_parts(
         ),
         ..Default::default()
     }))
+}
+
+fn md5_bytes(etag: &str) -> S3Result<[u8; 16]> {
+    let mut out = [0u8; 16];
+    let valid = etag.len() == 32
+        && out.iter_mut().enumerate().all(|(i, b)| {
+            etag.get(2 * i..2 * i + 2)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .map(|v| *b = v)
+                .is_some()
+        });
+    if !valid {
+        return Err(S3Error::internal_error(std::io::Error::other(format!(
+            "stored part ETag {etag:?} is not an MD5"
+        ))));
+    }
+    Ok(out)
+}
+
+/// S3's multipart ETag: the MD5 of the listed parts' binary MD5s, a dash, and the part count.
+fn multipart_etag(parts: &[&PartInfo]) -> S3Result<String> {
+    let mut md5 = Md5::new();
+    for part in parts {
+        md5.update(&md5_bytes(&part.etag)?);
+    }
+    let mut etag = String::with_capacity(40);
+    for b in md5.finalize() {
+        let _ = write!(etag, "{b:02x}");
+    }
+    let _ = write!(etag, "-{}", parts.len());
+    Ok(etag)
+}
+
+/// The listed `(part number, unquoted ETag)` pairs, in request order.
+fn listed_parts(input: &CompleteMultipartUploadInput) -> S3Result<Vec<(u32, String)>> {
+    let parts = input
+        .multipart_upload
+        .as_ref()
+        .and_then(|m| m.parts.as_deref())
+        .unwrap_or_default();
+    if parts.is_empty() {
+        return Err(s3_error!(MalformedXML));
+    }
+    let listed = parts
+        .iter()
+        .map(|p| match (p.part_number, &p.e_tag) {
+            (Some(n), Some(etag)) => Ok((u32::try_from(n).unwrap_or(0), etag.value().to_owned())),
+            _ => Err(s3_error!(MalformedXML)),
+        })
+        .collect::<S3Result<Vec<_>>>()?;
+    if listed.windows(2).any(|w| w[0].0 >= w[1].0) {
+        return Err(s3_error!(InvalidPartOrder));
+    }
+    Ok(listed)
+}
+
+fn location(host: Option<&str>, bucket: &str, key: &str) -> String {
+    let host = host.unwrap_or_default();
+    let key = utf8_percent_encode(key, LOCATION_KEY);
+    if host
+        .strip_prefix(bucket)
+        .is_some_and(|rest| rest.starts_with('.'))
+    {
+        format!("http://{host}/{key}")
+    } else {
+        format!("http://{host}/{bucket}/{key}")
+    }
+}
+
+fn completed_output(
+    version: ObjectVersion,
+    bucket: String,
+    location: String,
+) -> S3Result<CompleteMultipartUploadOutput> {
+    let mut output = CompleteMultipartUploadOutput {
+        bucket: Some(bucket),
+        key: Some(version.key),
+        location: Some(location),
+        e_tag: Some(ETag::Strong(version.etag)),
+        server_side_encryption: Some(ObjectHeaders::sse_s3()),
+        ..Default::default()
+    };
+    if let Some(stored) = version.meta.checksum {
+        let algo = Algo::from_s3_name(&stored.algo).ok_or_else(|| {
+            S3Error::internal_error(std::io::Error::other(format!(
+                "stored checksum algorithm {:?} is unknown",
+                stored.algo
+            )))
+        })?;
+        set_output_checksum!(output, algo, stored.value, stored.kind);
+    }
+    Ok(output)
+}
+
+/// The object a previous Complete of this upload produced, for a retried Complete.
+async fn retried(
+    s3: &MucketS3,
+    bucket: &Bucket,
+    key: &str,
+    upload_id: &str,
+) -> S3Result<ObjectVersion> {
+    s3.store
+        .completed_version(bucket, key, upload_id)
+        .await
+        .map_err(to_s3_error)?
+        .ok_or_else(|| s3_error!(NoSuchUpload))
+}
+
+pub(crate) async fn complete_multipart_upload(
+    s3: &MucketS3,
+    req: S3Request<CompleteMultipartUploadInput>,
+) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
+    let input = req.input;
+    check_complete_multipart_upload(&input)?;
+    let listed = listed_parts(&input)?;
+    let cond = write_condition(input.if_match.as_ref(), input.if_none_match.as_ref())?;
+    let bucket = s3
+        .store
+        .get_bucket(&input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    let location = location(
+        req.headers.get(HOST).and_then(|h| h.to_str().ok()),
+        &input.bucket,
+        &input.key,
+    );
+    let key = &input.key;
+    let id = &input.upload_id;
+
+    let stored = match s3
+        .store
+        .list_parts(&bucket, key, id, 0, MAX_PART_NUMBER)
+        .await
+    {
+        Ok((_, parts, _)) => parts,
+        Err(StoreError::NoSuchUpload) => {
+            let version = retried(s3, &bucket, key, id).await?;
+            let output = completed_output(version, input.bucket, location)?;
+            return Ok(S3Response::new(output));
+        }
+        Err(e) => return Err(to_s3_error(e)),
+    };
+    let by_number: HashMap<u32, &PartInfo> = stored.iter().map(|p| (p.part_number, p)).collect();
+    let parts = listed
+        .iter()
+        .map(|(n, etag)| {
+            by_number
+                .get(n)
+                .copied()
+                .filter(|p| p.etag == *etag)
+                .ok_or_else(|| s3_error!(InvalidPart))
+        })
+        .collect::<S3Result<Vec<&PartInfo>>>()?;
+    if let Some((_, init)) = parts.split_last()
+        && init.iter().any(|p| p.size < MIN_PART_SIZE)
+    {
+        return Err(s3_error!(EntityTooSmall));
+    }
+    let total: u64 = parts.iter().map(|p| p.size).sum();
+    if total > MAX_OBJECT_SIZE {
+        return Err(s3_error!(EntityTooLarge));
+    }
+    if input
+        .mpu_object_size
+        .is_some_and(|declared| u64::try_from(declared).ok() != Some(total))
+    {
+        return Err(s3_error!(
+            InvalidRequest,
+            "The provided 'x-amz-mp-object-size' header value does not match the object size"
+        ));
+    }
+    let crcs: Vec<(&str, u64)> = parts
+        .iter()
+        .map(|p| (p.crc64nvme.as_str(), p.size))
+        .collect();
+    let completion = Completion {
+        etag: multipart_etag(&parts)?,
+        checksum: Some(StoredChecksum {
+            algo: Algo::Crc64Nvme.s3_name().to_owned(),
+            value: checksum::combine(Algo::Crc64Nvme, &crcs)?,
+            kind: ChecksumKind::FullObject,
+        }),
+        parts: listed,
+        cond,
+        min_part_size: MIN_PART_SIZE,
+    };
+    let version = match s3.store.complete_upload(&bucket, key, id, completion).await {
+        Ok(version) => version,
+        Err(StoreError::NoSuchUpload) => retried(s3, &bucket, key, id).await?,
+        Err(e) => return Err(to_s3_error(e)),
+    };
+    let output = completed_output(version, input.bucket, location)?;
+    Ok(S3Response::new(output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn location_is_path_or_virtual_host_style() {
+        assert_eq!(
+            location(Some("localhost:9000"), "b", "dir/a b"),
+            "http://localhost:9000/b/dir%2Fa%20b"
+        );
+        assert_eq!(
+            location(Some("b.s3.example.com"), "b", "k"),
+            "http://b.s3.example.com/k"
+        );
+        assert_eq!(
+            location(Some("bb.example.com"), "b", "k"),
+            "http://bb.example.com/b/k"
+        );
+    }
 }

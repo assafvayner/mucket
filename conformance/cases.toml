@@ -519,6 +519,67 @@ ops = ["CreateMultipartUpload", "UploadPart", "DeleteBucket"]
 verified = false
 
 [multipart_unsupported_inputs_are_501]
-ops = ["CreateMultipartUpload", "UploadPart"]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false
-deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for x-amz-checksum-algorithm and x-amz-checksum-type, SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer; AWS applies them"
+deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for x-amz-checksum-algorithm and x-amz-checksum-type, SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, and on CompleteMultipartUpload for part and object checksums; AWS applies them"
+
+[complete_and_read_back]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject", "ListObjectsV2", "ListParts"]
+verified = false
+
+[create_metadata_applies_to_object]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject", "GetObjectTagging"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+[complete_validation]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts"]
+verified = false
+
+[single_small_part_completes]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject"]
+verified = false
+
+[complete_subset_of_parts]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject"]
+verified = false
+
+[complete_is_idempotent_for_retries]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "PutObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+[complete_conditional_writes]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "PutObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+[complete_if_none_match_after_delete_is_conflict]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "DeleteObject"]
+verified = false
+deviation = "complete-if-none-match-after-delete: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+[complete_if_none_match_after_delete_current_behavior]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "DeleteObject"]
+verified = false
+deviation = "complete-if-none-match-after-delete: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+[mp_object_size_header]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
+verified = false
+
+[ranged_get_across_parts]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html
+[last_modified_is_initiation_time]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+[default_checksum_of_multipart_object]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
+verified = false

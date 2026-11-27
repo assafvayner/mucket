@@ -1,11 +1,16 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::operation::complete_multipart_upload::builders::CompleteMultipartUploadFluentBuilder;
 use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::types::{
+    ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart, StorageClass,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use conformance::{MIB, RawResponse, Target, case, filled};
+use conformance::{MIB, RawResponse, Target, case, filled, get_body, multipart_put, put};
 use http::{Method, StatusCode};
 use md5::{Digest as _, Md5};
-use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -473,6 +478,40 @@ async fn multipart_unsupported_inputs_are_501() {
         .send()
         .await;
     results.push(("upload part x-amz-request-payer".to_owned(), payer));
+    let x_etag = etag_of(b"x");
+    let plain = complete_xml(&[(1, &x_etag)]);
+    let complete_path = format!("/{bucket}/k?uploadId={id}");
+    let mut sse_c_complete = t.raw().request(Method::POST, &complete_path);
+    for (name, value) in sse_c {
+        sse_c_complete = sse_c_complete.header(name, value);
+    }
+    results.push((
+        "complete SSE-C".to_owned(),
+        sse_c_complete.body(plain.clone()).send().await,
+    ));
+    for (name, value) in [
+        ("x-amz-request-payer", "requester"),
+        ("x-amz-checksum-crc32", "AAAAAA=="),
+        ("x-amz-checksum-crc64nvme", "AAAAAAAAAAA="),
+        ("x-amz-checksum-type", "FULL_OBJECT"),
+    ] {
+        let r = t
+            .raw()
+            .request(Method::POST, &complete_path)
+            .header(name, value)
+            .body(plain.clone())
+            .send()
+            .await;
+        results.push((format!("complete {name}"), r));
+    }
+    let part_checksum = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{x_etag}</ETag>\
+         <ChecksumCRC32>AAAAAA==</ChecksumCRC32></Part></CompleteMultipartUpload>"
+    );
+    results.push((
+        "complete part checksum".to_owned(),
+        complete_raw(&t, &bucket, "k", &id, part_checksum).await,
+    ));
     let listed = t
         .client
         .list_parts()
@@ -489,4 +528,576 @@ async fn multipart_unsupported_inputs_are_501() {
         assert_error(r, StatusCode::NOT_IMPLEMENTED, "NotImplemented", what);
     }
     assert!(listed.parts().is_empty());
+}
+
+/// The ETag S3 gives a multipart object: the MD5 of the parts' binary MD5s, then the part count.
+fn multipart_etag(parts: &[&[u8]]) -> String {
+    let mut md5s = Vec::new();
+    for part in parts {
+        md5s.extend_from_slice(&Md5::digest(part));
+    }
+    format!("\"{:x}-{}\"", Md5::digest(&md5s), parts.len())
+}
+
+fn crc64nvme_of(bytes: &[u8]) -> String {
+    let mut hasher = aws_smithy_checksums::ChecksumAlgorithm::Crc64Nvme.into_impl();
+    hasher.update(bytes);
+    hasher.header_value().to_str().unwrap().to_owned()
+}
+
+fn complete_request(
+    t: &Target,
+    bucket: &str,
+    key: &str,
+    id: &str,
+    parts: &[(i32, &str)],
+) -> CompleteMultipartUploadFluentBuilder {
+    let parts = parts
+        .iter()
+        .map(|(n, etag)| {
+            CompletedPart::builder()
+                .part_number(*n)
+                .e_tag(*etag)
+                .build()
+        })
+        .collect();
+    t.client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(parts))
+                .build(),
+        )
+}
+
+fn complete_xml(parts: &[(i32, &str)]) -> String {
+    let mut xml = String::from("<CompleteMultipartUpload>");
+    for (n, etag) in parts {
+        xml.push_str(&format!(
+            "<Part><PartNumber>{n}</PartNumber><ETag>{etag}</ETag></Part>"
+        ));
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+    xml
+}
+
+async fn complete_raw(t: &Target, bucket: &str, key: &str, id: &str, xml: String) -> RawResponse {
+    t.raw()
+        .request(Method::POST, &format!("/{bucket}/{key}?uploadId={id}"))
+        .body(xml)
+        .send()
+        .await
+}
+
+async fn list_parts_status(t: &Target, bucket: &str, key: &str, id: &str) -> Option<u16> {
+    let r = t
+        .client
+        .list_parts()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(id)
+        .send()
+        .await;
+    failure(&r).0
+}
+
+#[tokio::test]
+async fn complete_and_read_back() {
+    let t = case("complete_and_read_back").await;
+    let bucket = t.fresh_bucket().await;
+    let parts = [filled(5 * MIB, b'a'), filled(5 * MIB, b'b'), vec![b'c']];
+    let id = create(&t, &bucket, "k").await;
+    let mut etags = Vec::new();
+    for (i, body) in parts.iter().enumerate() {
+        etags.push(upload_part(&t, &bucket, "k", &id, i as i32 + 1, body.clone()).await);
+    }
+    let listed: Vec<(i32, &str)> = etags
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (i as i32 + 1, e.as_str()))
+        .collect();
+    let done = complete_request(&t, &bucket, "k", &id, &listed)
+        .send()
+        .await;
+    let get = t.client.get_object().bucket(&bucket).key("k").send().await;
+    let (get_etag, get_len, body) = match get {
+        Ok(out) => (
+            out.e_tag().map(str::to_owned),
+            out.content_length(),
+            out.body.collect().await.unwrap().to_vec(),
+        ),
+        Err(e) => panic!("get: {e:?}"),
+    };
+    let head = t
+        .client
+        .head_object()
+        .bucket(&bucket)
+        .key("k")
+        .send()
+        .await
+        .unwrap();
+    let list = t
+        .client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
+    let parts_after = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("k")
+        .upload_id(&id)
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    let expected = multipart_etag(&[&parts[0], &parts[1], &parts[2]]);
+    let done = done.unwrap();
+    assert_eq!(done.e_tag(), Some(expected.as_str()));
+    assert!(done.location().is_some_and(|l| !l.is_empty()));
+    assert_eq!(done.bucket(), Some(bucket.as_str()));
+    assert_eq!(done.key(), Some("k"));
+    assert_eq!(get_etag.as_deref(), Some(expected.as_str()));
+    assert_eq!(get_len, Some(10_485_761));
+    assert!(body == parts.concat(), "GET body differs from the parts");
+    assert_eq!(head.e_tag(), Some(expected.as_str()));
+    assert_eq!(head.content_length(), Some(10_485_761));
+    let listed = list.contents();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].size(), Some(10_485_761));
+    assert_eq!(listed[0].e_tag(), Some(expected.as_str()));
+    assert_eq!(
+        failure(&parts_after),
+        (Some(404), Some("NoSuchUpload".to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn create_metadata_applies_to_object() {
+    let t = case("create_metadata_applies_to_object").await;
+    let bucket = t.fresh_bucket().await;
+    let id = t
+        .client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key("k")
+        .content_type("text/plain")
+        .cache_control("max-age=60")
+        .metadata("color", "blue")
+        .storage_class(StorageClass::StandardIa)
+        .tagging("a=1")
+        .send()
+        .await
+        .unwrap()
+        .upload_id()
+        .unwrap()
+        .to_owned();
+    let etag = upload_part(&t, &bucket, "k", &id, 1, b"body".to_vec()).await;
+    complete_request(&t, &bucket, "k", &id, &[(1, &etag)])
+        .send()
+        .await
+        .unwrap();
+    let head = t
+        .client
+        .head_object()
+        .bucket(&bucket)
+        .key("k")
+        .send()
+        .await
+        .unwrap();
+    let tags = t
+        .client
+        .get_object_tagging()
+        .bucket(&bucket)
+        .key("k")
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(head.content_type(), Some("text/plain"));
+    assert_eq!(head.cache_control(), Some("max-age=60"));
+    assert_eq!(
+        head.metadata()
+            .and_then(|m| m.get("color"))
+            .map(String::as_str),
+        Some("blue")
+    );
+    assert_eq!(head.storage_class(), Some(&StorageClass::StandardIa));
+    let tags: Vec<(&str, &str)> = tags
+        .tag_set()
+        .iter()
+        .map(|t| (t.key(), t.value()))
+        .collect();
+    assert_eq!(tags, [("a", "1")]);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+#[tokio::test]
+async fn complete_validation() {
+    let t = case("complete_validation").await;
+    let bucket = t.fresh_bucket().await;
+    let id = create(&t, &bucket, "k").await;
+    let e1 = upload_part(&t, &bucket, "k", &id, 1, filled(MIB, b'a')).await;
+    let e2 = upload_part(&t, &bucket, "k", &id, 2, vec![b'b']).await;
+    let wrong = etag_of(b"other");
+    let mut results = Vec::new();
+    for (what, parts, code) in [
+        (
+            "small first part",
+            vec![(1, e1.as_str()), (2, e2.as_str())],
+            "EntityTooSmall",
+        ),
+        (
+            "descending",
+            vec![(2, e2.as_str()), (1, e1.as_str())],
+            "InvalidPartOrder",
+        ),
+        (
+            "repeated",
+            vec![(1, e1.as_str()), (1, e1.as_str())],
+            "InvalidPartOrder",
+        ),
+        ("wrong etag", vec![(1, wrong.as_str())], "InvalidPart"),
+        (
+            "never uploaded",
+            vec![(1, e1.as_str()), (7, e2.as_str())],
+            "InvalidPart",
+        ),
+    ] {
+        let r = complete_raw(&t, &bucket, "k", &id, complete_xml(&parts)).await;
+        let listed = list_parts_status(&t, &bucket, "k", &id).await;
+        results.push((what, r, code, listed));
+    }
+    let empty = complete_raw(
+        &t,
+        &bucket,
+        "k",
+        &id,
+        "<CompleteMultipartUpload/>".to_owned(),
+    )
+    .await;
+    abort(&t, &bucket, "k", &id).await;
+    t.destroy_bucket(&bucket).await;
+
+    for (what, r, code, listed) in &results {
+        assert_error(r, StatusCode::BAD_REQUEST, code, what);
+        assert_eq!(*listed, Some(200), "{what}: upload still listable");
+    }
+    assert_error(&empty, StatusCode::BAD_REQUEST, "MalformedXML", "empty");
+}
+
+#[tokio::test]
+async fn single_small_part_completes() {
+    let t = case("single_small_part_completes").await;
+    let bucket = t.fresh_bucket().await;
+    let etag = multipart_put(&t, &bucket, "k", &[b"x".to_vec()]).await;
+    let body = get_body(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(etag, multipart_etag(&[b"x"]));
+    assert!(etag.ends_with("-1\""), "{etag}");
+    assert_eq!(body, b"x");
+}
+
+#[tokio::test]
+async fn complete_subset_of_parts() {
+    let t = case("complete_subset_of_parts").await;
+    let bucket = t.fresh_bucket().await;
+    let parts = [filled(5 * MIB, b'1'), filled(5 * MIB, b'2'), vec![b'3']];
+    let id = create(&t, &bucket, "k").await;
+    let mut etags = Vec::new();
+    for (i, body) in parts.iter().enumerate() {
+        etags.push(upload_part(&t, &bucket, "k", &id, i as i32 + 1, body.clone()).await);
+    }
+    let done = complete_request(&t, &bucket, "k", &id, &[(1, &etags[0]), (3, &etags[2])])
+        .send()
+        .await;
+    let body = get_body(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
+
+    let etag = done.unwrap().e_tag().unwrap().to_owned();
+    assert_eq!(etag, multipart_etag(&[&parts[0], &parts[2]]));
+    assert!(etag.ends_with("-2\""), "{etag}");
+    assert!(body == [parts[0].as_slice(), &parts[2]].concat());
+}
+
+#[tokio::test]
+async fn complete_is_idempotent_for_retries() {
+    let t = case("complete_is_idempotent_for_retries").await;
+    let bucket = t.fresh_bucket().await;
+    let id = create(&t, &bucket, "k").await;
+    let etag = upload_part(&t, &bucket, "k", &id, 1, b"data".to_vec()).await;
+    let first = complete_request(&t, &bucket, "k", &id, &[(1, &etag)])
+        .send()
+        .await;
+    let second = complete_request(&t, &bucket, "k", &id, &[(1, &etag)])
+        .send()
+        .await;
+    let body = get_body(&t, &bucket, "k").await;
+    put(&t, &bucket, "k", b"plain").await;
+    let after_put = complete_request(&t, &bucket, "k", &id, &[(1, &etag)])
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first.e_tag(), Some(multipart_etag(&[b"data"]).as_str()));
+    assert_eq!(second.e_tag(), first.e_tag());
+    assert_eq!(body, b"data");
+    assert_eq!(
+        failure(&after_put),
+        (Some(404), Some("NoSuchUpload".to_owned()))
+    );
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+#[tokio::test]
+async fn complete_conditional_writes() {
+    let t = case("complete_conditional_writes").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"old").await;
+    let current = etag_of(b"old");
+    let id = create(&t, &bucket, "k").await;
+    let etag = upload_part(&t, &bucket, "k", &id, 1, b"new".to_vec()).await;
+    let parts = [(1, etag.as_str())];
+    let if_none_match = complete_request(&t, &bucket, "k", &id, &parts)
+        .if_none_match("*")
+        .send()
+        .await;
+    let listed_after_412 = list_parts_status(&t, &bucket, "k", &id).await;
+    let wrong_if_match = complete_request(&t, &bucket, "k", &id, &parts)
+        .if_match("\"0\"")
+        .send()
+        .await;
+    let right_if_match = complete_request(&t, &bucket, "k", &id, &parts)
+        .if_match(&current)
+        .send()
+        .await;
+    let body = get_body(&t, &bucket, "k").await;
+
+    let new_id = create(&t, &bucket, "new").await;
+    let new_etag = upload_part(&t, &bucket, "new", &new_id, 1, b"n".to_vec()).await;
+    let new_key = complete_request(&t, &bucket, "new", &new_id, &[(1, &new_etag)])
+        .if_none_match("*")
+        .send()
+        .await;
+
+    let absent_id = create(&t, &bucket, "absent").await;
+    let absent_etag = upload_part(&t, &bucket, "absent", &absent_id, 1, b"a".to_vec()).await;
+    let absent = complete_request(&t, &bucket, "absent", &absent_id, &[(1, &absent_etag)])
+        .if_match(&current)
+        .send()
+        .await;
+    abort(&t, &bucket, "absent", &absent_id).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        failure(&if_none_match),
+        (Some(412), Some("PreconditionFailed".to_owned()))
+    );
+    assert_eq!(listed_after_412, Some(200));
+    assert_eq!(
+        failure(&wrong_if_match),
+        (Some(412), Some("PreconditionFailed".to_owned()))
+    );
+    assert_eq!(failure(&right_if_match), (Some(200), None));
+    assert_eq!(body, b"new");
+    assert_eq!(failure(&new_key), (Some(200), None));
+    assert_eq!(failure(&absent), (Some(404), Some("NoSuchKey".to_owned())));
+}
+
+async fn complete_if_none_match_after_delete(
+    t: &Target,
+    bucket: &str,
+) -> (Option<u16>, Option<String>) {
+    put(t, bucket, "k", b"old").await;
+    let id = create(t, bucket, "k").await;
+    let etag = upload_part(t, bucket, "k", &id, 1, b"uploaded".to_vec()).await;
+    t.client
+        .delete_object()
+        .bucket(bucket)
+        .key("k")
+        .send()
+        .await
+        .unwrap();
+    let r = complete_request(t, bucket, "k", &id, &[(1, &etag)])
+        .if_none_match("*")
+        .send()
+        .await;
+    if r.is_err() {
+        let _ = t
+            .client
+            .abort_multipart_upload()
+            .bucket(bucket)
+            .key("k")
+            .upload_id(&id)
+            .send()
+            .await;
+    }
+    failure(&r)
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+#[tokio::test]
+async fn complete_if_none_match_after_delete_is_conflict() {
+    let t = case("complete_if_none_match_after_delete_is_conflict").await;
+    if !t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let result = complete_if_none_match_after_delete(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        result,
+        (Some(409), Some("ConditionalRequestConflict".to_owned()))
+    );
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+#[tokio::test]
+async fn complete_if_none_match_after_delete_current_behavior() {
+    let t = case("complete_if_none_match_after_delete_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let result = complete_if_none_match_after_delete(&t, &bucket).await;
+    let body = get_body(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(result, (Some(200), None));
+    assert_eq!(body, b"uploaded");
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+#[tokio::test]
+async fn mp_object_size_header() {
+    let t = case("mp_object_size_header").await;
+    let bucket = t.fresh_bucket().await;
+    let id = create(&t, &bucket, "k").await;
+    let etag = upload_part(&t, &bucket, "k", &id, 1, b"12345".to_vec()).await;
+    let wrong = complete_request(&t, &bucket, "k", &id, &[(1, &etag)])
+        .mpu_object_size(4)
+        .send()
+        .await;
+    let right = complete_request(&t, &bucket, "k", &id, &[(1, &etag)])
+        .mpu_object_size(5)
+        .send()
+        .await;
+    if right.is_err() {
+        abort(&t, &bucket, "k", &id).await;
+    }
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        failure(&wrong),
+        (Some(400), Some("InvalidRequest".to_owned()))
+    );
+    assert_eq!(failure(&right), (Some(200), None));
+}
+
+#[tokio::test]
+async fn ranged_get_across_parts() {
+    let t = case("ranged_get_across_parts").await;
+    let bucket = t.fresh_bucket().await;
+    let parts = [
+        filled(5 * MIB, b'a'),
+        filled(5 * MIB, b'b'),
+        filled(5 * MIB, b'c'),
+    ];
+    multipart_put(&t, &bucket, "k", &parts).await;
+    let mut bodies = Vec::new();
+    for range in [
+        "bytes=5242879-5242880",
+        "bytes=5242879-10485760",
+        "bytes=-5242881",
+    ] {
+        let out = t
+            .client
+            .get_object()
+            .bucket(&bucket)
+            .key("k")
+            .range(range)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("{range}: {e:?}"));
+        bodies.push((range, out.body.collect().await.unwrap().to_vec()));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    let expected = [
+        b"ab".to_vec(),
+        [vec![b'a'], filled(5 * MIB, b'b'), vec![b'c']].concat(),
+        [vec![b'b'], filled(5 * MIB, b'c')].concat(),
+    ];
+    for ((range, body), expected) in bodies.iter().zip(expected) {
+        assert_eq!(body.len(), expected.len(), "{range}");
+        assert!(*body == expected, "{range}");
+    }
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html
+#[tokio::test]
+async fn last_modified_is_initiation_time() {
+    let t = case("last_modified_is_initiation_time").await;
+    let bucket = t.fresh_bucket().await;
+    let id = create(&t, &bucket, "k").await;
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let etag = upload_part(&t, &bucket, "k", &id, 1, b"x".to_vec()).await;
+    complete_request(&t, &bucket, "k", &id, &[(1, &etag)])
+        .send()
+        .await
+        .unwrap();
+    let head = t
+        .client
+        .head_object()
+        .bucket(&bucket)
+        .key("k")
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    let last_modified = head.last_modified().expect("last-modified").secs();
+    assert!(
+        last_modified <= created as i64 + 1,
+        "Last-Modified {last_modified} is after initiation {created}"
+    );
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+#[tokio::test]
+async fn default_checksum_of_multipart_object() {
+    let t = case("default_checksum_of_multipart_object").await;
+    let bucket = t.fresh_bucket().await;
+    let parts = [filled(5 * MIB, b'x'), b"tail".to_vec()];
+    multipart_put(&t, &bucket, "k", &parts).await;
+    let head = t
+        .client
+        .head_object()
+        .bucket(&bucket)
+        .key("k")
+        .checksum_mode(ChecksumMode::Enabled)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        head.checksum_crc64_nvme(),
+        Some(crc64nvme_of(&parts.concat()).as_str())
+    );
+    assert_eq!(head.checksum_type(), Some(&ChecksumType::FullObject));
 }
