@@ -2,7 +2,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -294,16 +294,18 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
 
         let request_id = new_request_id();
         let id_2 = new_id_2();
+        let method = req.method().clone();
+        let path = req.uri().path().to_owned();
         let span = tracing::info_span!(
             "request",
             request_id = %request_id,
-            method = %req.method(),
-            path = %req.uri().path(),
+            method = %method,
+            path = %path,
         );
         let s3 = self.s3.clone();
-        let method = req.method().clone();
-        Box::pin(
-            async move {
+        Box::pin(async move {
+            let started = Instant::now();
+            let result = async {
                 let resp = if is_post_object(&req) {
                     post_object_not_implemented()
                 } else {
@@ -312,12 +314,33 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
                 let mut resp = stamp_error_body(&method, resp, &request_id, &id_2).await?;
                 mark_partial_head(&method, &mut resp);
                 let headers = resp.headers_mut();
-                headers.insert("x-amz-request-id", header_value(request_id));
+                headers.insert("x-amz-request-id", header_value(request_id.clone()));
                 headers.insert("x-amz-id-2", header_value(id_2));
                 Ok(resp)
             }
-            .instrument(span),
-        )
+            .instrument(span)
+            .await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            match &result {
+                Ok(resp) => tracing::info!(
+                    request_id,
+                    method = %method,
+                    path,
+                    status = resp.status().as_u16(),
+                    duration_ms,
+                    "request"
+                ),
+                Err(error) => tracing::warn!(
+                    request_id,
+                    method = %method,
+                    path,
+                    duration_ms,
+                    %error,
+                    "request failed"
+                ),
+            }
+            result
+        })
     }
 }
 

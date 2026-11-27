@@ -8,6 +8,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 const LOG_FORMAT: &str = "BUCKETD_LOG_FORMAT";
+const DEFAULT_LOG_FILTER: &str = "warn,bucketd=info,bucketd_s3=info,bucketd_store=info,s3s=off";
 const GC_INTERVAL: Duration = Duration::from_secs(3600);
 
 enum LogFormat {
@@ -45,12 +46,19 @@ fn main() -> ExitCode {
 }
 
 fn init_tracing(format: LogFormat) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = log_filter(std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref());
     let builder = tracing_subscriber::fmt().with_env_filter(filter);
     match format {
         LogFormat::Text => builder.init(),
         LogFormat::Json => builder.json().init(),
     }
+}
+
+fn log_filter(rust_log: Option<&str>) -> EnvFilter {
+    rust_log
+        .filter(|v| !v.is_empty())
+        .and_then(|v| EnvFilter::try_new(v).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER))
 }
 
 fn run(config: Config) -> anyhow::Result<()> {
@@ -107,5 +115,39 @@ async fn collect_garbage(store: Store) {
             ),
             Err(error) => tracing::error!(%error, "garbage collection failed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::Level;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use super::*;
+
+    fn with_filter(rust_log: Option<&str>, check: impl FnOnce()) {
+        let subscriber = tracing_subscriber::registry().with(log_filter(rust_log));
+        tracing::subscriber::with_default(subscriber, check);
+    }
+
+    #[test]
+    fn default_filter_is_info_for_bucketd_and_silences_s3s() {
+        with_filter(None, || {
+            assert!(tracing::enabled!(target: "bucketd::server", Level::INFO));
+            assert!(tracing::enabled!(target: "bucketd_s3::object_ops", Level::INFO));
+            assert!(tracing::enabled!(target: "bucketd_store::blob", Level::INFO));
+            assert!(!tracing::enabled!(target: "bucketd::server", Level::DEBUG));
+            assert!(!tracing::enabled!(target: "s3s::service", Level::ERROR));
+        });
+    }
+
+    #[test]
+    fn rust_log_overrides_the_default_filter() {
+        with_filter(Some("s3s=debug"), || {
+            assert!(tracing::enabled!(target: "s3s::service", Level::DEBUG));
+        });
+        with_filter(Some(""), || {
+            assert!(!tracing::enabled!(target: "s3s::service", Level::ERROR));
+        });
     }
 }

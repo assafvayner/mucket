@@ -22,7 +22,7 @@ cargo run --release -p bucketd
 | `BUCKETD_API_ADDR` | `0.0.0.0:9000` | Listen address |
 | `BUCKETD_FSYNC` | `on` | `off` skips fsyncs, for throwaway test runs |
 | `BUCKETD_LOG_FORMAT` | `text` | `text` or `json` |
-| `RUST_LOG` | `info` | Log filter |
+| `RUST_LOG` | `warn,bucketd=info,bucketd_s3=info,bucketd_store=info,s3s=off` | Log filter; bucketd logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
 
 `GET /-/health` answers `200 ok` without authentication. SIGTERM or SIGINT stops accepting connections, drains in-flight requests (at most 30 seconds), checkpoints the metadata database and exits 0. Exit code 2 means invalid configuration; exit code 1 means a startup failure, such as a data directory that is in use by another process, not writable, or written by a newer version.
 
