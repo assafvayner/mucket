@@ -394,3 +394,40 @@ verified = false
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "GetBucketTagging", "PutBucketTagging", "DeleteBucketTagging"]
 verified = false
 deviation = "tagging-unsupported-inputs: Mucket answers 501 NotImplemented for versionId and x-amz-request-payer on object tagging operations and x-amz-expected-bucket-owner on all tagging operations; AWS applies them"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+[delete_objects_reports_each_key]
+ops = ["DeleteObjects", "PutObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+[quiet_mode_reports_only_errors]
+ops = ["DeleteObjects", "PutObject", "HeadObject"]
+verified = false
+
+[more_than_1000_keys_is_malformed_xml]
+ops = ["DeleteObjects", "PutObject", "HeadObject"]
+verified = false
+
+[empty_delete_is_malformed_xml]
+ops = ["DeleteObjects"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+[delete_objects_requires_content_md5]
+ops = ["DeleteObjects", "PutObject", "HeadObject"]
+verified = false
+
+[delete_objects_awkward_keys]
+ops = ["DeleteObjects", "PutObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
+[delete_objects_key_too_long_is_a_per_key_error]
+ops = ["DeleteObjects", "PutObject", "HeadObject"]
+verified = false
+
+[delete_objects_unsupported_inputs_are_501]
+ops = ["DeleteObjects", "PutObject", "HeadObject"]
+verified = false
+deviation = "delete-objects-unsupported-inputs: Mucket answers 501 NotImplemented for DeleteObjects entries with VersionId, ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them"

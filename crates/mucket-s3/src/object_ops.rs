@@ -8,7 +8,8 @@ use http::header::{IF_MATCH, IF_NONE_MATCH};
 use mucket_store::{ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum};
 use s3s::dto::{
     DeleteObjectInput, DeleteObjectOutput, DeleteObjectTaggingInput, DeleteObjectTaggingOutput,
-    ETag, GetObjectInput, GetObjectOutput, GetObjectTaggingInput, GetObjectTaggingOutput,
+    DeleteObjectsInput, DeleteObjectsOutput, DeletedObject, ETag, Error as DeleteError,
+    GetObjectInput, GetObjectOutput, GetObjectTaggingInput, GetObjectTaggingOutput,
     HeadObjectInput, HeadObjectOutput, PutObjectInput, PutObjectOutput, PutObjectTaggingInput,
     PutObjectTaggingOutput, StreamingBlob, Timestamp,
 };
@@ -32,11 +33,12 @@ use crate::object_headers::{
 use crate::storage_class::stored_storage_class;
 use crate::tagging::{TagSource, parse_tagging_header, tag_set, validate_tags};
 use crate::unsupported::{
-    check_delete_object, check_delete_object_tagging, check_get_object, check_get_object_tagging,
-    check_head_object, check_put_object, check_put_object_tagging,
+    check_delete_object, check_delete_object_tagging, check_delete_objects, check_get_object,
+    check_get_object_tagging, check_head_object, check_put_object, check_put_object_tagging,
 };
 
 const MAX_KEY_LEN: usize = 1024;
+const MAX_DELETE_KEYS: usize = 1000;
 const READ_CHUNK: usize = 64 * 1024;
 
 /// Maps a failure while reading the request body to the S3 error a client should see.
@@ -299,6 +301,63 @@ pub(crate) async fn delete_object(
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(DeleteObjectOutput::default()))
+}
+
+pub(crate) async fn delete_objects(
+    s3: &MucketS3,
+    req: S3Request<DeleteObjectsInput>,
+) -> S3Result<S3Response<DeleteObjectsOutput>> {
+    check_delete_objects(&req.input)?;
+    let bucket = s3
+        .store
+        .get_bucket(&req.input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    verify_body_digest(&req.headers, req.extensions.get::<BodyDigest>(), true)?;
+    let delete = req.input.delete;
+    if delete.objects.is_empty() || delete.objects.len() > MAX_DELETE_KEYS {
+        return Err(s3_error!(MalformedXML));
+    }
+    let quiet = delete.quiet.unwrap_or(false);
+    let (keys, positions): (Vec<String>, Vec<usize>) = delete
+        .objects
+        .iter()
+        .enumerate()
+        .filter(|(_, object)| object.key.len() <= MAX_KEY_LEN)
+        .map(|(i, object)| (object.key.clone(), i))
+        .unzip();
+    let removed = s3
+        .store
+        .delete_objects(&bucket, keys)
+        .await
+        .map_err(to_s3_error)?;
+    debug_assert_eq!(removed.len(), positions.len());
+
+    let mut deleted = Vec::new();
+    let mut errors = Vec::new();
+    let mut valid = positions.into_iter().peekable();
+    for (i, object) in delete.objects.into_iter().enumerate() {
+        if valid.next_if_eq(&i).is_some() {
+            if !quiet {
+                deleted.push(DeletedObject {
+                    key: Some(object.key),
+                    ..Default::default()
+                });
+            }
+        } else {
+            errors.push(DeleteError {
+                code: Some(S3ErrorCode::KeyTooLongError.as_str().to_owned()),
+                key: Some(object.key),
+                message: Some("Your key is too long".to_owned()),
+                version_id: None,
+            });
+        }
+    }
+    Ok(S3Response::new(DeleteObjectsOutput {
+        deleted: (!deleted.is_empty()).then_some(deleted),
+        errors: (!errors.is_empty()).then_some(errors),
+        request_charged: None,
+    }))
 }
 
 pub(crate) async fn get_object_tagging(

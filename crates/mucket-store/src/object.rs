@@ -435,4 +435,48 @@ impl Store {
         tracing::debug!(bucket = %bucket.name, key, "object deleted");
         Ok(true)
     }
+
+    /// Deletes every key in one write transaction, then unlinks the blobs. Result `i` says whether
+    /// key `i` had a row at that point, so a repeated key reports `false` the second time.
+    pub async fn delete_objects(
+        &self,
+        bucket: &Bucket,
+        keys: Vec<String>,
+    ) -> Result<Vec<bool>, StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let removed: Vec<Option<Option<String>>> = self
+            .inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
+                let mut removed = Vec::with_capacity(keys.len());
+                {
+                    let mut delete = tx.prepare(
+                        "DELETE FROM versions WHERE bucket_id = ?1 AND key = ?2 AND is_latest = 1 \
+                         RETURNING blob_id",
+                    )?;
+                    for key in &keys {
+                        removed.push(
+                            delete
+                                .query_row(params![bucket_id, key.as_bytes()], |r| r.get(0))
+                                .optional()?,
+                        );
+                    }
+                }
+                tx.commit()?;
+                Ok(removed)
+            })
+            .await?;
+        let mut deleted = Vec::with_capacity(removed.len());
+        for blob_id in removed {
+            deleted.push(blob_id.is_some());
+            if let Some(Some(blob_id)) = blob_id {
+                self.unlink_blob(&bucket.uuid, &blob_id).await;
+            }
+        }
+        tracing::debug!(bucket = %bucket.name, count = deleted.len(), "objects deleted");
+        Ok(deleted)
+    }
 }

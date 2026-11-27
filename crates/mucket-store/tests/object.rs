@@ -153,6 +153,22 @@ async fn delete_then_get_is_no_such_key() {
 }
 
 #[tokio::test]
+async fn delete_objects_one_transaction() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    put(&s, &b, "a", b"1").await;
+    put(&s, &b, "b", b"2").await;
+    let keys = ["a", "b", "missing", "a"].map(String::from).to_vec();
+    assert_eq!(
+        s.delete_objects(&b, keys).await.unwrap(),
+        [true, true, false, false]
+    );
+    assert!(files_under(&bucket_dir(d.path(), &b)).is_empty());
+    assert_eq!(version_rows(d.path()), 0);
+}
+
+#[tokio::test]
 async fn open_reader_survives_overwrite_and_delete() {
     const LEN: usize = 8 << 20;
     let d = tempfile::tempdir().unwrap();

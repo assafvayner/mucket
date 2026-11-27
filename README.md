@@ -143,6 +143,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - DeleteBucketTagging
 - DeleteObject
 - DeleteObjectTagging
+- DeleteObjects
 - GetBucketLocation
 - GetBucketTagging
 - GetObject
@@ -175,3 +176,4 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `checksum-extra-algorithms`: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer or x-amz-sdk-checksum-algorithm); S3 support for them unverified
 - `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjectsV2; S3 honors them
 - `tagging-unsupported-inputs`: Mucket answers 501 NotImplemented for versionId and x-amz-request-payer on object tagging operations and x-amz-expected-bucket-owner on all tagging operations; AWS applies them
+- `delete-objects-unsupported-inputs`: Mucket answers 501 NotImplemented for DeleteObjects entries with VersionId, ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them

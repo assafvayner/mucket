@@ -47,7 +47,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("DeleteObject", Support::Implemented),
     ("DeleteObjectAnnotation", Support::NotImplemented),
     ("DeleteObjectTagging", Support::Implemented),
-    ("DeleteObjects", Support::NotImplemented),
+    ("DeleteObjects", Support::Implemented),
     ("DeletePublicAccessBlock", Support::NotImplemented),
     ("GetBucketAbac", Support::NotImplemented),
     ("GetBucketAccelerateConfiguration", Support::NotImplemented),
@@ -222,6 +222,7 @@ mod tests {
             "GetBucketTagging",
             "PutBucketTagging",
             "DeleteBucketTagging",
+            "DeleteObjects",
         ] {
             assert_eq!(support(op), Some(Support::Implemented), "{op}");
         }

@@ -1,8 +1,9 @@
 use http::HeaderMap;
 use s3s::dto::{
-    DeleteBucketTaggingInput, DeleteObjectInput, DeleteObjectTaggingInput, GetBucketTaggingInput,
-    GetObjectInput, GetObjectTaggingInput, HeadObjectInput, ListObjectsV2Input, ObjectCannedACL,
-    PutBucketTaggingInput, PutObjectInput, PutObjectTaggingInput, ServerSideEncryption,
+    DeleteBucketTaggingInput, DeleteObjectInput, DeleteObjectTaggingInput, DeleteObjectsInput,
+    GetBucketTaggingInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
+    ListObjectsV2Input, ObjectCannedACL, PutBucketTaggingInput, PutObjectInput,
+    PutObjectTaggingInput, ServerSideEncryption,
 };
 use s3s::{S3Result, s3_error};
 
@@ -125,6 +126,23 @@ pub fn check_delete_object(input: &DeleteObjectInput) -> S3Result<()> {
     )?;
     reject(input.if_match_size.is_some(), "x-amz-if-match-size")?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")?;
+    Ok(())
+}
+
+pub fn check_delete_objects(input: &DeleteObjectsInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+    reject(input.mfa.is_some(), "x-amz-mfa")?;
+    reject(
+        input.bypass_governance_retention.is_some(),
+        "x-amz-bypass-governance-retention",
+    )?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")?;
+    for object in &input.delete.objects {
+        reject(object.version_id.is_some(), "VersionId")?;
+        reject(object.e_tag.is_some(), "ETag")?;
+        reject(object.last_modified_time.is_some(), "LastModifiedTime")?;
+        reject(object.size.is_some(), "Size")?;
+    }
     Ok(())
 }
 
