@@ -932,7 +932,7 @@ verified = false
 [copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
-deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE-C and copy-source SSE-C, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C and copy-source SSE-C, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 [copy_from_archive_class_is_invalid_object_state]
@@ -979,7 +979,7 @@ verified = false
 [upload_part_copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
 verified = false
-deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE-C and copy-source SSE-C, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C and copy-source SSE-C, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # unverified: a whole-object copy of a zero-byte source is a zero-byte part (the ETag of empty content) that can be the only part of a Complete; re-copying a part number replaces the part (one part listed with the new ETag) and the replaced blob is removed
 [upload_part_copy_empty_source_and_replacement]
@@ -1187,4 +1187,57 @@ verified = false
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
 [conditional_put_with_delete_marker_latest]
 ops = ["PutObject", "PutBucketVersioning", "DeleteObject", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned
+[copy_specific_source_version]
+ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+[copy_into_versioned_bucket]
+ops = ["PutObject", "CopyObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# unverified: a source versionId exempts the copy from the copy-to-itself rejection
+[copy_restores_old_version_onto_same_key]
+ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectCOPY.html
+# unverified: 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed versionId
+[copy_source_delete_marker]
+ops = ["PutObject", "CopyObject", "DeleteObject", "HeadObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+[copy_source_null_version]
+ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# unverified: UploadPartCopy takes a source versionId as CopyObject does, with the same errors
+[upload_part_copy_from_version]
+ops = ["PutObject", "DeleteObject", "PutBucketVersioning", "CreateMultipartUpload", "UploadPartCopy", "CompleteMultipartUpload", "GetObject"]
+verified = false
+
+# unverified: Complete writes a version as PutObject does in each state: no x-amz-version-id in a never-versioned bucket, a new id when Enabled, null (replacing only the null version) when Suspended
+[complete_creates_a_version_per_state]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# unverified: a retried Complete answers the ETag and version id of the version the first Complete created, even after a newer version, and creates no version
+[retried_complete_in_versioned_bucket]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# unverified: partNumber with versionId reads that part of that version
+[part_number_read_of_a_version]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+[complete_if_none_match_with_delete_marker_latest]
+ops = ["CompleteMultipartUpload", "CreateMultipartUpload", "UploadPart", "PutObject", "DeleteObject", "PutBucketVersioning", "ListMultipartUploads", "ListObjectVersions"]
 verified = false

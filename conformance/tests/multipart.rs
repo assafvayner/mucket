@@ -10,12 +10,16 @@ use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::complete_multipart_upload::builders::CompleteMultipartUploadFluentBuilder;
 use aws_sdk_s3::primitives::{ByteStream, SdkBody};
 use aws_sdk_s3::types::{
-    ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart, EncodingType, StorageClass,
+    BucketVersioningStatus, ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart,
+    EncodingType, StorageClass,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
-use conformance::{MIB, RawResponse, Target, case, filled, get_body, multipart_put, put};
+use conformance::{
+    MIB, RawResponse, Target, all_versions, case, filled, get_body, multipart_put, put,
+    put_version, set_versioning, versioned_bucket,
+};
 use http::{Method, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use md5::{Digest as _, Md5};
@@ -1907,4 +1911,189 @@ async fn three_part_8_mib_upload_round_trips() {
         .flat_map(|&len| (0..len).map(pattern_byte))
         .collect();
     assert!(body == expected, "GET body differs from the parts");
+}
+
+async fn complete_one_byte(t: &Target, bucket: &str, key: &str, body: &[u8]) -> RawResponse {
+    let id = create(t, bucket, key).await;
+    let etag = upload_part(t, bucket, key, &id, 1, body.to_vec()).await;
+    complete_raw(t, bucket, key, &id, complete_xml(&[(1, &etag)])).await
+}
+
+fn listed(key: &str, version_id: &str, is_latest: bool, etag: String) -> conformance::Listed {
+    conformance::Listed {
+        key: key.to_owned(),
+        version_id: version_id.to_owned(),
+        is_latest,
+        is_delete_marker: false,
+        etag: Some(etag),
+    }
+}
+
+fn completed_etag(resp: &RawResponse) -> Option<String> {
+    let text = std::str::from_utf8(&resp.body).ok()?;
+    let doc = roxmltree::Document::parse(text).ok()?;
+    doc.root_element()
+        .children()
+        .find(|n| n.tag_name().name() == "ETag")
+        .and_then(|n| n.text())
+        .map(str::to_owned)
+}
+
+fn sorted(mut listed: Vec<conformance::Listed>) -> Vec<conformance::Listed> {
+    listed.sort_by(|a, b| (&a.key, &a.version_id).cmp(&(&b.key, &b.version_id)));
+    listed
+}
+
+// unverified: Complete writes a version as PutObject does in each state: no x-amz-version-id in a never-versioned bucket, a new id when Enabled, null (replacing only the null version) when Suspended
+#[tokio::test]
+async fn complete_creates_a_version_per_state() {
+    let t = case("complete_creates_a_version_per_state").await;
+    let plain = t.fresh_bucket().await;
+    let plain_done = complete_one_byte(&t, &plain, "k", b"p").await;
+    t.destroy_bucket(&plain).await;
+
+    let bucket = versioned_bucket(&t).await;
+    let v1 = put_version(&t, &bucket, "k", b"plain").await;
+    let first = complete_one_byte(&t, &bucket, "k", b"1").await;
+    let after_first = all_versions(&t, &bucket).await;
+    let second = complete_one_byte(&t, &bucket, "k", b"2").await;
+    let after_second = all_versions(&t, &bucket).await;
+    set_versioning(&t, &bucket, BucketVersioningStatus::Suspended).await;
+    let null_one = complete_one_byte(&t, &bucket, "k", b"3").await;
+    let null_two = complete_one_byte(&t, &bucket, "k", b"4").await;
+    let after_suspended = all_versions(&t, &bucket).await;
+    let body = get_body(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(plain_done.status, StatusCode::OK);
+    assert_eq!(plain_done.header("x-amz-version-id"), None);
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(second.status, StatusCode::OK);
+    let m1 = first.header("x-amz-version-id").expect("first version id");
+    let m2 = second
+        .header("x-amz-version-id")
+        .expect("second version id");
+    assert_ne!(m1, "null");
+    assert_ne!(m1, v1);
+    assert_ne!(m2, m1);
+    assert_ne!(m2, v1);
+    let mp = |body: &[u8]| multipart_etag(&[body]);
+    let v1_entry = |latest| listed("k", &v1, latest, etag_of(b"plain"));
+    assert_eq!(
+        sorted(after_first),
+        sorted(vec![listed("k", m1, true, mp(b"1")), v1_entry(false)])
+    );
+    assert_eq!(
+        sorted(after_second),
+        sorted(vec![
+            listed("k", m2, true, mp(b"2")),
+            listed("k", m1, false, mp(b"1")),
+            v1_entry(false),
+        ])
+    );
+    for (what, resp) in [("first null", &null_one), ("second null", &null_two)] {
+        assert_eq!(resp.status, StatusCode::OK, "{what}");
+        assert_eq!(resp.header("x-amz-version-id"), Some("null"), "{what}");
+    }
+    assert_eq!(
+        sorted(after_suspended),
+        sorted(vec![
+            listed("k", "null", true, mp(b"4")),
+            listed("k", m2, false, mp(b"2")),
+            listed("k", m1, false, mp(b"1")),
+            v1_entry(false),
+        ])
+    );
+    assert_eq!(body, b"4");
+}
+
+// unverified: a retried Complete answers the ETag and version id of the version the first Complete created, even after a newer version, and creates no version
+#[tokio::test]
+async fn retried_complete_in_versioned_bucket() {
+    let t = case("retried_complete_in_versioned_bucket").await;
+    let bucket = versioned_bucket(&t).await;
+    let id = create(&t, &bucket, "k").await;
+    let etag = upload_part(&t, &bucket, "k", &id, 1, b"data".to_vec()).await;
+    let xml = complete_xml(&[(1, &etag)]);
+    let first = complete_raw(&t, &bucket, "k", &id, xml.clone()).await;
+    let at_once = complete_raw(&t, &bucket, "k", &id, xml.clone()).await;
+    let v2 = put_version(&t, &bucket, "k", b"plain").await;
+    let after_put = complete_raw(&t, &bucket, "k", &id, xml).await;
+    let versions = all_versions(&t, &bucket).await;
+    let body = get_body(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
+
+    let expected = multipart_etag(&[b"data"]);
+    assert_eq!(first.status, StatusCode::OK);
+    let m = first.header("x-amz-version-id").expect("version id");
+    assert_ne!(m, "null");
+    for (what, resp) in [
+        ("first", &first),
+        ("at once", &at_once),
+        ("after put", &after_put),
+    ] {
+        assert_eq!(resp.status, StatusCode::OK, "{what}");
+        assert_eq!(
+            completed_etag(resp).as_deref(),
+            Some(expected.as_str()),
+            "{what}"
+        );
+        assert_eq!(resp.header("x-amz-version-id"), Some(m), "{what}");
+    }
+    assert_eq!(
+        sorted(versions),
+        sorted(vec![
+            listed("k", &v2, true, etag_of(b"plain")),
+            listed("k", m, false, expected),
+        ])
+    );
+    assert_eq!(body, b"plain");
+}
+
+// unverified: partNumber with versionId reads that part of that version
+#[tokio::test]
+async fn part_number_read_of_a_version() {
+    let t = case("part_number_read_of_a_version").await;
+    let bucket = versioned_bucket(&t).await;
+    multipart_put(
+        &t,
+        &bucket,
+        "k",
+        &[filled(5 * MIB, b'a'), filled(5 * MIB, b'b'), b"c".to_vec()],
+    )
+    .await;
+    let m = all_versions(&t, &bucket)
+        .await
+        .pop()
+        .expect("multipart version")
+        .version_id;
+    put_version(&t, &bucket, "k", b"plain").await;
+    let part = t
+        .raw()
+        .request(
+            Method::GET,
+            &format!("/{bucket}/k?partNumber=2&versionId={m}"),
+        )
+        .send()
+        .await;
+    let latest = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k?partNumber=2"))
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+    assert!(
+        part.body[..] == filled(5 * MIB, b'b')[..],
+        "part 2 of the version differs"
+    );
+    assert_eq!(part.header("x-amz-mp-parts-count"), Some("3"));
+    assert_eq!(part.header("x-amz-version-id"), Some(m.as_str()));
+    assert_error(
+        &latest,
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "InvalidPartNumber",
+        "partNumber 2 of the single-part latest",
+    );
 }

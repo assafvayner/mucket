@@ -1,3 +1,4 @@
+use aws_sdk_s3::primitives::ByteStream;
 use conformance::{Listed, Target, all_versions, case, get_body, put_version, versioned_bucket};
 use http::{Method, StatusCode};
 use md5::{Digest as _, Md5};
@@ -243,4 +244,88 @@ async fn conditional_put_with_delete_marker_latest() {
         },
     ];
     assert_eq!(sorted(listed), sorted(want));
+}
+
+async fn complete_with(
+    t: &Target,
+    bucket: &str,
+    key: &str,
+    body: &'static [u8],
+    condition: (&str, &str),
+) -> conformance::RawResponse {
+    let id = t
+        .client
+        .create_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("creating upload for {bucket}/{key}: {e:?}"))
+        .upload_id()
+        .expect("upload id")
+        .to_owned();
+    let etag = t
+        .client
+        .upload_part()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(&id)
+        .part_number(1)
+        .body(ByteStream::from_static(body))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("uploading part of {bucket}/{key}: {e:?}"))
+        .e_tag()
+        .expect("part etag")
+        .to_owned();
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    t.raw()
+        .request(Method::POST, &format!("/{bucket}/{key}?uploadId={id}"))
+        .header(condition.0, condition.1)
+        .body(xml)
+        .send()
+        .await
+}
+
+async fn delete_raw(t: &Target, bucket: &str, key: &str) -> conformance::RawResponse {
+    t.raw()
+        .request(Method::DELETE, &format!("/{bucket}/{key}"))
+        .send()
+        .await
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+#[tokio::test]
+async fn complete_if_none_match_with_delete_marker_latest() {
+    let t = case("complete_if_none_match_with_delete_marker_latest").await;
+    let bucket = versioned_bucket(&t).await;
+    put_version(&t, &bucket, "k", b"one").await;
+    let e1 = etag_of(b"one");
+    let first_delete = delete_raw(&t, &bucket, "k").await;
+    let absent = complete_with(&t, &bucket, "k", b"two", ("if-none-match", "*")).await;
+    let second_delete = delete_raw(&t, &bucket, "k").await;
+    let matching = complete_with(&t, &bucket, "k", b"three", ("if-match", e1.as_str())).await;
+    let uploads = t
+        .client
+        .list_multipart_uploads()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
+    let listed = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(first_delete.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(second_delete.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(absent.status, StatusCode::OK);
+    assert!(absent.header("x-amz-version-id").is_some());
+    assert_eq!(matching.status, StatusCode::NOT_FOUND);
+    assert_eq!(matching.error_code().as_deref(), Some("NoSuchKey"));
+    assert_eq!(uploads.uploads().len(), 1);
+    assert_eq!(listed.len(), 4);
+    let latest: Vec<&Listed> = listed.iter().filter(|l| l.is_latest).collect();
+    assert_eq!(latest.len(), 1);
+    assert!(latest[0].is_delete_marker);
 }

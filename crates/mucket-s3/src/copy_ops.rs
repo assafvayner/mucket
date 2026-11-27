@@ -1,8 +1,8 @@
 use std::ops::Range;
 
 use mucket_store::{
-    Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoredChecksum,
-    VersionSelector, WriteCondition,
+    Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoreError,
+    StoredChecksum, WriteCondition,
 };
 use s3s::dto::{
     CopyObjectInput, CopyObjectOutput, CopyObjectResult, CopyPartResult, CopySource, ETag,
@@ -23,6 +23,7 @@ use crate::object_ops::{
 };
 use crate::storage_class::stored_storage_class;
 use crate::unsupported::{check_copy_object, check_copy_source, check_upload_part_copy};
+use crate::versions::{selector, version_header};
 
 pub(crate) const MAX_COPY_SOURCE_SIZE: u64 = 5 * 1024 * 1024 * 1024;
 
@@ -58,18 +59,27 @@ impl CopySourceConditions<'_> {
     }
 }
 
-/// The current version of a copy source, opened: the reader holds the bytes (open file or read
-/// pin) until it is dropped, whatever happens to the key meanwhile.
+/// The version of a copy source, opened: the reader holds the bytes (open file or read pin) until
+/// it is dropped, whatever happens to the key meanwhile.
 pub(crate) struct CopySourceObject {
     pub bucket: Bucket,
     pub version: ObjectVersion,
     pub reader: ObjectReader,
+    /// `x-amz-copy-source-version-id`.
+    pub version_id: Option<String>,
+    /// The source named a `versionId`.
+    pub explicit: bool,
 }
 
-/// The bucket and key of `x-amz-copy-source`, already accepted by `check_copy_source`.
-pub(crate) fn copy_source_location(source: &CopySource) -> S3Result<(&str, &str)> {
+/// The bucket, key and `versionId` of `x-amz-copy-source`, already accepted by
+/// `check_copy_source`.
+pub(crate) fn copy_source_location(source: &CopySource) -> S3Result<(&str, &str, Option<&str>)> {
     match source {
-        CopySource::Bucket { bucket, key, .. } => Ok((bucket, key)),
+        CopySource::Bucket {
+            bucket,
+            key,
+            version_id,
+        } => Ok((bucket, key, version_id.as_deref())),
         CopySource::AccessPoint { .. } | CopySource::Outpost { .. } => {
             Err(s3_error!(NotImplemented))
         }
@@ -82,15 +92,28 @@ pub(crate) async fn open_copy_source(
     source: &CopySource,
     conds: CopySourceConditions<'_>,
 ) -> S3Result<CopySourceObject> {
-    let (bucket, key) = copy_source_location(source)?;
+    let (bucket, key, version_id) = copy_source_location(source)?;
+    let sel = selector(version_id)?;
     let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
     let (version, reader) = s3
         .store
-        .get_object(&bucket, key, &VersionSelector::Latest)
+        .get_object(&bucket, key, &sel)
         .await
-        .map_err(to_s3_error)?;
+        .map_err(|e| match e {
+            StoreError::DeleteMarker {
+                explicit: false, ..
+            } => s3_error!(NoSuchKey),
+            StoreError::DeleteMarker { explicit: true, .. } => s3_error!(
+                InvalidRequest,
+                "The source of a copy request may not specifically refer to a delete marker by version id."
+            ),
+            e => to_s3_error(e),
+        })?;
     conds.check(&version)?;
+    let explicit = sel.is_explicit();
     Ok(CopySourceObject {
+        version_id: version_header(&bucket, &version.version_id, explicit),
+        explicit,
         bucket,
         version,
         reader,
@@ -234,6 +257,7 @@ pub(crate) async fn upload_part_copy(
     }
     Ok(S3Response::new(UploadPartCopyOutput {
         copy_part_result: Some(result),
+        copy_source_version_id: source.version_id,
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
         ..Default::default()
     }))
@@ -314,7 +338,11 @@ pub(crate) async fn copy_object(
         && input.storage_class.is_none()
         && input.server_side_encryption.is_none()
         && input.checksum_algorithm.is_none();
-    if unchanged && source.bucket.id == bucket.id && source.version.key == input.key {
+    if unchanged
+        && !source.explicit
+        && source.bucket.id == bucket.id
+        && source.version.key == input.key
+    {
         return Err(s3_error!(
             InvalidRequest,
             "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes."
@@ -377,6 +405,8 @@ pub(crate) async fn copy_object(
     set_output_checksum!(result, algo, value, ChecksumKind::FullObject);
     Ok(S3Response::new(CopyObjectOutput {
         copy_object_result: Some(result),
+        copy_source_version_id: source.version_id,
+        version_id: version_header(&bucket, &version.version_id, false),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
         ..Default::default()
     }))
@@ -394,25 +424,27 @@ mod tests {
 
     #[test]
     fn copy_source_parsing() {
-        for (header, bucket, key) in [
-            ("bkt/per%25cent", "bkt", "per%cent"),
-            ("bkt/que%3Fstion", "bkt", "que?stion"),
-            ("bkt/a+b", "bkt", "a+b"),
-            ("/bkt/lead", "bkt", "lead"),
-            ("bkt/k%3FversionId%3Dabc", "bkt", "k?versionId=abc"),
-            ("bkt/sp%20ace/%C3%BC", "bkt", "sp ace/ü"),
+        for (header, bucket, key, version_id) in [
+            ("bkt/per%25cent", "bkt", "per%cent", None),
+            ("bkt/que%3Fstion", "bkt", "que?stion", None),
+            ("bkt/a+b", "bkt", "a+b", None),
+            ("/bkt/lead", "bkt", "lead", None),
+            ("bkt/k%3FversionId%3Dabc", "bkt", "k?versionId=abc", None),
+            ("bkt/sp%20ace/%C3%BC", "bkt", "sp ace/ü", None),
+            ("bkt/k?versionId=abc", "bkt", "k", Some("abc")),
+            ("bkt/k?versionId=null", "bkt", "k", Some("null")),
         ] {
             let source = CopySource::parse(header).unwrap();
+            check_copy_source(&source).unwrap();
             assert_eq!(
                 copy_source_location(&source).unwrap(),
-                (bucket, key),
+                (bucket, key, version_id),
                 "{header}"
             );
         }
         for header in [
-            "bkt/k?versionId=abc",
-            "bkt/k?versionId=null",
             "arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap/object/k",
+            "arn:aws:s3-outposts:us-east-1:123456789012:outpost/op-01234567890123456/object/k",
         ] {
             let source = CopySource::parse(header).unwrap();
             let err = check_copy_source(&source).unwrap_err();

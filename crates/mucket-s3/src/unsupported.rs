@@ -124,12 +124,10 @@ pub fn check_copy_object(input: &CopyObjectInput) -> S3Result<()> {
     )
 }
 
-/// A copy source other than a plain `bucket/key` of the current version.
+/// A copy source other than a plain `bucket/key`, with or without a `versionId`.
 pub fn check_copy_source(source: &CopySource) -> S3Result<()> {
     match source {
-        CopySource::Bucket { version_id, .. } => {
-            reject(version_id.is_some(), "versionId in x-amz-copy-source")
-        }
+        CopySource::Bucket { .. } => Ok(()),
         CopySource::AccessPoint { .. } => Err(s3_error!(
             NotImplemented,
             "access point ARNs in x-amz-copy-source are not supported"

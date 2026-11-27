@@ -28,6 +28,7 @@ use crate::unsupported::{
     check_abort_multipart_upload, check_complete_multipart_upload, check_create_multipart_upload,
     check_list_multipart_uploads, check_list_parts, check_upload_part,
 };
+use crate::versions::version_header;
 
 const MAX_PART_NUMBER: u32 = 10_000;
 pub(crate) const MAX_PARTS: i32 = 1000;
@@ -424,15 +425,16 @@ fn location(host: Option<&str>, bucket: &str, key: &str) -> String {
 }
 
 fn completed_output(
+    bucket: &Bucket,
     version: ObjectVersion,
-    bucket: String,
     location: String,
 ) -> S3Result<CompleteMultipartUploadOutput> {
     let mut output = CompleteMultipartUploadOutput {
-        bucket: Some(bucket),
+        bucket: Some(bucket.name.clone()),
         key: Some(version.key),
         location: Some(location),
         e_tag: Some(ETag::Strong(version.etag)),
+        version_id: version_header(bucket, &version.version_id, false),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
         ..Default::default()
     };
@@ -740,7 +742,7 @@ pub(crate) async fn complete_multipart_upload(
         Ok((upload, parts, _)) => (upload, parts),
         Err(StoreError::NoSuchUpload) => {
             let version = retried(s3, &bucket, key, id, &listed, &claims).await?;
-            let output = completed_output(version, input.bucket, location)?;
+            let output = completed_output(&bucket, version, location)?;
             return Ok(S3Response::new(output));
         }
         Err(e) => return Err(to_s3_error(e)),
@@ -791,7 +793,7 @@ pub(crate) async fn complete_multipart_upload(
         }
         Err(e) => return Err(to_s3_error(e)),
     };
-    let output = completed_output(version, input.bucket, location)?;
+    let output = completed_output(&bucket, version, location)?;
     Ok(S3Response::new(output))
 }
 
