@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bucketd_store::{
     Bucket, ObjectMeta, ObjectVersion, PendingBlob, Store, StoreError, StoreOptions,
@@ -285,14 +285,19 @@ async fn last_writer_wins_under_concurrency() {
 
 #[tokio::test]
 async fn pending_blob_held_past_grace_survives_gc() {
-    let grace = Duration::from_millis(200);
+    let grace = Duration::from_secs(3600);
     let d = tempfile::tempdir().unwrap();
     let s = open_with_grace(d.path(), grace);
     let b = s.create_bucket("a").await.unwrap();
     let mut w = s.begin_blob().await.unwrap();
     w.write(b"late").await.unwrap();
     let blob = w.finish().await.unwrap();
-    std::thread::sleep(2 * grace);
+    fs::File::options()
+        .write(true)
+        .open(blob.tmp_path())
+        .unwrap()
+        .set_modified(SystemTime::now() - 2 * grace)
+        .unwrap();
     put_with(&s, &b, "k", blob).await;
     let files = files_under(&bucket_dir(d.path(), &b));
     assert_eq!(files.len(), 1);
@@ -330,14 +335,7 @@ async fn missing_blob_file_is_an_error_not_no_such_key() {
 #[tokio::test]
 async fn gc_spread_across_prefix_dirs_removes_only_unreferenced_blobs() {
     let d = tempfile::tempdir().unwrap();
-    let s = Store::open(
-        d.path(),
-        StoreOptions {
-            fsync: false,
-            gc_grace: Duration::ZERO,
-        },
-    )
-    .unwrap();
+    let s = open_with_grace(d.path(), Duration::ZERO);
     let b = s.create_bucket("a").await.unwrap();
     let mut expected = BTreeMap::new();
     for i in 0..200u32 {

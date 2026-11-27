@@ -83,6 +83,12 @@ impl PendingBlob {
         &self.id
     }
 
+    /// Where the blob waits until it is installed; for tests that age it.
+    #[doc(hidden)]
+    pub fn tmp_path(&self) -> &Path {
+        &self.tmp.path
+    }
+
     /// Moves the tmp file into its (pre-created) prefix dir and makes the rename durable.
     pub(crate) fn install(
         mut self,
