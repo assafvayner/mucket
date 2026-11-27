@@ -78,6 +78,15 @@ struct SocketBuffers {
     send: u32,
 }
 
+impl SocketBuffers {
+    /// Whether the kernel applied less than Linux's doubled request to either buffer, i.e.
+    /// `net.core.rmem_max` / `wmem_max` capped it.
+    fn clamped(&self) -> bool {
+        let wanted = 2 * u64::from(self.requested);
+        self.requested > 0 && (u64::from(self.recv) < wanted || u64::from(self.send) < wanted)
+    }
+}
+
 pub struct Server {
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -182,6 +191,14 @@ impl Server {
             so_sndbuf = socket_buffers.send,
             "listening"
         );
+        if socket_buffers.clamped() {
+            tracing::warn!(
+                requested = socket_buffers.requested,
+                so_rcvbuf = socket_buffers.recv,
+                so_sndbuf = socket_buffers.send,
+                "socket buffer capped by net.core.rmem_max / wmem_max; raise them to apply socket_buffer"
+            );
+        }
         loop {
             let (slot, accepted) = tokio::select! {
                 res = accept_with_slot(&listener, &slots) => res,
@@ -343,7 +360,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             path = %path,
         );
         let s3 = self.s3.clone();
-        let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers(), req.uri());
+        let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers());
         Box::pin(async move {
             let started = Instant::now();
             let result = async {
@@ -487,18 +504,15 @@ fn is_bucket_path(uri: &Uri, vh_bucket: Option<&str>) -> bool {
     }
 }
 
-/// The bucket s3s takes from the `Host` header (or the HTTP/2 authority) under `MUCKET_DOMAIN`.
-fn virtual_host_bucket(
-    host: Option<&SingleDomain>,
-    headers: &HeaderMap,
-    uri: &Uri,
-) -> Option<String> {
+/// The bucket s3s takes from the `Host` header under `MUCKET_DOMAIN`. s3s falls back to the URI
+/// authority only for HTTP/2 and HTTP/3; this server speaks HTTP/1 only.
+fn virtual_host_bucket(host: Option<&SingleDomain>, headers: &HeaderMap) -> Option<String> {
     let host = host?;
     let mut values = headers.get_all(http::header::HOST).iter();
     let name = match (values.next(), values.next()) {
         (Some(value), None) => value.to_str().ok()?,
         (Some(_), Some(_)) => return None,
-        (None, _) => uri.authority()?.as_str(),
+        (None, _) => return None,
     };
     if name.parse::<SocketAddr>().is_ok() || name.parse::<IpAddr>().is_ok() {
         return None;
@@ -682,7 +696,7 @@ mod tests {
         let bucket = |domain: Option<&SingleDomain>, host: &str| {
             let mut headers = HeaderMap::new();
             headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
-            virtual_host_bucket(domain, &headers, &"/k".parse::<Uri>().unwrap())
+            virtual_host_bucket(domain, &headers)
         };
         assert_eq!(
             bucket(Some(&domain), "b.s3.example.com").as_deref(),
@@ -691,6 +705,26 @@ mod tests {
         assert_eq!(bucket(Some(&domain), "s3.example.com:9000"), None);
         assert_eq!(bucket(Some(&domain), "127.0.0.1:9000"), None);
         assert_eq!(bucket(None, "b.s3.example.com"), None);
+    }
+
+    #[test]
+    fn clamped_socket_buffers_are_detected() {
+        let buffers = |requested, recv, send| SocketBuffers {
+            requested,
+            recv,
+            send,
+        };
+        assert!(!buffers(262_144, 524_288, 524_288).clamped());
+        assert!(!buffers(0, 131_072, 16_384).clamped());
+        assert!(buffers(262_144, 425_984, 524_288).clamped());
+        assert!(buffers(262_144, 524_288, 425_984).clamped());
+        assert!(buffers(262_144, 524_287, 524_288).clamped());
+    }
+
+    #[test]
+    fn no_bucket_from_an_absolute_form_uri_without_host() {
+        let domain = SingleDomain::new("s3.example.com").unwrap();
+        assert_eq!(virtual_host_bucket(Some(&domain), &HeaderMap::new()), None);
     }
 
     #[test]
