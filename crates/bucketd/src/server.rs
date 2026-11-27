@@ -1,19 +1,21 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bucketd_s3::{Access, BucketdS3, RootAuth};
 use bucketd_store::{Store, StoreError, StoreOptions};
-use http::header::CONTENT_RANGE;
+use http::header::{CONNECTION, CONTENT_RANGE, CONTENT_TYPE};
 use http::{HeaderValue, Method, Request, StatusCode};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
 use rand::Rng as _;
+use s3s::config::{S3Config, StaticConfigProvider};
 use s3s::host::{DomainError, SingleDomain};
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, HttpError, HttpResponse};
@@ -28,6 +30,11 @@ const HEALTH_PATH: &str = "/-/health";
 const REQUEST_ID_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const POST_OBJECT_NOT_IMPLEMENTED: &str = concat!(
+    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+    "<Error><Code>NotImplemented</Code>",
+    "<Message>POST Object (browser form upload) is not implemented</Message></Error>",
+);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -63,6 +70,7 @@ impl Server {
         )?;
 
         let mut builder = S3ServiceBuilder::new(BucketdS3::new(store.clone(), config.region));
+        builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(s3_config()))));
         builder.set_auth(RootAuth::new(
             config.root_access_key,
             config.root_secret_key,
@@ -181,6 +189,12 @@ impl Server {
     }
 }
 
+fn s3_config() -> S3Config {
+    let mut config = S3Config::default();
+    config.post_object_max_file_size = 0;
+    config
+}
+
 fn log_connection_end(res: Result<(), JoinError>) {
     if let Err(error) = res {
         tracing::error!(%error, "connection task failed");
@@ -216,7 +230,11 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         let method = req.method().clone();
         Box::pin(
             async move {
-                let resp = s3.call(req.map(Body::from)).await?;
+                let resp = if is_post_object(&req) {
+                    post_object_not_implemented()
+                } else {
+                    s3.call(req.map(Body::from)).await?
+                };
                 let mut resp = stamp_error_body(&method, resp, &request_id, &id_2).await?;
                 mark_partial_head(&method, &mut resp);
                 let headers = resp.headers_mut();
@@ -237,6 +255,27 @@ fn mark_partial_head(method: &Method, resp: &mut HttpResponse) {
     {
         *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
     }
+}
+
+/// s3s buffers a chunked POST Object form in memory before authenticating it,
+/// so these requests are answered here without reading their body.
+fn is_post_object(req: &Request<Incoming>) -> bool {
+    req.method() == Method::POST
+        && req
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"))
+}
+
+fn post_object_not_implemented() -> HttpResponse {
+    let mut resp = HttpResponse::new(Body::from(POST_OBJECT_NOT_IMPLEMENTED.to_owned()));
+    *resp.status_mut() = StatusCode::NOT_IMPLEMENTED;
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    resp
 }
 
 fn health() -> HttpResponse {

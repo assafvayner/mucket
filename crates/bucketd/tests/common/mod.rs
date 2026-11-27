@@ -7,6 +7,7 @@ use std::time::Duration;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::presigning::PresigningConfig;
+use bucketd::{Config, Server};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -60,6 +61,73 @@ pub async fn read_status_line(stream: &mut TcpStream) -> String {
         .unwrap();
     let response = String::from_utf8_lossy(&response);
     response.lines().next().unwrap_or_default().to_owned()
+}
+
+pub fn config(data_dir: &Path, access_key: &str, secret_key: &str) -> Config {
+    Config {
+        root_access_key: access_key.to_owned(),
+        root_secret_key: secret_key.to_owned(),
+        data_dir: data_dir.to_path_buf(),
+        region: "us-east-1".to_owned(),
+        domain: None,
+        api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        fsync: false,
+    }
+}
+
+/// Serves `server` until the test's runtime shuts down.
+pub fn spawn(server: Server) -> SocketAddr {
+    let addr = server.local_addr();
+    tokio::spawn(server.serve(std::future::pending()));
+    addr
+}
+
+pub struct Response {
+    pub status_line: String,
+    pub head: String,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+}
+
+/// Reads one response head plus a `Content-Length` body, failing after `timeout`.
+pub async fn read_response(stream: &mut TcpStream, timeout: Duration) -> Response {
+    tokio::time::timeout(timeout, async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before a response head");
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let mut response = Response {
+            status_line: head.lines().next().unwrap_or_default().to_owned(),
+            head,
+            body: buf[head_end + 4..].to_vec(),
+        };
+        let len: usize = response
+            .header("content-length")
+            .map_or(0, |v| v.parse().unwrap());
+        while response.body.len() < len {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed mid-body");
+            response.body.extend_from_slice(&chunk[..n]);
+        }
+        response
+    })
+    .await
+    .expect("no response in time")
 }
 
 pub fn has_tmp_data(data_dir: &Path) -> bool {

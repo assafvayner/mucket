@@ -366,6 +366,40 @@ async fn truncated_put_leaves_previous_object() {
 }
 
 #[tokio::test]
+async fn post_object_is_501() {
+    let t = case("post_object_is_501").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let form = "--b0und4ry\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nk\r\n\
+                --b0und4ry\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\n\
+                x\r\n--b0und4ry--\r\n";
+    let resp = t
+        .raw()
+        .request(Method::POST, &format!("/{bucket}"))
+        .header("content-type", "multipart/form-data; boundary=b0und4ry")
+        .body(form)
+        .unsigned()
+        .send()
+        .await;
+    let head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.error_code().as_deref(), Some("NotImplemented"));
+    assert_eq!(
+        resp.error_field("RequestId").as_deref(),
+        resp.header("x-amz-request-id")
+    );
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn unsupported_headers_are_501() {
     let t = case("unsupported_headers_are_501").await;
     if t.is_aws {

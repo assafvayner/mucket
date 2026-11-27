@@ -138,6 +138,11 @@ ops = ["PutObject", "HeadObject"]
 verified = false
 deviation = "unsupported-object-headers: bucketd answers 501 NotImplemented for SSE, object-lock, tagging, non-STANDARD storage-class and non-private ACL headers; AWS applies them"
 
+[post_object_is_501]
+ops = ["PostObject"]
+verified = false
+deviation = "post-object-unsupported: POST Object (browser form upload) answers 501 until implemented; S3 supports it"
+
 [streaming_chunked_upload]
 ops = ["PutObject", "GetObject"]
 verified = false
