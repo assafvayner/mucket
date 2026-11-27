@@ -81,13 +81,13 @@ fn entries(p: &VersionListPage) -> Vec<(String, String)> {
         .collect()
 }
 
-fn selector(version_id: &str) -> VersionSelector {
-    VersionSelector::parse(Some(version_id)).unwrap()
+fn selector(s: &Store, version_id: &str) -> VersionSelector {
+    s.version_selector(Some(version_id)).unwrap()
 }
 
 async fn delete_found(s: &Store, b: &Bucket, (key, version_id): &(String, String)) {
     match s
-        .delete_object(b, key, &selector(version_id))
+        .delete_object(b, key, &selector(s, version_id))
         .await
         .unwrap()
     {

@@ -724,6 +724,7 @@ impl Store {
         let uuid = bucket.uuid.clone();
         let key_owned = key.to_owned();
         let id = upload_id.to_owned();
+        let ids = self.inner.version_ids.clone();
         let (version, unlisted, removed) = self
             .inner
             .db
@@ -783,6 +784,7 @@ impl Store {
                     .map_or(0, |d| d.as_millis() as i64);
                 let pushed = push_version(
                     &tx,
+                    &ids,
                     state,
                     VersionRow {
                         bucket_id,

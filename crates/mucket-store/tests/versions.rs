@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::TryStreamExt as _;
 use mucket_store::{
     Bucket, Deletion, ListQuery, ObjectMeta, ObjectVersion, Store, StoreError, StoreOptions,
@@ -127,8 +129,8 @@ async fn bucket(s: &Store, state: Versioning) -> Bucket {
     b
 }
 
-fn by_id(id: &str) -> VersionSelector {
-    VersionSelector::parse(Some(id)).unwrap()
+fn by_id(s: &Store, id: &str) -> VersionSelector {
+    s.version_selector(Some(id)).unwrap()
 }
 
 async fn delete(s: &Store, b: &Bucket, key: &str, sel: &VersionSelector) -> Deletion {
@@ -320,7 +322,7 @@ async fn removing_latest_promotes_previous() {
     let v2 = put(&s, &b, "k", b"v2").await;
     let m = marker_id(delete(&s, &b, "k", &VersionSelector::Latest).await);
     assert_eq!(
-        delete(&s, &b, "k", &by_id(&m)).await,
+        delete(&s, &b, "k", &by_id(&s, &m)).await,
         Deletion::VersionRemoved {
             version_id: m.clone(),
             found: true,
@@ -335,7 +337,7 @@ async fn removing_latest_promotes_previous() {
         ]
     );
     assert_eq!(
-        delete(&s, &b, "k", &by_id(&v2.version_id)).await,
+        delete(&s, &b, "k", &by_id(&s, &v2.version_id)).await,
         Deletion::VersionRemoved {
             version_id: v2.version_id.clone(),
             found: true,
@@ -344,11 +346,11 @@ async fn removing_latest_promotes_previous() {
     );
     assert_eq!(rows(d.path(), "k"), [(v1.version_id.clone(), true, false)]);
     assert_eq!(blob_files(d.path(), &b), 1);
-    delete(&s, &b, "k", &by_id(&v1.version_id)).await;
+    delete(&s, &b, "k", &by_id(&s, &v1.version_id)).await;
     assert!(rows(d.path(), "k").is_empty());
     assert_eq!(blob_files(d.path(), &b), 0);
     assert_eq!(
-        delete(&s, &b, "k", &by_id(&v1.version_id)).await,
+        delete(&s, &b, "k", &by_id(&s, &v1.version_id)).await,
         Deletion::VersionRemoved {
             version_id: v1.version_id.clone(),
             found: false,
@@ -366,7 +368,7 @@ async fn removing_noncurrent_version_keeps_latest() {
     let v1 = put(&s, &b, "k", b"v1").await;
     let v2 = put(&s, &b, "k", b"v2").await;
     let v3 = put(&s, &b, "k", b"v3").await;
-    delete(&s, &b, "k", &by_id(&v2.version_id)).await;
+    delete(&s, &b, "k", &by_id(&s, &v2.version_id)).await;
     assert_eq!(
         rows(d.path(), "k"),
         [
@@ -386,7 +388,7 @@ async fn removing_latest_promotes_delete_marker() {
     let v1 = put(&s, &b, "k", b"v1").await;
     let m = marker_id(delete(&s, &b, "k", &VersionSelector::Latest).await);
     let v2 = put(&s, &b, "k", b"v2").await;
-    delete(&s, &b, "k", &by_id(&v2.version_id)).await;
+    delete(&s, &b, "k", &by_id(&s, &v2.version_id)).await;
     assert_eq!(
         rows(d.path(), "k"),
         [
@@ -418,7 +420,7 @@ async fn delete_null_version_by_selector() {
     s.set_bucket_versioning(&b, true).await.unwrap();
     let other = put(&s, &b, "other", b"o").await;
     assert_eq!(
-        delete(&s, &b, "k", &by_id(&other.version_id)).await,
+        delete(&s, &b, "k", &by_id(&s, &other.version_id)).await,
         Deletion::VersionRemoved {
             version_id: other.version_id.clone(),
             found: false,
@@ -439,8 +441,8 @@ async fn delete_objects_mixed_targets_one_transaction() {
     let b2 = put(&s, &b, "b", b"b2").await;
     let targets = vec![
         ("a".to_owned(), VersionSelector::Latest),
-        ("b".to_owned(), by_id(&b1.version_id)),
-        ("b".to_owned(), by_id(&b1.version_id)),
+        ("b".to_owned(), by_id(&s, &b1.version_id)),
+        ("b".to_owned(), by_id(&s, &b1.version_id)),
         ("c".to_owned(), VersionSelector::Latest),
     ];
     let got = s.delete_objects(&b, targets).await.unwrap();
@@ -581,20 +583,23 @@ async fn reads_address_versions() {
     assert_eq!(latest.version_id, v2.version_id);
     assert!(latest.is_latest);
     let old = s
-        .head_object(&b, "k", &by_id(&v1.version_id))
+        .head_object(&b, "k", &by_id(&s, &v1.version_id))
         .await
         .unwrap();
     assert_eq!(old.size, 3);
     assert_eq!(old.etag, v1.etag);
     assert!(!old.is_latest);
-    assert_eq!(get_bytes(&s, &b, "k", &by_id(&v1.version_id)).await, b"one");
+    assert_eq!(
+        get_bytes(&s, &b, "k", &by_id(&s, &v1.version_id)).await,
+        b"one"
+    );
     assert!(matches!(
         s.head_object(&b, "k", &VersionSelector::Null).await,
         Err(StoreError::NoSuchVersion)
     ));
     let other = put(&s, &b, "other", b"o").await;
     assert!(matches!(
-        s.head_object(&b, "k", &by_id(&other.version_id)).await,
+        s.head_object(&b, "k", &by_id(&s, &other.version_id)).await,
         Err(StoreError::NoSuchVersion)
     ));
     assert!(matches!(
@@ -647,7 +652,7 @@ async fn delete_marker_reads() {
     let b = bucket(&s, Versioning::Enabled).await;
     let v1 = put(&s, &b, "k", b"v1").await;
     let m = marker_id(delete(&s, &b, "k", &VersionSelector::Latest).await);
-    for (sel, explicit) in [(VersionSelector::Latest, false), (by_id(&m), true)] {
+    for (sel, explicit) in [(VersionSelector::Latest, false), (by_id(&s, &m), true)] {
         assert_marker(s.head_object(&b, "k", &sel).await.map(drop), &m, explicit);
         assert_marker(s.get_object(&b, "k", &sel).await.map(drop), &m, explicit);
         assert_marker(
@@ -664,7 +669,7 @@ async fn delete_marker_reads() {
             explicit,
         );
     }
-    s.head_object(&b, "k", &by_id(&v1.version_id))
+    s.head_object(&b, "k", &by_id(&s, &v1.version_id))
         .await
         .unwrap();
     assert_invariant(&s).await;
@@ -679,7 +684,7 @@ async fn tags_are_per_version() {
     put(&s, &b, "k", b"v2").await;
     let tags = BTreeMap::from([("a".to_owned(), "1".to_owned())]);
     let tagged = s
-        .set_object_tags(&b, "k", &by_id(&v1.version_id), tags.clone())
+        .set_object_tags(&b, "k", &by_id(&s, &v1.version_id), tags.clone())
         .await
         .unwrap();
     assert_eq!(tagged.version_id, v1.version_id);
@@ -690,7 +695,7 @@ async fn tags_are_per_version() {
         .unwrap();
     assert!(latest.meta.tags.is_empty());
     let old = s
-        .head_object(&b, "k", &by_id(&v1.version_id))
+        .head_object(&b, "k", &by_id(&s, &v1.version_id))
         .await
         .unwrap();
     assert_eq!(old.meta.tags, tags);
@@ -719,7 +724,7 @@ async fn gc_keeps_aged_noncurrent_versions() {
     let s = open_with_grace(d.path());
     assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
     for (id, body) in ids.iter().zip(bodies) {
-        assert_eq!(get_bytes(&s, &b, "k", &by_id(id)).await, body);
+        assert_eq!(get_bytes(&s, &b, "k", &by_id(&s, id)).await, body);
     }
     assert_invariant(&s).await;
 }
@@ -736,14 +741,14 @@ async fn crash_between_delete_commit_and_unlink_leaves_orphan_only() {
         let path = files[0].clone();
         let v2 = put(&s, &b, "k", b"two").await;
         let bytes = fs::read(&path).unwrap();
-        delete(&s, &b, "k", &by_id(&v1.version_id)).await;
+        delete(&s, &b, "k", &by_id(&s, &v1.version_id)).await;
         assert!(!path.exists());
         fs::write(&path, bytes).unwrap();
         (b, v1, v2, path)
     };
     let s = open_with_grace(d.path());
     assert!(matches!(
-        s.head_object(&b, "k", &by_id(&v1.version_id)).await,
+        s.head_object(&b, "k", &by_id(&s, &v1.version_id)).await,
         Err(StoreError::NoSuchVersion)
     ));
     assert_invariant(&s).await;
@@ -751,7 +756,10 @@ async fn crash_between_delete_commit_and_unlink_leaves_orphan_only() {
     age(&path, 2 * GRACE);
     assert_eq!(s.gc().await.unwrap().blobs_removed, 1);
     assert!(!path.exists());
-    assert_eq!(get_bytes(&s, &b, "k", &by_id(&v2.version_id)).await, b"two");
+    assert_eq!(
+        get_bytes(&s, &b, "k", &by_id(&s, &v2.version_id)).await,
+        b"two"
+    );
 }
 
 #[tokio::test]
@@ -834,7 +842,7 @@ async fn reopen_between_every_versioned_step_preserves_state() {
         ]
     );
 
-    delete(&s, &b, "k", &by_id(&m)).await;
+    delete(&s, &b, "k", &by_id(&s, &m)).await;
     let (s, b) = reopen(s, dir).await;
     assert_eq!(
         rows(dir, "k"),
@@ -854,12 +862,12 @@ async fn reopen_between_every_versioned_step_preserves_state() {
     assert!(!n0_blob[0].exists(), "replaced null version's blob kept");
     assert_eq!(blob_files(dir, &b), 2);
     assert_eq!(get_bytes(&s, &b, "k", &VersionSelector::Null).await, b"n1");
-    assert_eq!(get_bytes(&s, &b, "k", &by_id(&v1)).await, b"v1");
+    assert_eq!(get_bytes(&s, &b, "k", &by_id(&s, &v1)).await, b"v1");
     age_all(&bucket_dir(dir, &b), 2 * GRACE);
     assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
     assert_eq!(blob_files(dir, &b), 2);
     assert_eq!(get_bytes(&s, &b, "k", &VersionSelector::Null).await, b"n1");
-    assert_eq!(get_bytes(&s, &b, "k", &by_id(&v1)).await, b"v1");
+    assert_eq!(get_bytes(&s, &b, "k", &by_id(&s, &v1)).await, b"v1");
 
     delete(&s, &b, "k", &VersionSelector::Latest).await;
     let (s, b) = reopen(s, dir).await;
@@ -869,7 +877,7 @@ async fn reopen_between_every_versioned_step_preserves_state() {
     );
     assert_eq!(blob_files(dir, &b), 1);
 
-    delete(&s, &b, "k", &by_id(&v1)).await;
+    delete(&s, &b, "k", &by_id(&s, &v1)).await;
     let (s, b) = reopen(s, dir).await;
     assert_eq!(rows(dir, "k"), [("null".to_owned(), true, true)]);
     assert_eq!(blob_files(dir, &b), 0);
@@ -933,7 +941,7 @@ async fn assert_unchanged(s: &Store, dir: &Path, b: &Bucket, v1: &str, files: &[
     );
     assert_eq!(get_bytes(s, b, "k", &VersionSelector::Latest).await, b"n");
     assert_eq!(get_bytes(s, b, "k", &VersionSelector::Null).await, b"n");
-    assert_eq!(get_bytes(s, b, "k", &by_id(v1)).await, b"v1");
+    assert_eq!(get_bytes(s, b, "k", &by_id(s, v1)).await, b"v1");
     assert_eq!(sorted_files(&bucket_dir(dir, b)), files);
     assert!(files_under(&dir.join("tmp")).is_empty());
     assert_invariant(s).await;
@@ -982,4 +990,111 @@ async fn failed_write_leaves_previous_state() {
     age_all(&bucket_dir(dir, &b), 2 * GRACE);
     assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
     assert_unchanged(&s, dir, &b, &v1, &files).await;
+}
+
+fn seq_and_id(root: &Path, key: &str) -> Vec<(i64, String)> {
+    let conn = rusqlite::Connection::open(root.join("meta.sqlite")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT seq, version_id FROM versions WHERE key = ?1 ORDER BY seq")
+        .unwrap();
+    stmt.query_map([key.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// `seq` as the unkeyed scheme `bytes[16..24] XOR bytes[0..8]` would recover it from an id.
+fn unkeyed_seq(id: &str) -> i64 {
+    let raw = URL_SAFE_NO_PAD.decode(id.replace('.', "-")).unwrap();
+    assert_eq!(raw.len(), 24, "{id}");
+    let mut seq = [0u8; 8];
+    for (i, b) in seq.iter_mut().enumerate() {
+        *b = raw[16 + i] ^ raw[i];
+    }
+    i64::from_be_bytes(seq)
+}
+
+fn decoded(s: &Store, id: &str) -> Option<i64> {
+    match s.version_selector(Some(id)) {
+        Ok(VersionSelector::Id { seq, .. }) => Some(seq),
+        _ => None,
+    }
+}
+
+fn version_id_key(root: &Path) -> Vec<u8> {
+    rusqlite::Connection::open(root.join("meta.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT value FROM secrets WHERE name = 'version_id_key'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn version_ids_do_not_reveal_the_write_counter() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = bucket(&s, Versioning::Enabled).await;
+    for i in 0..64u8 {
+        put(&s, &b, "k", &[i]).await;
+    }
+    let issued = seq_and_id(d.path(), "k");
+    assert_eq!(issued.len(), 64);
+    let recovered: Vec<i64> = issued.iter().map(|(_, id)| unkeyed_seq(id)).collect();
+    for ((seq, id), naive) in issued.iter().zip(&recovered) {
+        assert_ne!(naive, seq, "{id} reveals its seq");
+    }
+    assert!(
+        recovered.windows(2).all(|w| w[1].wrapping_sub(w[0]) != 1),
+        "consecutive ids decode to consecutive values: {recovered:?}"
+    );
+}
+
+#[tokio::test]
+async fn version_ids_of_another_data_dir_do_not_resolve() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (sa, sb) = (open(da.path()), open(db.path()));
+    let ba = bucket(&sa, Versioning::Enabled).await;
+    let bb = bucket(&sb, Versioning::Enabled).await;
+    for i in 0..32u8 {
+        put(&sa, &ba, "k", &[i]).await;
+        put(&sb, &bb, "k", &[i]).await;
+    }
+    let (a, b) = (seq_and_id(da.path(), "k"), seq_and_id(db.path(), "k"));
+    assert_eq!(
+        a.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        b.iter().map(|(seq, _)| *seq).collect::<Vec<_>>()
+    );
+    assert_ne!(version_id_key(da.path()), version_id_key(db.path()));
+    for ((seq, id_a), (_, id_b)) in a.iter().zip(&b) {
+        assert_eq!(decoded(&sa, id_a), Some(*seq), "{id_a}");
+        assert_eq!(decoded(&sb, id_b), Some(*seq), "{id_b}");
+        assert_ne!(decoded(&sb, id_a), Some(*seq), "{id_a}");
+        assert_ne!(decoded(&sa, id_b), Some(*seq), "{id_b}");
+    }
+}
+
+#[tokio::test]
+async fn reopen_keeps_the_version_id_key() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let s = open(dir);
+    let b = bucket(&s, Versioning::Enabled).await;
+    let v1 = put(&s, &b, "k", b"v1").await.version_id;
+    let key = version_id_key(dir);
+    assert_eq!(key.len(), 32);
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(get_bytes(&s, &b, "k", &by_id(&s, &v1)).await, b"v1");
+    let (s, b) = reopen(s, dir).await;
+    assert_eq!(version_id_key(dir), key);
+    let v2 = put(&s, &b, "k", b"v2").await.version_id;
+    assert_eq!(get_bytes(&s, &b, "k", &by_id(&s, &v1)).await, b"v1");
+    assert_eq!(get_bytes(&s, &b, "k", &by_id(&s, &v2)).await, b"v2");
+    let rows: i64 = rusqlite::Connection::open(dir.join("meta.sqlite"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM secrets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
 }

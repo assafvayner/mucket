@@ -93,7 +93,7 @@ pub(crate) async fn open_copy_source(
     conds: CopySourceConditions<'_>,
 ) -> S3Result<CopySourceObject> {
     let (bucket, key, version_id) = copy_source_location(source)?;
-    let sel = selector(version_id)?;
+    let sel = selector(&s3.store, version_id)?;
     let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
     let (version, reader) = s3
         .store

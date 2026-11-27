@@ -329,7 +329,7 @@ pub(crate) async fn get_object(
 ) -> S3Result<S3Response<GetObjectOutput>> {
     check_get_object(&req.input)?;
     let part = requested_part(req.input.part_number, req.input.range.is_some())?;
-    let sel = selector(req.input.version_id.as_deref())?;
+    let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -382,7 +382,7 @@ pub(crate) async fn head_object(
 ) -> S3Result<S3Response<HeadObjectOutput>> {
     check_head_object(&req.input)?;
     let part = requested_part(req.input.part_number, req.input.range.is_some())?;
-    let sel = selector(req.input.version_id.as_deref())?;
+    let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -440,7 +440,7 @@ pub(crate) async fn delete_object(
     req: S3Request<DeleteObjectInput>,
 ) -> S3Result<S3Response<DeleteObjectOutput>> {
     check_delete_object(&req.input)?;
-    let sel = selector(req.input.version_id.as_deref())?;
+    let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -499,7 +499,7 @@ pub(crate) async fn delete_objects(
                     version_id: None,
                 });
             }
-            selector(object.version_id.as_deref()).map_err(|_| DeleteError {
+            selector(&s3.store, object.version_id.as_deref()).map_err(|_| DeleteError {
                 code: Some(S3ErrorCode::NoSuchVersion.as_str().to_owned()),
                 key: Some(object.key.clone()),
                 message: Some("The specified version does not exist.".to_owned()),
@@ -567,7 +567,7 @@ pub(crate) async fn get_object_tagging(
     req: S3Request<GetObjectTaggingInput>,
 ) -> S3Result<S3Response<GetObjectTaggingOutput>> {
     check_get_object_tagging(&req.input)?;
-    let sel = selector(req.input.version_id.as_deref())?;
+    let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -589,7 +589,7 @@ pub(crate) async fn put_object_tagging(
     req: S3Request<PutObjectTaggingInput>,
 ) -> S3Result<S3Response<PutObjectTaggingOutput>> {
     check_put_object_tagging(&req.input)?;
-    let sel = selector(req.input.version_id.as_deref())?;
+    let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -615,7 +615,7 @@ pub(crate) async fn delete_object_tagging(
     req: S3Request<DeleteObjectTaggingInput>,
 ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
     check_delete_object_tagging(&req.input, &req.headers)?;
-    let sel = selector(req.input.version_id.as_deref())?;
+    let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)

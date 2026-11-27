@@ -71,7 +71,7 @@ pub(crate) async fn get_object_attributes(
     let wanted = Wanted::parse(&input.object_attributes)?;
     let max_parts = non_negative(input.max_parts, MAX_PARTS, "x-amz-max-parts")?.min(MAX_PARTS);
     let marker = non_negative(input.part_number_marker, 0, "x-amz-part-number-marker")?;
-    let sel = selector(input.version_id.as_deref())?;
+    let sel = selector(&s3.store, input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&input.bucket)

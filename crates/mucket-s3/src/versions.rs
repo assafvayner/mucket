@@ -1,16 +1,16 @@
-use mucket_store::{Bucket, NULL_VERSION_ID, VersionSelector, Versioning};
+use mucket_store::{Bucket, NULL_VERSION_ID, Store, VersionSelector, Versioning};
 use s3s::{S3Result, s3_error};
 
 use crate::error::to_s3_error;
 
-pub(crate) fn selector(version_id: Option<&str>) -> S3Result<VersionSelector> {
+pub(crate) fn selector(store: &Store, version_id: Option<&str>) -> S3Result<VersionSelector> {
     if version_id == Some("") {
         return Err(s3_error!(
             InvalidArgument,
             "Version id cannot be the empty string"
         ));
     }
-    VersionSelector::parse(version_id).map_err(to_s3_error)
+    store.version_selector(version_id).map_err(to_s3_error)
 }
 
 pub(crate) fn version_header(bucket: &Bucket, version_id: &str, explicit: bool) -> Option<String> {
@@ -22,6 +22,7 @@ pub(crate) fn version_header(bucket: &Bucket, version_id: &str, explicit: bool) 
 mod tests {
     use std::time::SystemTime;
 
+    use mucket_store::StoreOptions;
     use s3s::S3ErrorCode;
 
     use super::*;
@@ -38,6 +39,9 @@ mod tests {
 
     #[test]
     fn selector_maps_inputs() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+        let selector = |id| selector(&store, id);
         assert_eq!(selector(None).unwrap(), VersionSelector::Latest);
         assert_eq!(selector(Some("null")).unwrap(), VersionSelector::Null);
         for bad in ["", "abc"] {

@@ -12,7 +12,7 @@ use crate::bucket::{Bucket, Versioning, bucket_state, ensure_bucket, now_ms};
 use crate::error::StoreError;
 use crate::open::Store;
 use crate::reader::{ManifestPart, ObjectReader, VersionRef};
-use crate::version_id::{NULL_VERSION_ID, new_version_id, version_seq};
+use crate::version_id::{NULL_VERSION_ID, VersionIdKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChecksumKind {
@@ -77,19 +77,6 @@ pub enum VersionSelector {
 }
 
 impl VersionSelector {
-    pub fn parse(version_id: Option<&str>) -> Result<Self, StoreError> {
-        match version_id {
-            None => Ok(Self::Latest),
-            Some(NULL_VERSION_ID) => Ok(Self::Null),
-            Some(id) => version_seq(id)
-                .map(|seq| Self::Id {
-                    seq,
-                    id: id.to_owned(),
-                })
-                .ok_or(StoreError::InvalidVersionId),
-        }
-    }
-
     pub fn is_explicit(&self) -> bool {
         *self != Self::Latest
     }
@@ -396,11 +383,12 @@ pub(crate) struct Pushed {
 /// the key's `null` version is deleted first and returned, its blobs to be freed after commit.
 pub(crate) fn push_version(
     tx: &Transaction<'_>,
+    ids: &VersionIdKey,
     state: Versioning,
     row: VersionRow<'_>,
 ) -> Result<Pushed, StoreError> {
     let (version_id, removed) = match state {
-        Versioning::Enabled => (new_version_id(row.seq), None),
+        Versioning::Enabled => (ids.new_version_id(row.seq), None),
         Versioning::Unversioned | Versioning::Suspended => {
             let null_seq: Option<i64> = tx
                 .prepare_cached(
@@ -472,6 +460,7 @@ fn insert_version(
 /// Applies one delete request inside the caller's transaction.
 fn delete_version(
     tx: &Transaction<'_>,
+    ids: &VersionIdKey,
     bucket_id: i64,
     state: Versioning,
     key: &str,
@@ -493,6 +482,7 @@ fn delete_version(
             let meta = ObjectMeta::default();
             let pushed = push_version(
                 tx,
+                ids,
                 state,
                 VersionRow {
                     bucket_id,
@@ -569,6 +559,27 @@ enum Found {
 }
 
 impl Store {
+    /// Which version a request's `versionId` addresses: `null`, or an id this data dir issued
+    /// that decodes to a `seq`; anything else is `InvalidVersionId`.
+    pub fn version_selector(
+        &self,
+        version_id: Option<&str>,
+    ) -> Result<VersionSelector, StoreError> {
+        match version_id {
+            None => Ok(VersionSelector::Latest),
+            Some(NULL_VERSION_ID) => Ok(VersionSelector::Null),
+            Some(id) => self
+                .inner
+                .version_ids
+                .version_seq(id)
+                .map(|seq| VersionSelector::Id {
+                    seq,
+                    id: id.to_owned(),
+                })
+                .ok_or(StoreError::InvalidVersionId),
+        }
+    }
+
     pub async fn put_object(
         &self,
         bucket: &Bucket,
@@ -604,6 +615,7 @@ impl Store {
         let row_etag = etag.clone();
         let row_blob_id = blob_id.clone();
         let row_meta = meta.clone();
+        let ids = self.inner.version_ids.clone();
         let committed = self
             .inner
             .db
@@ -614,6 +626,7 @@ impl Store {
                 let seq = next_seq(&tx)?;
                 let pushed = push_version(
                     &tx,
+                    &ids,
                     state,
                     VersionRow {
                         bucket_id,
@@ -865,6 +878,7 @@ impl Store {
     ) -> Result<Vec<Deletion>, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
+        let ids = self.inner.version_ids.clone();
         let results: Vec<(Deletion, Option<Removed>)> = self
             .inner
             .db
@@ -873,7 +887,7 @@ impl Store {
                 let state = bucket_state(&tx, bucket_id, &uuid)?;
                 let results = targets
                     .iter()
-                    .map(|(key, sel)| delete_version(&tx, bucket_id, state, key, sel))
+                    .map(|(key, sel)| delete_version(&tx, &ids, bucket_id, state, key, sel))
                     .collect::<Result<Vec<_>, _>>()?;
                 tx.commit()?;
                 Ok(results)

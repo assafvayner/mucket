@@ -695,8 +695,8 @@ async fn reader_of_deleted_version_finishes() {
     let bodies = vec![vec![1; 64 << 10], vec![2; 64 << 10], vec![3; 64 << 10]];
     let m1 = multipart(&s, &b, "k", &bodies).await;
     let v2 = put(&s, &b, "k", b"second").await;
-    let m1_sel = VersionSelector::parse(Some(&m1.version_id)).unwrap();
-    let v2_sel = VersionSelector::parse(Some(&v2.version_id)).unwrap();
+    let m1_sel = s.version_selector(Some(&m1.version_id)).unwrap();
+    let v2_sel = s.version_selector(Some(&v2.version_id)).unwrap();
     let (r1_version, r1) = s.get_object(&b, "k", &m1_sel).await.unwrap();
     let (r2_version, r2) = s.get_object(&b, "k", &v2_sel).await.unwrap();
     s.delete_object(&b, "k", &m1_sel).await.unwrap();
@@ -717,7 +717,7 @@ async fn reader_of_deleted_version_finishes() {
 }
 
 async fn read_version(s: &Store, b: &Bucket, key: &str, id: &str) -> Vec<u8> {
-    let sel = VersionSelector::parse(Some(id)).unwrap();
+    let sel = s.version_selector(Some(id)).unwrap();
     let (v, reader) = s.get_object(b, key, &sel).await.unwrap();
     collect(reader, 0..v.size, 64 << 10).await
 }
@@ -744,7 +744,7 @@ async fn pinned_noncurrent_version_deleted_before_crash_is_collected() {
             .collect();
         assert_eq!(m_files.len(), 2);
         let v3 = put(&s, &b, "k", b"v3").await.version_id;
-        let sel = VersionSelector::parse(Some(&m)).unwrap();
+        let sel = s.version_selector(Some(&m)).unwrap();
         let (_, reader) = s.get_object(&b, "k", &sel).await.unwrap();
         assert_eq!(
             s.delete_object(&b, "k", &sel).await.unwrap(),
@@ -759,7 +759,7 @@ async fn pinned_noncurrent_version_deleted_before_crash_is_collected() {
         (b, v1, m, v3, m_files)
     };
     let s = open_with_grace(d.path());
-    let sel = VersionSelector::parse(Some(&m)).unwrap();
+    let sel = s.version_selector(Some(&m)).unwrap();
     assert!(matches!(
         s.head_object(&b, "k", &sel).await,
         Err(StoreError::NoSuchVersion)

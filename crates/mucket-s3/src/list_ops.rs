@@ -269,7 +269,7 @@ pub(crate) async fn list_object_versions(
                 "A version-id marker cannot be specified without a key marker."
             ));
         }
-        selector(Some(marker))?;
+        selector(&s3.store, Some(marker))?;
     }
     let bucket = s3
         .store

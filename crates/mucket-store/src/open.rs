@@ -6,12 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::db::Db;
 use crate::error::StoreError;
 use crate::reader::ReadPins;
 use crate::schema::{FORMAT_VERSION, SCHEMA, schema_id};
+use crate::version_id::VersionIdKey;
+
+const VERSION_ID_KEY: &str = "version_id_key";
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
@@ -39,6 +42,7 @@ pub(crate) struct Inner {
     pub(crate) db: Db,
     pub(crate) list_rows_fetched: AtomicU64,
     pub(crate) pins: Arc<ReadPins>,
+    pub(crate) version_ids: VersionIdKey,
     _lock: File,
 }
 
@@ -61,7 +65,7 @@ impl Store {
 
         let db_path = data_dir.join("meta.sqlite");
         let conn = Connection::open(&db_path)?;
-        init_db(&conn, &opts)?;
+        let version_ids = init_db(&conn, &opts)?;
         let db = Db::new(conn, &db_path)?;
 
         empty_dir(&tmp)?;
@@ -78,6 +82,7 @@ impl Store {
                 db,
                 list_rows_fetched: AtomicU64::new(0),
                 pins: Arc::new(ReadPins::new(data_dir.to_path_buf())),
+                version_ids,
                 _lock: lock,
             }),
         })
@@ -104,7 +109,7 @@ fn not_writable(data_dir: &Path, e: std::io::Error) -> StoreError {
     }
 }
 
-fn init_db(conn: &Connection, opts: &StoreOptions) -> Result<(), StoreError> {
+fn init_db(conn: &Connection, opts: &StoreOptions) -> Result<VersionIdKey, StoreError> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let has_tables: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table')",
@@ -131,13 +136,35 @@ fn init_db(conn: &Connection, opts: &StoreOptions) -> Result<(), StoreError> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
 
     if fresh {
-        conn.execute_batch(&format!(
-            "BEGIN;\n{SCHEMA}\nPRAGMA user_version = {FORMAT_VERSION};\n\
-             PRAGMA application_id = {};\nCOMMIT;",
+        let key = VersionIdKey::generate()?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(SCHEMA)?;
+        tx.execute(
+            "INSERT INTO secrets (name, value) VALUES (?1, ?2)",
+            params![VERSION_ID_KEY, key.as_bytes()],
+        )?;
+        tx.execute_batch(&format!(
+            "PRAGMA user_version = {FORMAT_VERSION};\nPRAGMA application_id = {};",
             schema_id()
         ))?;
+        tx.commit()?;
     }
-    Ok(())
+    let stored: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT value FROM secrets WHERE name = ?1",
+            [VERSION_ID_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    stored
+        .as_deref()
+        .and_then(VersionIdKey::from_bytes)
+        .ok_or_else(|| {
+            StoreError::Io(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "data directory has no valid version id key",
+            ))
+        })
 }
 
 fn empty_dir(dir: &Path) -> Result<(), StoreError> {

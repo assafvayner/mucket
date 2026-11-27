@@ -9,7 +9,7 @@ use crate::error::StoreError;
 use crate::list::{find, row_key, start_after_cursor, successor};
 use crate::object::{COLUMNS, ObjectVersion, from_row};
 use crate::open::Store;
-use crate::version_id::{NULL_VERSION_ID, version_seq};
+use crate::version_id::{NULL_VERSION_ID, VersionIdKey};
 
 const FIRST_BATCH: usize = 2;
 const MAX_BATCH: usize = 256;
@@ -179,7 +179,11 @@ enum Start {
     From(Vec<u8>),
 }
 
-fn start(q: &VersionListQuery, delimiter: Option<&str>) -> Result<Start, StoreError> {
+fn start(
+    ids: &VersionIdKey,
+    q: &VersionListQuery,
+    delimiter: Option<&str>,
+) -> Result<Start, StoreError> {
     let Some(key_marker) = &q.key_marker else {
         return Ok(Start::From(Vec::new()));
     };
@@ -188,7 +192,7 @@ fn start(q: &VersionListQuery, delimiter: Option<&str>) -> Result<Start, StoreEr
         Some(_) if cursor.inclusive => None,
         Some(NULL_VERSION_ID) => Some(VersionMarker::Null),
         Some(id) => Some(VersionMarker::Seq(
-            version_seq(id).ok_or(StoreError::InvalidVersionId)?,
+            ids.version_seq(id).ok_or(StoreError::InvalidVersionId)?,
         )),
         None => None,
     };
@@ -242,7 +246,7 @@ impl Store {
         q: VersionListQuery,
     ) -> Result<VersionListPage, StoreError> {
         let delimiter = q.delimiter.clone().filter(|d| !d.is_empty());
-        let start = start(&q, delimiter.as_deref())?;
+        let start = start(&self.inner.version_ids, &q, delimiter.as_deref())?;
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let (page, fetched) = self
