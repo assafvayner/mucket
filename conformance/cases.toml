@@ -423,7 +423,7 @@ verified = false
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = false
 
-# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html (sources the 1024-byte key limit only; the per-key KeyTooLongError code in DeleteObjects is unverified)
 [delete_objects_key_too_long_is_a_per_key_error]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = false
@@ -431,4 +431,4 @@ verified = false
 [delete_objects_unsupported_inputs_are_501]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = false
-deviation = "delete-objects-unsupported-inputs: Mucket answers 501 NotImplemented for DeleteObjects entries with VersionId, ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them"
+deviation = "delete-objects-unsupported-inputs: Mucket answers 501 NotImplemented for DeleteObjects entries with VersionId, ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention, x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them"

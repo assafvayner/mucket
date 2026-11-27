@@ -280,6 +280,7 @@ async fn delete_objects_unsupported_inputs_are_501() {
         ("x-amz-mfa", "123456 654321"),
         ("x-amz-bypass-governance-retention", "true"),
         ("x-amz-request-payer", "requester"),
+        ("x-amz-expected-bucket-owner", "123456789012"),
     ] {
         results.push((name, raw_delete(&t, &bucket, &body, &[(name, value)]).await));
     }
