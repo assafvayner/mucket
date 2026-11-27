@@ -267,6 +267,16 @@ fn parse_algorithm(name: &str, invalid: impl FnOnce() -> s3s::S3Error) -> S3Resu
     Err(invalid())
 }
 
+/// The algorithm named by `x-amz-checksum-algorithm`.
+pub(crate) fn requested_algorithm(name: &str) -> S3Result<Algo> {
+    parse_algorithm(name, || {
+        s3_error!(
+            InvalidRequest,
+            "Value for x-amz-checksum-algorithm header is invalid."
+        )
+    })
+}
+
 /// The checksum algorithm and type of a new multipart upload, from `x-amz-checksum-algorithm`
 /// and `x-amz-checksum-type`. The type defaults to FULL_OBJECT for CRC64NVME, else COMPOSITE.
 pub fn multipart_checksum(
@@ -282,12 +292,7 @@ pub fn multipart_checksum(
             None => Ok(None),
         };
     };
-    let algo = parse_algorithm(algorithm, || {
-        s3_error!(
-            InvalidRequest,
-            "Value for x-amz-checksum-algorithm header is invalid."
-        )
-    })?;
+    let algo = requested_algorithm(algorithm)?;
     let kind = match kind {
         None if algo == Algo::Crc64Nvme => ChecksumKind::FullObject,
         None => ChecksumKind::Composite,

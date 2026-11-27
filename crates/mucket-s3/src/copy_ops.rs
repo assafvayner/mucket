@@ -1,0 +1,433 @@
+use std::ops::Range;
+
+use mucket_store::{
+    Bucket, ChecksumKind, ObjectMeta, ObjectReader, ObjectVersion, Store, StoredChecksum,
+    WriteCondition,
+};
+use s3s::dto::{
+    CopyObjectInput, CopyObjectOutput, CopyObjectResult, CopySource, ETag, ETagCondition,
+    MetadataDirective, TaggingDirective, Timestamp,
+};
+use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
+
+use crate::MucketS3;
+use crate::checksum::{Algo, requested_algorithm, set_output_checksum};
+use crate::error::to_s3_error;
+use crate::object_headers::{
+    Conditionals, ObjectHeaders, Precondition, last_modified, stored_algo, whole_seconds,
+};
+use crate::object_ops::{
+    Ingested, MAX_KEY_LEN, READ_CHUNK, header_tags, ingest_stream, object_meta,
+};
+use crate::storage_class::stored_storage_class;
+use crate::unsupported::{check_copy_object, check_copy_source};
+
+pub(crate) const MAX_COPY_SOURCE_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+
+/// The `x-amz-copy-source-if-*` headers of a copy.
+pub(crate) struct CopySourceConditions<'a> {
+    pub if_match: Option<&'a ETagCondition>,
+    pub if_none_match: Option<&'a ETagCondition>,
+    pub if_modified_since: Option<&'a Timestamp>,
+    pub if_unmodified_since: Option<&'a Timestamp>,
+}
+
+fn condition_value(condition: &ETagCondition) -> &str {
+    match condition {
+        ETagCondition::Any => "*",
+        ETagCondition::ETag(etag) => etag.value(),
+    }
+}
+
+impl CopySourceConditions<'_> {
+    /// Evaluates the conditions against the source version that is copied, in S3's order
+    /// ([`Conditionals::evaluate`]); any failure, including a "not modified", is 412.
+    pub(crate) fn check(&self, version: &ObjectVersion) -> S3Result<()> {
+        let conditionals = Conditionals {
+            if_match: self.if_match.map(condition_value),
+            if_none_match: self.if_none_match.map(condition_value),
+            if_modified_since: self.if_modified_since,
+            if_unmodified_since: self.if_unmodified_since,
+        };
+        match conditionals.evaluate(&version.etag, &last_modified(version)) {
+            Precondition::Proceed => Ok(()),
+            Precondition::NotModified | Precondition::Failed => Err(s3_error!(PreconditionFailed)),
+        }
+    }
+}
+
+/// The current version of a copy source, opened: the reader holds the bytes (open file or read
+/// pin) until it is dropped, whatever happens to the key meanwhile.
+pub(crate) struct CopySourceObject {
+    pub bucket: Bucket,
+    pub version: ObjectVersion,
+    pub reader: ObjectReader,
+}
+
+/// The bucket and key of `x-amz-copy-source`; a versionId or an ARN is 501.
+pub(crate) fn copy_source_location(source: &CopySource) -> S3Result<(&str, &str)> {
+    check_copy_source(source)?;
+    match source {
+        CopySource::Bucket { bucket, key, .. } => Ok((bucket, key)),
+        CopySource::AccessPoint { .. } | CopySource::Outpost { .. } => {
+            Err(s3_error!(NotImplemented))
+        }
+    }
+}
+
+/// Opens the copy source and evaluates `conds` against the opened version.
+pub(crate) async fn open_copy_source(
+    s3: &MucketS3,
+    source: &CopySource,
+    conds: CopySourceConditions<'_>,
+) -> S3Result<CopySourceObject> {
+    let (bucket, key) = copy_source_location(source)?;
+    let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
+    let (version, reader) = s3
+        .store
+        .get_object(&bucket, key)
+        .await
+        .map_err(to_s3_error)?;
+    conds.check(&version)?;
+    Ok(CopySourceObject {
+        bucket,
+        version,
+        reader,
+    })
+}
+
+pub(crate) fn check_copy_source_size(size: u64) -> S3Result<()> {
+    if size > MAX_COPY_SOURCE_SIZE {
+        return Err(s3_error!(
+            InvalidRequest,
+            "The specified copy source is larger than the maximum allowable size for a copy source: {MAX_COPY_SOURCE_SIZE}"
+        ));
+    }
+    Ok(())
+}
+
+/// Streams `range` of an opened source into a new pending blob, computing MD5, CRC64NVME and
+/// `algo` on the way.
+pub(crate) async fn ingest_copy(
+    store: &Store,
+    reader: ObjectReader,
+    range: Range<u64>,
+    algo: Option<Algo>,
+) -> S3Result<Ingested> {
+    ingest_stream(
+        store,
+        reader.into_stream(range, READ_CHUNK),
+        algo,
+        S3Error::internal_error,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Directive {
+    Copy,
+    Replace,
+}
+
+fn directive(value: Option<&str>, copy: &str, replace: &str, unknown: &str) -> S3Result<Directive> {
+    match value {
+        None => Ok(Directive::Copy),
+        Some(v) if v == copy => Ok(Directive::Copy),
+        Some(v) if v == replace => Ok(Directive::Replace),
+        Some(_) => Err(s3_error!(InvalidArgument, "{unknown}")),
+    }
+}
+
+pub(crate) async fn copy_object(
+    s3: &MucketS3,
+    req: S3Request<CopyObjectInput>,
+) -> S3Result<S3Response<CopyObjectOutput>> {
+    let mut input = req.input;
+    check_copy_object(&input)?;
+    check_copy_source(&input.copy_source)?;
+    let metadata = directive(
+        input
+            .metadata_directive
+            .as_ref()
+            .map(MetadataDirective::as_str),
+        MetadataDirective::COPY,
+        MetadataDirective::REPLACE,
+        "Unknown metadata directive.",
+    )?;
+    let tagging = directive(
+        input
+            .tagging_directive
+            .as_ref()
+            .map(TaggingDirective::as_str),
+        TaggingDirective::COPY,
+        TaggingDirective::REPLACE,
+        "Unknown tagging directive.",
+    )?;
+    let storage_class = stored_storage_class(input.storage_class.as_ref())?;
+    let requested = input
+        .checksum_algorithm
+        .as_ref()
+        .map(|a| requested_algorithm(a.as_str()))
+        .transpose()?;
+    let replaced_tags = match tagging {
+        Directive::Replace => Some(header_tags(input.tagging.as_deref())?),
+        Directive::Copy => None,
+    };
+    let bucket = s3
+        .store
+        .get_bucket(&input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+    if input.key.len() > MAX_KEY_LEN {
+        return Err(s3_error!(KeyTooLongError));
+    }
+
+    let source = open_copy_source(
+        s3,
+        &input.copy_source,
+        CopySourceConditions {
+            if_match: input.copy_source_if_match.as_ref(),
+            if_none_match: input.copy_source_if_none_match.as_ref(),
+            if_modified_since: input.copy_source_if_modified_since.as_ref(),
+            if_unmodified_since: input.copy_source_if_unmodified_since.as_ref(),
+        },
+    )
+    .await?;
+    check_copy_source_size(source.version.size)?;
+    let unchanged = metadata == Directive::Copy
+        && input.storage_class.is_none()
+        && input.server_side_encryption.is_none()
+        && input.checksum_algorithm.is_none();
+    if unchanged && source.bucket.id == bucket.id && source.version.key == input.key {
+        return Err(s3_error!(
+            InvalidRequest,
+            "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes."
+        ));
+    }
+
+    let algo = match requested {
+        Some(algo) => algo,
+        None => source
+            .version
+            .meta
+            .checksum
+            .as_ref()
+            .map(stored_algo)
+            .transpose()?
+            .unwrap_or(Algo::Crc64Nvme),
+    };
+    let tags = replaced_tags.unwrap_or_else(|| source.version.meta.tags.clone());
+    let mut meta = match metadata {
+        Directive::Replace => object_meta!(input, storage_class, tags),
+        Directive::Copy => ObjectMeta {
+            content_type: source.version.meta.content_type.clone(),
+            headers: source.version.meta.headers.clone(),
+            user_meta: source.version.meta.user_meta.clone(),
+            checksum: None,
+            storage_class,
+            tags,
+        },
+    };
+    let size = source.version.size;
+    let Ingested { blob, checksum, .. } =
+        ingest_copy(&s3.store, source.reader, 0..size, Some(algo)).await?;
+    let (algo, value) = checksum.ok_or_else(|| {
+        S3Error::internal_error(std::io::Error::other("copy computed no checksum"))
+    })?;
+    meta.checksum = Some(StoredChecksum {
+        algo: algo.s3_name().to_owned(),
+        value: value.clone(),
+        kind: ChecksumKind::FullObject,
+    });
+    let version = s3
+        .store
+        .put_object_if(&bucket, &input.key, blob, meta, WriteCondition::Always)
+        .await
+        .map_err(to_s3_error)?;
+    tracing::debug!(
+        source_bucket = %source.bucket.name,
+        source_key = %source.version.key,
+        bucket = %input.bucket,
+        key = %input.key,
+        size,
+        "object copied"
+    );
+
+    let mut result = CopyObjectResult {
+        e_tag: Some(ETag::Strong(version.etag.clone())),
+        last_modified: Some(whole_seconds(version.last_modified)),
+        ..Default::default()
+    };
+    set_output_checksum!(result, algo, value, ChecksumKind::FullObject);
+    Ok(S3Response::new(CopyObjectOutput {
+        copy_object_result: Some(result),
+        server_side_encryption: Some(ObjectHeaders::sse_s3()),
+        ..Default::default()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use futures_util::TryStreamExt as _;
+    use mucket_store::{Completion, NewPart, StoreOptions};
+
+    use super::*;
+
+    #[test]
+    fn copy_source_size_limit() {
+        check_copy_source_size(5_368_709_120).unwrap();
+        let err = check_copy_source_size(5_368_709_121).unwrap_err();
+        assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidRequest);
+        assert_eq!(
+            err.message(),
+            Some(
+                "The specified copy source is larger than the maximum allowable size for a copy source: 5368709120"
+            )
+        );
+    }
+
+    async fn blob(store: &Store, bytes: &[u8]) -> mucket_store::PendingBlob {
+        let mut writer = store.begin_blob().await.unwrap();
+        writer.write(bytes).await.unwrap();
+        writer.finish().await.unwrap()
+    }
+
+    async fn multipart(store: &Store, bucket: &Bucket, key: &str, bodies: &[Vec<u8>]) {
+        let upload = store
+            .create_upload(bucket, key, ObjectMeta::default(), None)
+            .await
+            .unwrap();
+        let mut parts = Vec::new();
+        for (n, body) in (1..).zip(bodies) {
+            let part = NewPart {
+                blob: blob(store, body).await,
+                checksum: None,
+                crc64nvme: String::new(),
+            };
+            let info = store
+                .upload_part(bucket, key, &upload.upload_id, n, part)
+                .await
+                .unwrap();
+            parts.push((n, info.etag));
+        }
+        let completion = Completion {
+            parts,
+            etag: format!("test-{}", bodies.len()),
+            checksum: None,
+            cond: WriteCondition::Always,
+            min_part_size: 0,
+        };
+        store
+            .complete_upload(bucket, key, &upload.upload_id, completion)
+            .await
+            .unwrap();
+    }
+
+    async fn read_all(store: &Store, bucket: &Bucket, key: &str) -> Vec<u8> {
+        let (version, reader) = store.get_object(bucket, key).await.unwrap();
+        let chunks: Vec<_> = reader
+            .into_stream(0..version.size, 7)
+            .try_collect()
+            .await
+            .unwrap();
+        chunks.concat()
+    }
+
+    fn no_conditions() -> CopySourceConditions<'static> {
+        CopySourceConditions {
+            if_match: None,
+            if_none_match: None,
+            if_modified_since: None,
+            if_unmodified_since: None,
+        }
+    }
+
+    /// The source is opened, then overwritten, deleted and its bucket removed before a byte is
+    /// copied: the copy still gets the opened version's bytes, then the source's files go.
+    #[tokio::test]
+    async fn copy_survives_concurrent_source_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let s3 = MucketS3::new(store.clone(), "us-east-1".to_owned());
+        let src = store.create_bucket("src").await.unwrap();
+        let dst = store.create_bucket("dst").await.unwrap();
+        let bodies = vec![vec![0x01; 300_000], vec![0x02; 5], vec![0x03; 70_000]];
+        multipart(&store, &src, "mp", &bodies).await;
+        store
+            .put_object(
+                &src,
+                "single",
+                blob(&store, b"single blob").await,
+                ObjectMeta::default(),
+            )
+            .await
+            .unwrap();
+
+        let mut opened = Vec::new();
+        for key in ["mp", "single"] {
+            let source = CopySource::Bucket {
+                bucket: "src".into(),
+                key: key.into(),
+                version_id: None,
+            };
+            opened.push((
+                key,
+                open_copy_source(&s3, &source, no_conditions())
+                    .await
+                    .unwrap(),
+            ));
+        }
+        for key in ["mp", "single"] {
+            store
+                .put_object(
+                    &src,
+                    key,
+                    blob(&store, b"replacement").await,
+                    ObjectMeta::default(),
+                )
+                .await
+                .unwrap();
+            assert!(store.delete_object(&src, key).await.unwrap());
+        }
+        store.delete_bucket("src").await.unwrap();
+
+        for (key, source) in opened {
+            let size = source.version.size;
+            let ingested = ingest_copy(&store, source.reader, 0..size, Some(Algo::Crc32))
+                .await
+                .unwrap();
+            store
+                .put_object(&dst, key, ingested.blob, ObjectMeta::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(read_all(&store, &dst, "mp").await, bodies.concat());
+        assert_eq!(read_all(&store, &dst, "single").await, b"single blob");
+        let src_dir = dir.path().join("blobs").join(&src.uuid);
+        let mut left = walk(&src_dir);
+        for _ in 0..100 {
+            if left.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            left = walk(&src_dir);
+        }
+        assert!(left.is_empty(), "source blobs left behind: {left:?}");
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(walk(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out
+    }
+}

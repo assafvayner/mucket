@@ -1,6 +1,6 @@
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{ObjectStorageClass, StorageClass};
-use conformance::{Target, case, get_body};
+use conformance::{RawResponse, Target, case, get_body};
 use http::{Method, StatusCode};
 
 const CLASSES: [&str; 8] = [
@@ -164,5 +164,66 @@ async fn archive_class_read_current_behavior() {
             Some("NotImplemented"),
             "{class}"
         );
+    }
+}
+
+/// Puts `class` as an object of that storage class and copies it to `<class>-copy`.
+async fn copy_archived(t: &Target, bucket: &str, class: &str) -> RawResponse {
+    put_with_class(t, bucket, class, class).await;
+    t.raw()
+        .request(Method::PUT, &format!("/{bucket}/{class}-copy"))
+        .header("x-amz-copy-source", &format!("{bucket}/{class}"))
+        .send()
+        .await
+}
+
+#[tokio::test]
+async fn copy_from_archive_class_is_invalid_object_state() {
+    // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+    let t = case("copy_from_archive_class_is_invalid_object_state").await;
+    if !t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let mut results = Vec::new();
+    for class in ARCHIVE {
+        results.push((class, copy_archived(&t, &bucket, class).await));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (class, copy) in results {
+        assert_eq!(copy.status, StatusCode::FORBIDDEN, "{class}");
+        assert_eq!(
+            copy.error_code().as_deref(),
+            Some("InvalidObjectState"),
+            "{class}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn copy_from_archive_class_current_behavior() {
+    let t = case("copy_from_archive_class_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let mut results = Vec::new();
+    for class in ARCHIVE {
+        let copy = copy_archived(&t, &bucket, class).await;
+        let body = get_body(&t, &bucket, &format!("{class}-copy")).await;
+        let head = t
+            .raw()
+            .request(Method::HEAD, &format!("/{bucket}/{class}-copy"))
+            .send()
+            .await;
+        results.push((class, copy, body, head));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (class, copy, body, head) in results {
+        assert_eq!(copy.status, StatusCode::OK, "{class}");
+        assert_eq!(body, BODY, "{class}");
+        assert_eq!(head.header("x-amz-storage-class"), None, "{class}");
     }
 }

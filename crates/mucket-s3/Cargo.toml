@@ -17,5 +17,9 @@ tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-util.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
 [lints]
 workspace = true

@@ -778,3 +778,64 @@ deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "AbortMultipartUpload"]
 verified = false
 deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+[copy_copies_bytes_metadata_and_tags]
+ops = ["PutObject", "CopyObject", "GetObject", "HeadObject", "GetObjectTagging"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+[metadata_directive_replace]
+ops = ["PutObject", "CopyObject", "GetObject", "HeadObject"]
+verified = false
+
+# unverified: x-amz-tagging is ignored under the default COPY tagging directive; REPLACE without x-amz-tagging leaves no tags; an unknown tagging directive is 400 InvalidArgument
+[tagging_directive]
+ops = ["PutObject", "CopyObject", "GetObjectTagging"]
+verified = false
+
+# source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py
+# unverified: 200 for a copy to itself that only sets x-amz-storage-class or x-amz-server-side-encryption (inferred from the error message)
+[copy_to_self]
+ops = ["PutObject", "CopyObject", "GetObject", "HeadObject"]
+verified = false
+
+# unverified: a copy of a multipart object is a single object whose ETag is the MD5 of its bytes (no -N suffix)
+[copy_multipart_source]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "CopyObject", "GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+[copy_source_conditionals]
+ops = ["PutObject", "CopyObject", "HeadObject"]
+verified = false
+
+# unverified: 404 NoSuchKey and NoSuchBucket for a missing copy source; 400 InvalidArgument for an x-amz-copy-source without a key
+[copy_missing_source]
+ops = ["CopyObject"]
+verified = false
+
+[copy_awkward_source_key]
+ops = ["PutObject", "CopyObject", "GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+[copy_checksum_algorithm]
+ops = ["PutObject", "CopyObject"]
+verified = false
+
+[copy_unsupported_inputs_are_501]
+ops = ["PutObject", "CopyObject", "HeadObject"]
+verified = false
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject for a versionId or an access point or Outposts ARN in x-amz-copy-source, SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), SSE-C and copy-source SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner, x-amz-request-payer, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+[copy_from_archive_class_is_invalid_object_state]
+ops = ["PutObject", "CopyObject"]
+verified = false
+deviation = "storage-class-archive-readable: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first"
+
+[copy_from_archive_class_current_behavior]
+ops = ["PutObject", "CopyObject", "GetObject", "HeadObject"]
+verified = false
+deviation = "storage-class-archive-readable: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first"

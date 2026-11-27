@@ -1,11 +1,11 @@
 use http::HeaderMap;
 use s3s::dto::{
-    AbortMultipartUploadInput, CompleteMultipartUploadInput, CreateMultipartUploadInput,
-    DeleteBucketTaggingInput, DeleteObjectInput, DeleteObjectTaggingInput, DeleteObjectsInput,
-    GetBucketTaggingInput, GetObjectAttributesInput, GetObjectInput, GetObjectTaggingInput,
-    HeadObjectInput, ListMultipartUploadsInput, ListObjectsInput, ListObjectsV2Input,
-    ListPartsInput, ObjectCannedACL, PutBucketTaggingInput, PutObjectInput, PutObjectTaggingInput,
-    ServerSideEncryption, UploadPartInput,
+    AbortMultipartUploadInput, AnnotationDirective, CompleteMultipartUploadInput, CopyObjectInput,
+    CopySource, CreateMultipartUploadInput, DeleteBucketTaggingInput, DeleteObjectInput,
+    DeleteObjectTaggingInput, DeleteObjectsInput, GetBucketTaggingInput, GetObjectAttributesInput,
+    GetObjectInput, GetObjectTaggingInput, HeadObjectInput, ListMultipartUploadsInput,
+    ListObjectsInput, ListObjectsV2Input, ListPartsInput, ObjectCannedACL, PutBucketTaggingInput,
+    PutObjectInput, PutObjectTaggingInput, ServerSideEncryption, UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
 
@@ -98,6 +98,42 @@ pub fn check_put_object(input: &PutObjectInput) -> S3Result<()> {
 
 pub fn check_create_multipart_upload(input: &CreateMultipartUploadInput) -> S3Result<()> {
     check_object_write_input!(input)
+}
+
+pub fn check_copy_object(input: &CopyObjectInput) -> S3Result<()> {
+    check_object_write_input!(input)?;
+    reject_expected_owner(input.expected_source_bucket_owner.as_ref())?;
+    reject(
+        input.copy_source_sse_customer_algorithm.is_some()
+            || input.copy_source_sse_customer_key.is_some()
+            || input.copy_source_sse_customer_key_md5.is_some(),
+        "x-amz-copy-source-server-side-encryption-customer-*",
+    )?;
+    reject(input.if_match.is_some(), "If-Match")?;
+    reject(input.if_none_match.is_some(), "If-None-Match")?;
+    reject(
+        input.annotation_directive.as_ref().is_some_and(|d| {
+            d.as_str() != AnnotationDirective::COPY && d.as_str() != AnnotationDirective::EXCLUDE
+        }),
+        "x-amz-object-annotation-directive other than COPY or EXCLUDE",
+    )
+}
+
+/// A copy source other than a plain `bucket/key` of the current version.
+pub fn check_copy_source(source: &CopySource) -> S3Result<()> {
+    match source {
+        CopySource::Bucket { version_id, .. } => {
+            reject(version_id.is_some(), "versionId in x-amz-copy-source")
+        }
+        CopySource::AccessPoint { .. } => Err(s3_error!(
+            NotImplemented,
+            "access point ARNs in x-amz-copy-source are not supported"
+        )),
+        CopySource::Outpost { .. } => Err(s3_error!(
+            NotImplemented,
+            "Outposts ARNs in x-amz-copy-source are not supported"
+        )),
+    }
 }
 
 macro_rules! reject_sse_c {

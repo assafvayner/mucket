@@ -8,7 +8,7 @@ pub enum Support {
 pub const OP_TABLE: &[(&str, Support)] = &[
     ("AbortMultipartUpload", Support::Implemented),
     ("CompleteMultipartUpload", Support::Implemented),
-    ("CopyObject", Support::NotImplemented),
+    ("CopyObject", Support::Implemented),
     ("CreateBucket", Support::Implemented),
     ("CreateBucketMetadataConfiguration", Support::NotImplemented),
     (
@@ -231,6 +231,7 @@ mod tests {
             "ListMultipartUploads",
             "CompleteMultipartUpload",
             "GetObjectAttributes",
+            "CopyObject",
         ] {
             assert_eq!(support(op), Some(Support::Implemented), "{op}");
         }
