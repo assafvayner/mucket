@@ -15,7 +15,9 @@ CREATE TABLE buckets (
   created_ms INTEGER NOT NULL,
   versioning TEXT NOT NULL DEFAULT 'unversioned'
     CHECK (versioning IN ('unversioned', 'enabled', 'suspended')),
-  tags TEXT
+  tags TEXT,
+  policy TEXT,
+  public_access_block INTEGER
 );
 CREATE TABLE versions (
   bucket_id INTEGER NOT NULL REFERENCES buckets(id),
@@ -84,4 +86,54 @@ CREATE INDEX parts_blob ON parts (blob_id);
 CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 INSERT INTO counters VALUES ('seq', 0);
 CREATE TABLE secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  unique_id TEXT NOT NULL UNIQUE,
+  created_ms INTEGER NOT NULL
+);
+CREATE TABLE access_keys (
+  access_key_id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  secret_key TEXT NOT NULL,
+  created_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX access_keys_user ON access_keys (user_id);
+CREATE TABLE user_policies (
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  name TEXT NOT NULL,
+  document TEXT NOT NULL,
+  PRIMARY KEY (user_id, name)
+) WITHOUT ROWID;
+CREATE TABLE roles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  unique_id TEXT NOT NULL UNIQUE,
+  trust_policy TEXT NOT NULL,
+  description TEXT,
+  max_session_secs INTEGER NOT NULL,
+  created_ms INTEGER NOT NULL
+);
+CREATE TABLE role_policies (
+  role_id INTEGER NOT NULL REFERENCES roles(id),
+  name TEXT NOT NULL,
+  document TEXT NOT NULL,
+  PRIMARY KEY (role_id, name)
+) WITHOUT ROWID;
+CREATE TABLE sts_sessions (
+  access_key_id TEXT PRIMARY KEY,
+  secret_key TEXT NOT NULL,
+  token_sha256 BLOB NOT NULL,
+  expires_ms INTEGER NOT NULL,
+  created_ms INTEGER NOT NULL,
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  role_id INTEGER REFERENCES roles(id) ON DELETE CASCADE,
+  session_name TEXT,
+  session_policy TEXT,
+  CHECK ((user_id IS NULL) <> (role_id IS NULL)),
+  CHECK ((role_id IS NULL) = (session_name IS NULL))
+) WITHOUT ROWID;
+CREATE INDEX sts_sessions_expiry ON sts_sessions (expires_ms);
+CREATE INDEX sts_sessions_user ON sts_sessions (user_id) WHERE user_id IS NOT NULL;
+CREATE INDEX sts_sessions_role ON sts_sessions (role_id) WHERE role_id IS NOT NULL;
 ";

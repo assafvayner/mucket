@@ -2,6 +2,7 @@ mod blob;
 mod bucket;
 mod db;
 mod error;
+mod iam;
 mod list;
 mod list_versions;
 mod multipart;
@@ -12,8 +13,12 @@ mod schema;
 mod version_id;
 
 pub use blob::{BlobWriter, GcReport, PendingBlob};
-pub use bucket::{Bucket, Versioning};
+pub use bucket::{Bucket, PublicAccessBlock, Versioning};
 pub use error::StoreError;
+pub use iam::{
+    AccessKeyInfo, Credential, CredentialOwner, Entity, IamRole, IamUser, NewRole, NewSession,
+    Page, SessionInfo, SessionOwner,
+};
 pub use list::{ListPage, ListQuery};
 pub use list_versions::{VersionListPage, VersionListQuery};
 pub use multipart::{

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::ErrorKind;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Type;
@@ -37,6 +38,39 @@ impl Versioning {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PublicAccessBlock {
+    pub block_public_acls: bool,
+    pub ignore_public_acls: bool,
+    pub block_public_policy: bool,
+    pub restrict_public_buckets: bool,
+}
+
+impl PublicAccessBlock {
+    pub const ALL: Self = Self {
+        block_public_acls: true,
+        ignore_public_acls: true,
+        block_public_policy: true,
+        restrict_public_buckets: true,
+    };
+
+    fn to_bits(self) -> i64 {
+        i64::from(self.block_public_acls)
+            | i64::from(self.ignore_public_acls) << 1
+            | i64::from(self.block_public_policy) << 2
+            | i64::from(self.restrict_public_buckets) << 3
+    }
+
+    fn from_bits(bits: i64) -> Option<Self> {
+        (0..16).contains(&bits).then_some(Self {
+            block_public_acls: bits & 1 != 0,
+            ignore_public_acls: bits & 2 != 0,
+            block_public_policy: bits & 4 != 0,
+            restrict_public_buckets: bits & 8 != 0,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Bucket {
     pub id: i64,
@@ -45,9 +79,13 @@ pub struct Bucket {
     pub created: SystemTime,
     /// Versioning state as of the read that produced this handle.
     pub versioning: Versioning,
+    /// Bucket policy document as of the read.
+    pub policy: Option<Arc<str>>,
+    /// Public access block configuration as of the read.
+    pub public_access_block: Option<PublicAccessBlock>,
 }
 
-const COLUMNS: &str = "id, uuid, name, created_ms, versioning";
+const COLUMNS: &str = "id, uuid, name, created_ms, versioning, policy, public_access_block";
 
 fn versioning_at(row: &Row<'_>, idx: usize) -> rusqlite::Result<Versioning> {
     let s: String = row.get(idx)?;
@@ -68,6 +106,19 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Bucket> {
         name: row.get(2)?,
         created: UNIX_EPOCH + Duration::from_millis(created_ms.max(0) as u64),
         versioning: versioning_at(row, 4)?,
+        policy: row.get::<_, Option<String>>(5)?.map(Arc::from),
+        public_access_block: row
+            .get::<_, Option<i64>>(6)?
+            .map(|bits| {
+                PublicAccessBlock::from_bits(bits).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        Type::Integer,
+                        format!("invalid public access block {bits}").into(),
+                    )
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -109,7 +160,16 @@ pub(crate) fn now_ms() -> i64 {
 
 impl Store {
     pub async fn create_bucket(&self, name: &str) -> Result<Bucket, StoreError> {
+        self.create_bucket_with(name, None).await
+    }
+
+    pub async fn create_bucket_with(
+        &self,
+        name: &str,
+        public_access_block: Option<PublicAccessBlock>,
+    ) -> Result<Bucket, StoreError> {
         let name = name.to_owned();
+        let public_access_block = public_access_block.map(PublicAccessBlock::to_bits);
         let uuid = uuid::Uuid::new_v4().to_string();
         let blobs = self.inner.data_dir.join("blobs");
         let fsync = self.inner.opts.fsync;
@@ -119,8 +179,9 @@ impl Store {
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let inserted = tx.execute(
-                    "INSERT INTO buckets (uuid, name, created_ms) VALUES (?1, ?2, ?3)",
-                    params![uuid, name, now_ms()],
+                    "INSERT INTO buckets (uuid, name, created_ms, public_access_block) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![uuid, name, now_ms(), public_access_block],
                 );
                 match inserted {
                     Err(rusqlite::Error::SqliteFailure(e, _))
@@ -232,6 +293,60 @@ impl Store {
             })
             .await?;
         tracing::debug!(bucket = %bucket.name, "bucket tags set");
+        Ok(())
+    }
+
+    pub async fn set_bucket_policy(
+        &self,
+        bucket: &Bucket,
+        policy: Option<String>,
+    ) -> Result<(), StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let present = policy.is_some();
+        self.inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let updated = tx.execute(
+                    "UPDATE buckets SET policy = ?3 WHERE id = ?1 AND uuid = ?2",
+                    params![bucket_id, uuid, policy],
+                )?;
+                if updated == 0 {
+                    return Err(StoreError::NoSuchBucket);
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        tracing::info!(bucket = %bucket.name, present, "bucket policy set");
+        Ok(())
+    }
+
+    pub async fn set_public_access_block(
+        &self,
+        bucket: &Bucket,
+        config: Option<PublicAccessBlock>,
+    ) -> Result<(), StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let bits = config.map(PublicAccessBlock::to_bits);
+        self.inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let updated = tx.execute(
+                    "UPDATE buckets SET public_access_block = ?3 WHERE id = ?1 AND uuid = ?2",
+                    params![bucket_id, uuid, bits],
+                )?;
+                if updated == 0 {
+                    return Err(StoreError::NoSuchBucket);
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        tracing::info!(bucket = %bucket.name, config = ?config, "bucket public access block set");
         Ok(())
     }
 

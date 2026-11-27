@@ -40,7 +40,11 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
         | StoreError::NotWritable(..)
         | StoreError::Locked
         | StoreError::UnknownFormat { .. }
-        | StoreError::StaleSchema) => {
+        | StoreError::StaleSchema
+        | StoreError::NoSuchEntity
+        | StoreError::EntityAlreadyExists
+        | StoreError::DeleteConflict(_)
+        | StoreError::LimitExceeded) => {
             tracing::error!(error = %e, "store error");
             s3_error!(InternalError)
         }

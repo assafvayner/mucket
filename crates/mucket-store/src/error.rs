@@ -45,6 +45,14 @@ pub enum StoreError {
     MissingBlob { blob_id: String },
     #[error("invalid continuation token")]
     InvalidContinuationToken,
+    #[error("no such entity")]
+    NoSuchEntity,
+    #[error("entity already exists")]
+    EntityAlreadyExists,
+    #[error("entity still has {0}")]
+    DeleteConflict(&'static str),
+    #[error("limit exceeded")]
+    LimitExceeded,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

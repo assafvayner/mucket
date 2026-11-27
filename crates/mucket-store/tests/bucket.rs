@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use mucket_store::{ListQuery, ObjectMeta, Store, StoreError, StoreOptions, VersionSelector};
+use mucket_store::{
+    ListQuery, ObjectMeta, PublicAccessBlock, Store, StoreError, StoreOptions, VersionSelector,
+};
 
 fn open(dir: &std::path::Path) -> Store {
     Store::open(dir, StoreOptions::default()).unwrap()
@@ -220,4 +222,79 @@ async fn bucket_tags_round_trip() {
         s.set_bucket_tags(&b, None).await,
         Err(StoreError::NoSuchBucket)
     ));
+}
+
+#[tokio::test]
+async fn bucket_policy_and_public_access_block_columns() {
+    let d = tempfile::tempdir().unwrap();
+    let doc = r#"{"Version":"2012-10-17"}"#;
+    let partial = PublicAccessBlock {
+        block_public_policy: true,
+        ..PublicAccessBlock::default()
+    };
+    {
+        let s = open(d.path());
+        let a = s.create_bucket("a").await.unwrap();
+        assert_eq!(a.policy, None);
+        assert_eq!(a.public_access_block, None);
+        let locked = s
+            .create_bucket_with("locked", Some(PublicAccessBlock::ALL))
+            .await
+            .unwrap();
+        assert_eq!(locked.public_access_block, Some(PublicAccessBlock::ALL));
+        assert_eq!(
+            s.get_bucket("locked").await.unwrap().public_access_block,
+            Some(PublicAccessBlock::ALL)
+        );
+
+        s.set_bucket_policy(&a, Some(doc.to_owned())).await.unwrap();
+        assert_eq!(
+            s.get_bucket("a").await.unwrap().policy.as_deref(),
+            Some(doc)
+        );
+        s.set_bucket_policy(&a, None).await.unwrap();
+        assert_eq!(s.get_bucket("a").await.unwrap().policy, None);
+
+        s.set_public_access_block(&a, Some(partial)).await.unwrap();
+        assert_eq!(
+            s.get_bucket("a").await.unwrap().public_access_block,
+            Some(partial)
+        );
+        s.set_public_access_block(&a, None).await.unwrap();
+        assert_eq!(s.get_bucket("a").await.unwrap().public_access_block, None);
+        for bits in 0..16u8 {
+            let config = PublicAccessBlock {
+                block_public_acls: bits & 1 != 0,
+                ignore_public_acls: bits & 2 != 0,
+                block_public_policy: bits & 4 != 0,
+                restrict_public_buckets: bits & 8 != 0,
+            };
+            s.set_public_access_block(&a, Some(config)).await.unwrap();
+            assert_eq!(
+                s.get_bucket("a").await.unwrap().public_access_block,
+                Some(config),
+                "{bits}"
+            );
+        }
+
+        s.set_bucket_policy(&a, Some(doc.to_owned())).await.unwrap();
+        s.set_public_access_block(&a, Some(partial)).await.unwrap();
+        s.delete_bucket("locked").await.unwrap();
+        assert!(matches!(
+            s.set_bucket_policy(&locked, None).await,
+            Err(StoreError::NoSuchBucket)
+        ));
+        assert!(matches!(
+            s.set_public_access_block(&locked, None).await,
+            Err(StoreError::NoSuchBucket)
+        ));
+    }
+    let s = open(d.path());
+    let a = s.get_bucket("a").await.unwrap();
+    assert_eq!(a.policy.as_deref(), Some(doc));
+    assert_eq!(a.public_access_block, Some(partial));
+    assert_eq!(
+        s.list_buckets().await.unwrap()[0].policy.as_deref(),
+        Some(doc)
+    );
 }
