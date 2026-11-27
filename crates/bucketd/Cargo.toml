@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow = "1"
 base64.workspace = true
 bucketd-s3 = { path = "../bucketd-s3" }
 bucketd-store = { path = "../bucketd-store" }
@@ -16,14 +17,19 @@ quick-xml = "0.42"
 rand.workspace = true
 s3s.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "time"] }
+tokio = { workspace = true, features = ["net", "time", "signal"] }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [dev-dependencies]
+aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
 http-body-util = "0.1"
-tokio = { workspace = true, features = ["macros", "rt"] }
+nix = { version = "0.31", features = ["signal"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "io-util"] }
 
 [lints]
 workspace = true

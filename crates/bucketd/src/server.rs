@@ -18,6 +18,7 @@ use s3s::host::{DomainError, SingleDomain};
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, HttpError, HttpResponse};
 use tokio::net::TcpListener;
+use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
 use crate::config::Config;
@@ -25,7 +26,8 @@ use crate::request_id::stamp_error_body;
 
 const HEALTH_PATH: &str = "/-/health";
 const REQUEST_ID_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -101,35 +103,50 @@ impl Server {
         self,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServerError> {
+        let Server {
+            listener,
+            local_addr,
+            service,
+            store: _,
+        } = self;
         let http = ConnBuilder::new(TokioExecutor::new());
         let graceful = GracefulShutdown::new();
+        let connections = TaskTracker::new();
         let mut shutdown = std::pin::pin!(shutdown);
 
-        tracing::info!(addr = %self.local_addr, "listening");
+        tracing::info!(addr = %local_addr, "listening");
         loop {
-            let socket = tokio::select! {
-                res = self.listener.accept() => match res {
-                    Ok((socket, _)) => socket,
-                    Err(error) => {
-                        tracing::error!(%error, "accepting connection");
-                        continue;
-                    }
-                },
+            let accepted = tokio::select! {
+                res = listener.accept() => res,
                 () = shutdown.as_mut() => break,
             };
-            let conn = http.serve_connection(TokioIo::new(socket), self.service.clone());
+            let socket = match accepted {
+                Ok((socket, _)) => socket,
+                Err(error) => {
+                    tracing::error!(%error, "accepting connection");
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                    continue;
+                }
+            };
+            let conn = http.serve_connection(TokioIo::new(socket), service.clone());
             let conn = graceful.watch(conn.into_owned());
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 if let Err(error) = conn.await {
                     tracing::debug!(%error, "connection closed with error");
                 }
             });
         }
+        drop(listener);
 
+        tracing::info!(connections = connections.len(), "draining connections");
         tokio::select! {
             () = graceful.shutdown() => tracing::info!("server stopped"),
             () = tokio::time::sleep(GRACEFUL_SHUTDOWN_TIMEOUT) => {
-                tracing::warn!(timeout = ?GRACEFUL_SHUTDOWN_TIMEOUT, "graceful shutdown timed out");
+                tracing::warn!(
+                    timeout = ?GRACEFUL_SHUTDOWN_TIMEOUT,
+                    dropped = connections.len(),
+                    "graceful shutdown timed out; dropping connections"
+                );
             }
         }
         Ok(())
