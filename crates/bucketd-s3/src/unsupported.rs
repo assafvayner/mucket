@@ -1,6 +1,6 @@
 use s3s::dto::{
     DeleteObjectInput, GetObjectInput, HeadObjectInput, ListObjectsV2Input, ObjectCannedACL,
-    PutObjectInput, StorageClass,
+    PutObjectInput, ServerSideEncryption, StorageClass,
 };
 use s3s::{S3Result, s3_error};
 
@@ -38,8 +38,11 @@ pub fn check_put_object(input: &PutObjectInput) -> S3Result<()> {
     reject(input.grant_read_acp.is_some(), "x-amz-grant-read-acp")?;
     reject(input.grant_write_acp.is_some(), "x-amz-grant-write-acp")?;
     reject(
-        input.server_side_encryption.is_some(),
-        "x-amz-server-side-encryption",
+        input
+            .server_side_encryption
+            .as_ref()
+            .is_some_and(|e| e.as_str() != ServerSideEncryption::AES256),
+        "x-amz-server-side-encryption other than AES256",
     )?;
     reject(
         input.ssekms_key_id.is_some(),

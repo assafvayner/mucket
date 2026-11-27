@@ -5,7 +5,7 @@ use bucketd_store::ObjectVersion;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use s3s::dto::{
     ChecksumMode, ETag, GetObjectInput, GetObjectOutput, HeadObjectInput, HeadObjectOutput,
-    Metadata, Range, StreamingBlob, Timestamp, TimestampFormat,
+    Metadata, Range, ServerSideEncryption, StreamingBlob, Timestamp, TimestampFormat,
 };
 use s3s::{S3Error, S3Result, s3_error};
 
@@ -255,6 +255,11 @@ impl ObjectHeaders {
         })
     }
 
+    /// SSE-S3 is a label only: every object is reported as `AES256`, but stored in plaintext.
+    pub(crate) fn sse_s3() -> ServerSideEncryption {
+        ServerSideEncryption::from_static(ServerSideEncryption::AES256)
+    }
+
     pub(crate) fn into_get_output(self, body: StreamingBlob) -> GetObjectOutput {
         let mut output = GetObjectOutput {
             accept_ranges: Some("bytes".to_owned()),
@@ -270,6 +275,7 @@ impl ObjectHeaders {
             expires: self.expires,
             last_modified: Some(self.last_modified),
             metadata: self.metadata,
+            server_side_encryption: Some(Self::sse_s3()),
             ..Default::default()
         };
         if let Some((algo, value)) = self.checksum {
@@ -292,6 +298,7 @@ impl ObjectHeaders {
             expires: self.expires,
             last_modified: Some(self.last_modified),
             metadata: self.metadata,
+            server_side_encryption: Some(Self::sse_s3()),
             ..Default::default()
         };
         if let Some((algo, value)) = self.checksum {

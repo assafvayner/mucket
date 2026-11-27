@@ -156,6 +156,7 @@ pub(crate) async fn put_object(
         .map_err(to_s3_error)?;
     let mut output = PutObjectOutput {
         e_tag: Some(ETag::Strong(version.etag)),
+        server_side_encryption: Some(ObjectHeaders::sse_s3()),
         ..Default::default()
     };
     set_output_checksum!(output, algo, computed);

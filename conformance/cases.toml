@@ -140,17 +140,12 @@ verified = false
 [unsupported_headers_are_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "unsupported-object-headers: bucketd answers 501 NotImplemented for SSE and SSE-C, object-lock, tagging, non-STANDARD storage-class, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers and If-Match or If-None-Match on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+deviation = "unsupported-object-headers: bucketd answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, tagging, non-STANDARD storage-class, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers and If-Match or If-None-Match on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
-[object_responses_report_sse_s3]
+[sse_s3_is_reported]
 ops = ["PutObject", "GetObject", "HeadObject"]
 verified = false
-deviation = "sse-response-header: bucketd omits the x-amz-server-side-encryption: AES256 response header that S3 sends on object writes and reads (default SSE-S3); not implemented yet"
-
-[sse_response_header_current_behavior]
-ops = ["PutObject", "GetObject", "HeadObject"]
-verified = false
-deviation = "sse-response-header: bucketd omits the x-amz-server-side-encryption: AES256 response header that S3 sends on object writes and reads (default SSE-S3); not implemented yet"
+deviation = "sse-s3-label: SSE-S3 is reported but data is not encrypted at rest; S3 encrypts"
 
 [post_object_is_501]
 ops = ["PostObject"]

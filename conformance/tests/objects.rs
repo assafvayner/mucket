@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
-use conformance::{RawResponse, Target, case, get_body, put};
+use conformance::{RawResponse, case, get_body, put};
 use http::{Method, StatusCode};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -365,50 +365,50 @@ async fn truncated_put_leaves_previous_object() {
     assert_eq!(&body[..], b"old");
 }
 
-async fn sse_headers(t: &Target) -> [Option<String>; 3] {
+#[tokio::test]
+async fn sse_s3_is_reported() {
+    let t = case("sse_s3_is_reported").await;
     let bucket = t.fresh_bucket().await;
-    let put = t
+    let plain_put = t
         .raw()
-        .request(Method::PUT, &format!("/{bucket}/k"))
+        .request(Method::PUT, &format!("/{bucket}/plain"))
         .body("x")
         .send()
         .await;
-    let get = t
+    let sse_put = t
         .raw()
-        .request(Method::GET, &format!("/{bucket}/k"))
+        .request(Method::PUT, &format!("/{bucket}/sse"))
+        .header("x-amz-server-side-encryption", "AES256")
+        .body("y")
         .send()
         .await;
-    let head = t
-        .raw()
-        .request(Method::HEAD, &format!("/{bucket}/k"))
-        .send()
-        .await;
+    let mut reads = Vec::new();
+    for key in ["plain", "sse"] {
+        for method in [Method::GET, Method::HEAD] {
+            let resp = t
+                .raw()
+                .request(method.clone(), &format!("/{bucket}/{key}"))
+                .send()
+                .await;
+            reads.push((format!("{method} {key}"), resp));
+        }
+    }
     t.destroy_bucket(&bucket).await;
-    [put, get, head].map(|resp| {
-        assert!(resp.status.is_success(), "{}", resp.status);
-        resp.header("x-amz-server-side-encryption")
-            .map(str::to_owned)
-    })
-}
 
-#[tokio::test]
-async fn object_responses_report_sse_s3() {
-    let t = case("object_responses_report_sse_s3").await;
-    if !t.is_aws {
-        return;
+    for (what, resp) in [
+        ("PUT plain".to_owned(), plain_put),
+        ("PUT sse".to_owned(), sse_put),
+    ]
+    .into_iter()
+    .chain(reads)
+    {
+        assert_eq!(resp.status, StatusCode::OK, "{what}");
+        assert_eq!(
+            resp.header("x-amz-server-side-encryption"),
+            Some("AES256"),
+            "{what}"
+        );
     }
-    for header in sse_headers(&t).await {
-        assert_eq!(header.as_deref(), Some("AES256"));
-    }
-}
-
-#[tokio::test]
-async fn sse_response_header_current_behavior() {
-    let t = case("sse_response_header_current_behavior").await;
-    if t.is_aws {
-        return;
-    }
-    assert_eq!(sse_headers(&t).await, [None, None, None]);
 }
 
 #[tokio::test]
@@ -455,6 +455,8 @@ async fn unsupported_headers_are_501() {
     let mut results = Vec::new();
     for (name, value) in [
         ("x-amz-server-side-encryption", "aws:kms"),
+        ("x-amz-server-side-encryption", "aws:kms:dsse"),
+        ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
         ("x-amz-object-lock-mode", "GOVERNANCE"),
         ("x-amz-tagging", "a=b"),
         ("x-amz-storage-class", "GLACIER"),
