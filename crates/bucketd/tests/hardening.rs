@@ -66,6 +66,35 @@ async fn partial_request_line_is_closed_after_header_timeout() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn h2c_prior_knowledge_is_refused() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+        .await
+        .expect("server kept the h2c connection open");
+    if read.is_ok() && !response.is_empty() {
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 4"), "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_keep_alive_connection_is_closed_after_header_timeout() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_header_read_timeout(Duration::from_millis(200))).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    health_request(&mut stream).await;
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+    assert_closed_by_server(stream, Duration::from_secs(3)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn connections_beyond_the_cap_wait_for_a_free_slot() {
     let (addr, _data_dir) = start_with(|s| s.set_max_connections(2)).await;
     let mut held = Vec::new();

@@ -11,9 +11,8 @@ use bucketd_store::{Store, StoreError, StoreOptions};
 use http::header::{CONNECTION, CONTENT_RANGE, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use hyper::body::Incoming;
-use hyper::service::{Service as _, service_fn};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto::Builder as ConnBuilder;
+use hyper::server::conn::http1::Builder as ConnBuilder;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use rand::Rng as _;
 use s3s::config::{S3Config, StaticConfigProvider};
@@ -22,7 +21,7 @@ use s3s::region::{InvalidRegion, Region};
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, HttpError, HttpResponse};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 use tracing::Instrument as _;
 
@@ -136,11 +135,10 @@ impl Server {
             header_read_timeout,
             max_connections,
         } = self;
-        let mut http = ConnBuilder::new(TokioExecutor::new());
-        http.http1()
-            .timer(TokioTimer::new())
-            .header_read_timeout(header_read_timeout);
-        http.http2().timer(TokioTimer::new());
+        let mut http = ConnBuilder::new();
+        http.timer(TokioTimer::new())
+            .header_read_timeout(header_read_timeout)
+            .keep_alive(true);
         let slots = Arc::new(Semaphore::new(max_connections));
         let graceful = GracefulShutdown::new();
         let mut connections = JoinSet::new();
@@ -164,28 +162,12 @@ impl Server {
                     continue;
                 }
             };
-            let first_request = Arc::new(Notify::new());
-            let conn_service = {
-                let first_request = Arc::clone(&first_request);
-                let service = service.clone();
-                service_fn(move |req| {
-                    first_request.notify_one();
-                    service.call(req)
-                })
-            };
-            let conn = http.serve_connection(TokioIo::new(socket), conn_service);
-            let conn = graceful.watch(conn.into_owned());
+            let conn = http.serve_connection(TokioIo::new(socket), service.clone());
+            let conn = graceful.watch(conn);
             connections.spawn(async move {
                 let _slot = slot;
-                tokio::select! {
-                    res = conn => {
-                        if let Err(error) = res {
-                            tracing::debug!(%error, "connection closed with error");
-                        }
-                    }
-                    () = no_request_within(&first_request, header_read_timeout) => {
-                        tracing::debug!("closing connection that sent no request in time");
-                    }
+                if let Err(error) = conn.await {
+                    tracing::debug!(%error, "connection closed with error");
                 }
             });
         }
@@ -262,15 +244,6 @@ async fn accept_with_slot(
         .await
         .expect("the connection semaphore is never closed");
     (slot, listener.accept().await)
-}
-
-/// Resolves once `timeout` passes without a first request, which covers clients
-/// that stall before hyper's own header timeout applies (during protocol detection).
-async fn no_request_within(first_request: &Notify, timeout: Duration) {
-    tokio::select! {
-        () = first_request.notified() => std::future::pending().await,
-        () = tokio::time::sleep(timeout) => {}
-    }
 }
 
 fn log_connection_end(res: Result<(), JoinError>) {

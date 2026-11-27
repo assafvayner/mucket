@@ -24,6 +24,8 @@ cargo run --release -p bucketd
 | `BUCKETD_LOG_FORMAT` | `text` | `text` or `json` |
 | `RUST_LOG` | `warn,bucketd=info,bucketd_s3=info,bucketd_store=info,s3s=off` | Log filter; bucketd logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
 
+The server speaks HTTP/1.1 only (no HTTP/2, including h2c); a connection that does not deliver complete request headers within 30 seconds, including an idle keep-alive connection, is closed, and at most 1024 connections are served at once.
+
 `GET /-/health` answers `200 ok` (and `HEAD /-/health` a bodiless `200`) without authentication. SIGTERM or SIGINT stops accepting connections, drains in-flight requests (at most 30 seconds), checkpoints the metadata database and exits 0. Exit code 2 means invalid configuration; exit code 1 means a startup failure, such as a data directory that is in use by another process, not writable, or written by a newer version.
 
 Example with the AWS CLI:
