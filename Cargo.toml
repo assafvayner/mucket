@@ -28,3 +28,6 @@ tokio-util = { version = "0.7", features = ["io"] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+
+[profile.dev]
+debug = "line-tables-only"
