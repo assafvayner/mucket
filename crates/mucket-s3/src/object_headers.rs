@@ -488,6 +488,7 @@ mod tests {
             etag: ETAG.to_owned(),
             last_modified: UNIX_EPOCH + Duration::from_millis(1_999),
             meta: Default::default(),
+            parts_count: None,
         };
         assert_eq!(last_modified(&version), ts(1));
     }

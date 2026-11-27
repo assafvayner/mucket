@@ -22,6 +22,12 @@ pub enum StoreError {
     NoSuchKey,
     #[error("no such upload")]
     NoSuchUpload,
+    #[error("a listed part was not uploaded or its ETag does not match")]
+    InvalidPart,
+    #[error("the listed part numbers are not in ascending order")]
+    InvalidPartOrder,
+    #[error("a part other than the last is smaller than the minimum part size")]
+    EntityTooSmall,
     #[error("precondition failed")]
     PreconditionFailed,
     #[error("blob file {blob_id} of the latest version is missing")]

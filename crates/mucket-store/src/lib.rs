@@ -6,13 +6,15 @@ mod list;
 mod multipart;
 mod object;
 mod open;
+mod reader;
 mod schema;
 
 pub use blob::{BlobWriter, GcReport, PendingBlob};
 pub use bucket::Bucket;
 pub use error::StoreError;
 pub use list::{ListPage, ListQuery};
-pub use multipart::{NewPart, PartInfo, Upload};
+pub use multipart::{Completion, NewPart, PartInfo, Upload};
 pub use object::{ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, WriteCondition};
 pub use open::{Store, StoreOptions};
+pub use reader::{ObjectReader, ObjectStream};
 pub use schema::FORMAT_VERSION;

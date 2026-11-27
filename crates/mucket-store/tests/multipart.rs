@@ -2,8 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use futures_util::TryStreamExt as _;
 use mucket_store::{
-    Bucket, NewPart, ObjectMeta, PartInfo, Store, StoreError, StoreOptions, Upload,
+    Bucket, ChecksumKind, Completion, NewPart, ObjectMeta, PartInfo, Store, StoreError,
+    StoreOptions, StoredChecksum, Upload, WriteCondition,
 };
 
 const GRACE: Duration = Duration::from_secs(3600);
@@ -388,4 +390,146 @@ async fn upload_ids_sort_in_initiation_order() {
     let mut sorted = ids.clone();
     sorted.sort();
     assert_eq!(sorted, ids);
+}
+
+fn completion(listed: &[(u32, &str)], min_part_size: u64) -> Completion {
+    Completion {
+        parts: listed.iter().map(|(n, e)| (*n, (*e).to_owned())).collect(),
+        etag: "combined-etag".to_owned(),
+        checksum: None,
+        cond: WriteCondition::Always,
+        min_part_size,
+    }
+}
+
+async fn read_all(s: &Store, b: &Bucket, key: &str) -> Vec<u8> {
+    let (v, reader) = s.get_object(b, key).await.unwrap();
+    let chunks: Vec<_> = reader
+        .into_stream(0..v.size, 64 << 10)
+        .try_collect()
+        .await
+        .unwrap();
+    chunks.concat()
+}
+
+#[tokio::test]
+async fn complete_validation_leaves_upload_intact() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let up = create(&s, &b, "k").await;
+    let id = up.upload_id.as_str();
+    let p1 = upload(&s, &b, "k", id, 1, b"aaaa").await;
+    let p2 = upload(&s, &b, "k", id, 2, b"bb").await;
+    let p3 = upload(&s, &b, "k", id, 3, b"c").await;
+    let (e1, e2, e3) = (p1.etag.as_str(), p2.etag.as_str(), p3.etag.as_str());
+    let wrong = "0".repeat(32);
+    for (what, listed, min, expected) in [
+        ("descending", vec![(2, e2), (1, e1)], 0, "InvalidPartOrder"),
+        ("repeated", vec![(1, e1), (1, e1)], 0, "InvalidPartOrder"),
+        ("unknown part", vec![(1, e1), (7, e3)], 0, "InvalidPart"),
+        (
+            "wrong etag",
+            vec![(1, e1), (2, wrong.as_str())],
+            0,
+            "InvalidPart",
+        ),
+        (
+            "middle part small",
+            vec![(1, e1), (2, e2), (3, e3)],
+            4,
+            "EntityTooSmall",
+        ),
+        (
+            "first part small",
+            vec![(2, e2), (3, e3)],
+            4,
+            "EntityTooSmall",
+        ),
+    ] {
+        let err = s
+            .complete_upload(&b, "k", id, completion(&listed, min))
+            .await
+            .unwrap_err();
+        let code = match err {
+            StoreError::InvalidPartOrder => "InvalidPartOrder",
+            StoreError::InvalidPart => "InvalidPart",
+            StoreError::EntityTooSmall => "EntityTooSmall",
+            other => panic!("{what}: {other:?}"),
+        };
+        assert_eq!(code, expected, "{what}");
+        assert_eq!(numbers(&parts(&s, &b, "k", id).await), [1, 2, 3], "{what}");
+        assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 3, "{what}");
+        assert_eq!(count_rows(d.path(), "versions"), 0, "{what}");
+    }
+    assert!(matches!(
+        s.complete_upload(&b, "other", id, completion(&[(1, e1)], 0))
+            .await,
+        Err(StoreError::NoSuchUpload)
+    ));
+
+    let v = s
+        .complete_upload(&b, "k", id, completion(&[(1, e1), (3, e3)], 4))
+        .await
+        .unwrap();
+    assert_eq!(v.size, 5);
+    assert_eq!(read_all(&s, &b, "k").await, b"aaaac");
+    assert!(matches!(
+        s.complete_upload(&b, "k", id, completion(&[(1, e1), (3, e3)], 4))
+            .await,
+        Err(StoreError::NoSuchUpload)
+    ));
+}
+
+#[tokio::test]
+async fn completed_object_survives_reopen() {
+    let d = tempfile::tempdir().unwrap();
+    let checksum = StoredChecksum {
+        algo: "CRC64NVME".to_owned(),
+        value: "AAAAAAAAAAA=".to_owned(),
+        kind: ChecksumKind::FullObject,
+    };
+    let (b, id, up, done) = {
+        let s = open(d.path());
+        let b = s.create_bucket("a").await.unwrap();
+        let mut meta = ObjectMeta {
+            content_type: Some("text/plain".to_owned()),
+            storage_class: Some("STANDARD_IA".to_owned()),
+            ..ObjectMeta::default()
+        };
+        meta.user_meta.insert("color".to_owned(), "blue".to_owned());
+        meta.tags.insert("a".to_owned(), "1".to_owned());
+        let up = s.create_upload(&b, "k", meta, None).await.unwrap();
+        let p1 = upload(&s, &b, "k", &up.upload_id, 1, b"first-").await;
+        let p2 = upload(&s, &b, "k", &up.upload_id, 2, b"second").await;
+        let mut c = completion(&[(1, &p1.etag), (2, &p2.etag)], 0);
+        c.checksum = Some(checksum.clone());
+        let done = s.complete_upload(&b, "k", &up.upload_id, c).await.unwrap();
+        (b, up.upload_id.clone(), up, done)
+    };
+    let s = open(d.path());
+    let v = s.head_object(&b, "k").await.unwrap();
+    assert_eq!(v.etag, "combined-etag");
+    assert_eq!(v.size, 12);
+    assert_eq!(v.parts_count, Some(2));
+    assert_eq!(v.last_modified, up.initiated);
+    assert_eq!(v.last_modified, done.last_modified);
+    assert_eq!(v.meta.content_type.as_deref(), Some("text/plain"));
+    assert_eq!(v.meta.storage_class.as_deref(), Some("STANDARD_IA"));
+    assert_eq!(v.meta.user_meta, up.meta.user_meta);
+    assert_eq!(v.meta.tags, up.meta.tags);
+    assert_eq!(v.meta.checksum, Some(checksum));
+    assert_eq!(read_all(&s, &b, "k").await, b"first-second");
+    assert!(matches!(
+        s.list_parts(&b, "k", &id, 0, 1000).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    assert_eq!(
+        s.completed_version(&b, "k", &id)
+            .await
+            .unwrap()
+            .map(|v| v.etag),
+        Some("combined-etag".to_owned())
+    );
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
 }

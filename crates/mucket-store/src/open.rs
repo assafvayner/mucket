@@ -10,6 +10,7 @@ use rusqlite::Connection;
 
 use crate::db::Db;
 use crate::error::StoreError;
+use crate::reader::ReadPins;
 use crate::schema::{FORMAT_VERSION, SCHEMA, schema_id};
 
 #[derive(Clone, Debug)]
@@ -37,6 +38,7 @@ pub(crate) struct Inner {
     pub(crate) opts: StoreOptions,
     pub(crate) db: Db,
     pub(crate) list_rows_fetched: AtomicU64,
+    pub(crate) pins: Arc<ReadPins>,
     _lock: File,
 }
 
@@ -75,6 +77,7 @@ impl Store {
                 opts,
                 db,
                 list_rows_fetched: AtomicU64::new(0),
+                pins: Arc::new(ReadPins::new(data_dir.to_path_buf())),
                 _lock: lock,
             }),
         })

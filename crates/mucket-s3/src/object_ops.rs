@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::SeekFrom;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,8 +18,6 @@ use s3s::{
     BodySizeLimitExceeded, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, StdError,
     TrailingHeaders, s3_error,
 };
-use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
-use tokio_util::io::ReaderStream;
 
 use crate::MucketS3;
 use crate::checksum::{
@@ -276,7 +273,7 @@ pub(crate) async fn get_object(
         .get_bucket(&req.input.bucket)
         .await
         .map_err(to_s3_error)?;
-    let (version, mut file) = s3
+    let (version, reader) = s3
         .store
         .get_object(&bucket, &req.input.key)
         .await
@@ -289,15 +286,8 @@ pub(crate) async fn get_object(
     )?;
     let range = resolve_range(req.input.range.as_ref(), version.size)?;
 
-    let (start, len) = range
-        .as_ref()
-        .map_or((0, version.size), |r| (r.start, r.end - r.start));
-    if start > 0 {
-        file.seek(SeekFrom::Start(start))
-            .await
-            .map_err(S3Error::internal_error)?;
-    }
-    let body = StreamingBlob::wrap(ReaderStream::with_capacity(file.take(len), READ_CHUNK));
+    let bytes = range.clone().unwrap_or(0..version.size);
+    let body = StreamingBlob::wrap(reader.into_stream(bytes, READ_CHUNK));
     let overrides = ResponseOverrides::take_from_get(&mut req.input);
     let headers = ObjectHeaders::new(
         &version,

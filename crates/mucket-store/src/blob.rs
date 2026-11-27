@@ -137,7 +137,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-fn remove_if_exists(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_if_exists(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -266,9 +266,10 @@ pub(crate) fn referenced_blob_ids(
         let placeholders = vec!["?"; chunk.len()].join(",");
         let mut stmt = conn.prepare(&format!(
             "SELECT blob_id FROM versions WHERE blob_id IN ({placeholders}) \
-             UNION ALL SELECT blob_id FROM parts WHERE blob_id IN ({placeholders})"
+             UNION ALL SELECT blob_id FROM parts WHERE blob_id IN ({placeholders}) \
+             UNION ALL SELECT blob_id FROM version_parts WHERE blob_id IN ({placeholders})"
         ))?;
-        let args = chunk.iter().chain(chunk);
+        let args = chunk.iter().chain(chunk).chain(chunk);
         for id in stmt.query_map(params_from_iter(args), |r| r.get::<_, String>(0))? {
             referenced.insert(id?);
         }
@@ -288,9 +289,16 @@ fn remove_orphan_bucket_dirs(bucket_dirs: &[(String, PathBuf)], live: &HashSet<S
     }
 }
 
-fn remove_unreferenced(candidates: &[Candidate], referenced: &HashSet<String>) -> u64 {
+fn remove_unreferenced(
+    candidates: &[Candidate],
+    referenced: &HashSet<String>,
+    pinned: &HashSet<String>,
+) -> u64 {
     let mut removed = 0;
-    for c in candidates.iter().filter(|c| !referenced.contains(&c.id)) {
+    for c in candidates
+        .iter()
+        .filter(|c| !referenced.contains(&c.id) && !pinned.contains(&c.id))
+    {
         match fs::remove_file(&c.path) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -378,7 +386,9 @@ impl Store {
     }
 
     /// Candidates are listed from disk before the database is asked about
-    /// them, so a blob installed after the listing is never considered.
+    /// them, so a blob installed after the listing is never considered. Read pins are taken after
+    /// the reference query: a reader pins before re-checking that its version still exists, so
+    /// either this sees the pin or the reader sees the version gone and does not read.
     async fn gc_prefix_dir(&self, dir: PathBuf, grace: Duration) -> Result<u64, StoreError> {
         let candidates = blocking(move || Ok(old_blobs_in(&dir, grace)?)).await?;
         if candidates.is_empty() {
@@ -390,7 +400,8 @@ impl Store {
             .db
             .read(move |conn| referenced_blob_ids(conn, &ids))
             .await?;
-        blocking(move || Ok(remove_unreferenced(&candidates, &referenced))).await
+        let pinned = self.inner.pins.pinned_blob_ids();
+        blocking(move || Ok(remove_unreferenced(&candidates, &referenced, &pinned))).await
     }
 }
 
@@ -425,6 +436,22 @@ mod tests {
         }
         assert!(candidates.len() > 2 * REFERENCE_QUERY_BATCH);
         assert_eq!(referenced_blob_ids(&conn, &candidates).unwrap(), expected);
+    }
+
+    #[test]
+    fn referenced_blob_ids_includes_version_parts() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO version_parts (seq, part_number, offset, size, etag, blob_id)
+               VALUES (7, 1, 0, 0, '', 'm1');",
+        )
+        .unwrap();
+        let candidates = vec!["m1".to_owned(), "m2".to_owned()];
+        assert_eq!(
+            referenced_blob_ids(&conn, &candidates).unwrap(),
+            HashSet::from(["m1".to_owned()])
+        );
     }
 
     #[test]

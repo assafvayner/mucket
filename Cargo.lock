@@ -1903,6 +1903,8 @@ name = "mucket-store"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
+ "futures-util",
  "md-5 0.10.6",
  "rusqlite",
  "serde_json",

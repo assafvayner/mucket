@@ -7,6 +7,9 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
         StoreError::NoSuchKey => s3_error!(NoSuchKey),
         StoreError::NoSuchUpload => s3_error!(NoSuchUpload),
         StoreError::PreconditionFailed => s3_error!(PreconditionFailed),
+        StoreError::InvalidPart => s3_error!(InvalidPart),
+        StoreError::InvalidPartOrder => s3_error!(InvalidPartOrder),
+        StoreError::EntityTooSmall => s3_error!(EntityTooSmall),
         StoreError::BucketNotEmpty => s3_error!(BucketNotEmpty),
         StoreError::BucketAlreadyExists => s3_error!(BucketAlreadyOwnedByYou),
         StoreError::InvalidContinuationToken => {

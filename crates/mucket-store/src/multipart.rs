@@ -1,4 +1,5 @@
-use std::time::SystemTime;
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -6,7 +7,11 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use crate::blob::{PendingBlob, blob_path, blocking};
 use crate::bucket::{Bucket, ensure_bucket, now_ms};
 use crate::error::StoreError;
-use crate::object::{ChecksumKind, ObjectMeta, from_ms, hex, json_map, to_json};
+use crate::object::{
+    COLUMNS, ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, VersionRow, WriteCondition,
+    check_condition, from_ms, from_row, hex, insert_version, json_map, next_seq, remove_latest,
+    to_json,
+};
 use crate::open::Store;
 
 /// An in-progress multipart upload. `meta.checksum` is always `None`: the upload's algorithm and
@@ -37,6 +42,25 @@ pub struct NewPart {
     pub blob: PendingBlob,
     pub checksum: Option<String>,
     pub crc64nvme: String,
+}
+
+/// What `complete_upload` turns into the object: the listed `(part number, unquoted ETag)` pairs
+/// in request order, and the object's ETag and checksum computed from them.
+#[derive(Clone, Debug)]
+pub struct Completion {
+    pub parts: Vec<(u32, String)>,
+    pub etag: String,
+    pub checksum: Option<StoredChecksum>,
+    pub cond: WriteCondition,
+    /// Minimum size of every listed part but the last: S3's 5 MiB in production; tests lower it.
+    pub min_part_size: u64,
+}
+
+struct StoredPart {
+    size: u64,
+    etag: String,
+    blob_id: String,
+    checksum: Option<String>,
 }
 
 const UPLOAD_COLUMNS: &str = "initiated_ms, content_type, headers, user_meta, tags, \
@@ -86,6 +110,30 @@ fn part_from_row(row: &Row<'_>) -> rusqlite::Result<PartInfo> {
         checksum: row.get(4)?,
         crc64nvme: row.get(5)?,
     })
+}
+
+fn stored_parts(
+    conn: &Connection,
+    upload_id: &str,
+) -> Result<HashMap<u32, StoredPart>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT part_number, size, etag, blob_id, checksum_value FROM parts WHERE upload_id = ?1",
+    )?;
+    let parts = stmt
+        .query_map([upload_id], |r| {
+            let size: i64 = r.get(1)?;
+            Ok((
+                r.get(0)?,
+                StoredPart {
+                    size: size.max(0) as u64,
+                    etag: r.get(2)?,
+                    blob_id: r.get(3)?,
+                    checksum: r.get(4)?,
+                },
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(parts)
 }
 
 /// The upload `upload_id` if it belongs to `key` in the bucket, else `NoSuchUpload`.
@@ -327,6 +375,158 @@ impl Store {
                 let truncated = parts.len() > max as usize;
                 parts.truncate(max as usize);
                 Ok((upload, parts, truncated))
+            })
+            .await
+    }
+
+    /// Turns the upload into the latest version of its key in one transaction: the listed parts
+    /// are checked against the stored ones, the write condition is applied, the version and its
+    /// part manifest are inserted and the upload is deleted. No bytes are copied. Unlisted part
+    /// blobs and the replaced version's blobs are freed after the commit.
+    pub async fn complete_upload(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        upload_id: &str,
+        completion: Completion,
+    ) -> Result<ObjectVersion, StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let key_owned = key.to_owned();
+        let id = upload_id.to_owned();
+        let (version, unlisted, removed) = self
+            .inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
+                let upload = find_upload(&tx, bucket_id, &key_owned, &id)?;
+                let mut stored = stored_parts(&tx, &id)?;
+                let listed = &completion.parts;
+                if listed.windows(2).any(|w| w[0].0 >= w[1].0) {
+                    return Err(StoreError::InvalidPartOrder);
+                }
+                for (number, etag) in listed {
+                    if stored.get(number).is_none_or(|p| p.etag != *etag) {
+                        return Err(StoreError::InvalidPart);
+                    }
+                }
+                let (_, init) = listed.split_last().ok_or(StoreError::InvalidPart)?;
+                if init
+                    .iter()
+                    .any(|(n, _)| stored[n].size < completion.min_part_size)
+                {
+                    return Err(StoreError::EntityTooSmall);
+                }
+                let key_bytes = key_owned.as_bytes();
+                check_condition(&tx, bucket_id, key_bytes, &completion.cond)?;
+
+                let seq = next_seq(&tx)?;
+                let removed = remove_latest(&tx, bucket_id, key_bytes)?;
+                let mut offset = 0u64;
+                {
+                    let mut insert = tx.prepare_cached(
+                        "INSERT INTO version_parts (seq, part_number, offset, size, etag, \
+                         blob_id, checksum_value) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )?;
+                    for (number, _) in listed {
+                        let part = stored.remove(number).ok_or(StoreError::InvalidPart)?;
+                        insert.execute(params![
+                            seq,
+                            number,
+                            offset as i64,
+                            part.size as i64,
+                            part.etag,
+                            part.blob_id,
+                            part.checksum,
+                        ])?;
+                        offset += part.size;
+                    }
+                }
+                let parts_count = listed.len() as u32;
+                let meta = ObjectMeta {
+                    checksum: completion.checksum,
+                    ..upload.meta
+                };
+                let last_modified_ms = upload
+                    .initiated
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                insert_version(
+                    &tx,
+                    VersionRow {
+                        bucket_id,
+                        key: key_bytes,
+                        seq,
+                        size: offset,
+                        etag: &completion.etag,
+                        blob_id: None,
+                        last_modified_ms,
+                        meta: &meta,
+                        parts_count: Some(parts_count),
+                        upload_id: Some(&id),
+                    },
+                )?;
+                tx.execute("DELETE FROM parts WHERE upload_id = ?1", [&id])?;
+                tx.execute("DELETE FROM uploads WHERE upload_id = ?1", [&id])?;
+                tx.commit()?;
+                let version = ObjectVersion {
+                    key: key_owned,
+                    version_id: "null".to_owned(),
+                    size: offset,
+                    etag: completion.etag,
+                    last_modified: from_ms(last_modified_ms),
+                    meta,
+                    parts_count: Some(parts_count),
+                };
+                let unlisted: Vec<String> = stored.into_values().map(|p| p.blob_id).collect();
+                Ok((version, unlisted, removed))
+            })
+            .await?;
+        for blob_id in &unlisted {
+            self.unlink_blob(&bucket.uuid, blob_id).await;
+        }
+        if let Some(removed) = removed {
+            self.release(&bucket.uuid, removed).await;
+        }
+        tracing::debug!(
+            bucket = %bucket.name,
+            key,
+            upload_id,
+            parts = version.parts_count,
+            size = version.size,
+            unlisted = unlisted.len(),
+            "multipart upload completed"
+        );
+        Ok(version)
+    }
+
+    /// The latest version of `key` if upload `upload_id` produced it.
+    pub async fn completed_version(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<Option<ObjectVersion>, StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let key = key.to_owned();
+        let id = upload_id.to_owned();
+        self.inner
+            .db
+            .read(move |conn| {
+                let tx = conn.transaction()?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
+                let version = tx
+                    .prepare_cached(&format!(
+                        "SELECT {COLUMNS} FROM versions WHERE bucket_id = ?1 AND key = ?2 \
+                         AND is_latest = 1 AND is_delete_marker = 0 AND upload_id = ?3"
+                    ))?
+                    .query_row(params![bucket_id, key.as_bytes(), id], |r| {
+                        from_row(&key, r)
+                    })
+                    .optional()?;
+                Ok(version.map(|(v, _)| v))
             })
             .await
     }

@@ -3,11 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use futures_util::TryStreamExt as _;
 use mucket_store::{
-    Bucket, ChecksumKind, ObjectMeta, ObjectVersion, PendingBlob, Store, StoreError, StoreOptions,
-    StoredChecksum, WriteCondition,
+    Bucket, ChecksumKind, ObjectMeta, ObjectReader, ObjectVersion, PendingBlob, Store, StoreError,
+    StoreOptions, StoredChecksum, WriteCondition,
 };
-use tokio::io::AsyncReadExt;
 
 fn open(dir: &Path) -> Store {
     Store::open(dir, StoreOptions::default()).unwrap()
@@ -34,11 +34,18 @@ async fn put(store: &Store, bucket: &Bucket, key: &str, bytes: &[u8]) -> ObjectV
         .unwrap()
 }
 
+async fn read_all(reader: ObjectReader) -> Vec<u8> {
+    let chunks: Vec<_> = reader
+        .into_stream(0..u64::MAX, 64 << 10)
+        .try_collect()
+        .await
+        .unwrap();
+    chunks.concat()
+}
+
 async fn get_bytes(store: &Store, bucket: &Bucket, key: &str) -> (ObjectVersion, Vec<u8>) {
-    let (v, mut f) = store.get_object(bucket, key).await.unwrap();
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).await.unwrap();
-    (v, buf)
+    let (v, reader) = store.get_object(bucket, key).await.unwrap();
+    (v, read_all(reader).await)
 }
 
 fn files_under(dir: &Path) -> Vec<PathBuf> {
@@ -175,11 +182,10 @@ async fn open_reader_survives_overwrite_and_delete() {
     let s = open(d.path());
     let b = s.create_bucket("a").await.unwrap();
     put(&s, &b, "k", &vec![0x01; LEN]).await;
-    let (_, mut f) = s.get_object(&b, "k").await.unwrap();
+    let (_, reader) = s.get_object(&b, "k").await.unwrap();
     put(&s, &b, "k", &vec![0x02; LEN]).await;
     assert!(s.delete_object(&b, "k").await.unwrap());
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).await.unwrap();
+    let buf = read_all(reader).await;
     assert_eq!(buf.len(), LEN);
     assert!(buf.iter().all(|&x| x == 0x01));
 }
@@ -420,12 +426,11 @@ async fn get_during_overwrites_always_returns_a_whole_version() {
         readers.push(tokio::spawn(async move {
             let mut reads = 0u32;
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                let (v, mut f) = s
+                let (v, reader) = s
                     .get_object(&b, "k")
                     .await
                     .unwrap_or_else(|e| panic!("get failed after {reads} reads: {e:?}"));
-                let mut buf = Vec::new();
-                f.read_to_end(&mut buf).await.unwrap();
+                let buf = read_all(reader).await;
                 assert_eq!(v.size, LEN as u64);
                 assert_eq!(buf.len(), LEN);
                 assert!(buf.iter().all(|&x| x == buf[0]));
