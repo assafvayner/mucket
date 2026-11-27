@@ -85,7 +85,10 @@ fn prepare_dirs(data_dir: &Path, tmp: &Path) -> std::io::Result<()> {
     fs::create_dir_all(tmp)?;
     let probe = tmp.join(".probe");
     File::create(&probe)?;
-    fs::remove_file(&probe)
+    match fs::remove_file(&probe) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn not_writable(data_dir: &Path, e: std::io::Error) -> StoreError {
