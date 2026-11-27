@@ -1,15 +1,19 @@
 # Sizing the Mucket container
 
-How much memory and CPU the Mucket container needs, measured with `scripts/spec-probe.sh` and the `mucket-bench` load generator (`bench/`). A later benchmark of PUT/GET throughput at the recommended spec may revise these numbers.
+How much memory and CPU the Mucket container needs, measured with `scripts/spec-probe.sh` and the `mucket-bench` load generator (`bench/`). PUT/GET throughput at these specs and on a ladder of others is in [docs/benchmarks.md](benchmarks.md), which confirms the recommended spec.
+
+> All measurements ran on an **AWS EBS volume** (network-attached block storage): every disk write and fsync is a network round trip. The fsync-bound small-PUT rate and the disk-bound large-object rate below are properties of that volume and will differ on local NVMe/SSD (not measured).
 
 ## Specs
 
 | Spec | Memory (`--memory`, no swap) | CPU (`--cpus`) | Disk |
 | --- | --- | --- | --- |
-| **Minimum** | 128 MiB | 0.25 | image 18 MiB; data volume ≥ stored bytes + ~0.3 KiB/object metadata + filesystem overhead |
-| **Recommended (average case)** | 256 MiB | 1 | same, on a volume with fsync on (the default) |
+| **Measured minimum** (not for deployment) | 128 MiB | 0.25 | image 18 MiB; data volume ≥ stored bytes + ~0.3 KiB/object metadata + filesystem overhead |
+| **Recommended (average case); 256 MiB is the practical floor** | 256 MiB | 1 | same, on a volume with fsync on (the default) |
 
-### Minimum: 128 MiB, 0.25 CPU
+**256 MiB is the practical floor for real deployments; nothing below it is recommended.** The 128 MiB / 0.25 CPU row is what every workload survived in these probes, kept as a measurement, not a deployment target: it leaves little margin for the dirty-page behaviour in finding 1 ([docs/notes.md](notes.md)) and for per-upload memory under many concurrent multi-MB PUTs (~1 MiB each, [docs/benchmarks.md](benchmarks.md#defects-and-risks-found-not-fixed)). For write-heavy use 256 MiB / 0.5 CPU reaches the same PUT throughput (EBS-bound); GETs are CPU-bound and halve at 0.5 CPU.
+
+### Measured minimum: 128 MiB, 0.25 CPU
 
 - **Headroom rule.** Minimum memory = the smallest probed limit at which every workload passed with no OOM kill, multiplied by 1.25 and rounded up to the next conventional size (power of two). Every workload passed at 96 MiB; 96 × 1.25 = 120 → **128 MiB**. That is also ≥ 1.25 × the largest non-cache usage observed at 96 MiB (anon + kernel 80.5 MiB during listing, most of it reclaimable dentry/inode slab).
 - **What sets it.** The 1 GiB PUT (the large-object workload) was OOM-killed at 64, 48 and 32 MiB while the process itself held under 2.5 MiB of anonymous memory: the container is killed by its own **dirty page cache** (see *Findings*). Without the large-object workload the smallest all-pass limit would be 48 MiB (small objects fail at 32 MiB).
@@ -31,19 +35,19 @@ Reasoning from where memory goes (all numbers are from the runs below):
 
 Anonymous memory never exceeded 17 MiB in any workload, did not grow with object size (1 GiB PUT/GET: 6.2 MiB anon), and grew with concurrency only through GET buffers and threads. The rest of a limit is page cache and kernel slab, which make reads of recent data fast (500 MiB of 1 MiB objects read back at 511 MiB/s with a 512 MiB limit, at the disk's 129 MiB/s with 256 MiB or less) and absorb write bursts. 256 MiB is 2.7× the smallest limit at which large uploads survived (96 MiB), keeps the warm SQLite cache, a full 1,024-connection GET burst (~64 MiB buffers + threads) and the slab for ~100k recently used objects resident, and leaves room for dirty pages of several concurrent large uploads.
 
-**CPU: 1.** PUT throughput is bound by fsync, not CPU (237 req/s for 4 KiB at every CPU limit); 1 MiB objects are bound by the disk (~125–140 MiB/s) at ≥ 1 CPU. GETs of small objects are CPU-bound up to 1 CPU (758 → 1,582 → 3,194 req/s at 0.25 / 0.5 / 1 CPU) and gain only 9 % more at 2 CPUs. Tokio sizes its worker pool from the CPU quota, so `--cpus` also sets the worker-thread count.
+**CPU: 1.** PUT throughput is bound by fsync on the EBS volume, not CPU (237 req/s for 4 KiB at every CPU limit; each fsync is a network round trip); 1 MiB objects are bound by EBS write throughput (~125–140 MiB/s) at ≥ 1 CPU (≥ 0.5 CPU in the benchmark ladder). GETs of small objects are CPU-bound (758 → 1,582 → 3,194 req/s at 0.25 / 0.5 / 1 CPU here). This probe saw only 9 % more at 2 CPUs (96 MiB, count-based run); the benchmark ladder at 512 MiB measured +55 % at 2 CPUs and 2.3× at 4 CPUs for 5 KB GETs (2 runs each), so more CPU keeps buying GET throughput: 1 CPU is a balanced default, not a plateau. Tokio sizes its worker pool from the CPU quota, so `--cpus` also sets the worker-thread count.
 
 **Disk.**
 - Image: 18,247,132 bytes (static musl binary on `scratch`).
 - Metadata: SQLite (`meta.sqlite`, checkpointed on clean stop) measured 2.80–2.83 MB at 10,000 objects and 27.7–27.9 MB at 100,000 objects: **~280 bytes per object** for 15-byte keys and default headers. Longer keys and user metadata add to that.
 - Blobs: one file per object under `blobs/<bucket-uuid>/<2 hex>/<blob-id>`; each small object costs at least one filesystem block (4 KiB on ext4) plus an inode.
-- fsync is on by default (`fsync = "on"`): every PUT syncs its blob and the SQLite commit, which caps small-object PUTs at ~220–240/s on this disk regardless of CPU or concurrency. Keep `/data` on a volume (named volume or bind mount), never the container's writable layer.
+- fsync is on by default (`fsync = "on"`): every PUT syncs its blob and the SQLite commit, which caps small-object PUTs at ~220–240/s on this EBS volume (each sync is a network round trip) regardless of CPU or concurrency; with `fsync = "off"` the same PUTs reach ~1,590/s, CPU-bound ([docs/benchmarks.md](benchmarks.md)). Keep `/data` on a volume (named volume or bind mount), never the container's writable layer.
 
 ## Findings
 
-1. **Large uploads can OOM-kill a small container through dirty page cache (defect, not fixed).** At 64, 48 and 32 MiB the 1 GiB PUT killed the container about 1 s in (exit 137, `OOMKilled=true`). The kernel's OOM report at 64 MiB: `anon 1974272`, `file 61997056` of which `file_dirty 36831232` and `file_writeback 25165824`; `Killed process … (mucket) … anon-rss:1928kB`. The process's own memory does not grow with object size; the blob writer produces dirty pages faster than the disk (~125 MiB/s) writes them back, and dirty/under-writeback pages charged to the container cannot be reclaimed. The 4 × 256 MiB concurrent PUTs passed at 96 MiB and above. Possible mitigations (a separate decision): bounding dirty data per blob write, e.g. `sync_file_range`/`fdatasync` every few MiB, or documenting a ≥ 96 MiB floor for large uploads. Logs: `dist/spec-probe-main/memory-large-{64,48,32}m-1c/`.
+1. **Large uploads can OOM-kill a small container through dirty page cache (defect, not fixed; see [docs/notes.md](notes.md)).** At 64, 48 and 32 MiB the 1 GiB PUT killed the container about 1 s in (exit 137, `OOMKilled=true`). The kernel's OOM report at 64 MiB: `anon 1974272`, `file 61997056` of which `file_dirty 36831232` and `file_writeback 25165824`; `Killed process … (mucket) … anon-rss:1928kB`. The process's own memory does not grow with object size; the blob writer produces dirty pages faster than the EBS volume (~125 MiB/s) writes them back, and dirty/under-writeback pages charged to the container cannot be reclaimed. The 4 × 256 MiB concurrent PUTs passed at 96 MiB and above. Possible mitigations (a separate decision): bounding dirty data per blob write, e.g. `sync_file_range`/`fdatasync` every few MiB, or documenting a ≥ 96 MiB floor for large uploads. Logs: `dist/spec-probe-main/memory-large-{64,48,32}m-1c/`.
 2. **Reclaimable slab is not always reclaimed in time.** At 32 MiB the 20,000 × 4 KiB GETs were OOM-killed with `anon 17567744`, `slab_reclaimable 13731720` and no page cache left; at 24 and 16 MiB the same for small objects and the 256-connection GETs. Dentry/inode slab from many blob files is charged to the container.
-3. **Small-object PUTs are fsync-bound at ~220–240 req/s** (p50 ≈ 135 ms at 32 in flight, ≈ 290 ms at 64), whatever the CPU or memory limit. This made the 100k-key setup take ~7 minutes per run.
+3. **Small-object PUTs are fsync-bound at ~220–240 req/s** (p50 ≈ 135 ms at 32 in flight, ≈ 290 ms at 64), whatever the CPU or memory limit; the limit underneath is EBS write latency (network round trips), confirmed by the benchmark's `fsync = "off"` comparison. This made the 100k-key setup take ~7 minutes per run.
 4. **Settings looked at for small containers.** None is clearly mis-sized for 128 MiB: SQLite's default 2 MiB cache × 5 connections (≤ 10 MiB) fits; the 1,024-connection cap bounds GET buffers at ~64 MiB, which is half of the 128 MiB minimum, so a minimum-sized container hit by 1,024 concurrent GETs plus slab would be at risk (not measured); the tokio blocking pool (cap 512) peaked at ~117 threads.
 5. **Restart with 100,000 keys** answered `/-/health` ~50 ms after `docker start` returned (~1.4 s including `docker start` itself; Docker reported `healthy` after ~1.2 s, at its 1-second start interval), with `memory.peak` 8–12 MiB including the startup GC. GC scans blob directories one 2-hex prefix at a time (bounded memory); blobs younger than the 1-hour grace period are not candidates, so this run measured the scan, not mass deletion.
 
@@ -58,7 +62,7 @@ Anonymous memory never exceeded 17 MiB in any workload, did not grow with object
 ## Environment
 
 - Host: AWS EC2 m6a.4xlarge, AMD EPYC 7R13, 16 vCPUs, 61 GiB RAM; kernel 7.0.0-1014-aws; host `vm.dirty_ratio` 20, `vm.dirty_background_ratio` 10.
-- Docker 29.8.1, overlayfs storage driver, cgroup v2 with the systemd driver; volumes on ext4 on an EBS root volume (~125–140 MiB/s sequential, the bound for every large transfer below).
+- Docker 29.8.1, overlayfs storage driver, cgroup v2 with the systemd driver; volumes on ext4 on the **EBS root volume** (`Amazon Elastic Block Store`, 256 GB, NVMe-attached; type and provisioned IOPS/throughput not readable without the AWS API). EBS is network-attached: every write and fsync is a round trip to the storage service. ~125–140 MiB/s sequential, the bound for every large transfer below.
 - Image `mucket:dev` 18,247,132 bytes, shipped config (fsync on, text logs at info, one log line per request).
 - **Client and server share the host** and talk over loopback through Docker's port publishing; `mucket-bench` itself is not CPU-limited and competes with the container for the host's CPUs only when the container is allowed more than it uses.
 
@@ -172,6 +176,7 @@ Every workload passed with no OOM kill (`MEM_LIMITS=128 CPUS=0.25 PHASES=memory 
 - More than 256 concurrent connections (the cap is 1,024), large objects at high concurrency, multipart uploads, range GETs, versioned buckets, deletes at scale, many buckets.
 - Startup GC deleting many orphaned blobs (all blobs here were younger than the 1-hour grace period), and recovery after a crash rather than a clean stop.
 - Listings needing SQLite temp storage (sorts), deep key hierarchies, long keys or large user metadata.
-- Other disks (local NVMe, network filesystems), other filesystems than ext4, `fsync = "off"`, other kernels or `vm.dirty_*` settings (finding 1 depends on them), cgroup v1, arm64.
+- **Local NVMe / any non-network disk** (all numbers here are on network-attached EBS), other EBS types, network filesystems, other filesystems than ext4, other kernels or `vm.dirty_*` settings (finding 1 depends on them), cgroup v1, arm64.
 - Client on a separate host or over a real network; TLS termination in front of Mucket.
+- A full `scripts/spec-probe.sh` run takes about 2 h, beyond the 30-minute limit on benchmark runs; it now stops at `MAX_MINUTES` (default 30) and records the probes it skipped. Subset with `MEM_LIMITS`, `WORKLOADS` and `PHASES`.
 - The effect of request logging volume (one line per request to stdout) on CPU at high request rates.
