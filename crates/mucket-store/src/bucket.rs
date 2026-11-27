@@ -260,7 +260,7 @@ impl Store {
                 Ok(())
             })
             .await?;
-        tracing::info!(bucket = %bucket.name, versioning = state.as_str(), "bucket versioning set");
+        tracing::debug!(bucket = %bucket.name, versioning = state.as_str(), "bucket versioning set");
         Ok(())
     }
 

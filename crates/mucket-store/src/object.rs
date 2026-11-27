@@ -833,15 +833,27 @@ impl Store {
         key: &str,
         sel: &VersionSelector,
     ) -> Result<Deletion, StoreError> {
-        let mut deletions = self
-            .delete_objects(bucket, vec![(key.to_owned(), sel.clone())])
-            .await?;
-        Ok(deletions.remove(0))
+        let deletion = self
+            .apply_deletes(bucket, vec![(key.to_owned(), sel.clone())])
+            .await?
+            .remove(0);
+        tracing::debug!(bucket = %bucket.name, key, ?deletion, "object deleted");
+        Ok(deletion)
     }
 
     /// Applies every delete in one write transaction, then frees the blobs. Result `i` is for
     /// target `i`, each seeing the effect of the ones before it.
     pub async fn delete_objects(
+        &self,
+        bucket: &Bucket,
+        targets: Vec<(String, VersionSelector)>,
+    ) -> Result<Vec<Deletion>, StoreError> {
+        let deletions = self.apply_deletes(bucket, targets).await?;
+        tracing::debug!(bucket = %bucket.name, count = deletions.len(), "objects deleted");
+        Ok(deletions)
+    }
+
+    async fn apply_deletes(
         &self,
         bucket: &Bucket,
         targets: Vec<(String, VersionSelector)>,
@@ -869,7 +881,6 @@ impl Store {
             }
             deletions.push(deletion);
         }
-        tracing::debug!(bucket = %bucket.name, count = deletions.len(), "objects deleted");
         Ok(deletions)
     }
 
@@ -891,8 +902,8 @@ impl Store {
                         AND (blob_id IS NOT NULL OR parts_count IS NOT NULL)) \
                      + (SELECT COUNT(*) FROM versions WHERE is_delete_marker = 0 \
                         AND (blob_id IS NULL) = (parts_count IS NULL)) \
-                     + (SELECT COUNT(*) FROM version_parts p WHERE NOT EXISTS \
-                        (SELECT 1 FROM versions v WHERE v.seq = p.seq))",
+                     + (SELECT COUNT(*) FROM version_parts \
+                        WHERE seq NOT IN (SELECT seq FROM versions))",
                     [],
                     |r| r.get(0),
                 )?;

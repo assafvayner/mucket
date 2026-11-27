@@ -379,6 +379,28 @@ async fn removing_noncurrent_version_keeps_latest() {
 }
 
 #[tokio::test]
+async fn removing_latest_promotes_delete_marker() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = bucket(&s, Versioning::Enabled).await;
+    let v1 = put(&s, &b, "k", b"v1").await;
+    let m = marker_id(delete(&s, &b, "k", &VersionSelector::Latest).await);
+    let v2 = put(&s, &b, "k", b"v2").await;
+    delete(&s, &b, "k", &by_id(&v2.version_id)).await;
+    assert_eq!(
+        rows(d.path(), "k"),
+        [
+            (m.clone(), true, true),
+            (v1.version_id.clone(), false, false)
+        ]
+    );
+    let latest = VersionSelector::Latest;
+    assert_marker(s.head_object(&b, "k", &latest).await.map(drop), &m, false);
+    assert_marker(s.get_object(&b, "k", &latest).await.map(drop), &m, false);
+    assert_invariant(&s).await;
+}
+
+#[tokio::test]
 async fn delete_null_version_by_selector() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path());
