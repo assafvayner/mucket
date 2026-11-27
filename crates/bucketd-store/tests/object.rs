@@ -313,3 +313,51 @@ async fn put_with(store: &Store, bucket: &Bucket, key: &str, blob: PendingBlob) 
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn gc_spread_across_prefix_dirs_removes_only_unreferenced_blobs() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::open(
+        d.path(),
+        StoreOptions {
+            fsync: false,
+            gc_grace: Duration::ZERO,
+        },
+    )
+    .unwrap();
+    let b = s.create_bucket("a").await.unwrap();
+    let mut expected = BTreeMap::new();
+    for i in 0..200u32 {
+        let key = format!("k{i}");
+        let body = key.clone().into_bytes();
+        put(&s, &b, &key, &body).await;
+        expected.insert(key, body);
+    }
+    let mut kept = files_under(&bucket_dir(d.path(), &b));
+    kept.sort();
+    assert_eq!(kept.len(), 200);
+
+    let mut strays = Vec::new();
+    for prefix in 0..=255u32 {
+        let id = format!("{prefix:02x}{}", "f".repeat(30));
+        strays.push(bucket_dir(d.path(), &b).join(&id[..2]).join(&id));
+    }
+    for i in 0..1200u32 {
+        let id = format!("ab{i:030x}");
+        strays.push(bucket_dir(d.path(), &b).join("ab").join(&id));
+    }
+    for stray in &strays {
+        fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        fs::write(stray, b"stray").unwrap();
+    }
+
+    let report = s.gc().await.unwrap();
+    assert_eq!(report.blobs_removed, strays.len() as u64);
+    assert!(strays.iter().all(|p| !p.exists()));
+    let mut remaining = files_under(&bucket_dir(d.path(), &b));
+    remaining.sort();
+    assert_eq!(remaining, kept);
+    for (key, body) in expected {
+        assert_eq!(get_bytes(&s, &b, &key).await.1, body);
+    }
+}

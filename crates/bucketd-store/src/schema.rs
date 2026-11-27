@@ -27,6 +27,7 @@ CREATE TABLE versions (
   PRIMARY KEY (bucket_id, key, seq)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX versions_latest ON versions (bucket_id, key) WHERE is_latest = 1;
+CREATE INDEX versions_blob ON versions (blob_id) WHERE blob_id IS NOT NULL;
 CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 INSERT INTO counters VALUES ('seq', 0);
 ";

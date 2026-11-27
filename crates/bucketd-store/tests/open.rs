@@ -89,3 +89,22 @@ async fn checkpoint_empties_the_wal() {
     assert_eq!(fs::metadata(&wal).map_or(0, |m| m.len()), 0);
     store.get_bucket("photos").await.unwrap();
 }
+
+#[test]
+fn blob_reference_lookups_use_an_index() {
+    let d = tempfile::tempdir().unwrap();
+    drop(Store::open(d.path(), StoreOptions::default()).unwrap());
+    let conn = rusqlite::Connection::open(d.path().join("meta.sqlite")).unwrap();
+    let mut stmt = conn
+        .prepare("EXPLAIN QUERY PLAN SELECT blob_id FROM versions WHERE blob_id IN ('a', 'b')")
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map([], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|step| step.contains("versions_blob")),
+        "{plan:?}"
+    );
+}
