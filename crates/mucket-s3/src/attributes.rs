@@ -91,7 +91,7 @@ pub(crate) async fn get_object_attributes(
 
     let mut output = GetObjectAttributesOutput {
         last_modified: Some(last_modified(&version)),
-        version_id: version_header(&bucket, &version.version_id, sel.is_explicit()),
+        version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
         ..Default::default()
     };
     if wanted.etag {

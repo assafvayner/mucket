@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 
 use http::header::HOST;
 use mucket_store::{
-    Bucket, ChecksumKind, Completion, NewPart, ObjectVersion, PartInfo, RetriedCompletion,
-    StoreError, StoredChecksum, Upload, UploadListQuery,
+    Bucket, ChecksumKind, Completion, NewPart, PartInfo, RetriedCompletion, StoreError,
+    StoredChecksum, Upload, UploadListQuery, Written,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use s3s::crypto::{Checksum as _, Md5};
@@ -426,7 +426,10 @@ fn location(host: Option<&str>, bucket: &str, key: &str) -> String {
 
 fn completed_output(
     bucket: &Bucket,
-    version: ObjectVersion,
+    Written {
+        version,
+        versioning,
+    }: Written,
     location: String,
 ) -> S3Result<CompleteMultipartUploadOutput> {
     let mut output = CompleteMultipartUploadOutput {
@@ -434,7 +437,7 @@ fn completed_output(
         key: Some(version.key),
         location: Some(location),
         e_tag: Some(ETag::Strong(version.etag)),
-        version_id: version_header(bucket, &version.version_id, false),
+        version_id: version_header(versioning, &version.version_id, false),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
         ..Default::default()
     };
@@ -455,7 +458,7 @@ async fn retried(
     upload_id: &str,
     parts: &[(u32, String)],
     claims: &CompleteClaims,
-) -> S3Result<ObjectVersion> {
+) -> S3Result<Written> {
     let RetriedCompletion {
         version,
         part_checksums,
@@ -477,7 +480,10 @@ async fn retried(
         .map(|((n, _), value)| (*n, value.as_deref()))
         .collect();
     verify_claims(upload, &manifest, object, claims)?;
-    Ok(version)
+    Ok(Written {
+        version,
+        versioning: bucket.versioning,
+    })
 }
 
 /// The algorithm and type a completed upload was created with, recovered from its object
@@ -741,8 +747,8 @@ pub(crate) async fn complete_multipart_upload(
     {
         Ok((upload, parts, _)) => (upload, parts),
         Err(StoreError::NoSuchUpload) => {
-            let version = retried(s3, &bucket, key, id, &listed, &claims).await?;
-            let output = completed_output(&bucket, version, location)?;
+            let written = retried(s3, &bucket, key, id, &listed, &claims).await?;
+            let output = completed_output(&bucket, written, location)?;
             return Ok(S3Response::new(output));
         }
         Err(e) => return Err(to_s3_error(e)),
@@ -786,14 +792,14 @@ pub(crate) async fn complete_multipart_upload(
         cond,
         min_part_size: MIN_PART_SIZE,
     };
-    let version = match s3.store.complete_upload(&bucket, key, id, completion).await {
-        Ok(version) => version,
+    let written = match s3.store.complete_upload(&bucket, key, id, completion).await {
+        Ok(written) => written,
         Err(StoreError::NoSuchUpload) => {
             retried(s3, &bucket, key, id, &retry_parts, &claims).await?
         }
         Err(e) => return Err(to_s3_error(e)),
     };
-    let output = completed_output(&bucket, version, location)?;
+    let output = completed_output(&bucket, written, location)?;
     Ok(S3Response::new(output))
 }
 

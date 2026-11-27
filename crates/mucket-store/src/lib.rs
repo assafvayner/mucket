@@ -22,7 +22,7 @@ pub use multipart::{
 };
 pub use object::{
     ChecksumKind, Deletion, ObjectMeta, ObjectVersion, StoredChecksum, VersionSelector,
-    WriteCondition,
+    WriteCondition, Written,
 };
 pub use open::{Store, StoreOptions};
 pub use reader::{ObjectReader, ObjectStream};

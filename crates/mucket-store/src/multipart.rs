@@ -11,8 +11,8 @@ use crate::error::StoreError;
 use crate::list::{Cursor, find, start_after_cursor, successor};
 use crate::object::{
     COLUMNS, ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, VersionRow, VersionSelector,
-    WriteCondition, check_condition, from_ms, from_row, hex, json_map, next_seq, push_version,
-    resolve_object, to_json,
+    WriteCondition, Written, check_condition, from_ms, from_row, hex, json_map, next_seq,
+    push_version, resolve_object, to_json,
 };
 use crate::open::Store;
 
@@ -722,7 +722,7 @@ impl Store {
         key: &str,
         upload_id: &str,
         completion: Completion,
-    ) -> Result<ObjectVersion, StoreError> {
+    ) -> Result<Written, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let key_owned = key.to_owned();
@@ -806,16 +806,19 @@ impl Store {
                 tx.execute("DELETE FROM parts WHERE upload_id = ?1", [&id])?;
                 tx.execute("DELETE FROM uploads WHERE upload_id = ?1", [&id])?;
                 tx.commit()?;
-                let version = ObjectVersion {
-                    key: key_owned,
-                    version_id: pushed.version_id,
-                    size: offset,
-                    etag: completion.etag,
-                    last_modified: from_ms(last_modified_ms),
-                    meta,
-                    parts_count: Some(parts_count),
-                    is_latest: true,
-                    is_delete_marker: false,
+                let version = Written {
+                    versioning: pushed.state,
+                    version: ObjectVersion {
+                        key: key_owned,
+                        version_id: pushed.version_id,
+                        size: offset,
+                        etag: completion.etag,
+                        last_modified: from_ms(last_modified_ms),
+                        meta,
+                        parts_count: Some(parts_count),
+                        is_latest: true,
+                        is_delete_marker: false,
+                    },
                 };
                 let unlisted: Vec<String> = stored.into_values().map(|p| p.blob_id).collect();
                 Ok((version, unlisted, pushed.removed))
@@ -831,9 +834,9 @@ impl Store {
             bucket = %bucket.name,
             key,
             upload_id,
-            version_id = version.version_id,
-            parts = version.parts_count,
-            size = version.size,
+            version_id = version.version.version_id,
+            parts = version.version.parts_count,
+            size = version.version.size,
             unlisted = unlisted.len(),
             "multipart upload completed"
         );

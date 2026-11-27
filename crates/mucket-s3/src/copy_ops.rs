@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use mucket_store::{
     Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoreError,
-    StoredChecksum, WriteCondition,
+    StoredChecksum, WriteCondition, Written,
 };
 use s3s::dto::{
     CopyObjectInput, CopyObjectOutput, CopyObjectResult, CopyPartResult, CopySource, ETag,
@@ -112,7 +112,7 @@ pub(crate) async fn open_copy_source(
     conds.check(&version)?;
     let explicit = sel.is_explicit();
     Ok(CopySourceObject {
-        version_id: version_header(&bucket, &version.version_id, explicit),
+        version_id: version_header(bucket.versioning, &version.version_id, explicit),
         explicit,
         bucket,
         version,
@@ -383,7 +383,10 @@ pub(crate) async fn copy_object(
         value: value.clone(),
         kind: ChecksumKind::FullObject,
     });
-    let version = s3
+    let Written {
+        version,
+        versioning,
+    } = s3
         .store
         .put_object_if(&bucket, &input.key, blob, meta, WriteCondition::Always)
         .await
@@ -406,7 +409,7 @@ pub(crate) async fn copy_object(
     Ok(S3Response::new(CopyObjectOutput {
         copy_object_result: Some(result),
         copy_source_version_id: source.version_id,
-        version_id: version_header(&bucket, &version.version_id, false),
+        version_id: version_header(versioning, &version.version_id, false),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
         ..Default::default()
     }))

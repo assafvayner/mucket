@@ -7,7 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::TryStreamExt as _;
 use mucket_store::{
-    Bucket, Deletion, ListQuery, NewPart, ObjectMeta, ObjectVersion, Store, StoreError,
+    Bucket, Completion, Deletion, ListQuery, NewPart, ObjectMeta, ObjectVersion, Store, StoreError,
     StoreOptions, VersionSelector, Versioning, WriteCondition,
 };
 
@@ -101,6 +101,7 @@ async fn put_if(
     let blob = w.finish().await.unwrap();
     s.put_object_if(b, key, blob, ObjectMeta::default(), cond)
         .await
+        .map(|written| written.version)
 }
 
 async fn put(s: &Store, b: &Bucket, key: &str, bytes: &[u8]) -> ObjectVersion {
@@ -1215,4 +1216,76 @@ async fn upload_part_unlinks_its_blob_only_before_commit() {
     age_all(&bucket_dir(dir, &b), 2 * GRACE);
     assert_eq!(s.gc().await.unwrap().blobs_removed, 1);
     assert!(files_under(&bucket_dir(dir, &b)).is_empty());
+}
+
+/// PUT and Complete report the versioning state their own transaction read, not the state in
+/// the caller's (possibly stale) bucket handle.
+#[tokio::test]
+async fn writes_report_the_versioning_state_of_their_transaction() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let stale = bucket(&s, Versioning::Unversioned).await;
+    let written = {
+        let mut w = s.begin_blob().await.unwrap();
+        w.write(b"before").await.unwrap();
+        let blob = w.finish().await.unwrap();
+        s.put_object_if(
+            &stale,
+            "k",
+            blob,
+            ObjectMeta::default(),
+            WriteCondition::Always,
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(written.versioning, Versioning::Unversioned);
+
+    s.set_bucket_versioning(&stale, false).await.unwrap();
+    assert_eq!(stale.versioning, Versioning::Unversioned);
+    let mut w = s.begin_blob().await.unwrap();
+    w.write(b"suspended").await.unwrap();
+    let blob = w.finish().await.unwrap();
+    let written = s
+        .put_object_if(
+            &stale,
+            "k",
+            blob,
+            ObjectMeta::default(),
+            WriteCondition::Always,
+        )
+        .await
+        .unwrap();
+    assert_eq!(written.versioning, Versioning::Suspended);
+    assert_eq!(written.version.version_id, "null");
+
+    let up = s
+        .create_upload(&stale, "m", ObjectMeta::default(), None)
+        .await
+        .unwrap();
+    let mut w = s.begin_blob().await.unwrap();
+    w.write(b"part").await.unwrap();
+    let part = NewPart {
+        blob: w.finish().await.unwrap(),
+        checksum: None,
+        crc64nvme: String::new(),
+    };
+    let info = s
+        .upload_part(&stale, "m", &up.upload_id, 1, part)
+        .await
+        .unwrap();
+    s.set_bucket_versioning(&stale, true).await.unwrap();
+    let completion = Completion {
+        parts: vec![(1, info.etag)],
+        etag: "e-1".to_owned(),
+        checksum: None,
+        cond: WriteCondition::Always,
+        min_part_size: 0,
+    };
+    let written = s
+        .complete_upload(&stale, "m", &up.upload_id, completion)
+        .await
+        .unwrap();
+    assert_eq!(written.versioning, Versioning::Enabled);
+    assert_ne!(written.version.version_id, "null");
 }

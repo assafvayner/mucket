@@ -68,6 +68,13 @@ pub struct ObjectVersion {
     pub is_delete_marker: bool,
 }
 
+/// A version a write created, and the bucket's versioning state its write transaction read.
+#[derive(Clone, Debug)]
+pub struct Written {
+    pub version: ObjectVersion,
+    pub versioning: Versioning,
+}
+
 /// Which version of a key a request addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VersionSelector {
@@ -377,6 +384,7 @@ pub(crate) struct VersionRow<'a> {
 pub(crate) struct Pushed {
     pub version_id: String,
     pub removed: Option<Removed>,
+    pub state: Versioning,
 }
 
 /// Inserts `row` as the new latest version of its key. In the Unversioned and Suspended states
@@ -409,6 +417,7 @@ pub(crate) fn push_version(
     Ok(Pushed {
         version_id,
         removed,
+        state,
     })
 }
 
@@ -589,6 +598,7 @@ impl Store {
     ) -> Result<ObjectVersion, StoreError> {
         self.put_object_if(bucket, key, blob, meta, WriteCondition::Always)
             .await
+            .map(|written| written.version)
     }
 
     pub async fn put_object_if(
@@ -598,7 +608,7 @@ impl Store {
         blob: PendingBlob,
         meta: ObjectMeta,
         cond: WriteCondition,
-    ) -> Result<ObjectVersion, StoreError> {
+    ) -> Result<Written, StoreError> {
         let data_dir = &self.inner.data_dir;
         let fsync = self.inner.opts.fsync;
         let blob_id = blob.id().to_owned();
@@ -649,6 +659,7 @@ impl Store {
         let Pushed {
             version_id,
             removed,
+            state,
         } = match committed {
             Ok(Ok(pushed)) => pushed,
             Ok(Err(commit)) => {
@@ -664,16 +675,19 @@ impl Store {
             self.release(&bucket.uuid, removed).await;
         }
         tracing::debug!(bucket = %bucket.name, key, size, blob_id, version_id, "object put");
-        Ok(ObjectVersion {
-            key: key.to_owned(),
-            version_id,
-            size,
-            etag,
-            last_modified: from_ms(last_modified_ms),
-            meta,
-            parts_count: None,
-            is_latest: true,
-            is_delete_marker: false,
+        Ok(Written {
+            version: ObjectVersion {
+                key: key.to_owned(),
+                version_id,
+                size,
+                etag,
+                last_modified: from_ms(last_modified_ms),
+                meta,
+                parts_count: None,
+                is_latest: true,
+                is_delete_marker: false,
+            },
+            versioning: state,
         })
     }
 

@@ -478,7 +478,8 @@ async fn complete_validation_leaves_upload_intact() {
     let v = s
         .complete_upload(&b, "k", id, completion(&[(1, e1), (3, e3)], 4))
         .await
-        .unwrap();
+        .unwrap()
+        .version;
     assert_eq!(v.size, 5);
     assert_eq!(read_all(&s, &b, "k").await, b"aaaac");
     assert!(matches!(
@@ -511,7 +512,11 @@ async fn completed_object_survives_reopen() {
         let p2 = upload(&s, &b, "k", &up.upload_id, 2, b"second").await;
         let mut c = completion(&[(1, &p1.etag), (2, &p2.etag)], 0);
         c.checksum = Some(checksum.clone());
-        let done = s.complete_upload(&b, "k", &up.upload_id, c).await.unwrap();
+        let done = s
+            .complete_upload(&b, "k", &up.upload_id, c)
+            .await
+            .unwrap()
+            .version;
         let listed = [(1, p1.etag), (2, p2.etag)];
         (b, up.upload_id.clone(), up, done, listed)
     };
@@ -594,7 +599,8 @@ async fn reopen_between_every_step_preserves_state() {
             completion(&[(1, &p1.etag), (2, &p2b.etag)], 0),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .version;
     let s = reopen(s);
     assert_eq!(read_all(&s, &b, "k").await, b"part-onepart-two-replaced");
     let completed = s
@@ -1065,7 +1071,7 @@ async fn complete_two(
     let p2 = upload(s, b, key, &up.upload_id, 2, bodies[1]).await;
     let c = completion(&[(1, &p1.etag), (2, &p2.etag)], 0);
     let v = s.complete_upload(b, key, &up.upload_id, c).await.unwrap();
-    (up.upload_id, v, vec![(1, p1.etag), (2, p2.etag)])
+    (up.upload_id, v.version, vec![(1, p1.etag), (2, p2.etag)])
 }
 
 fn version_ids(root: &Path, key: &str) -> Vec<(String, bool)> {

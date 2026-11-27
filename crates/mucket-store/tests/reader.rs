@@ -154,6 +154,7 @@ async fn multipart(s: &Store, b: &Bucket, key: &str, bodies: &[Vec<u8>]) -> Obje
     s.complete_upload(b, key, &id, completion(&all))
         .await
         .unwrap()
+        .version
 }
 
 #[tokio::test]
@@ -312,7 +313,8 @@ async fn complete_unlinks_unlisted_parts() {
     let v = s
         .complete_upload(&b, "k", &id, completion(&[&parts[0], &parts[2]]))
         .await
-        .unwrap();
+        .unwrap()
+        .version;
     assert_eq!(v.parts_count, Some(2));
     assert_eq!(v.size, 4);
     assert_eq!(files_under(&bucket_dir(d.path(), &b)).len(), 2);
@@ -367,7 +369,8 @@ async fn retried_completion_finds_the_upload() {
     let v = s
         .complete_upload(&b, "k", &id, completion(&[&parts[0]]))
         .await
-        .unwrap();
+        .unwrap()
+        .version;
     let completed = found("k").await.unwrap();
     assert_eq!(completed.etag, v.etag);
     assert_eq!(completed.parts_count, Some(1));
@@ -658,7 +661,8 @@ async fn retried_completion_must_list_the_completed_parts() {
     let done = s
         .complete_upload(&b, "k", &id, completion(&[&parts[0], &parts[1]]))
         .await
-        .unwrap();
+        .unwrap()
+        .version;
     let same = s
         .retried_completion(&b, "k", &id, &listed)
         .await

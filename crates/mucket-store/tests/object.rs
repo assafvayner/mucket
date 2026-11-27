@@ -549,7 +549,8 @@ async fn if_match_and_if_absent_succeed_when_satisfied() {
             WriteCondition::IfAbsent,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .version;
     for cond in [
         WriteCondition::IfMatch(first.etag.clone()),
         WriteCondition::IfMatch("*".into()),

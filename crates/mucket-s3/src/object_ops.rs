@@ -7,6 +7,7 @@ use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
 use mucket_store::{
     ChecksumKind, Deletion, ObjectVersion, PendingBlob, Store, StoredChecksum, VersionSelector,
+    Written,
 };
 use s3s::dto::{
     DeleteObjectInput, DeleteObjectOutput, DeleteObjectTaggingInput, DeleteObjectTaggingOutput,
@@ -262,7 +263,10 @@ pub(crate) async fn put_object(
         value: computed.clone(),
         kind: ChecksumKind::FullObject,
     });
-    let version = s3
+    let Written {
+        version,
+        versioning,
+    } = s3
         .store
         .put_object_if(&bucket, &input.key, blob, meta, condition)
         .await
@@ -270,7 +274,7 @@ pub(crate) async fn put_object(
     let mut output = PutObjectOutput {
         e_tag: Some(ETag::Strong(version.etag)),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
-        version_id: version_header(&bucket, &version.version_id, false),
+        version_id: version_header(versioning, &version.version_id, false),
         ..Default::default()
     };
     set_output_checksum!(output, algo, computed, ChecksumKind::FullObject);
@@ -340,7 +344,7 @@ pub(crate) async fn get_object(
         .get_object(&bucket, &req.input.key, &sel)
         .await
         .map_err(to_s3_error)?;
-    let version_id = version_header(&bucket, &version.version_id, sel.is_explicit());
+    let version_id = version_header(bucket.versioning, &version.version_id, sel.is_explicit());
     check_preconditions(
         &req,
         req.input.if_modified_since.as_ref(),
@@ -405,7 +409,7 @@ pub(crate) async fn head_object(
             None,
         ),
     };
-    let version_id = version_header(&bucket, &version.version_id, sel.is_explicit());
+    let version_id = version_header(bucket.versioning, &version.version_id, sel.is_explicit());
     check_preconditions(
         &req,
         req.input.if_modified_since.as_ref(),
@@ -464,7 +468,7 @@ pub(crate) async fn delete_object(
             ..
         } => DeleteObjectOutput {
             delete_marker: was_marker.then_some(true),
-            version_id: version_header(&bucket, &version_id, true),
+            version_id: version_header(bucket.versioning, &version_id, true),
             ..Default::default()
         },
     };
@@ -580,7 +584,7 @@ pub(crate) async fn get_object_tagging(
         .map_err(to_s3_error)?;
     Ok(S3Response::new(GetObjectTaggingOutput {
         tag_set: tag_set(&version.meta.tags),
-        version_id: version_header(&bucket, &version.version_id, sel.is_explicit()),
+        version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
     }))
 }
 
@@ -606,7 +610,7 @@ pub(crate) async fn put_object_tagging(
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(PutObjectTaggingOutput {
-        version_id: version_header(&bucket, &version.version_id, sel.is_explicit()),
+        version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
     }))
 }
 
@@ -627,6 +631,6 @@ pub(crate) async fn delete_object_tagging(
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(DeleteObjectTaggingOutput {
-        version_id: version_header(&bucket, &version.version_id, sel.is_explicit()),
+        version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
     }))
 }
