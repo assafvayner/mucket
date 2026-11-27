@@ -6,7 +6,7 @@ use crate::{
     pattern::{wildcard_match, wildcard_match_ignore_ascii_case},
     policy::{
         Condition, ConditionKey, Effect, Operator, Policy, PrincipalRef, Principals, Selector,
-        Statement, USERNAME_VARIABLE, Version, render_arn,
+        Statement, USERNAME_VARIABLE, Version, render_arn, unmapped_net,
     },
 };
 
@@ -89,9 +89,12 @@ pub struct Access<'a> {
 /// does not apply; a `Deny` statement that hits it applies.
 struct Invalid;
 
+/// How a resource or trust policy names the caller, weakest first. `Account` delegates to the
+/// identity side and grants nothing by itself; `Role` grants, narrowed by a session policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Grant {
-    Delegated,
+    Account,
+    Role,
     Direct,
 }
 
@@ -129,10 +132,10 @@ fn principal_grant(principal: &PrincipalRef, caller: &Caller) -> Option<Grant> {
     match (principal, caller) {
         (PrincipalRef::Anyone, _) => Some(Grant::Direct),
         (PrincipalRef::Account, Caller::Root | Caller::User { .. } | Caller::Role { .. }) => {
-            Some(Grant::Delegated)
+            Some(Grant::Account)
         }
         (PrincipalRef::User(n), Caller::User { name, .. }) if n == name => Some(Grant::Direct),
-        (PrincipalRef::Role(r), Caller::Role { role, .. }) if r == role => Some(Grant::Delegated),
+        (PrincipalRef::Role(r), Caller::Role { role, .. }) if r == role => Some(Grant::Role),
         (
             PrincipalRef::Session {
                 role: r,
@@ -141,6 +144,23 @@ fn principal_grant(principal: &PrincipalRef, caller: &Caller) -> Option<Grant> {
             Caller::Role { role, session, .. },
         ) if r == role && s == session => Some(Grant::Direct),
         _ => None,
+    }
+}
+
+/// `NotPrincipal` exempts a caller only when its own ARN is listed: the account ARN exempts root,
+/// a role ARN exempts none of its sessions.
+fn exempted(principal: &PrincipalRef, caller: &Caller) -> bool {
+    match (principal, caller) {
+        (PrincipalRef::Anyone, _) | (PrincipalRef::Account, Caller::Root) => true,
+        (PrincipalRef::User(n), Caller::User { name, .. }) => n == name,
+        (
+            PrincipalRef::Session {
+                role: r,
+                session: s,
+            },
+            Caller::Role { role, session, .. },
+        ) => r == role && s == session,
+        _ => false,
     }
 }
 
@@ -161,7 +181,7 @@ fn statement_principal(
         (_, Some(Principals::IsNot(_))) if statement.effect == Effect::Allow => Err(Invalid),
         (_, Some(Principals::IsNot(list))) => Ok(list
             .iter()
-            .all(|p| principal_grant(p, caller).is_none())
+            .all(|p| !exempted(p, caller))
             .then_some(Grant::Direct)),
     }
 }
@@ -221,6 +241,9 @@ fn resource_matches(
     let mut any = false;
     for pattern in patterns {
         let Some(pattern) = substitute(pattern, version, request.caller)? else {
+            if positive {
+                continue;
+            }
             return Ok(false);
         };
         any |= wildcard_match(&render_arn(&pattern, request.account_id), request.resource);
@@ -268,6 +291,7 @@ fn parse_bool(text: &str) -> Option<bool> {
 }
 
 fn parse_net(text: &str) -> Option<IpNet> {
+    let text = unmapped_net(text)?;
     text.parse::<IpNet>()
         .ok()
         .or_else(|| text.parse::<IpAddr>().ok().map(IpNet::from))
@@ -312,7 +336,10 @@ fn condition_holds(
             let mut patterns = Vec::with_capacity(values.len());
             for value in values {
                 let Some(value) = substitute(value, version, request.caller)? else {
-                    return Ok(false);
+                    if negated {
+                        return Ok(false);
+                    }
+                    continue;
                 };
                 patterns.push(if *key == ConditionKey::PrincipalArn {
                     render_arn(&value, request.account_id)
@@ -482,7 +509,7 @@ pub fn authorize(
             if bucket.deny || deny {
                 return Decision::ExplicitDeny;
             }
-            bucket.allow.is_some() || identity_allows
+            bucket.allow == Some(Grant::Direct) || identity_allows
         }
         Caller::Role {
             policies,
@@ -495,7 +522,7 @@ pub fn authorize(
                 return Decision::ExplicitDeny;
             }
             bucket.allow == Some(Grant::Direct)
-                || ((bucket.allow == Some(Grant::Delegated) || identity_allows) && session_permits)
+                || ((bucket.allow == Some(Grant::Role) || identity_allows) && session_permits)
         }
     };
     if allowed {
@@ -535,7 +562,7 @@ pub fn may_assume(
         return Decision::ExplicitDeny;
     }
     let allowed = trusted.allow == Some(Grant::Direct)
-        || (trusted.allow == Some(Grant::Delegated) && identity_allows && session_permits);
+        || (trusted.allow.is_some() && identity_allows && session_permits);
     if allowed {
         Decision::Allow
     } else {
@@ -819,10 +846,41 @@ mod tests {
         assert_eq!(ask(&alice, Some(&p), "s3:GetObject", OBJ), Allow);
         assert_eq!(ask(&bob, Some(&p), "s3:GetObject", OBJ), ImplicitDeny);
         assert_eq!(ask(&alice, Some(&p), "s3:PutObject", OBJ), ImplicitDeny);
-        for principal in ["account", "root", "*"] {
+        let p = bp(&[allow("*", "s3:GetObject", "arn:aws:s3:::b/*")]);
+        assert_eq!(ask(&alice, Some(&p), "s3:GetObject", OBJ), Allow);
+        assert_eq!(ask(&bob, Some(&p), "s3:GetObject", OBJ), Allow);
+    }
+
+    // unverified (controller ruling): naming the account "delegates authority to the account";
+    // the identity side must allow, and the session policy too for a session.
+    #[test]
+    fn account_principal_only_delegates() {
+        let get = idp(&[iallow("s3:GetObject", "arn:aws:s3:::b/*")]);
+        for principal in ["account", "root"] {
             let p = bp(&[allow(principal, "s3:GetObject", "arn:aws:s3:::b/*")]);
-            assert_eq!(ask(&alice, Some(&p), "s3:GetObject", OBJ), Allow);
-            assert_eq!(ask(&bob, Some(&p), "s3:GetObject", OBJ), Allow);
+            let ask_get = |caller: &Caller| ask(caller, Some(&p), "s3:GetObject", OBJ);
+            assert_eq!(ask_get(&user("bob", &[])), ImplicitDeny, "{principal}");
+            assert_eq!(
+                ask_get(&user("bob", slice::from_ref(&get))),
+                Allow,
+                "{principal}"
+            );
+            assert_eq!(
+                ask_get(&role("r", "s1", &[], None)),
+                ImplicitDeny,
+                "{principal}"
+            );
+            let s = role("r", "s1", slice::from_ref(&get), None);
+            assert_eq!(ask_get(&s), Allow, "{principal}");
+            let narrowed = role(
+                "r",
+                "s1",
+                slice::from_ref(&get),
+                Some(sp(&[iallow("s3:PutObject", "*")])),
+            );
+            assert_eq!(ask_get(&narrowed), ImplicitDeny, "{principal}");
+            assert_eq!(ask_get(&Caller::Anonymous), ImplicitDeny, "{principal}");
+            assert_eq!(ask_get(&Caller::Root), Allow, "{principal}");
         }
     }
 
@@ -982,8 +1040,9 @@ mod tests {
         assert_eq!(ask(&narrow_role, None, "s3:PutObject", OBJ), ImplicitDeny);
 
         let put = sp(&[iallow("s3:PutObject", "*")]);
-        for principal in ["role/r", "account", "root"] {
-            let p = bp(&[allow(principal, "s3:PutObject", "arn:aws:s3:::b/*")]);
+        let p = bp(&[allow("role/r", "s3:PutObject", "arn:aws:s3:::b/*")]);
+        {
+            let principal = "role/r";
             let lacking = role("r", "s1", &[], Some(get_only.clone()));
             assert_eq!(
                 ask(&lacking, Some(&p), "s3:PutObject", OBJ),
@@ -1670,6 +1729,214 @@ mod tests {
     }
 
     #[test]
+    fn unresolvable_variable_fails_only_its_own_value() {
+        let mixed = r#"["arn:aws:s3:::b/secret/*","arn:aws:s3:::b/home/${aws:username}/priv/*"]"#;
+        let p = bp(&[
+            allow("*", "s3:GetObject", "arn:aws:s3:::b/*"),
+            deny("*", "s3:GetObject", mixed),
+        ]);
+        let mixed_condition = bp(&[
+            allow("*", "s3:ListBucket", BKT),
+            st(
+                "Deny",
+                Some("*"),
+                "s3:ListBucket",
+                BKT,
+                r#"{"StringLike":{"s3:prefix":["secret/*","home/${aws:username}/priv/*"]}}"#,
+            ),
+        ]);
+        let grant = idp(&[iallow("s3:GetObject", mixed)]);
+        let secret = cx("10.1.2.3", false, &[(ConditionKey::S3Prefix, "secret/x")]);
+        let open = cx("10.1.2.3", false, &[(ConditionKey::S3Prefix, "pub/x")]);
+        for caller in [
+            Caller::Anonymous,
+            Caller::Root,
+            role("r", "s1", slice::from_ref(&grant), None),
+        ] {
+            let get = |res: &str| ask(&caller, Some(&p), "s3:GetObject", res);
+            assert_eq!(get("arn:aws:s3:::b/secret/x"), ExplicitDeny, "{caller:?}");
+            assert_eq!(get("arn:aws:s3:::b/pub/x"), Allow, "{caller:?}");
+            let list = |c: &Context| {
+                ask_in(
+                    &caller,
+                    Some(&mixed_condition),
+                    false,
+                    "s3:ListBucket",
+                    BKT,
+                    c,
+                    ACCT,
+                )
+            };
+            assert_eq!(list(&secret), ExplicitDeny, "{caller:?}");
+            assert_eq!(list(&open), Allow, "{caller:?}");
+        }
+        let s = role("r", "s1", slice::from_ref(&grant), None);
+        assert_eq!(
+            ask(&s, None, "s3:GetObject", "arn:aws:s3:::b/secret/x"),
+            Allow
+        );
+        assert_eq!(
+            ask(&s, None, "s3:GetObject", "arn:aws:s3:::b/home//priv/x"),
+            ImplicitDeny
+        );
+        let alice = user("alice", &[]);
+        assert_eq!(
+            ask(
+                &alice,
+                Some(&p),
+                "s3:GetObject",
+                "arn:aws:s3:::b/home/alice/priv/x"
+            ),
+            ExplicitDeny
+        );
+        assert_eq!(
+            ask(
+                &alice,
+                Some(&p),
+                "s3:GetObject",
+                "arn:aws:s3:::b/home/bob/priv/x"
+            ),
+            Allow
+        );
+    }
+
+    // unverified: an unresolvable value in `NotResource` or under a negated operator makes the
+    // statement not apply.
+    #[test]
+    fn unresolvable_variable_in_negated_lists_drops_the_statement() {
+        let p = bp(&[
+            allow("*", "s3:GetObject", "arn:aws:s3:::b/*"),
+            deny(
+                "*",
+                "s3:GetObject",
+                r#"not ["arn:aws:s3:::b/pub/*","arn:aws:s3:::b/home/${aws:username}/*"]"#,
+            ),
+        ]);
+        assert_eq!(
+            ask(&Caller::Anonymous, Some(&p), "s3:GetObject", OBJ),
+            Allow
+        );
+        assert_eq!(
+            ask(&user("alice", &[]), Some(&p), "s3:GetObject", OBJ),
+            ExplicitDeny
+        );
+        let q = bp(&[
+            allow("*", "s3:ListBucket", BKT),
+            st(
+                "Deny",
+                Some("*"),
+                "s3:ListBucket",
+                BKT,
+                r#"{"StringNotLike":{"s3:prefix":["pub/*","home/${aws:username}/*"]}}"#,
+            ),
+        ]);
+        let c = cx("10.1.2.3", false, &[(ConditionKey::S3Prefix, "x")]);
+        let list =
+            |caller: &Caller| ask_in(caller, Some(&q), false, "s3:ListBucket", BKT, &c, ACCT);
+        assert_eq!(list(&Caller::Anonymous), Allow);
+        assert_eq!(list(&user("alice", &[])), ExplicitDeny);
+    }
+
+    // unverified (controller ruling): `NotPrincipal` exempts a session only by its session ARN.
+    #[test]
+    fn not_principal_matches_exactly() {
+        let deny_except = |principal: &str| {
+            bp(&[
+                allow("*", "s3:GetObject", "arn:aws:s3:::b/*"),
+                deny(
+                    &format!("not {principal}"),
+                    "s3:GetObject",
+                    "arn:aws:s3:::b/*",
+                ),
+            ])
+        };
+        let s = role("r", "s1", &[], None);
+        let get = |caller: &Caller, p: &Policy| ask(caller, Some(p), "s3:GetObject", OBJ);
+        assert_eq!(get(&s, &deny_except("role/r")), ExplicitDeny);
+        assert_eq!(get(&s, &deny_except("role/r,session/r/s1")), Allow);
+        assert_eq!(get(&s, &deny_except("session/r/s1")), Allow);
+        assert_eq!(get(&s, &deny_except("account")), ExplicitDeny);
+        assert_eq!(
+            get(&user("alice", &[]), &deny_except("account")),
+            ExplicitDeny
+        );
+        assert_eq!(get(&Caller::Root, &deny_except("account")), Allow);
+        assert_eq!(get(&Caller::Root, &deny_except("root")), Allow);
+        assert_eq!(get(&Caller::Anonymous, &deny_except("*")), Allow);
+    }
+
+    #[test]
+    fn mapped_cidrs_match_ipv4_peers() {
+        let alice = user("alice", &[]);
+        let deny = bp(&[
+            allow("*", "s3:ListBucket", BKT),
+            st(
+                "Deny",
+                Some("*"),
+                "s3:ListBucket",
+                BKT,
+                r#"{"IpAddress":{"aws:SourceIp":"::ffff:203.0.113.0/120"}}"#,
+            ),
+        ]);
+        let grant = bp(&[st(
+            "Allow",
+            Some("*"),
+            "s3:ListBucket",
+            BKT,
+            r#"{"NotIpAddress":{"aws:SourceIp":"::ffff:10.0.0.0/104"}}"#,
+        )]);
+        let list = |p: &Policy, ip: &str| {
+            ask_in(
+                &alice,
+                Some(p),
+                false,
+                "s3:ListBucket",
+                BKT,
+                &cx(ip, false, &[]),
+                ACCT,
+            )
+        };
+        assert_eq!(list(&deny, "203.0.113.5"), ExplicitDeny);
+        assert_eq!(list(&deny, "203.0.114.5"), Allow);
+        assert_eq!(list(&grant, "10.1.2.3"), ImplicitDeny);
+        assert_eq!(list(&grant, "::ffff:10.1.2.3"), ImplicitDeny);
+        assert_eq!(list(&grant, "11.0.0.1"), Allow);
+
+        let mut unparsed = deny.clone();
+        unparsed.statements[1].conditions[0].values = vec!["::ffff:203.0.113.0/120".into()];
+        assert_eq!(list(&unparsed, "203.0.113.5"), ExplicitDeny);
+    }
+
+    #[test]
+    fn max_keys_beyond_i64_never_matches() {
+        for condition in [
+            r#"{"NumericLessThanEquals":{"s3:max-keys":"10"}}"#,
+            r#"{"NumericGreaterThan":{"s3:max-keys":"10"}}"#,
+            r#"{"NumericNotEquals":{"s3:max-keys":"10"}}"#,
+        ] {
+            let p = bp(&[st("Allow", Some("*"), "s3:ListBucket", BKT, condition)]);
+            let c = cx(
+                "10.1.2.3",
+                false,
+                &[(ConditionKey::S3MaxKeys, "99999999999999999999")],
+            );
+            assert_eq!(
+                ask_in(
+                    &Caller::Anonymous,
+                    Some(&p),
+                    false,
+                    "s3:ListBucket",
+                    BKT,
+                    &c,
+                    ACCT
+                ),
+                ImplicitDeny,
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
     fn mapped_cidr_deny_matches_ipv4_and_mapped_peers() {
         let alice = user("alice", &[]);
         let p = bp(&[
@@ -1760,6 +2027,8 @@ mod tests {
         );
     }
 
+    // unverified: a trust policy naming the role ARN (`role/r1`) delegates like the account, so the
+    // session also needs an identity allow; this errs to deny.
     #[test]
     fn may_assume_rules() {
         const R: &str = "arn:aws:iam::123456789012:role/r";
@@ -2059,7 +2328,8 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum Named {
-        Delegated,
+        Account,
+        Role,
         Direct,
     }
 
@@ -2074,14 +2344,22 @@ mod tests {
     fn named(principal: &str, who: Who) -> Option<Named> {
         match (principal, who) {
             ("*", _) => Some(Named::Direct),
-            ("account" | "root", Who::Root | Who::Alice | Who::SessionRS1) => {
-                Some(Named::Delegated)
-            }
+            ("account" | "root", Who::Root | Who::Alice | Who::SessionRS1) => Some(Named::Account),
             ("user/alice", Who::Alice) => Some(Named::Direct),
-            ("role/r", Who::SessionRS1) => Some(Named::Delegated),
+            ("role/r", Who::SessionRS1) => Some(Named::Role),
             ("session/r/s1", Who::SessionRS1) => Some(Named::Direct),
             _ => None,
         }
+    }
+
+    fn exempt(principal: &str, who: Who) -> bool {
+        matches!(
+            (principal, who),
+            ("*", _)
+                | ("account" | "root", Who::Root)
+                | ("user/alice", Who::Alice)
+                | ("session/r/s1", Who::SessionRS1)
+        )
     }
 
     #[test]
@@ -2110,7 +2388,14 @@ mod tests {
                 buckets.push((Some((effect, principal)), Some(p)));
             }
         }
-        for principal in ["user/alice", "role/r", "session/r/s1", "account", "*"] {
+        for principal in [
+            "user/alice",
+            "role/r",
+            "session/r/s1",
+            "account",
+            "root",
+            "*",
+        ] {
             let p = bp(&[deny(
                 &format!("not {principal}"),
                 "s3:GetObject",
@@ -2159,7 +2444,7 @@ mod tests {
             for (who, side, session, caller) in &callers {
                 let bucket_deny = match bucket {
                     Some(("Deny", p)) => named(p, *who).is_some(),
-                    Some(("NotDeny", p)) => named(p, *who).is_none(),
+                    Some(("NotDeny", p)) => !exempt(p, *who),
                     _ => false,
                 };
                 let bucket_allow = match bucket {
@@ -2177,11 +2462,10 @@ mod tests {
                     Who::Root if bucket_deny => ExplicitDeny,
                     Who::Root => Allow,
                     _ if bucket_deny || identity_deny || session_deny => ExplicitDeny,
-                    Who::Alice if bucket_allow.is_some() || identity_allow => Allow,
+                    Who::Alice if bucket_allow == Some(Named::Direct) || identity_allow => Allow,
                     Who::SessionRS1 if bucket_allow == Some(Named::Direct) => Allow,
                     Who::SessionRS1
-                        if (bucket_allow == Some(Named::Delegated) || identity_allow)
-                            && session_ok =>
+                        if (bucket_allow == Some(Named::Role) || identity_allow) && session_ok =>
                     {
                         Allow
                     }

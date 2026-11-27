@@ -476,7 +476,7 @@ fn is_integer(value: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && value.parse::<i64>().is_ok()
 }
 
-fn unmapped_net(value: &str) -> Option<String> {
+pub(crate) fn unmapped_net(value: &str) -> Option<String> {
     let net = match value.parse::<IpNet>() {
         Ok(net) => net,
         Err(_) => IpNet::from(value.parse::<IpAddr>().ok()?),

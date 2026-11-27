@@ -118,6 +118,8 @@ mod tests {
             vec![source_ip(r#""0.0.0.0/1""#)],
             vec![source_ip(r#""10.0.0.0/7""#)],
             vec![source_ip(r#""2001:db8::/31""#)],
+            vec![source_ip(r#""::ffff:0.0.0.0/96""#)],
+            vec![source_ip(r#""::ffff:0.0.0.0/103""#)],
             vec![source_ip(r#"["10.0.0.0/8","0.0.0.0/0"]"#)],
             vec![anyone(
                 r#"{"IpAddressIfExists":{"aws:SourceIp":"10.0.0.0/8"}}"#,
@@ -159,6 +161,7 @@ mod tests {
             vec![source_ip(r#""10.0.0.0/8""#)],
             vec![source_ip(r#"["1.2.3.4","5.6.7.0/24"]"#)],
             vec![source_ip(r#""2001:db8::/32""#)],
+            vec![source_ip(r#""::ffff:10.0.0.0/104""#)],
             vec![source_ip(r#""2001:db8::1""#)],
             vec![anyone(
                 r#"{"StringEquals":{"aws:PrincipalArn":"arn:aws:iam::123456789012:user/alice"}}"#,
