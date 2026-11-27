@@ -15,7 +15,7 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use mucket::{Config, Server};
+use mucket::{Config, LogFormat, Server};
 use rand::Rng as _;
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -221,6 +221,7 @@ fn start_in_process_server() -> InProcess {
         domain: None,
         api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         fsync: false,
+        log_format: LogFormat::Text,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()

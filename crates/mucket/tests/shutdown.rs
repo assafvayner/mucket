@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use mucket::{Config, Server};
+use mucket::{Config, LogFormat, Server};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -37,6 +37,7 @@ async fn start_with_drain_timeout(drain_timeout: Option<Duration>) -> Running {
         domain: None,
         api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         fsync: false,
+        log_format: LogFormat::Text,
     })
     .await
     .unwrap();

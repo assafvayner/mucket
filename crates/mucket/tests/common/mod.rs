@@ -1,13 +1,17 @@
 #![allow(dead_code, reason = "each test binary uses a subset of the helpers")]
 
-use std::net::SocketAddr;
-use std::path::Path;
-use std::time::Duration;
+use std::fs::{self, File};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus};
+use std::time::{Duration, Instant};
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::presigning::PresigningConfig;
-use mucket::{Config, Server};
+use mucket::{Config, LogFormat, Server};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -72,6 +76,7 @@ pub fn config(data_dir: &Path, access_key: &str, secret_key: &str) -> Config {
         domain: None,
         api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         fsync: false,
+        log_format: LogFormat::Text,
     }
 }
 
@@ -134,4 +139,100 @@ pub fn has_tmp_data(data_dir: &Path) -> bool {
     std::fs::read_dir(data_dir.join("tmp"))
         .unwrap()
         .any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
+}
+
+/// A loopback address whose port was free a moment ago.
+pub fn free_addr() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// A spawned `mucket` process; dropping it kills and reaps the process.
+pub struct Mucket {
+    child: Child,
+    pub addr: SocketAddr,
+    stderr: PathBuf,
+}
+
+impl Mucket {
+    pub fn spawn(logs: &Path, name: &str, vars: Vec<(&'static str, String)>) -> Mucket {
+        let addr = free_addr();
+        let stdout = logs.join(format!("{name}.stdout"));
+        let stderr = logs.join(format!("{name}.stderr"));
+        let child = Command::new(env!("CARGO_BIN_EXE_mucket"))
+            .env_clear()
+            .envs(vars)
+            .env("MUCKET_API_ADDR", addr.to_string())
+            .stdout(File::create(&stdout).unwrap())
+            .stderr(File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
+        Mucket {
+            child,
+            addr,
+            stderr,
+        }
+    }
+
+    pub fn stderr(&self) -> String {
+        fs::read_to_string(&self.stderr).unwrap()
+    }
+
+    pub async fn wait_healthy(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("mucket exited with {status}: {}", self.stderr());
+            }
+            if health_ok(self.addr).await {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mucket not healthy: {}",
+                self.stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    pub fn signal(&self, signal: Signal) {
+        let pid = Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        kill(pid, signal).unwrap();
+    }
+
+    pub async fn wait_exit(&mut self, within: Duration) -> ExitStatus {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mucket still running after {within:?}: {}",
+                self.stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for Mucket {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub async fn health_ok(addr: SocketAddr) -> bool {
+    let Ok(mut stream) = TcpStream::connect(addr).await else {
+        return false;
+    };
+    let request = b"GET /-/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let mut response = Vec::new();
+    stream.write_all(request).await.is_ok()
+        && stream.read_to_end(&mut response).await.is_ok()
+        && response.starts_with(b"HTTP/1.1 200")
 }

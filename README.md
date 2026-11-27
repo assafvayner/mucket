@@ -12,17 +12,28 @@ MUCKET_DATA_DIR=./data \
 cargo run --release -p mucket
 ```
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `MUCKET_ROOT_ACCESS_KEY` | required | Root access key |
-| `MUCKET_ROOT_SECRET_KEY` | required | Root secret key |
-| `MUCKET_DATA_DIR` | `/data` | Data directory; all state lives here, and the directory can be moved and reused with a different region or root keys |
-| `MUCKET_REGION` | `us-east-1` | Region accepted in the SigV4 scope and reported by `GetBucketLocation` |
-| `MUCKET_DOMAIN` | unset | Base domain for virtual-host addressing; unset means path-style only |
-| `MUCKET_API_ADDR` | `0.0.0.0:9000` | Listen address |
-| `MUCKET_FSYNC` | `on` | `off` skips fsyncs, for throwaway test runs |
-| `MUCKET_LOG_FORMAT` | `text` | `text` or `json` |
-| `RUST_LOG` | `warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off` | Log filter; Mucket logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
+| Variable | File key | Default | Meaning |
+|---|---|---|---|
+| `MUCKET_ROOT_ACCESS_KEY` | `root_access_key` | required | Root access key |
+| `MUCKET_ROOT_SECRET_KEY` | `root_secret_key` | required | Root secret key |
+| `MUCKET_DATA_DIR` | `data_dir` | `/data` | Data directory; all state lives here, and the directory can be moved and reused with a different region or root keys |
+| `MUCKET_REGION` | `region` | `us-east-1` | Region accepted in the SigV4 scope and reported by `GetBucketLocation` |
+| `MUCKET_DOMAIN` | `domain` | unset | Base domain for virtual-host addressing; unset means path-style only |
+| `MUCKET_API_ADDR` | `api_addr` | `0.0.0.0:9000` | Listen address |
+| `MUCKET_FSYNC` | `fsync` | `on` | `off` skips fsyncs, for throwaway test runs; the file also accepts `true`/`false` |
+| `MUCKET_LOG_FORMAT` | `log_format` | `text` | `text` or `json` |
+| `MUCKET_CONFIG` | | `/etc/mucket/mucket.toml` | Path of the TOML config file |
+| `RUST_LOG` | | `warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off` | Log filter; Mucket logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
+
+Each setting comes from its environment variable if that is set and non-empty, otherwise from the config file, otherwise from the default. The config file is the one named by `MUCKET_CONFIG` (it must exist and be readable), or else `/etc/mucket/mucket.toml` if that file exists. An unknown key, a value of the wrong type or an invalid value in the file is a startup error naming the file and the key, even when the environment overrides that key. At startup Mucket logs which config file it loaded and, for each setting, whether it came from `env`, `file` or `default` (never the values of the credentials).
+
+```toml
+root_access_key = "admin"
+root_secret_key = "change-me"
+data_dir = "/srv/mucket"
+region = "eu-west-1"
+fsync = true
+```
 
 The server speaks HTTP/1.1 only (no HTTP/2, including h2c); a connection that does not deliver complete request headers within 30 seconds, including an idle keep-alive connection, is closed, and at most 1024 connections are served at once.
 

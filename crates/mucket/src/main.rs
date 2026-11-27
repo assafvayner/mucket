@@ -1,41 +1,32 @@
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use mucket::{Config, Server};
+use mucket::{Config, LogFormat, Server};
 use mucket_store::Store;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
-const LOG_FORMAT: &str = "MUCKET_LOG_FORMAT";
 const DEFAULT_LOG_FILTER: &str = "warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off";
 const GC_INTERVAL: Duration = Duration::from_secs(3600);
 
-enum LogFormat {
-    Text,
-    Json,
-}
-
 fn main() -> ExitCode {
-    let format = match std::env::var(LOG_FORMAT).ok().as_deref() {
-        None | Some("" | "text") => LogFormat::Text,
-        Some("json") => LogFormat::Json,
-        Some(other) => {
-            eprintln!("mucket: {LOG_FORMAT}={other:?} is invalid: expected text or json");
-            return ExitCode::from(2);
-        }
-    };
-    init_tracing(format);
-
-    let config = match Config::from_env(|k| std::env::var(k).ok()) {
-        Ok(config) => config,
+    let loaded = match Config::load(
+        |k| std::env::var(k).ok(),
+        |p| std::fs::read_to_string(p),
+        Path::exists,
+    ) {
+        Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("mucket: {error}");
             return ExitCode::from(2);
         }
     };
+    init_tracing(loaded.config.log_format);
+    loaded.sources.log();
 
-    match run(config) {
+    match run(loaded.config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = format!("{error:#}"), "mucket failed");
