@@ -30,6 +30,8 @@ pub struct ObjectVersion {
     pub meta: ObjectMeta,
 }
 
+const GET_ATTEMPTS: usize = 8;
+
 pub(crate) const COLUMNS: &str = "version_id, size, etag, blob_id, last_modified_ms, content_type, \
                        headers, user_meta, checksum_algo, checksum_value";
 
@@ -219,29 +221,28 @@ impl Store {
             .inner
             .db
             .read(move |conn| {
-                let tx = conn.transaction()?;
-                ensure_bucket(&tx, bucket_id, &uuid)?;
-                let latest_blob = || match latest(&tx, bucket_id, &key)? {
-                    Some((version, Some(blob_id))) => Ok((version, blob_id)),
-                    _ => Err(StoreError::NoSuchKey),
-                };
-                let open_blob =
-                    |blob_id: &str| match fs::File::open(blob_path(&data_dir, &uuid, blob_id)) {
-                        Ok(f) => Ok(Some(f)),
-                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                        Err(e) => Err(StoreError::from(e)),
+                // A concurrent overwrite may unlink the blob between reading the row and
+                // opening the file; each retry reads the row in a fresh snapshot.
+                let mut missing: Option<String> = None;
+                for _ in 0..GET_ATTEMPTS {
+                    let (version, blob_id) = {
+                        let tx = conn.transaction()?;
+                        ensure_bucket(&tx, bucket_id, &uuid)?;
+                        match latest(&tx, bucket_id, &key)? {
+                            Some((version, Some(blob_id))) => (version, blob_id),
+                            _ => return Err(StoreError::NoSuchKey),
+                        }
                     };
-                let (version, first) = latest_blob()?;
-                if let Some(f) = open_blob(&first)? {
-                    return Ok((version, f));
+                    if missing.as_deref() == Some(blob_id.as_str()) {
+                        break;
+                    }
+                    match fs::File::open(blob_path(&data_dir, &uuid, &blob_id)) {
+                        Ok(f) => return Ok((version, f)),
+                        Err(e) if e.kind() == ErrorKind::NotFound => missing = Some(blob_id),
+                        Err(e) => return Err(e.into()),
+                    }
                 }
-                // A concurrent overwrite may have unlinked the blob after the row was read.
-                let (version, blob_id) = latest_blob()?;
-                if blob_id != first
-                    && let Some(f) = open_blob(&blob_id)?
-                {
-                    return Ok((version, f));
-                }
+                let blob_id = missing.expect("every attempt that does not return records a blob");
                 tracing::error!(
                     bucket_id,
                     bucket_uuid = %uuid,

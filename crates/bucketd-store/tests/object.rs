@@ -374,3 +374,50 @@ async fn gc_spread_across_prefix_dirs_removes_only_unreferenced_blobs() {
         assert_eq!(get_bytes(&s, &b, &key).await.1, body);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_during_overwrites_always_returns_a_whole_version() {
+    const LEN: usize = 4096;
+    const VERSIONS: u32 = 300;
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::open(
+        d.path(),
+        StoreOptions {
+            fsync: false,
+            ..StoreOptions::default()
+        },
+    )
+    .unwrap();
+    let b = s.create_bucket("a").await.unwrap();
+    let body = |i: u32| vec![(i % 251) as u8; LEN];
+    put(&s, &b, "k", &body(0)).await;
+
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let (s, b, done) = (s.clone(), b.clone(), done.clone());
+        readers.push(tokio::spawn(async move {
+            let mut reads = 0u32;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let (v, mut f) = s
+                    .get_object(&b, "k")
+                    .await
+                    .unwrap_or_else(|e| panic!("get failed after {reads} reads: {e:?}"));
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf).await.unwrap();
+                assert_eq!(v.size, LEN as u64);
+                assert_eq!(buf.len(), LEN);
+                assert!(buf.iter().all(|&x| x == buf[0]));
+                reads += 1;
+            }
+            reads
+        }));
+    }
+    for i in 1..=VERSIONS {
+        put(&s, &b, "k", &body(i)).await;
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        assert!(r.await.unwrap() > 0);
+    }
+}
