@@ -153,7 +153,17 @@ async fn start_after_inside_common_prefix() {
     let mut query = q("", Some("/"), 1000);
     query.start_after = Some("a/b".to_owned());
     let p = s.list_objects(&b, query).await.unwrap();
-    assert_eq!(p.common_prefixes, ["a/", "c/"]);
+    assert_eq!(p.common_prefixes, ["c/"]);
+    assert_eq!(keys(&p), ["b", "~", "é"]);
+}
+
+#[tokio::test]
+async fn start_after_equal_to_common_prefix_skips_it() {
+    let (_d, s, b) = setup(&FIXTURE).await;
+    let mut query = q("", Some("/"), 1000);
+    query.start_after = Some("a/".to_owned());
+    let p = s.list_objects(&b, query).await.unwrap();
+    assert_eq!(p.common_prefixes, ["c/"]);
     assert_eq!(keys(&p), ["b", "~", "é"]);
 }
 

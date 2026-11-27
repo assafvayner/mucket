@@ -87,6 +87,28 @@ fn successor(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A common prefix that `after` lies at or inside is not greater than
+/// `after`, so S3 omits it: seek past its whole subtree.
+fn start_after_cursor(prefix: &str, delimiter: Option<&str>, after: &str) -> Cursor {
+    let Some(delim) = delimiter else {
+        return Cursor::after(after);
+    };
+    let Some(rest) = after.strip_prefix(prefix) else {
+        return Cursor::after(after);
+    };
+    let Some(at) = find(rest.as_bytes(), delim.as_bytes()) else {
+        return Cursor::after(after);
+    };
+    let end = prefix.len() + at + delim.len();
+    match successor(&after.as_bytes()[..end]) {
+        Some(bytes) => Cursor {
+            bytes,
+            inclusive: true,
+        },
+        None => Cursor::after(after),
+    }
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -185,9 +207,10 @@ impl Store {
         bucket: &Bucket,
         q: ListQuery,
     ) -> Result<ListPage, StoreError> {
+        let delimiter = q.delimiter.clone().filter(|d| !d.is_empty());
         let mut cursor = match (&q.continuation, &q.start_after) {
             (Some(token), _) => Cursor::decode(token)?,
-            (None, Some(after)) => Cursor::after(after),
+            (None, Some(after)) => start_after_cursor(&q.prefix, delimiter.as_deref(), after),
             (None, None) => Cursor {
                 bytes: Vec::new(),
                 inclusive: true,
@@ -217,7 +240,6 @@ impl Store {
                         inclusive: true,
                     };
                 }
-                let delimiter = q.delimiter.as_deref().filter(|d| !d.is_empty());
                 let tx = conn.transaction()?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
                 let mut scan = Scan {
@@ -225,7 +247,7 @@ impl Store {
                     bucket_id,
                     upper: successor(prefix),
                     prefix_len: prefix.len(),
-                    delimiter: delimiter.map(str::as_bytes),
+                    delimiter: delimiter.as_deref().map(str::as_bytes),
                     buf: VecDeque::new(),
                     refill_from: cursor.clone(),
                     batch: FIRST_BATCH,

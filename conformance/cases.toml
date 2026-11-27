@@ -312,9 +312,61 @@ ops = ["ListObjectsV2"]
 verified = false
 
 [unsupported_list_inputs_are_501]
+ops = ["ListObjects", "ListObjectsV2"]
+verified = false
+deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjects and ListObjectsV2; S3 honors them"
+
+[list_v1_response_shape]
+ops = ["ListObjects"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjects.html
+[list_v1_marker_pagination_without_delimiter]
+ops = ["ListObjects"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjects.html
+[list_v1_next_marker_with_delimiter]
+ops = ["ListObjects"]
+verified = false
+
+[list_v1_encoding_type_url]
+ops = ["ListObjects"]
+verified = false
+
+[list_v1_max_keys]
+ops = ["ListObjects"]
+verified = false
+
+[list_v1_missing_bucket]
+ops = ["ListObjects"]
+verified = false
+
+[start_after_with_continuation_token]
 ops = ["ListObjectsV2"]
 verified = false
-deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjectsV2; S3 honors them"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
+[start_after_equal_to_common_prefix_skips_it]
+ops = ["ListObjectsV2"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
+[start_after_inside_common_prefix_filters_it]
+ops = ["ListObjectsV2"]
+verified = false
+
+[prefix_without_trailing_delimiter]
+ops = ["ListObjectsV2"]
+verified = false
+
+[delimiter_at_key_start]
+ops = ["ListObjectsV2"]
+verified = false
+
+[invalid_encoding_type]
+ops = ["ListObjectsV2"]
+verified = false
 
 [storage_class_round_trips]
 ops = ["PutObject", "GetObject", "HeadObject", "ListObjectsV2"]

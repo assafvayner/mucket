@@ -521,27 +521,200 @@ async fn unsupported_list_inputs_are_501() {
     }
     let bucket = fixture_bucket(&t, &["a"]).await;
     let mut results = Vec::new();
-    for header in [
-        ("x-amz-expected-bucket-owner", "123456789012"),
-        ("x-amz-request-payer", "requester"),
-        ("x-amz-optional-object-attributes", "RestoreStatus"),
-    ] {
-        let resp = t
-            .raw()
-            .request(Method::GET, &format!("/{bucket}?list-type=2"))
-            .header(header.0, header.1)
-            .send()
-            .await;
-        results.push((header.0, resp));
+    for query in ["list-type=2", "max-keys=10"] {
+        for header in [
+            ("x-amz-expected-bucket-owner", "123456789012"),
+            ("x-amz-request-payer", "requester"),
+            ("x-amz-optional-object-attributes", "RestoreStatus"),
+        ] {
+            let resp = t
+                .raw()
+                .request(Method::GET, &format!("/{bucket}?{query}"))
+                .header(header.0, header.1)
+                .send()
+                .await;
+            results.push((format!("{query} {}", header.0), resp));
+        }
     }
     t.destroy_bucket(&bucket).await;
 
-    for (header, resp) in results {
-        assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED, "{header}");
+    for (label, resp) in results {
+        assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED, "{label}");
         assert_eq!(
             resp.error_code().as_deref(),
             Some("NotImplemented"),
-            "{header}"
+            "{label}"
         );
     }
+}
+
+#[tokio::test]
+async fn start_after_with_continuation_token() {
+    let t = case("start_after_with_continuation_token").await;
+    let bucket = fixture_bucket(&t, &FIXTURE).await;
+    let mut pages = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let page = t
+            .client
+            .list_objects_v2()
+            .bucket(&bucket)
+            .start_after("a")
+            .max_keys(2)
+            .set_continuation_token(token.clone())
+            .send()
+            .await;
+        let Ok(page) = page else {
+            pages.push(page);
+            break;
+        };
+        token = page.next_continuation_token().map(str::to_owned);
+        let done = !page.is_truncated().unwrap_or(false);
+        pages.push(Ok(page));
+        if done || pages.len() > 10 {
+            break;
+        }
+    }
+    t.destroy_bucket(&bucket).await;
+
+    let mut all = Vec::new();
+    for page in pages {
+        let page = page.unwrap();
+        assert_eq!(page.start_after(), Some("a"));
+        all.extend(
+            page.contents()
+                .iter()
+                .filter_map(|o| o.key().map(str::to_owned)),
+        );
+    }
+    let want: Vec<String> = sorted(&FIXTURE).into_iter().filter(|k| k != "a").collect();
+    assert_eq!(all, want);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
+#[tokio::test]
+async fn start_after_equal_to_common_prefix_skips_it() {
+    let t = case("start_after_equal_to_common_prefix_skips_it").await;
+    let bucket = fixture_bucket(&t, &FIXTURE).await;
+    let listed = t
+        .client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .delimiter("/")
+        .start_after("a/")
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    let listed = listed.unwrap();
+    let prefixes: Vec<&str> = listed
+        .common_prefixes()
+        .iter()
+        .filter_map(|p| p.prefix())
+        .collect();
+    assert_eq!(prefixes, ["c/"]);
+    let keys: Vec<&str> = listed.contents().iter().filter_map(|o| o.key()).collect();
+    assert_eq!(keys, ["b", "~", "é"]);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
+#[tokio::test]
+async fn start_after_inside_common_prefix_filters_it() {
+    let t = case("start_after_inside_common_prefix_filters_it").await;
+    let bucket = fixture_bucket(&t, &FIXTURE).await;
+    let listed = t
+        .client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .delimiter("/")
+        .start_after("a/b")
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    let listed = listed.unwrap();
+    let prefixes: Vec<&str> = listed
+        .common_prefixes()
+        .iter()
+        .filter_map(|p| p.prefix())
+        .collect();
+    assert_eq!(prefixes, ["c/"]);
+    let keys: Vec<&str> = listed.contents().iter().filter_map(|o| o.key()).collect();
+    assert_eq!(keys, ["b", "~", "é"]);
+}
+
+#[tokio::test]
+async fn prefix_without_trailing_delimiter() {
+    let t = case("prefix_without_trailing_delimiter").await;
+    let bucket = fixture_bucket(&t, &FIXTURE).await;
+    let c = t
+        .client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .prefix("c")
+        .delimiter("/")
+        .send()
+        .await;
+    let a_c = t
+        .client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .prefix("a/c")
+        .delimiter("/")
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    for (listed, want) in [(c.unwrap(), "c/"), (a_c.unwrap(), "a/c/")] {
+        let prefixes: Vec<&str> = listed
+            .common_prefixes()
+            .iter()
+            .filter_map(|p| p.prefix())
+            .collect();
+        assert_eq!(prefixes, [want]);
+        assert!(listed.contents().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn delimiter_at_key_start() {
+    let t = case("delimiter_at_key_start").await;
+    let keys = ["/lead", "a", "a/b", "b"];
+    let bucket = fixture_bucket(&t, &keys).await;
+    let listed = t
+        .client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .delimiter("/")
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    let listed = listed.unwrap();
+    let prefixes: Vec<&str> = listed
+        .common_prefixes()
+        .iter()
+        .filter_map(|p| p.prefix())
+        .collect();
+    assert_eq!(prefixes, ["/", "a/"]);
+    let keys: Vec<&str> = listed.contents().iter().filter_map(|o| o.key()).collect();
+    assert_eq!(keys, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn invalid_encoding_type() {
+    let t = case("invalid_encoding_type").await;
+    let bucket = t.fresh_bucket().await;
+    let resp = t
+        .raw()
+        .request(
+            Method::GET,
+            &format!("/{bucket}?list-type=2&encoding-type=foo"),
+        )
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(resp.error_code().as_deref(), Some("InvalidArgument"));
 }

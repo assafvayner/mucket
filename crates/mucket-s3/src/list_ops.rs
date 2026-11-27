@@ -1,14 +1,14 @@
 use mucket_store::{ListQuery, ObjectVersion};
 use s3s::dto::{
-    ChecksumAlgorithm, ChecksumType, CommonPrefix, ETag, EncodingType, ListObjectsV2Input,
-    ListObjectsV2Output, Object, Owner,
+    ChecksumAlgorithm, ChecksumType, CommonPrefix, ETag, EncodingType, ListObjectsInput,
+    ListObjectsOutput, ListObjectsV2Input, ListObjectsV2Output, Object, Owner,
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
 use crate::error::to_s3_error;
 use crate::object_headers::last_modified;
 use crate::storage_class::listed_storage_class;
-use crate::unsupported::check_list_objects_v2;
+use crate::unsupported::{check_list_objects, check_list_objects_v2};
 use crate::{MucketS3, OWNER_DISPLAY_NAME, OWNER_ID};
 
 const MAX_KEYS_LIMIT: i32 = 1000;
@@ -44,32 +44,43 @@ fn list_object(version: ObjectVersion, owner: Option<&Owner>, encode: bool) -> O
     }
 }
 
+fn parse_encoding(encoding_type: Option<&EncodingType>) -> S3Result<bool> {
+    match encoding_type.map(EncodingType::as_str) {
+        None => Ok(false),
+        Some(EncodingType::URL) => Ok(true),
+        Some(_) => Err(s3_error!(
+            InvalidArgument,
+            "Invalid Encoding Method specified in Request"
+        )),
+    }
+}
+
+fn parse_max_keys(max_keys: Option<i32>) -> S3Result<i32> {
+    match max_keys {
+        None => Ok(MAX_KEYS_LIMIT),
+        Some(n) if n < 0 => Err(s3_error!(
+            InvalidArgument,
+            "Argument maxKeys must be an integer between 0 and 2147483647"
+        )),
+        Some(n) => Ok(n.min(MAX_KEYS_LIMIT)),
+    }
+}
+
+fn bucket_owner() -> Owner {
+    Owner {
+        display_name: Some(OWNER_DISPLAY_NAME.to_owned()),
+        id: Some(OWNER_ID.to_owned()),
+    }
+}
+
 pub(crate) async fn list_objects_v2(
     s3: &MucketS3,
     req: S3Request<ListObjectsV2Input>,
 ) -> S3Result<S3Response<ListObjectsV2Output>> {
     let input = req.input;
     check_list_objects_v2(&input)?;
-    let encode = match input.encoding_type.as_ref().map(EncodingType::as_str) {
-        None => false,
-        Some(EncodingType::URL) => true,
-        Some(_) => {
-            return Err(s3_error!(
-                InvalidArgument,
-                "Invalid Encoding Method specified in Request"
-            ));
-        }
-    };
-    let max_keys = match input.max_keys {
-        None => MAX_KEYS_LIMIT,
-        Some(n) if n < 0 => {
-            return Err(s3_error!(
-                InvalidArgument,
-                "Argument maxKeys must be an integer between 0 and 2147483647"
-            ));
-        }
-        Some(n) => n.min(MAX_KEYS_LIMIT),
-    };
+    let encode = parse_encoding(input.encoding_type.as_ref())?;
+    let max_keys = parse_max_keys(input.max_keys)?;
     let bucket = s3
         .store
         .get_bucket(&input.bucket)
@@ -93,10 +104,7 @@ pub(crate) async fn list_objects_v2(
         .await
         .map_err(to_s3_error)?;
 
-    let owner = input.fetch_owner.unwrap_or(false).then(|| Owner {
-        display_name: Some(OWNER_DISPLAY_NAME.to_owned()),
-        id: Some(OWNER_ID.to_owned()),
-    });
+    let owner = input.fetch_owner.unwrap_or(false).then(bucket_owner);
     let text = |s: String| if encode { url_encode(&s) } else { s };
     let key_count = page.objects.len() + page.common_prefixes.len();
     let contents: Vec<Object> = page
@@ -124,6 +132,79 @@ pub(crate) async fn list_objects_v2(
         delimiter: delimiter.map(text),
         encoding_type: input.encoding_type,
         start_after: input.start_after.map(text),
+        ..Default::default()
+    };
+    Ok(S3Response::new(output))
+}
+
+pub(crate) async fn list_objects(
+    s3: &MucketS3,
+    req: S3Request<ListObjectsInput>,
+) -> S3Result<S3Response<ListObjectsOutput>> {
+    let input = req.input;
+    check_list_objects(&input)?;
+    let encode = parse_encoding(input.encoding_type.as_ref())?;
+    let max_keys = parse_max_keys(input.max_keys)?;
+    let bucket = s3
+        .store
+        .get_bucket(&input.bucket)
+        .await
+        .map_err(to_s3_error)?;
+
+    let prefix = input.prefix.unwrap_or_default();
+    let delimiter = input.delimiter.filter(|d| !d.is_empty());
+    let marker = input.marker.filter(|m| !m.is_empty());
+    let page = s3
+        .store
+        .list_objects(
+            &bucket,
+            ListQuery {
+                prefix: prefix.clone(),
+                delimiter: delimiter.clone(),
+                start_after: marker.clone(),
+                continuation: None,
+                max_keys: u32::try_from(max_keys).unwrap_or_default(),
+            },
+        )
+        .await
+        .map_err(to_s3_error)?;
+
+    let text = |s: String| if encode { url_encode(&s) } else { s };
+    let next_marker = (page.is_truncated && delimiter.is_some())
+        .then(|| {
+            let last_key = page.objects.last().map(|o| o.key.as_str());
+            let last_prefix = page.common_prefixes.last().map(String::as_str);
+            last_key
+                .into_iter()
+                .chain(last_prefix)
+                .max_by(|a, b| a.as_bytes().cmp(b.as_bytes()))
+                .map(str::to_owned)
+        })
+        .flatten();
+    let owner = bucket_owner();
+    let contents: Vec<Object> = page
+        .objects
+        .into_iter()
+        .map(|v| list_object(v, Some(&owner), encode))
+        .collect();
+    let common_prefixes: Vec<CommonPrefix> = page
+        .common_prefixes
+        .into_iter()
+        .map(|p| CommonPrefix {
+            prefix: Some(text(p)),
+        })
+        .collect();
+    let output = ListObjectsOutput {
+        name: Some(input.bucket),
+        prefix: Some(text(prefix)),
+        marker: Some(text(marker.unwrap_or_default())),
+        max_keys: Some(max_keys),
+        is_truncated: Some(page.is_truncated),
+        next_marker: next_marker.map(text),
+        contents: Some(contents),
+        common_prefixes: Some(common_prefixes),
+        delimiter: delimiter.map(text),
+        encoding_type: input.encoding_type,
         ..Default::default()
     };
     Ok(S3Response::new(output))

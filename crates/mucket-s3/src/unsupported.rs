@@ -2,7 +2,7 @@ use http::HeaderMap;
 use s3s::dto::{
     DeleteBucketTaggingInput, DeleteObjectInput, DeleteObjectTaggingInput, DeleteObjectsInput,
     GetBucketTaggingInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
-    ListObjectsV2Input, ObjectCannedACL, PutBucketTaggingInput, PutObjectInput,
+    ListObjectsInput, ListObjectsV2Input, ObjectCannedACL, PutBucketTaggingInput, PutObjectInput,
     PutObjectTaggingInput, ServerSideEncryption,
 };
 use s3s::{S3Result, s3_error};
@@ -143,6 +143,16 @@ pub fn check_delete_objects(input: &DeleteObjectsInput) -> S3Result<()> {
         reject(object.last_modified_time.is_some(), "LastModifiedTime")?;
         reject(object.size.is_some(), "Size")?;
     }
+    Ok(())
+}
+
+pub fn check_list_objects(input: &ListObjectsInput) -> S3Result<()> {
+    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+    reject(input.request_payer.is_some(), "x-amz-request-payer")?;
+    reject(
+        input.optional_object_attributes.is_some(),
+        "x-amz-optional-object-attributes",
+    )?;
     Ok(())
 }
 
