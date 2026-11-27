@@ -141,6 +141,13 @@ pub fn has_tmp_data(data_dir: &Path) -> bool {
         .any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
 }
 
+/// An empty config file in `dir`, so a spawned binary never reads the host's `/etc/mucket/mucket.toml`.
+pub fn empty_config(dir: &Path) -> PathBuf {
+    let path = dir.join("empty.toml");
+    fs::write(&path, "").unwrap();
+    path
+}
+
 /// A loopback address whose port was free a moment ago.
 pub fn free_addr() -> SocketAddr {
     TcpListener::bind("127.0.0.1:0")
@@ -163,6 +170,7 @@ impl Mucket {
         let stderr = logs.join(format!("{name}.stderr"));
         let child = Command::new(env!("CARGO_BIN_EXE_mucket"))
             .env_clear()
+            .env("MUCKET_CONFIG", empty_config(logs))
             .envs(vars)
             .env("MUCKET_API_ADDR", addr.to_string())
             .stdout(File::create(&stdout).unwrap())

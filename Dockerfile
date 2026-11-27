@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM rust:1.100-bookworm AS build
 
 RUN apt-get update \

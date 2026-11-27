@@ -5,9 +5,11 @@ use std::process::{Command, Output};
 use common::Mucket;
 
 fn healthcheck(args: &[&str], api_addr: &str) -> Output {
+    let tmp = tempfile::tempdir().unwrap();
     Command::new(env!("CARGO_BIN_EXE_mucket"))
         .args(args)
         .env_clear()
+        .env("MUCKET_CONFIG", common::empty_config(tmp.path()))
         .env("MUCKET_ROOT_ACCESS_KEY", "healthkey")
         .env("MUCKET_ROOT_SECRET_KEY", "healthsecret")
         .env("MUCKET_API_ADDR", api_addr)

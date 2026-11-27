@@ -5,6 +5,8 @@
 # Every container and volume it creates is named mucket-smoke-<random> and removed on exit.
 set -euo pipefail
 
+command -v docker >/dev/null || { echo "docker not found in PATH" >&2; exit 1; }
+
 TAG="${1:-mucket:dev}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="mucket-smoke-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
@@ -14,7 +16,7 @@ CONTAINERS=()
 
 cleanup() {
     local status=$?
-    for name in "${CONTAINERS[@]}"; do
+    for name in ${CONTAINERS[@]+"${CONTAINERS[@]}"}; do
         docker rm --force --volumes "${name}" >/dev/null 2>&1 || true
     done
     docker volume rm "${VOLUME}" >/dev/null 2>&1 || true
@@ -27,6 +29,15 @@ trap cleanup EXIT
 fail() {
     echo "FAIL: $*" >&2
     exit 1
+}
+
+# stop NAME : stops the container and requires a clean exit (137 would mean SIGTERM was ignored).
+stop() {
+    local name="${PREFIX}-$1" code
+    docker stop --time 35 "${name}" >/dev/null
+    code="$(docker inspect --format '{{.State.ExitCode}}' "${name}")"
+    [[ "${code}" == 0 ]] || fail "${name} exited ${code} on stop"
+    echo "stopped ${name} (exit 0)"
 }
 
 # start NAME DOCKER_RUN_ARGS... : starts a detached container from TAG with the volume mounted.
@@ -85,12 +96,12 @@ echo "${uids}"
 [[ "${uids}" == "10001:10001 mucket" ]] || fail "unexpected processes: ${uids}"
 
 echo "== restart keeps data"
-docker restart --time 35 "${PREFIX}-a" >/dev/null
+stop a
+docker start "${PREFIX}-a" >/dev/null
 echo "restarted ${PREFIX}-a"
 wait_healthy a
 smoke a smokekey smokesecret check keep object.bin
-docker stop --time 35 "${PREFIX}-a" >/dev/null
-echo "stopped ${PREFIX}-a"
+stop a
 
 echo "== credentials from a mounted config file"
 cat >"${TMP}/mucket.toml" <<'EOF'
@@ -107,8 +118,7 @@ smoke b filekey filesecret check keep object.bin
 docker logs "${PREFIX}-b" 2>&1 | grep 'configuration loaded' | grep -q 'root_secret_key="file"' \
     || fail "${PREFIX}-b did not report credentials from the file"
 echo "${PREFIX}-b took its credentials from the config file"
-docker stop --time 35 "${PREFIX}-b" >/dev/null
-echo "stopped ${PREFIX}-b"
+stop b
 
 echo "== no credentials"
 name="${PREFIX}-nocreds"

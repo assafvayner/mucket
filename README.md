@@ -73,7 +73,7 @@ docker run -d --name mucket --stop-timeout 35 -p 9000:9000 -v mucket-data:/data 
 
 Environment variables still override the mounted file. A fresh named volume inherits `/data`'s ownership by uid 10001; a bind-mounted host directory must be writable by uid 10001.
 
-The image's `HEALTHCHECK` runs `mucket healthcheck`; `docker inspect --format '{{.State.Health.Status}}' mucket` reports `healthy` once the server answers.
+The image's `HEALTHCHECK` runs `mucket healthcheck`; `docker inspect --format '{{.State.Health.Status}}' mucket` reports `healthy` once the server answers. Its `--start-interval` (1-second probes while starting) needs Docker Engine 25 or newer.
 
 The server drains in-flight requests for up to 30 seconds on SIGTERM, longer than Docker's default 10-second stop timeout, so give it `--stop-timeout 35` on `docker run` (or `docker stop --time 35`), or in Compose:
 

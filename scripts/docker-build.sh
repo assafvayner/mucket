@@ -4,6 +4,8 @@
 # added `docker push "$TAG"`.
 set -euo pipefail
 
+command -v docker >/dev/null || { echo "docker not found in PATH" >&2; exit 1; }
+
 TAG="${1:-mucket:dev}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
