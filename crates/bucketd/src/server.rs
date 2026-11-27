@@ -7,6 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bucketd_s3::{Access, BucketdS3, RootAuth};
 use bucketd_store::{Store, StoreError, StoreOptions};
+use http::header::CONTENT_RANGE;
 use http::{HeaderValue, Method, Request, StatusCode};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -166,6 +167,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             async move {
                 let resp = s3.call(req.map(Body::from)).await?;
                 let mut resp = stamp_error_body(&method, resp, &request_id, &id_2).await?;
+                mark_partial_head(&method, &mut resp);
                 let headers = resp.headers_mut();
                 headers.insert("x-amz-request-id", header_value(request_id));
                 headers.insert("x-amz-id-2", header_value(id_2));
@@ -173,6 +175,16 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             }
             .instrument(span),
         )
+    }
+}
+
+/// s3s serializes HeadObject as 200 even with a `Content-Range`; S3 answers a ranged HEAD with 206.
+fn mark_partial_head(method: &Method, resp: &mut HttpResponse) {
+    if *method == Method::HEAD
+        && resp.status() == StatusCode::OK
+        && resp.headers().contains_key(CONTENT_RANGE)
+    {
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
     }
 }
 

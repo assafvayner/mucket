@@ -1,6 +1,7 @@
 use std::time::{Duration, SystemTime};
 
 use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
 use conformance::{case, random_bucket_name};
 use http::{Method, StatusCode};
@@ -344,4 +345,35 @@ async fn head_missing_bucket_has_no_body() {
         .await;
     assert_eq!(resp.status, StatusCode::NOT_FOUND);
     assert!(resp.body.is_empty());
+}
+
+#[tokio::test]
+async fn delete_non_empty_bucket() {
+    let t = case("delete_non_empty_bucket").await;
+    let bucket = t.fresh_bucket().await;
+    t.client
+        .put_object()
+        .bucket(&bucket)
+        .key("k")
+        .body(ByteStream::from_static(b"x"))
+        .send()
+        .await
+        .unwrap();
+    let refused = t.client.delete_bucket().bucket(&bucket).send().await;
+    t.client
+        .delete_object()
+        .bucket(&bucket)
+        .key("k")
+        .send()
+        .await
+        .unwrap();
+    t.client
+        .delete_bucket()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
+    let err = refused.unwrap_err();
+    assert_eq!(err.code(), Some("BucketNotEmpty"), "{err:?}");
+    assert_eq!(err.raw_response().map(|r| r.status().as_u16()), Some(409));
 }

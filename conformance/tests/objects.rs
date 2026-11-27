@@ -1,0 +1,538 @@
+use std::time::{Duration, SystemTime};
+
+use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::presigning::PresigningConfig;
+use aws_sdk_s3::primitives::{ByteStream, DateTime};
+use conformance::{RawResponse, Target, case};
+use http::{Method, StatusCode};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+
+const HELLO_ETAG: &str = "\"5eb63bbbe01eeed093cb22bb8f5acdc3\"";
+const EMPTY_ETAG: &str = "\"d41d8cd98f00b204e9800998ecf8427e\"";
+
+async fn put(t: &Target, bucket: &str, key: &str, body: &'static [u8]) {
+    t.client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from_static(body))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("putting {bucket}/{key}: {e:?}"));
+}
+
+async fn get_body(t: &Target, bucket: &str, key: &str) -> Vec<u8> {
+    let out = t
+        .client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("getting {bucket}/{key}: {e:?}"));
+    out.body.collect().await.unwrap().to_vec()
+}
+
+async fn cleanup(t: &Target, bucket: &str, keys: &[&str]) {
+    for key in keys {
+        t.client
+            .delete_object()
+            .bucket(bucket)
+            .key(*key)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("deleting {bucket}/{key}: {e:?}"));
+    }
+    t.client
+        .delete_bucket()
+        .bucket(bucket)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("deleting bucket {bucket}: {e:?}"));
+}
+
+fn status<E: ProvideErrorMetadata>(err: &aws_sdk_s3::error::SdkError<E>) -> Option<u16> {
+    err.raw_response().map(|r| r.status().as_u16())
+}
+
+#[tokio::test]
+async fn put_get_head_delete() {
+    let t = case("put_get_head_delete").await;
+    let bucket = t.fresh_bucket().await;
+    let put = t
+        .client
+        .put_object()
+        .bucket(&bucket)
+        .key("k")
+        .body(ByteStream::from_static(b"hello world"))
+        .send()
+        .await;
+    let get = t.client.get_object().bucket(&bucket).key("k").send().await;
+    let head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    let delete = t
+        .raw()
+        .request(Method::DELETE, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    let after = t.client.get_object().bucket(&bucket).key("k").send().await;
+    cleanup(&t, &bucket, &[]).await;
+
+    assert_eq!(put.unwrap().e_tag(), Some(HELLO_ETAG));
+
+    let get = get.unwrap();
+    assert_eq!(get.e_tag(), Some(HELLO_ETAG));
+    assert_eq!(get.content_length(), Some(11));
+    assert_eq!(get.accept_ranges(), Some("bytes"));
+    let last_modified = SystemTime::try_from(*get.last_modified().expect("Last-Modified")).unwrap();
+    let skew = SystemTime::now()
+        .duration_since(last_modified)
+        .unwrap_or_else(|e| e.duration());
+    assert!(
+        skew < Duration::from_secs(60),
+        "Last-Modified skew {skew:?}"
+    );
+    let last_modified_header = DateTime::from(last_modified)
+        .fmt(aws_sdk_s3::primitives::DateTimeFormat::HttpDate)
+        .unwrap();
+    assert_eq!(
+        &get.body.collect().await.unwrap().to_vec()[..],
+        b"hello world"
+    );
+
+    assert_eq!(head.status, StatusCode::OK);
+    assert!(head.body.is_empty());
+    assert_eq!(head.header("etag"), Some(HELLO_ETAG));
+    assert_eq!(head.header("content-length"), Some("11"));
+    assert_eq!(head.header("accept-ranges"), Some("bytes"));
+    assert_eq!(
+        head.header("last-modified"),
+        Some(last_modified_header.as_str())
+    );
+
+    assert_eq!(delete.status, StatusCode::NO_CONTENT);
+    let err = after.unwrap_err();
+    assert_eq!(err.code(), Some("NoSuchKey"), "{err:?}");
+    assert_eq!(status(&err), Some(404));
+}
+
+#[tokio::test]
+async fn default_content_type() {
+    let t = case("default_content_type").await;
+    let bucket = t.fresh_bucket().await;
+    let put = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/k"))
+        .body("x")
+        .send()
+        .await;
+    let get = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    cleanup(&t, &bucket, &["k"]).await;
+
+    assert_eq!(put.status, StatusCode::OK);
+    assert_eq!(get.status, StatusCode::OK);
+    assert_eq!(get.header("content-type"), Some("binary/octet-stream"));
+}
+
+#[tokio::test]
+async fn system_and_user_metadata_round_trip() {
+    let t = case("system_and_user_metadata_round_trip").await;
+    let bucket = t.fresh_bucket().await;
+    let expires = "Wed, 21 Oct 2037 07:28:00 GMT";
+    let put = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/k"))
+        .header("content-type", "text/plain")
+        .header("cache-control", "max-age=60")
+        .header("content-disposition", "attachment; filename=\"a.txt\"")
+        .header("content-encoding", "gzip")
+        .header("content-language", "en")
+        .header("expires", expires)
+        .header("x-amz-meta-Color", "blue")
+        .body("x")
+        .send()
+        .await;
+    let get = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    let head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    let sdk_head = t.client.head_object().bucket(&bucket).key("k").send().await;
+    cleanup(&t, &bucket, &["k"]).await;
+
+    assert_eq!(put.status, StatusCode::OK);
+    for (what, resp) in [("get", &get), ("head", &head)] {
+        assert_eq!(resp.status, StatusCode::OK, "{what}");
+        assert_eq!(resp.header("content-type"), Some("text/plain"), "{what}");
+        assert_eq!(resp.header("cache-control"), Some("max-age=60"), "{what}");
+        assert_eq!(
+            resp.header("content-disposition"),
+            Some("attachment; filename=\"a.txt\""),
+            "{what}"
+        );
+        assert_eq!(resp.header("content-encoding"), Some("gzip"), "{what}");
+        assert_eq!(resp.header("content-language"), Some("en"), "{what}");
+        assert_eq!(resp.header("expires"), Some(expires), "{what}");
+        assert_eq!(resp.header("x-amz-meta-color"), Some("blue"), "{what}");
+    }
+    let sdk_head = sdk_head.unwrap();
+    let metadata = sdk_head.metadata().expect("metadata");
+    assert_eq!(metadata.len(), 1, "{metadata:?}");
+    assert_eq!(metadata.get("color").map(String::as_str), Some("blue"));
+}
+
+#[tokio::test]
+async fn delete_missing_key_is_204() {
+    let t = case("delete_missing_key_is_204").await;
+    let bucket = t.fresh_bucket().await;
+    let resp = t
+        .raw()
+        .request(Method::DELETE, &format!("/{bucket}/never-existed"))
+        .send()
+        .await;
+    cleanup(&t, &bucket, &[]).await;
+    assert_eq!(resp.status, StatusCode::NO_CONTENT);
+    assert!(resp.body.is_empty());
+}
+
+#[tokio::test]
+async fn get_from_missing_bucket() {
+    let t = case("get_from_missing_bucket").await;
+    let err = t
+        .client
+        .get_object()
+        .bucket(conformance::random_bucket_name())
+        .key("k")
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("NoSuchBucket"), "{err:?}");
+    assert_eq!(status(&err), Some(404));
+}
+
+#[tokio::test]
+async fn head_missing_key_has_no_body() {
+    let t = case("head_missing_key_has_no_body").await;
+    let bucket = t.fresh_bucket().await;
+    let resp = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/missing"))
+        .send()
+        .await;
+    cleanup(&t, &bucket, &[]).await;
+    assert_eq!(resp.status, StatusCode::NOT_FOUND);
+    assert!(resp.body.is_empty());
+}
+
+#[tokio::test]
+async fn content_md5_is_checked() {
+    let t = case("content_md5_is_checked").await;
+    let bucket = t.fresh_bucket().await;
+    let put_with = |key: &str, md5: &str| {
+        t.raw()
+            .request(Method::PUT, &format!("/{bucket}/{key}"))
+            .header("content-md5", md5)
+            .body("hello world")
+    };
+    let correct = put_with("good", "XrY7u+Ae7tCTyyK7j1rNww==").send().await;
+    let wrong = put_with("wrong", "1B2M2Y8AsgTpgAmY7PhCfg==").send().await;
+    let malformed = put_with("malformed", "not-base64!").send().await;
+    let head = |key: &'static str| {
+        t.raw()
+            .request(Method::HEAD, &format!("/{bucket}/{key}"))
+            .send()
+    };
+    let wrong_head = head("wrong").await;
+    let malformed_head = head("malformed").await;
+    cleanup(&t, &bucket, &["good"]).await;
+
+    assert_eq!(correct.status, StatusCode::OK);
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+    assert_eq!(wrong.error_code().as_deref(), Some("BadDigest"));
+    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(malformed.error_code().as_deref(), Some("InvalidDigest"));
+    assert_eq!(wrong_head.status, StatusCode::NOT_FOUND);
+    assert_eq!(malformed_head.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn awkward_keys_round_trip() {
+    let t = case("awkward_keys_round_trip").await;
+    let bucket = t.fresh_bucket().await;
+    let long = "x".repeat(1024);
+    let keys = [
+        "a",
+        "a/b",
+        "../x",
+        "/lead",
+        "sp ace",
+        "pl+us",
+        "pct%25",
+        "ünï/çødé",
+        long.as_str(),
+    ];
+    let mut results = Vec::new();
+    for key in keys {
+        let body = format!("body of {key}");
+        let put = t
+            .client
+            .put_object()
+            .bucket(&bucket)
+            .key(key)
+            .body(ByteStream::from(body.clone().into_bytes()))
+            .send()
+            .await;
+        let got = match t.client.get_object().bucket(&bucket).key(key).send().await {
+            Ok(out) => Ok(out.body.collect().await.unwrap().to_vec()),
+            Err(e) => Err(format!("{e:?}")),
+        };
+        results.push((key, body, put.map_err(|e| format!("{e:?}")), got));
+    }
+    let stored: Vec<&str> = results
+        .iter()
+        .filter(|(_, _, put, _)| put.is_ok())
+        .map(|(key, ..)| *key)
+        .collect();
+    cleanup(&t, &bucket, &stored).await;
+
+    for (key, body, put, got) in results {
+        assert!(put.is_ok(), "put {key:?}: {put:?}");
+        assert_eq!(got, Ok(body.into_bytes()), "get {key:?}");
+    }
+}
+
+#[tokio::test]
+async fn key_too_long() {
+    let t = case("key_too_long").await;
+    let bucket = t.fresh_bucket().await;
+    let key = "x".repeat(1025);
+    let put = t
+        .client
+        .put_object()
+        .bucket(&bucket)
+        .key(&key)
+        .body(ByteStream::from_static(b"x"))
+        .send()
+        .await;
+    cleanup(&t, &bucket, &[]).await;
+    let err = put.unwrap_err();
+    assert_eq!(err.code(), Some("KeyTooLongError"), "{err:?}");
+    assert_eq!(status(&err), Some(400));
+}
+
+#[tokio::test]
+async fn zero_byte_object() {
+    let t = case("zero_byte_object").await;
+    let bucket = t.fresh_bucket().await;
+    let put = t
+        .client
+        .put_object()
+        .bucket(&bucket)
+        .key("empty")
+        .body(ByteStream::from_static(b""))
+        .send()
+        .await;
+    let get = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/empty"))
+        .send()
+        .await;
+    cleanup(&t, &bucket, &["empty"]).await;
+
+    assert_eq!(put.unwrap().e_tag(), Some(EMPTY_ETAG));
+    assert_eq!(get.status, StatusCode::OK);
+    assert_eq!(get.header("etag"), Some(EMPTY_ETAG));
+    assert_eq!(get.header("content-length"), Some("0"));
+    assert!(get.body.is_empty());
+}
+
+#[tokio::test]
+async fn truncated_put_leaves_previous_object() {
+    let t = case("truncated_put_leaves_previous_object").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"old").await;
+
+    let full = vec![b'n'; 1 << 20];
+    let req = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/k"))
+        .body(full.clone())
+        .into_http();
+    let host = req.headers()[http::header::HOST]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let addr = if t.endpoint.starts_with("https://") {
+        format!("{host}:80")
+    } else {
+        host
+    };
+    let mut head = format!("PUT {} HTTP/1.1\r\n", req.uri().path());
+    for (name, value) in req.headers() {
+        head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
+    }
+    head.push_str(&format!("content-length: {}\r\n\r\n", full.len()));
+    let mut socket = TcpStream::connect(&addr).await.unwrap();
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(&full[..1000]).await.unwrap();
+    socket.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut response)).await;
+    drop(socket);
+
+    let body = get_body(&t, &bucket, "k").await;
+    cleanup(&t, &bucket, &["k"]).await;
+    assert_eq!(&body[..], b"old");
+}
+
+#[tokio::test]
+async fn unsupported_headers_are_501() {
+    let t = case("unsupported_headers_are_501").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let mut results = Vec::new();
+    for (name, value) in [
+        ("x-amz-server-side-encryption", "aws:kms"),
+        ("x-amz-object-lock-mode", "GOVERNANCE"),
+        ("x-amz-tagging", "a=b"),
+        ("x-amz-storage-class", "GLACIER"),
+        ("x-amz-acl", "public-read"),
+    ] {
+        let put = t
+            .raw()
+            .request(Method::PUT, &format!("/{bucket}/k"))
+            .header(name, value)
+            .body("x")
+            .send()
+            .await;
+        let head = t
+            .raw()
+            .request(Method::HEAD, &format!("/{bucket}/k"))
+            .send()
+            .await;
+        results.push((name, put, head));
+    }
+    cleanup(&t, &bucket, &[]).await;
+
+    for (name, put, head) in results {
+        assert_eq!(put.status, StatusCode::NOT_IMPLEMENTED, "{name}");
+        assert_eq!(
+            put.error_code().as_deref(),
+            Some("NotImplemented"),
+            "{name}"
+        );
+        assert_eq!(head.status, StatusCode::NOT_FOUND, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn streaming_chunked_upload() {
+    let t = case("streaming_chunked_upload").await;
+    let bucket = t.fresh_bucket().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("six-mib");
+    let data: Vec<u8> = (0..6 * 1024 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    std::fs::write(&path, &data).unwrap();
+
+    let put = t
+        .client
+        .put_object()
+        .bucket(&bucket)
+        .key("big")
+        .body(ByteStream::from_path(&path).await.unwrap())
+        .send()
+        .await;
+    let got = match &put {
+        Ok(_) => Some(get_body(&t, &bucket, "big").await),
+        Err(_) => None,
+    };
+    let stored: &[&str] = if put.is_ok() { &["big"] } else { &[] };
+    cleanup(&t, &bucket, stored).await;
+
+    put.unwrap();
+    let got = got.unwrap();
+    assert_eq!(got.len(), data.len());
+    assert!(got == data, "downloaded bytes differ from upload");
+}
+
+#[tokio::test]
+async fn presigned_get_and_put() {
+    let t = case("presigned_get_and_put").await;
+    let bucket = t.fresh_bucket().await;
+    let http = reqwest::Client::new();
+
+    let put_url = t
+        .client
+        .put_object()
+        .bucket(&bucket)
+        .key("p")
+        .presigned(PresigningConfig::expires_in(Duration::from_secs(300)).unwrap())
+        .await
+        .unwrap();
+    let mut put = http.put(put_url.uri()).body("presigned body");
+    for (name, value) in put_url.headers() {
+        put = put.header(name, value);
+    }
+    let put = put.send().await.unwrap();
+    let put_status = put.status();
+    let put_body = put.text().await.unwrap();
+
+    let get_url = t
+        .client
+        .get_object()
+        .bucket(&bucket)
+        .key("p")
+        .presigned(PresigningConfig::expires_in(Duration::from_secs(300)).unwrap())
+        .await
+        .unwrap();
+    let get = http.get(get_url.uri()).send().await.unwrap();
+    let get_status = get.status();
+    let get_body = get.bytes().await.unwrap();
+
+    let short_url = t
+        .client
+        .get_object()
+        .bucket(&bucket)
+        .key("p")
+        .presigned(PresigningConfig::expires_in(Duration::from_secs(1)).unwrap())
+        .await
+        .unwrap();
+    let short_uri = short_url.uri().to_owned();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let expired = http.get(&short_uri).send().await.unwrap();
+    let expired = RawResponse {
+        status: expired.status(),
+        headers: expired.headers().clone(),
+        body: expired.bytes().await.unwrap(),
+    };
+
+    let stored: &[&str] = if put_status.is_success() { &["p"] } else { &[] };
+    cleanup(&t, &bucket, stored).await;
+
+    assert_eq!(put_status, StatusCode::OK, "{put_body}");
+    assert_eq!(get_status, StatusCode::OK);
+    assert_eq!(&get_body[..], b"presigned body");
+    let expires_param = short_uri
+        .split(['?', '&'])
+        .find(|p| p.starts_with("X-Amz-Expires="));
+    assert_eq!(expires_param, Some("X-Amz-Expires=1"));
+    assert_eq!(expired.status, StatusCode::FORBIDDEN);
+    assert_eq!(expired.error_code().as_deref(), Some("AccessDenied"));
+}

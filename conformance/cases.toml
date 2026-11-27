@@ -84,3 +84,84 @@ verified = false
 ops = ["GetBucketLocation"]
 verified = false
 deviation = "expected-bucket-owner: bucketd answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner"
+
+[delete_non_empty_bucket]
+ops = ["PutObject", "DeleteBucket", "DeleteObject"]
+verified = false
+
+[put_get_head_delete]
+ops = ["PutObject", "GetObject", "HeadObject", "DeleteObject"]
+verified = false
+
+[default_content_type]
+ops = ["PutObject", "GetObject"]
+verified = false
+
+[system_and_user_metadata_round_trip]
+ops = ["PutObject", "GetObject", "HeadObject"]
+verified = false
+
+[delete_missing_key_is_204]
+ops = ["DeleteObject"]
+verified = false
+
+[get_from_missing_bucket]
+ops = ["GetObject"]
+verified = false
+
+[head_missing_key_has_no_body]
+ops = ["HeadObject"]
+verified = false
+
+[content_md5_is_checked]
+ops = ["PutObject", "HeadObject"]
+verified = false
+
+[awkward_keys_round_trip]
+ops = ["PutObject", "GetObject"]
+verified = false
+
+[key_too_long]
+ops = ["PutObject"]
+verified = false
+
+[zero_byte_object]
+ops = ["PutObject", "GetObject"]
+verified = false
+
+[truncated_put_leaves_previous_object]
+ops = ["PutObject", "GetObject"]
+verified = false
+
+[unsupported_headers_are_501]
+ops = ["PutObject", "HeadObject"]
+verified = false
+deviation = "unsupported-object-headers: bucketd answers 501 NotImplemented for SSE, object-lock, tagging, non-STANDARD storage-class and non-private ACL headers; AWS applies them"
+
+[streaming_chunked_upload]
+ops = ["PutObject", "GetObject"]
+verified = false
+
+[presigned_get_and_put]
+ops = ["PutObject", "GetObject"]
+verified = false
+
+[ranges]
+ops = ["GetObject", "HeadObject"]
+verified = false
+
+[unusable_ranges_are_ignored]
+ops = ["GetObject"]
+verified = false
+
+[range_on_empty_object_is_416]
+ops = ["GetObject"]
+verified = false
+
+[conditional_reads]
+ops = ["GetObject"]
+verified = false
+
+[response_header_overrides]
+ops = ["GetObject"]
+verified = false

@@ -290,7 +290,8 @@ impl RawRequest {
         self
     }
 
-    pub async fn send(self) -> RawResponse {
+    /// Builds the request with its `Host` header and signature applied, without sending it.
+    pub fn into_http(self) -> http::Request<Bytes> {
         let url = format!("{}{}", self.client.endpoint, self.path_and_query);
         let mut req = http::Request::builder()
             .method(self.method.clone())
@@ -337,14 +338,18 @@ impl RawRequest {
         if let Some(credentials) = credentials {
             self.sign(&mut req, credentials);
         }
+        req
+    }
 
+    pub async fn send(self) -> RawResponse {
+        let http = self.client.http.clone();
+        let req = self.into_http();
+        let (method, url) = (req.method().clone(), req.uri().to_string());
         let req = reqwest::Request::try_from(req).expect("converting request");
-        let resp = self
-            .client
-            .http
+        let resp = http
             .execute(req)
             .await
-            .unwrap_or_else(|e| panic!("{} {url}: {e}", self.method));
+            .unwrap_or_else(|e| panic!("{method} {url}: {e}"));
         RawResponse {
             status: resp.status(),
             headers: resp.headers().clone(),
