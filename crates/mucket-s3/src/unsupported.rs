@@ -247,7 +247,6 @@ pub fn check_head_object(input: &HeadObjectInput) -> S3Result<()> {
 }
 
 pub fn check_get_object_attributes(input: &GetObjectAttributesInput) -> S3Result<()> {
-    reject(input.version_id.is_some(), "versionId")?;
     check_read_input!(input)
 }
 
@@ -314,24 +313,17 @@ pub fn check_list_object_versions(input: &ListObjectVersionsInput) -> S3Result<(
     Ok(())
 }
 
-fn check_object_tagging_input(owner: Option<&String>, version_id: Option<&String>) -> S3Result<()> {
-    reject_expected_owner(owner)?;
-    reject(version_id.is_some(), "versionId")
+fn check_object_tagging_input(owner: Option<&String>) -> S3Result<()> {
+    reject_expected_owner(owner)
 }
 
 pub fn check_get_object_tagging(input: &GetObjectTaggingInput) -> S3Result<()> {
-    check_object_tagging_input(
-        input.expected_bucket_owner.as_ref(),
-        input.version_id.as_ref(),
-    )?;
+    check_object_tagging_input(input.expected_bucket_owner.as_ref())?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 
 pub fn check_put_object_tagging(input: &PutObjectTaggingInput) -> S3Result<()> {
-    check_object_tagging_input(
-        input.expected_bucket_owner.as_ref(),
-        input.version_id.as_ref(),
-    )?;
+    check_object_tagging_input(input.expected_bucket_owner.as_ref())?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 
@@ -340,10 +332,7 @@ pub fn check_delete_object_tagging(
     input: &DeleteObjectTaggingInput,
     headers: &HeaderMap,
 ) -> S3Result<()> {
-    check_object_tagging_input(
-        input.expected_bucket_owner.as_ref(),
-        input.version_id.as_ref(),
-    )?;
+    check_object_tagging_input(input.expected_bucket_owner.as_ref())?;
     reject(
         headers.contains_key("x-amz-request-payer"),
         "x-amz-request-payer",

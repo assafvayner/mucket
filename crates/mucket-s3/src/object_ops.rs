@@ -567,6 +567,7 @@ pub(crate) async fn get_object_tagging(
     req: S3Request<GetObjectTaggingInput>,
 ) -> S3Result<S3Response<GetObjectTaggingOutput>> {
     check_get_object_tagging(&req.input)?;
+    let sel = selector(req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -574,12 +575,12 @@ pub(crate) async fn get_object_tagging(
         .map_err(to_s3_error)?;
     let version = s3
         .store
-        .head_object(&bucket, &req.input.key, &VersionSelector::Latest)
+        .head_object(&bucket, &req.input.key, &sel)
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(GetObjectTaggingOutput {
         tag_set: tag_set(&version.meta.tags),
-        version_id: None,
+        version_id: version_header(&bucket, &version.version_id, sel.is_explicit()),
     }))
 }
 
@@ -588,6 +589,7 @@ pub(crate) async fn put_object_tagging(
     req: S3Request<PutObjectTaggingInput>,
 ) -> S3Result<S3Response<PutObjectTaggingOutput>> {
     check_put_object_tagging(&req.input)?;
+    let sel = selector(req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -598,11 +600,14 @@ pub(crate) async fn put_object_tagging(
         crate::tagging::pairs(req.input.tagging.tag_set)?,
         TagSource::ObjectBody,
     )?;
-    s3.store
-        .set_object_tags(&bucket, &req.input.key, &VersionSelector::Latest, tags)
+    let version = s3
+        .store
+        .set_object_tags(&bucket, &req.input.key, &sel, tags)
         .await
         .map_err(to_s3_error)?;
-    Ok(S3Response::new(PutObjectTaggingOutput::default()))
+    Ok(S3Response::new(PutObjectTaggingOutput {
+        version_id: version_header(&bucket, &version.version_id, sel.is_explicit()),
+    }))
 }
 
 pub(crate) async fn delete_object_tagging(
@@ -610,19 +615,18 @@ pub(crate) async fn delete_object_tagging(
     req: S3Request<DeleteObjectTaggingInput>,
 ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
     check_delete_object_tagging(&req.input, &req.headers)?;
+    let sel = selector(req.input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
         .await
         .map_err(to_s3_error)?;
-    s3.store
-        .set_object_tags(
-            &bucket,
-            &req.input.key,
-            &VersionSelector::Latest,
-            BTreeMap::new(),
-        )
+    let version = s3
+        .store
+        .set_object_tags(&bucket, &req.input.key, &sel, BTreeMap::new())
         .await
         .map_err(to_s3_error)?;
-    Ok(S3Response::new(DeleteObjectTaggingOutput::default()))
+    Ok(S3Response::new(DeleteObjectTaggingOutput {
+        version_id: version_header(&bucket, &version.version_id, sel.is_explicit()),
+    }))
 }

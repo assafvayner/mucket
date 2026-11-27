@@ -451,7 +451,27 @@ verified = false
 [tagging_unsupported_inputs_are_501]
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "GetBucketTagging", "PutBucketTagging", "DeleteBucketTagging"]
 verified = false
-deviation = "tagging-unsupported-inputs: Mucket answers 501 NotImplemented for versionId and x-amz-request-payer on object tagging operations and x-amz-expected-bucket-owner on all tagging operations; AWS applies them"
+deviation = "tagging-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-request-payer on object tagging operations and x-amz-expected-bucket-owner on all tagging operations; AWS applies them"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html
+[tagging_addresses_a_version]
+ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning", "GetObject", "ListObjectVersions"]
+verified = false
+
+# unverified: 404 NoSuchKey without versionId, 405 MethodNotAllowed with a marker's versionId
+[tagging_on_delete_marker]
+ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning", "DeleteObject"]
+verified = false
+
+# unverified: a malformed versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
+[tagging_version_id_errors]
+ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning"]
+verified = false
+
+# unverified: in a never-versioned bucket x-amz-version-id is absent unless versionId=null was sent
+[tagging_in_unversioned_bucket_with_null]
+ops = ["PutObjectTagging", "GetObjectTagging", "PutObject"]
+verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
 [delete_objects_reports_each_key]
@@ -792,7 +812,22 @@ verified = false
 [attributes_unsupported_inputs_are_501]
 ops = ["PutObject", "GetObjectAttributes"]
 verified = false
-deviation = "object-attributes-unsupported-inputs: Mucket answers 501 NotImplemented for versionId, SSE-C, x-amz-request-payer and x-amz-expected-bucket-owner on GetObjectAttributes; AWS applies them"
+deviation = "object-attributes-unsupported-inputs: Mucket answers 501 NotImplemented for SSE-C, x-amz-request-payer and x-amz-expected-bucket-owner on GetObjectAttributes; AWS applies them"
+
+# unverified: versionId selects the version whose attributes are returned, as on GetObject
+[attributes_of_a_version]
+ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning", "CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+[attributes_on_delete_marker]
+ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning", "DeleteObject"]
+verified = false
+
+# unverified: a malformed versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
+[attributes_version_id_errors]
+ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning"]
+verified = false
 
 # unverified: InvalidPart for a wrong part checksum; InvalidRequest for a missing part checksum in a COMPOSITE upload; InvalidRequest "expected checksum Type: null" for a part checksum in an upload created without an algorithm
 [complete_part_checksum_claims]

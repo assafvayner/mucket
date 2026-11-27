@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use aws_sdk_s3::types::{Tag, Tagging};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use conformance::{RawResponse, Target, case, put};
+use conformance::{
+    Listed, RawResponse, Target, all_versions, case, put, put_version, versioned_bucket,
+};
 use http::{HeaderMap, Method, StatusCode};
 use mucket_s3::digest_body;
 
@@ -361,13 +363,11 @@ async fn tagging_unsupported_inputs_are_501() {
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"data").await;
     let object = format!("/{bucket}/k?tagging");
-    let versioned = format!("/{bucket}/k?tagging&versionId=null");
     let bucket_path = format!("/{bucket}?tagging");
     let body = tagging_xml(&[("a", "1")]);
     let md5 = content_md5(&body);
     let mut results = Vec::new();
     for (name, path, extra) in [
-        ("versionId", &versioned, None),
         ("x-amz-request-payer", &object, Some("x-amz-request-payer")),
         (
             "x-amz-expected-bucket-owner",
@@ -411,4 +411,196 @@ async fn tagging_unsupported_inputs_are_501() {
         );
     }
     assert!(tags.is_empty());
+}
+
+async fn tagging_raw(t: &Target, method: Method, path: &str) -> RawResponse {
+    if method == Method::PUT {
+        return put_tagging(t, path, &[("a", "1")]).await;
+    }
+    t.raw().request(method, path).send().await
+}
+
+async fn version_tags(
+    t: &Target,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+) -> (BTreeSet<(String, String)>, Option<String>) {
+    let out = t
+        .client
+        .get_object_tagging()
+        .bucket(bucket)
+        .key(key)
+        .set_version_id(version_id.map(str::to_owned))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("getting tags of {bucket}/{key} {version_id:?}: {e:?}"));
+    let tags = out
+        .tag_set()
+        .iter()
+        .map(|tag| (tag.key().to_owned(), tag.value().to_owned()))
+        .collect();
+    (tags, out.version_id().map(str::to_owned))
+}
+
+fn sorted(listed: &[Listed]) -> Vec<Listed> {
+    let mut listed = listed.to_vec();
+    listed.sort_by(|a, b| (&a.key, &a.version_id).cmp(&(&b.key, &b.version_id)));
+    listed
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html
+#[tokio::test]
+async fn tagging_addresses_a_version() {
+    let t = case("tagging_addresses_a_version").await;
+    let bucket = versioned_bucket(&t).await;
+    let v1 = put_version(&t, &bucket, "k", b"one").await;
+    let v2 = put_version(&t, &bucket, "k", b"two").await;
+    let before = all_versions(&t, &bucket).await;
+    let tagging_v1 = format!("/{bucket}/k?tagging&versionId={v1}");
+    let put = put_tagging(&t, &tagging_v1, &[("a", "1")]).await;
+    let tagged_v1 = version_tags(&t, &bucket, "k", Some(&v1)).await;
+    let latest = version_tags(&t, &bucket, "k", None).await;
+    let get_v1 = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k?versionId={v1}"))
+        .send()
+        .await;
+    let get_latest = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    let delete = t.raw().request(Method::DELETE, &tagging_v1).send().await;
+    let untagged_v1 = version_tags(&t, &bucket, "k", Some(&v1)).await;
+    let after = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(put.status, StatusCode::OK);
+    assert_eq!(put.header("x-amz-version-id"), Some(v1.as_str()));
+    assert_eq!(tagged_v1, (pairs(&[("a", "1")]), Some(v1.clone())));
+    assert_eq!(latest, (BTreeSet::new(), Some(v2.clone())));
+    assert_eq!(get_v1.header("x-amz-tagging-count"), Some("1"));
+    assert_eq!(get_latest.header("x-amz-tagging-count"), None);
+    assert_eq!(delete.status, StatusCode::NO_CONTENT);
+    assert_eq!(delete.header("x-amz-version-id"), Some(v1.as_str()));
+    assert_eq!(untagged_v1, (BTreeSet::new(), Some(v1.clone())));
+    let mut expected_ids = vec![v1, v2];
+    expected_ids.sort();
+    let after = sorted(&after);
+    assert_eq!(
+        after
+            .iter()
+            .map(|v| v.version_id.clone())
+            .collect::<Vec<_>>(),
+        expected_ids
+    );
+    assert_eq!(after, sorted(&before));
+}
+
+// unverified: 404 NoSuchKey without versionId, 405 MethodNotAllowed with a marker's versionId
+#[tokio::test]
+async fn tagging_on_delete_marker() {
+    let t = case("tagging_on_delete_marker").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"data").await;
+    let marker = t
+        .raw()
+        .request(Method::DELETE, &format!("/{bucket}/k"))
+        .send()
+        .await
+        .header("x-amz-version-id")
+        .unwrap_or_default()
+        .to_owned();
+    let latest_path = format!("/{bucket}/k?tagging");
+    let marker_path = format!("/{bucket}/k?tagging&versionId={marker}");
+    let mut results = Vec::new();
+    for method in [Method::GET, Method::PUT, Method::DELETE] {
+        let latest = tagging_raw(&t, method.clone(), &latest_path).await;
+        let by_id = tagging_raw(&t, method.clone(), &marker_path).await;
+        results.push((method, latest, by_id));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    assert!(!marker.is_empty());
+    for (method, latest, by_id) in results {
+        assert_eq!(latest.status, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(
+            latest.error_code().as_deref(),
+            Some("NoSuchKey"),
+            "{method}"
+        );
+        assert_eq!(
+            latest.header("x-amz-delete-marker"),
+            Some("true"),
+            "{method}"
+        );
+        assert_eq!(by_id.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        assert_eq!(
+            by_id.error_code().as_deref(),
+            Some("MethodNotAllowed"),
+            "{method}"
+        );
+        assert_eq!(
+            by_id.header("x-amz-delete-marker"),
+            Some("true"),
+            "{method}"
+        );
+    }
+}
+
+// unverified: a malformed versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
+#[tokio::test]
+async fn tagging_version_id_errors() {
+    let t = case("tagging_version_id_errors").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"data").await;
+    let other_id = put_version(&t, &bucket, "other", b"y").await;
+    let malformed = format!("/{bucket}/k?tagging&versionId=abc");
+    let foreign = format!("/{bucket}/k?tagging&versionId={other_id}");
+    let mut results = Vec::new();
+    for method in [Method::GET, Method::PUT, Method::DELETE] {
+        let bad = tagging_raw(&t, method.clone(), &malformed).await;
+        let unknown = tagging_raw(&t, method.clone(), &foreign).await;
+        results.push((method, bad, unknown));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (method, bad, unknown) in results {
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{method}");
+        assert_eq!(
+            bad.error_code().as_deref(),
+            Some("InvalidArgument"),
+            "{method}"
+        );
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(
+            unknown.error_code().as_deref(),
+            Some("NoSuchVersion"),
+            "{method}"
+        );
+    }
+}
+
+// unverified: in a never-versioned bucket x-amz-version-id is absent unless versionId=null was sent
+#[tokio::test]
+async fn tagging_in_unversioned_bucket_with_null() {
+    let t = case("tagging_in_unversioned_bucket_with_null").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"data").await;
+    let plain = put_tagging(&t, &format!("/{bucket}/k?tagging"), &[("a", "1")]).await;
+    let null = put_tagging(
+        &t,
+        &format!("/{bucket}/k?tagging&versionId=null"),
+        &[("b", "2")],
+    )
+    .await;
+    let tags = object_tags(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(plain.status, StatusCode::OK);
+    assert_eq!(plain.header("x-amz-version-id"), None);
+    assert_eq!(null.status, StatusCode::OK);
+    assert_eq!(null.header("x-amz-version-id"), Some("null"));
+    assert_eq!(tags, pairs(&[("b", "2")]));
 }

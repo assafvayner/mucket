@@ -1,4 +1,4 @@
-use mucket_store::{ObjectPartInfo, VersionSelector};
+use mucket_store::ObjectPartInfo;
 use s3s::dto::{
     Checksum, ETag, GetObjectAttributesInput, GetObjectAttributesOutput, GetObjectAttributesParts,
     ObjectAttributes, ObjectPart,
@@ -12,6 +12,7 @@ use crate::multipart_ops::{MAX_PARTS, non_negative};
 use crate::object_headers::{known_algo, last_modified};
 use crate::storage_class::reported_storage_class;
 use crate::unsupported::check_get_object_attributes;
+use crate::versions::{selector, version_header};
 
 #[derive(Default)]
 struct Wanted {
@@ -70,6 +71,7 @@ pub(crate) async fn get_object_attributes(
     let wanted = Wanted::parse(&input.object_attributes)?;
     let max_parts = non_negative(input.max_parts, MAX_PARTS, "x-amz-max-parts")?.min(MAX_PARTS);
     let marker = non_negative(input.part_number_marker, 0, "x-amz-part-number-marker")?;
+    let sel = selector(input.version_id.as_deref())?;
     let bucket = s3
         .store
         .get_bucket(&input.bucket)
@@ -77,17 +79,11 @@ pub(crate) async fn get_object_attributes(
         .map_err(to_s3_error)?;
     let (version, parts, truncated) = if wanted.object_parts {
         s3.store
-            .object_parts(
-                &bucket,
-                &input.key,
-                &VersionSelector::Latest,
-                marker as u32,
-                max_parts as u32,
-            )
+            .object_parts(&bucket, &input.key, &sel, marker as u32, max_parts as u32)
             .await
     } else {
         s3.store
-            .head_object(&bucket, &input.key, &VersionSelector::Latest)
+            .head_object(&bucket, &input.key, &sel)
             .await
             .map(|version| (version, Vec::new(), false))
     }
@@ -95,6 +91,7 @@ pub(crate) async fn get_object_attributes(
 
     let mut output = GetObjectAttributesOutput {
         last_modified: Some(last_modified(&version)),
+        version_id: version_header(&bucket, &version.version_id, sel.is_explicit()),
         ..Default::default()
     };
     if wanted.etag {

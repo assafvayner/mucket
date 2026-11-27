@@ -2,7 +2,9 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
     ChecksumAlgorithm, ChecksumType, CompletedMultipartUpload, CompletedPart, ObjectAttributes,
 };
-use conformance::{MIB, RawResponse, Target, case, filled, multipart_put, put};
+use conformance::{
+    MIB, RawResponse, Target, case, filled, multipart_put, put, put_version, versioned_bucket,
+};
 use http::{Method, StatusCode};
 use md5::{Digest as _, Md5};
 
@@ -370,7 +372,6 @@ async fn attributes_unsupported_inputs_are_501() {
     put(&t, &bucket, "k", b"x").await;
     let mut results = Vec::new();
     for (what, query, header) in [
-        ("versionId", "&versionId=null", None),
         (
             "SSE-C",
             "",
@@ -406,4 +407,126 @@ async fn attributes_unsupported_inputs_are_501() {
             "{what}"
         );
     }
+}
+
+async fn version_attributes(
+    t: &Target,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+    attributes: &str,
+) -> RawResponse {
+    let query = version_id
+        .map(|id| format!("&versionId={id}"))
+        .unwrap_or_default();
+    t.raw()
+        .request(Method::GET, &format!("/{bucket}/{key}?attributes{query}"))
+        .header("x-amz-object-attributes", attributes)
+        .send()
+        .await
+}
+
+// unverified: versionId selects the version whose attributes are returned, as on GetObject
+#[tokio::test]
+async fn attributes_of_a_version() {
+    let t = case("attributes_of_a_version").await;
+    let bucket = versioned_bucket(&t).await;
+    let v1 = put_version(&t, &bucket, "k", b"one").await;
+    let v2 = put_version(&t, &bucket, "k", b"second").await;
+    let old = version_attributes(&t, &bucket, "k", Some(&v1), "ObjectSize,ETag").await;
+    let latest = version_attributes(&t, &bucket, "k", None, "ObjectSize,ETag").await;
+    multipart_put(
+        &t,
+        &bucket,
+        "m",
+        &[filled(5 * MIB, b'a'), filled(5 * MIB, b'b'), vec![b'c']],
+    )
+    .await;
+    let multipart_id = t
+        .client
+        .head_object()
+        .bucket(&bucket)
+        .key("m")
+        .send()
+        .await
+        .unwrap()
+        .version_id()
+        .expect("multipart version id")
+        .to_owned();
+    put_version(&t, &bucket, "m", b"plain").await;
+    let parts_of = |version_id: Option<String>| {
+        t.client
+            .get_object_attributes()
+            .bucket(&bucket)
+            .key("m")
+            .set_version_id(version_id)
+            .object_attributes(ObjectAttributes::ObjectParts)
+            .send()
+    };
+    let parts_of_version = parts_of(Some(multipart_id.clone())).await;
+    let parts_of_latest = parts_of(None).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(old.status, StatusCode::OK);
+    assert_eq!(element_text(&old, "ObjectSize").as_deref(), Some("3"));
+    assert_eq!(old.header("x-amz-version-id"), Some(v1.as_str()));
+    assert_eq!(latest.status, StatusCode::OK);
+    assert_eq!(element_text(&latest, "ObjectSize").as_deref(), Some("6"));
+    assert_eq!(latest.header("x-amz-version-id"), Some(v2.as_str()));
+    assert_ne!(element_text(&old, "ETag"), element_text(&latest, "ETag"));
+    let parts_of_version = parts_of_version.expect("attributes of the multipart version");
+    assert_eq!(
+        parts_of_version
+            .object_parts()
+            .and_then(|parts| parts.total_parts_count()),
+        Some(3)
+    );
+    assert_eq!(parts_of_version.version_id(), Some(multipart_id.as_str()));
+    let parts_of_latest = parts_of_latest.expect("attributes of the latest version");
+    assert!(parts_of_latest.object_parts().is_none());
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+#[tokio::test]
+async fn attributes_on_delete_marker() {
+    let t = case("attributes_on_delete_marker").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"x").await;
+    let marker = t
+        .raw()
+        .request(Method::DELETE, &format!("/{bucket}/k"))
+        .send()
+        .await
+        .header("x-amz-version-id")
+        .unwrap_or_default()
+        .to_owned();
+    let latest = version_attributes(&t, &bucket, "k", None, "ETag").await;
+    let by_id = version_attributes(&t, &bucket, "k", Some(&marker), "ETag").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert!(!marker.is_empty());
+    assert_eq!(latest.status, StatusCode::NOT_FOUND);
+    assert_eq!(latest.error_code().as_deref(), Some("NoSuchKey"));
+    assert_eq!(latest.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(by_id.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(by_id.error_code().as_deref(), Some("MethodNotAllowed"));
+    assert!(by_id.header("last-modified").is_some());
+    assert_eq!(by_id.header("x-amz-delete-marker"), Some("true"));
+}
+
+// unverified: a malformed versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
+#[tokio::test]
+async fn attributes_version_id_errors() {
+    let t = case("attributes_version_id_errors").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"x").await;
+    let other_id = put_version(&t, &bucket, "other", b"y").await;
+    let malformed = version_attributes(&t, &bucket, "k", Some("abc"), "ETag").await;
+    let unknown = version_attributes(&t, &bucket, "k", Some(&other_id), "ETag").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(malformed.error_code().as_deref(), Some("InvalidArgument"));
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.error_code().as_deref(), Some("NoSuchVersion"));
 }
