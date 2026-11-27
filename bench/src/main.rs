@@ -1,5 +1,6 @@
 mod args;
 mod body;
+mod mix;
 mod report;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,12 +19,14 @@ use aws_sdk_s3::config::{
     StalledStreamProtectionConfig,
 };
 use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use clap::Parser as _;
 use tokio::task::JoinSet;
 
-use crate::args::{Cli, Command, Load, Stop, key};
-use crate::body::Payload;
-use crate::report::{Listing, Report, Stats};
+use crate::args::{Cli, Command, Load, ObjectArgs, Stop, key};
+use crate::body::{MIN_PART_SIZE, Payload, parts};
+use crate::mix::SizeMix;
+use crate::report::{Listing, Report, Stats, intervals};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -81,15 +84,30 @@ impl Op {
     }
 }
 
+/// The body of every object of one size class.
+struct Object {
+    payload: Payload,
+    crc32: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Multipart {
+    part_size: u64,
+    part_concurrency: usize,
+}
+
 /// Everything a worker needs to issue requests.
 struct Ctx {
     client: Client,
     bucket: String,
     prefix: String,
     timeout: Duration,
-    payload: Payload,
-    crc32: u32,
+    mix: SizeMix,
+    objects: Vec<Object>,
     verify_every: u64,
+    multipart: Option<Multipart>,
+    interval: Duration,
+    intervals: Mutex<Vec<Stats>>,
     reported: Mutex<BTreeSet<String>>,
 }
 
@@ -105,17 +123,143 @@ impl Ctx {
         }
     }
 
+    fn object(&self, index: u64) -> &Object {
+        &self.objects[self.mix.class(index)]
+    }
+
+    /// Adds one finished request to the interval it completed in, counted from `measured_from`.
+    fn sample(&self, measured_from: Instant, latency: Duration, outcome: Result<u64, &str>) {
+        let i = (measured_from.elapsed().as_nanos() / self.interval.as_nanos()) as usize;
+        let mut intervals = self.intervals.lock().unwrap_or_else(|p| p.into_inner());
+        if intervals.len() <= i {
+            intervals.resize_with(i + 1, Stats::default);
+        }
+        match outcome {
+            Ok(bytes) => intervals[i].success(latency, bytes),
+            Err(kind) => intervals[i].failure(kind),
+        }
+    }
+
     async fn put(&self, index: u64) -> Result<u64, Failure> {
+        let object = self.object(index);
+        if let Some(multipart) = self.multipart {
+            return self.put_multipart(index, object, multipart).await;
+        }
         self.client
             .put_object()
             .bucket(&self.bucket)
             .key(key(&self.prefix, index))
-            .content_length(self.payload.len() as i64)
-            .body(self.payload.byte_stream())
+            .content_length(object.payload.len() as i64)
+            .body(object.payload.byte_stream())
             .send()
             .await
             .map_err(Failure::sdk)?;
-        Ok(self.payload.len())
+        Ok(object.payload.len())
+    }
+
+    async fn put_multipart(
+        &self,
+        index: u64,
+        object: &Object,
+        multipart: Multipart,
+    ) -> Result<u64, Failure> {
+        let parts = parts(object.payload.len(), multipart.part_size)
+            .map_err(|e| Failure::new("part_size", e))?;
+        let key = key(&self.prefix, index);
+        let created = self
+            .client
+            .create_multipart_upload()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await
+            .map_err(Failure::sdk)?;
+        let upload_id = created
+            .upload_id()
+            .ok_or_else(|| Failure::new("response", "CreateMultipartUpload returned no UploadId"))?
+            .to_owned();
+        let result = match self
+            .upload_parts(&key, &upload_id, &object.payload, &parts, multipart)
+            .await
+        {
+            Ok(completed) => self
+                .client
+                .complete_multipart_upload()
+                .bucket(&self.bucket)
+                .key(&key)
+                .upload_id(&upload_id)
+                .multipart_upload(
+                    CompletedMultipartUpload::builder()
+                        .set_parts(Some(completed))
+                        .build(),
+                )
+                .send()
+                .await
+                .map(|_| object.payload.len())
+                .map_err(Failure::sdk),
+            Err(f) => Err(f),
+        };
+        if result.is_err() {
+            let abort = self
+                .client
+                .abort_multipart_upload()
+                .bucket(&self.bucket)
+                .key(&key)
+                .upload_id(&upload_id)
+                .send()
+                .await;
+            if let Err(e) = abort {
+                eprintln!(
+                    "aborting upload {upload_id} of {key} failed: {}",
+                    DisplayErrorContext(&e)
+                );
+            }
+        }
+        result
+    }
+
+    /// Uploads `parts` of `payload` with at most `part_concurrency` in flight; returns them in order.
+    async fn upload_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        payload: &Payload,
+        parts: &[(u64, u64)],
+        multipart: Multipart,
+    ) -> Result<Vec<CompletedPart>, Failure> {
+        let mut in_flight = JoinSet::new();
+        let mut done = Vec::with_capacity(parts.len());
+        for (i, &(start, len)) in parts.iter().enumerate() {
+            if in_flight.len() >= multipart.part_concurrency
+                && let Some(joined) = in_flight.join_next().await
+            {
+                done.push(joined.map_err(|e| Failure::new("join", e.to_string()))??);
+            }
+            let number = i32::try_from(i + 1).expect("part count is at most 10,000");
+            let request = self
+                .client
+                .upload_part()
+                .bucket(&self.bucket)
+                .key(key)
+                .upload_id(upload_id)
+                .part_number(number)
+                .content_length(len as i64)
+                .body(payload.range_stream(start, len));
+            in_flight.spawn(async move {
+                let out = request.send().await.map_err(Failure::sdk)?;
+                Ok::<_, Failure>(
+                    CompletedPart::builder()
+                        .part_number(number)
+                        .set_e_tag(out.e_tag().map(str::to_owned))
+                        .build(),
+                )
+            });
+        }
+        while let Some(joined) = in_flight.join_next().await {
+            done.push(joined.map_err(|e| Failure::new("join", e.to_string()))??);
+        }
+        done.sort_by_key(|p| p.part_number());
+        Ok(done)
     }
 
     async fn get(&self, index: u64) -> Result<u64, Failure> {
@@ -127,7 +271,8 @@ impl Ctx {
             .send()
             .await
             .map_err(Failure::sdk)?;
-        let want = self.payload.len();
+        let object = self.object(index);
+        let want = object.payload.len();
         if out.content_length() != Some(want as i64) {
             return Err(Failure::new(
                 "length_mismatch",
@@ -154,7 +299,7 @@ impl Ctx {
             ));
         }
         if let Some(h) = hasher
-            && h.finalize() != self.crc32
+            && h.finalize() != object.crc32
         {
             return Err(Failure::new("checksum_mismatch", "CRC32 differs"));
         }
@@ -186,11 +331,11 @@ impl Ctx {
     }
 }
 
-/// Per-op statistics of one run, plus successful completions per second since measuring began.
+/// Per-op statistics of one run, and per op and object size when sizes are mixed.
 #[derive(Default)]
 struct Tally {
     by_op: BTreeMap<&'static str, Stats>,
-    per_second: Vec<u64>,
+    by_size: BTreeMap<(&'static str, u64), Stats>,
 }
 
 impl Tally {
@@ -198,36 +343,37 @@ impl Tally {
         &mut self,
         ctx: &Ctx,
         op: Op,
+        index: u64,
         started: Instant,
         measured_from: Instant,
         result: Result<u64, Failure>,
     ) {
-        let stats = self.by_op.entry(op.name()).or_default();
-        match result {
-            Ok(bytes) => {
-                stats.success(started.elapsed(), bytes);
-                let second = measured_from.elapsed().as_secs() as usize;
-                if self.per_second.len() <= second {
-                    self.per_second.resize(second + 1, 0);
-                }
-                self.per_second[second] += 1;
-            }
+        let latency = started.elapsed();
+        let mut targets = vec![self.by_op.entry(op.name()).or_default()];
+        if !ctx.mix.is_fixed() && op != Op::Delete {
+            let size = ctx.object(index).payload.len();
+            targets.push(self.by_size.entry((op.name(), size)).or_default());
+        }
+        match &result {
+            Ok(bytes) => targets.into_iter().for_each(|s| s.success(latency, *bytes)),
             Err(f) => {
-                ctx.report_once(op, &f);
-                stats.failure(&f.kind);
+                ctx.report_once(op, f);
+                targets.into_iter().for_each(|s| s.failure(&f.kind));
             }
         }
+        ctx.sample(
+            measured_from,
+            latency,
+            result.as_ref().map(|b| *b).map_err(|f| f.kind.as_str()),
+        );
     }
 
     fn merge(&mut self, other: Tally) {
         for (op, stats) in other.by_op {
             self.by_op.entry(op).or_default().merge(&stats);
         }
-        if self.per_second.len() < other.per_second.len() {
-            self.per_second.resize(other.per_second.len(), 0);
-        }
-        for (mine, theirs) in self.per_second.iter_mut().zip(other.per_second) {
-            *mine += theirs;
+        for (key, stats) in other.by_size {
+            self.by_size.entry(key).or_default().merge(&stats);
         }
     }
 
@@ -270,7 +416,7 @@ async fn drive(
                 let t = Instant::now();
                 let result = ctx.run(op, index).await;
                 if t >= started {
-                    tally.record(&ctx, op, t, started, result);
+                    tally.record(&ctx, op, index, t, started, result);
                 }
             }
         });
@@ -324,7 +470,7 @@ fn is_read(index: u64, read_ratio: f64) -> bool {
 
 fn load_report(
     op: &'static str,
-    size: u64,
+    ctx: &Ctx,
     load: &Load,
     tally: Tally,
     elapsed: Duration,
@@ -338,31 +484,64 @@ fn load_report(
     } else {
         BTreeMap::new()
     };
-    Report {
+    let by_size = tally
+        .by_size
+        .iter()
+        .map(|((name, size), s)| (format!("{name}/{size}"), s.summary(elapsed)))
+        .collect();
+    let mut report = Report::new(
         op,
-        object_size: size,
-        concurrency: load.concurrency,
-        warmup_s: load.warmup().as_secs_f64(),
-        duration_s: elapsed.as_secs_f64(),
-        summary: tally.total().summary(elapsed),
-        listing: None,
-        by_op,
-        per_second: tally.per_second,
-    }
+        load.concurrency,
+        elapsed,
+        tally.total().summary(elapsed),
+    );
+    report.object_size = if ctx.mix.is_fixed() {
+        ctx.objects[0].payload.len()
+    } else {
+        0
+    };
+    report.size_mix = (!ctx.mix.is_fixed()).then(|| ctx.mix.to_string());
+    report.multipart_part_size = ctx.multipart.map(|m| m.part_size);
+    report.warmup_s = load.warmup().as_secs_f64();
+    report.by_op = by_op;
+    report.by_size = by_size;
+    report.intervals = ctx_intervals(ctx, elapsed);
+    report
 }
 
-fn ctx(cli: &Cli, client: Client, size: u64, verify_every: u64) -> Arc<Ctx> {
-    let payload = Payload::new(size);
+fn ctx_intervals(ctx: &Ctx, elapsed: Duration) -> Vec<report::IntervalSummary> {
+    let stats = std::mem::take(&mut *ctx.intervals.lock().unwrap_or_else(|p| p.into_inner()));
+    intervals(&stats, ctx.interval, elapsed)
+}
+
+fn ctx(cli: &Cli, client: Client, mix: SizeMix, verify_every: u64) -> Arc<Ctx> {
+    let objects = mix
+        .sizes()
+        .map(|size| {
+            let payload = Payload::new(size);
+            Object {
+                crc32: payload.crc32(),
+                payload,
+            }
+        })
+        .collect();
     Arc::new(Ctx {
         client,
         bucket: cli.bucket.clone(),
         prefix: cli.prefix.clone(),
         timeout: cli.timeout,
-        crc32: payload.crc32(),
-        payload,
+        mix,
+        objects,
         verify_every,
+        multipart: None,
+        interval: cli.interval,
+        intervals: Mutex::default(),
         reported: Mutex::default(),
     })
+}
+
+fn object_ctx(cli: &Cli, client: Client, object: &ObjectArgs, verify_every: u64) -> Arc<Ctx> {
+    ctx(cli, client, object.mix(), verify_every)
 }
 
 async fn list(
@@ -420,17 +599,9 @@ async fn list(
             stats.failure("count_mismatch");
         }
     }
-    Report {
-        op: "list",
-        object_size: 0,
-        concurrency: 1,
-        warmup_s: 0.0,
-        duration_s: elapsed.as_secs_f64(),
-        summary: stats.summary(elapsed),
-        listing: Some(listing),
-        by_op: BTreeMap::new(),
-        per_second: Vec::new(),
-    }
+    let mut report = Report::new("list", 1, elapsed, stats.summary(elapsed));
+    report.listing = Some(listing);
+    report
 }
 
 async fn run(cli: Cli) -> Result<Report, BoxError> {
@@ -441,19 +612,35 @@ async fn run(cli: Cli) -> Result<Report, BoxError> {
             load,
             keys,
             offset,
+            multipart,
         } => {
             ensure_bucket(&client, &cli.bucket).await?;
-            let ctx = ctx(&cli, client, object.size, 1);
+            let mut ctx = object_ctx(&cli, client, object, 1);
+            if multipart.multipart {
+                let max = ctx.mix.sizes().max().unwrap_or(0);
+                parts(max, multipart.part_size)?;
+                if multipart.part_size < MIN_PART_SIZE && max > multipart.part_size {
+                    eprintln!(
+                        "warning: S3 rejects parts below {MIN_PART_SIZE} bytes except the last"
+                    );
+                }
+                Arc::get_mut(&mut ctx)
+                    .expect("ctx not shared yet")
+                    .multipart = Some(Multipart {
+                    part_size: multipart.part_size,
+                    part_concurrency: multipart.part_concurrency,
+                });
+            }
             let (keys, offset) = (keys.unwrap_or(u64::MAX), *offset);
             let (tally, elapsed) = drive(
-                ctx,
+                ctx.clone(),
                 load.stop(),
                 load.warmup(),
                 load.concurrency,
                 move |i| (Op::Put, offset + i % keys),
             )
             .await;
-            load_report("put", object.size, load, tally, elapsed)
+            load_report("put", &ctx, load, tally, elapsed)
         }
         Command::Get {
             object,
@@ -461,17 +648,17 @@ async fn run(cli: Cli) -> Result<Report, BoxError> {
             keys,
             verify_every,
         } => {
-            let ctx = ctx(&cli, client, object.size, *verify_every);
+            let ctx = object_ctx(&cli, client, object, *verify_every);
             let keys = (*keys).max(1);
             let (tally, elapsed) = drive(
-                ctx,
+                ctx.clone(),
                 load.stop(),
                 load.warmup(),
                 load.concurrency,
                 move |i| (Op::Get, i % keys),
             )
             .await;
-            load_report("get", object.size, load, tally, elapsed)
+            load_report("get", &ctx, load, tally, elapsed)
         }
         Command::Mixed {
             object,
@@ -480,10 +667,10 @@ async fn run(cli: Cli) -> Result<Report, BoxError> {
             read_ratio,
             verify_every,
         } => {
-            let ctx = ctx(&cli, client, object.size, *verify_every);
+            let ctx = object_ctx(&cli, client, object, *verify_every);
             let (keys, ratio) = ((*keys).max(1), *read_ratio);
             let (tally, elapsed) = drive(
-                ctx,
+                ctx.clone(),
                 load.stop(),
                 load.warmup(),
                 load.concurrency,
@@ -493,7 +680,7 @@ async fn run(cli: Cli) -> Result<Report, BoxError> {
                 },
             )
             .await;
-            load_report("mixed", object.size, load, tally, elapsed)
+            load_report("mixed", &ctx, load, tally, elapsed)
         }
         Command::List {
             max_keys,
@@ -501,23 +688,23 @@ async fn run(cli: Cli) -> Result<Report, BoxError> {
             expect,
         } => list(&cli, &client, *max_keys, delimiter.as_deref(), *expect).await,
         Command::Delete { keys, concurrency } => {
-            let ctx = ctx(&cli, client, 0, 1);
-            let (tally, elapsed) =
-                drive(ctx, Stop::Count(*keys), Duration::ZERO, *concurrency, |i| {
-                    (Op::Delete, i)
-                })
-                .await;
-            Report {
-                op: "delete",
-                object_size: 0,
-                concurrency: *concurrency,
-                warmup_s: 0.0,
-                duration_s: elapsed.as_secs_f64(),
-                summary: tally.total().summary(elapsed),
-                listing: None,
-                by_op: BTreeMap::new(),
-                per_second: tally.per_second,
-            }
+            let ctx = ctx(&cli, client, SizeMix::fixed(0), 1);
+            let (tally, elapsed) = drive(
+                ctx.clone(),
+                Stop::Count(*keys),
+                Duration::ZERO,
+                *concurrency,
+                |i| (Op::Delete, i),
+            )
+            .await;
+            let mut report = Report::new(
+                "delete",
+                *concurrency,
+                elapsed,
+                tally.total().summary(elapsed),
+            );
+            report.intervals = ctx_intervals(&ctx, elapsed);
+            report
         }
     };
     Ok(report)

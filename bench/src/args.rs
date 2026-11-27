@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::mix::SizeMix;
+
 #[derive(Debug, Parser)]
 #[command(name = "mucket-bench", about = "S3 load generator for Mucket")]
 pub struct Cli {
@@ -22,6 +24,9 @@ pub struct Cli {
     /// Per-request deadline (body included); a request past it counts as a `timeout` error
     #[arg(long, default_value = "600s", value_parser = parse_duration)]
     pub timeout: Duration,
+    /// Length of the throughput and latency samples reported in `intervals`
+    #[arg(long, default_value = "1s", value_parser = parse_positive_duration)]
+    pub interval: Duration,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -40,6 +45,8 @@ pub enum Command {
         /// Index of the first key written
         #[arg(long, default_value_t = 0)]
         offset: u64,
+        #[command(flatten)]
+        multipart: MultipartArgs,
     },
     /// GET objects written earlier by `put` with the same size, prefix and key count
     Get {
@@ -87,10 +94,37 @@ pub enum Command {
 }
 
 #[derive(Debug, Args)]
+#[group(required = true, multiple = false, id = "object_size")]
 pub struct ObjectArgs {
     /// Object size: bytes, or with a KiB/MiB/GiB (or K/M/G) suffix
-    #[arg(long, value_parser = parse_size)]
-    pub size: u64,
+    #[arg(long, group = "object_size", value_parser = parse_size)]
+    pub size: Option<u64>,
+    /// Weighted sizes instead of one, e.g. `5000:70,5000000:25,64000000:4,1000000000:1`
+    /// (weights by request count); key i always gets the same size
+    #[arg(long, group = "object_size", value_parser = SizeMix::parse)]
+    pub size_mix: Option<SizeMix>,
+}
+
+impl ObjectArgs {
+    pub fn mix(&self) -> SizeMix {
+        match (&self.size_mix, self.size) {
+            (Some(mix), _) => mix.clone(),
+            (None, Some(size)) => SizeMix::fixed(size),
+            (None, None) => unreachable!("clap requires --size or --size-mix"),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct MultipartArgs {
+    /// Upload each object with CreateMultipartUpload / UploadPart / CompleteMultipartUpload
+    #[arg(long)]
+    pub multipart: bool,
+    #[arg(long, default_value = "8MiB", requires = "multipart", value_parser = parse_size)]
+    pub part_size: u64,
+    /// Parts of one object uploaded at once
+    #[arg(long, default_value_t = 1, requires = "multipart", value_parser = parse_concurrency)]
+    pub part_concurrency: usize,
 }
 
 #[derive(Debug, Args)]
@@ -175,6 +209,13 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
     }
 }
 
+fn parse_positive_duration(s: &str) -> Result<Duration, String> {
+    match parse_duration(s)? {
+        d if d.is_zero() => Err(format!("{s:?} must be longer than zero")),
+        d => Ok(d),
+    }
+}
+
 fn parse_ratio(s: &str) -> Result<f64, String> {
     match s.parse::<f64>() {
         Ok(r) if (0.0..=1.0).contains(&r) => Ok(r),
@@ -244,11 +285,15 @@ mod tests {
             load,
             keys,
             offset,
+            multipart,
         } = cli.command
         else {
             panic!("not put: {:?}", cli.command);
         };
-        assert_eq!(object.size, 4096);
+        assert_eq!(object.size, Some(4096));
+        assert_eq!(object.mix(), SizeMix::fixed(4096));
+        assert!(!multipart.multipart);
+        assert_eq!(cli.interval, Duration::from_secs(1));
         assert_eq!(load.stop(), Stop::Count(20_000));
         assert_eq!(load.concurrency, 32);
         assert_eq!(keys, None);
@@ -306,6 +351,49 @@ mod tests {
     fn count_and_duration_are_exclusive_and_one_is_required() {
         assert!(parse(&["put", "--size", "1", "--count", "1", "--duration", "1s"]).is_err());
         assert!(parse(&["put", "--size", "1"]).is_err());
+    }
+
+    #[test]
+    fn size_mix_and_multipart() {
+        let cli = parse(&[
+            "--interval",
+            "10s",
+            "put",
+            "--size-mix",
+            "5000:70,5000000:30",
+            "--duration",
+            "3m",
+            "--multipart",
+            "--part-size",
+            "16MiB",
+            "--part-concurrency",
+            "4",
+        ])
+        .unwrap();
+        assert_eq!(cli.interval, Duration::from_secs(10));
+        let Command::Put {
+            object, multipart, ..
+        } = cli.command
+        else {
+            panic!("not put");
+        };
+        assert_eq!(object.size, None);
+        assert_eq!(object.mix().sizes().collect::<Vec<_>>(), [5000, 5_000_000]);
+        assert!(multipart.multipart);
+        assert_eq!(multipart.part_size, 16 << 20);
+        assert_eq!(multipart.part_concurrency, 4);
+
+        let cli = parse(&["put", "--size", "1GiB", "--count", "1", "--multipart"]).unwrap();
+        let Command::Put { multipart, .. } = cli.command else {
+            panic!("not put");
+        };
+        assert_eq!(multipart.part_size, 8 << 20);
+        assert_eq!(multipart.part_concurrency, 1);
+
+        assert!(parse(&["put", "--size", "1", "--size-mix", "1:1", "--count", "1"]).is_err());
+        assert!(parse(&["put", "--count", "1"]).is_err());
+        assert!(parse(&["put", "--size", "1", "--count", "1", "--part-size", "5MiB"]).is_err());
+        assert!(parse(&["--interval", "0s", "put", "--size", "1", "--count", "1"]).is_err());
     }
 
     #[test]

@@ -108,7 +108,12 @@ pub struct Summary {
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub op: &'static str,
+    /// 0 when sizes are mixed
     pub object_size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_mix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multipart_part_size: Option<u64>,
     pub concurrency: usize,
     /// Load run before measuring; requests started in it are excluded
     pub warmup_s: f64,
@@ -119,9 +124,80 @@ pub struct Report {
     pub listing: Option<Listing>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub by_op: BTreeMap<&'static str, Summary>,
-    /// Successful requests completed in each second of the measured period (the last one partial)
+    /// Per `op/size` when sizes are mixed
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_size: BTreeMap<String, Summary>,
+    /// Requests by the interval they completed in, from the end of the warm-up
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub per_second: Vec<u64>,
+    pub intervals: Vec<IntervalSummary>,
+}
+
+impl Report {
+    pub fn new(op: &'static str, concurrency: usize, elapsed: Duration, summary: Summary) -> Self {
+        Self {
+            op,
+            object_size: 0,
+            size_mix: None,
+            multipart_part_size: None,
+            concurrency,
+            warmup_s: 0.0,
+            duration_s: elapsed.as_secs_f64(),
+            summary,
+            listing: None,
+            by_op: BTreeMap::new(),
+            by_size: BTreeMap::new(),
+            intervals: Vec::new(),
+        }
+    }
+}
+
+/// One interval of a run; rates use the interval's length (shorter for the last one).
+#[derive(Debug, PartialEq, Serialize)]
+pub struct IntervalSummary {
+    /// End of the interval, seconds after measuring began
+    pub t_s: f64,
+    pub ok: u64,
+    pub error_count: u64,
+    pub requests_per_s: f64,
+    pub mib_per_s: f64,
+    pub p50_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+}
+
+/// Summaries of per-interval stats; intervals after `elapsed` (requests finishing late) are
+/// folded into the last one.
+pub fn intervals(stats: &[Stats], interval: Duration, elapsed: Duration) -> Vec<IntervalSummary> {
+    let n = (elapsed.as_nanos().div_ceil(interval.as_nanos()) as usize).max(1);
+    let mut merged: Vec<Stats> = (0..n.min(stats.len())).map(|_| Stats::default()).collect();
+    for (i, s) in stats.iter().enumerate() {
+        if let Some(last) = merged.len().checked_sub(1) {
+            merged[i.min(last)].merge(s);
+        }
+    }
+    merged
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let start = interval * i as u32;
+            let end = if i + 1 == n {
+                elapsed.max(start)
+            } else {
+                interval * (i as u32 + 1)
+            };
+            let sum = s.summary(end - start);
+            IntervalSummary {
+                t_s: end.as_secs_f64(),
+                ok: sum.ok,
+                error_count: sum.error_count,
+                requests_per_s: sum.requests_per_s,
+                mib_per_s: sum.mib_per_s,
+                p50_ms: sum.latency_ms.p50,
+                p99_ms: sum.latency_ms.p99,
+                max_ms: sum.latency_ms.max,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -215,17 +291,13 @@ mod tests {
     fn report_json_shape() {
         let mut s = Stats::default();
         s.success(ms(2), 4096);
-        let report = Report {
-            op: "put",
-            object_size: 4096,
-            concurrency: 8,
-            warmup_s: 0.0,
-            duration_s: 1.0,
-            summary: s.summary(Duration::from_secs(1)),
-            listing: None,
-            by_op: BTreeMap::new(),
-            per_second: vec![1],
-        };
+        let mut report = Report::new(
+            "put",
+            8,
+            Duration::from_secs(1),
+            s.summary(Duration::from_secs(1)),
+        );
+        report.object_size = 4096;
         let v: serde_json::Value = serde_json::to_value(&report).unwrap();
         for field in [
             "op",
@@ -243,8 +315,31 @@ mod tests {
         for q in ["p50", "p90", "p99", "p99_9", "max"] {
             assert!(v["latency_ms"].get(q).is_some(), "missing {q}: {v}");
         }
-        assert_eq!(v["per_second"], serde_json::json!([1]));
         assert!(v.get("listing").is_none());
+        assert!(v.get("size_mix").is_none());
+        assert!(v.get("intervals").is_none());
         assert!(v.get("by_op").is_none());
+    }
+
+    #[test]
+    fn intervals_rate_by_their_own_length_and_fold_late_requests() {
+        let mut stats: Vec<Stats> = (0..4).map(|_| Stats::default()).collect();
+        for _ in 0..10 {
+            stats[0].success(ms(1), 1 << 20);
+        }
+        for _ in 0..4 {
+            stats[1].success(ms(2), 1 << 20);
+        }
+        stats[2].failure("timeout");
+        stats[3].success(ms(9), 1 << 20);
+        let out = intervals(&stats, Duration::from_secs(2), Duration::from_secs(5));
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].t_s, out[0].ok), (2.0, 10));
+        assert!((out[0].requests_per_s - 5.0).abs() < 1e-9);
+        assert!((out[1].mib_per_s - 2.0).abs() < 1e-9);
+        assert_eq!((out[2].t_s, out[2].ok, out[2].error_count), (5.0, 1, 1));
+        assert!((out[2].requests_per_s - 1.0).abs() < 1e-9);
+        assert!((out[2].max_ms - 9.0).abs() < 0.01);
+        assert!(intervals(&[], Duration::from_secs(1), Duration::ZERO).is_empty());
     }
 }
