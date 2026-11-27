@@ -14,6 +14,7 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
             )
         }
         e @ (StoreError::Io(_)
+        | StoreError::MissingBlob { .. }
         | StoreError::Db(_)
         | StoreError::NotWritable(..)
         | StoreError::Locked

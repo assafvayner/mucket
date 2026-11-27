@@ -16,6 +16,8 @@ pub enum StoreError {
     BucketNotEmpty,
     #[error("no such key")]
     NoSuchKey,
+    #[error("blob file {blob_id} of the latest version is missing")]
+    MissingBlob { blob_id: String },
     #[error("invalid continuation token")]
     InvalidContinuationToken,
     #[error(transparent)]

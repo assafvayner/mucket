@@ -222,22 +222,35 @@ impl Store {
             .inner
             .db
             .read(move |conn| {
-                let mut missing: Option<String> = None;
-                for _ in 0..2 {
-                    let Some((version, Some(blob_id))) = latest(conn, bucket_id, &key)? else {
-                        return Err(StoreError::NoSuchKey);
+                let latest_blob = || match latest(conn, bucket_id, &key)? {
+                    Some((version, Some(blob_id))) => Ok((version, blob_id)),
+                    _ => Err(StoreError::NoSuchKey),
+                };
+                let open_blob =
+                    |blob_id: &str| match fs::File::open(blob_path(&data_dir, &uuid, blob_id)) {
+                        Ok(f) => Ok(Some(f)),
+                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(StoreError::from(e)),
                     };
-                    if missing.as_deref() == Some(blob_id.as_str()) {
-                        break;
-                    }
-                    match fs::File::open(blob_path(&data_dir, &uuid, &blob_id)) {
-                        Ok(f) => return Ok((version, f)),
-                        Err(e) if e.kind() == ErrorKind::NotFound => missing = Some(blob_id),
-                        Err(e) => return Err(e.into()),
-                    }
+                let (version, first) = latest_blob()?;
+                if let Some(f) = open_blob(&first)? {
+                    return Ok((version, f));
                 }
-                tracing::warn!(bucket_uuid = %uuid, key, blob_id = ?missing, "referenced blob file is missing");
-                Err(StoreError::NoSuchKey)
+                // A concurrent overwrite may have unlinked the blob after the row was read.
+                let (version, blob_id) = latest_blob()?;
+                if blob_id != first
+                    && let Some(f) = open_blob(&blob_id)?
+                {
+                    return Ok((version, f));
+                }
+                tracing::error!(
+                    bucket_id,
+                    bucket_uuid = %uuid,
+                    key,
+                    blob_id,
+                    "referenced blob file is missing"
+                );
+                Err(StoreError::MissingBlob { blob_id })
             })
             .await?;
         Ok((version, tokio::fs::File::from_std(file)))

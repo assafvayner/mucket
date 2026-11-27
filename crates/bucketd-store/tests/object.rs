@@ -315,6 +315,19 @@ async fn put_with(store: &Store, bucket: &Bucket, key: &str, blob: PendingBlob) 
 }
 
 #[tokio::test]
+async fn missing_blob_file_is_an_error_not_no_such_key() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    put(&s, &b, "k", b"gone").await;
+    for f in files_under(&bucket_dir(d.path(), &b)) {
+        fs::remove_file(f).unwrap();
+    }
+    let err = s.get_object(&b, "k").await.unwrap_err();
+    assert!(!matches!(err, StoreError::NoSuchKey), "{err:?}");
+}
+
+#[tokio::test]
 async fn gc_spread_across_prefix_dirs_removes_only_unreferenced_blobs() {
     let d = tempfile::tempdir().unwrap();
     let s = Store::open(
