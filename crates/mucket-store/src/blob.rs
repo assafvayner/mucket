@@ -277,8 +277,16 @@ pub(crate) fn referenced_blob_ids(
     Ok(referenced)
 }
 
-fn remove_orphan_bucket_dirs(bucket_dirs: &[(String, PathBuf)], live: &HashSet<String>) {
+fn remove_orphan_bucket_dirs(
+    bucket_dirs: &[(String, PathBuf)],
+    live: &HashSet<String>,
+    pinned: &HashSet<String>,
+) {
     for (uuid, path) in bucket_dirs.iter().filter(|(u, _)| !live.contains(u)) {
+        if pinned.contains(uuid) {
+            tracing::info!(bucket_uuid = %uuid, "gc: orphan bucket dir still read; left for a later run");
+            continue;
+        }
         match fs::remove_dir_all(path) {
             Ok(()) => tracing::info!(bucket_uuid = %uuid, "gc: removed orphan bucket dir"),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -362,8 +370,9 @@ impl Store {
                 Ok(live)
             })
             .await?;
+        let pinned = self.inner.pins.pinned_buckets();
         let prefixes = blocking(move || {
-            remove_orphan_bucket_dirs(&bucket_dirs, &live);
+            remove_orphan_bucket_dirs(&bucket_dirs, &live, &pinned);
             Ok(prefix_dirs(&blobs)?)
         })
         .await?;

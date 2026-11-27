@@ -85,6 +85,14 @@ impl ReadPins {
             .collect()
     }
 
+    /// Uuids of the buckets that hold pinned blobs.
+    pub(crate) fn pinned_buckets(&self) -> HashSet<String> {
+        self.lock()
+            .values()
+            .map(|p| p.bucket_uuid.clone())
+            .collect()
+    }
+
     fn unpin(&self, seq: i64) {
         let released = {
             let mut pins = self.lock();
@@ -139,10 +147,18 @@ enum Source {
     Single(Option<tokio::fs::File>),
     Parts {
         data_dir: PathBuf,
-        bucket_uuid: String,
+        version: VersionRef,
         manifest: Vec<ManifestPart>,
         _pin: PinGuard,
     },
+}
+
+/// Identifies a multipart version in logs and locates its part files.
+pub(crate) struct VersionRef {
+    pub bucket_id: i64,
+    pub bucket_uuid: String,
+    pub key: String,
+    pub seq: i64,
 }
 
 /// The bytes of one object version. A single-blob object holds its open file; a multipart
@@ -175,7 +191,7 @@ impl ObjectReader {
 
     pub(crate) fn parts(
         data_dir: PathBuf,
-        bucket_uuid: String,
+        version: VersionRef,
         manifest: Vec<ManifestPart>,
         pin: PinGuard,
     ) -> Self {
@@ -184,7 +200,7 @@ impl ObjectReader {
             size,
             source: Source::Parts {
                 data_dir,
-                bucket_uuid,
+                version,
                 manifest,
                 _pin: pin,
             },
@@ -249,7 +265,7 @@ impl StreamState {
             }
             Source::Parts {
                 data_dir,
-                bucket_uuid,
+                version,
                 manifest,
                 ..
             } => {
@@ -263,10 +279,8 @@ impl StreamState {
                     .get(self.next)
                     .ok_or_else(|| io::Error::other("read position beyond the manifest"))?;
                 self.next += 1;
-                let path = blob_path(data_dir, bucket_uuid, &part.blob_id);
-                let mut file = tokio::fs::File::open(&path).await.inspect_err(|e| {
-                    tracing::error!(path = %path.display(), part_number = part.part_number, error = %e, "part file of a multipart object cannot be opened");
-                })?;
+                let path = blob_path(data_dir, &version.bucket_uuid, &part.blob_id);
+                let mut file = tokio::fs::File::open(&path).await?;
                 let within = self.pos - part.offset;
                 if within > 0 {
                     file.seek(SeekFrom::Start(within)).await?;
@@ -277,6 +291,38 @@ impl StreamState {
     }
 
     async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
+        let chunk = self.read_chunk().await;
+        if let Err(e) = &chunk {
+            self.log_failure(e);
+        }
+        chunk
+    }
+
+    fn log_failure(&self, error: &io::Error) {
+        match &self.reader.source {
+            Source::Single(_) => {
+                tracing::error!(pos = self.pos, %error, "object file read failed");
+            }
+            Source::Parts {
+                version, manifest, ..
+            } => {
+                let part = self.next.checked_sub(1).and_then(|i| manifest.get(i));
+                tracing::error!(
+                    bucket_id = version.bucket_id,
+                    bucket_uuid = %version.bucket_uuid,
+                    key = %version.key,
+                    seq = version.seq,
+                    part_number = part.map(|p| p.part_number),
+                    blob_id = part.map(|p| p.blob_id.as_str()),
+                    pos = self.pos,
+                    %error,
+                    "part file of a multipart object cannot be read"
+                );
+            }
+        }
+    }
+
+    async fn read_chunk(&mut self) -> io::Result<Option<Bytes>> {
         if self.pos >= self.end {
             return Ok(None);
         }

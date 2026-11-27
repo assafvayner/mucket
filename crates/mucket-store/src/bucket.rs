@@ -227,6 +227,12 @@ impl Store {
                 Ok(bucket)
             })
             .await?;
+        // Checked after the commit: a reader that pins later re-checks its version and finds the
+        // bucket gone, so it never opens a part file of this directory.
+        if self.inner.pins.pinned_buckets().contains(&bucket.uuid) {
+            tracing::info!(bucket = %bucket.name, uuid = %bucket.uuid, "bucket deleted; blob dir still read, left for gc");
+            return Ok(());
+        }
         let dir = self.inner.data_dir.join("blobs").join(&bucket.uuid);
         let removed = blocking(move || match fs::remove_dir_all(dir) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),

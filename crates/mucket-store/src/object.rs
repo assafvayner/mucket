@@ -11,7 +11,7 @@ use crate::blob::{PendingBlob, blob_path, blocking};
 use crate::bucket::{Bucket, ensure_bucket, now_ms};
 use crate::error::StoreError;
 use crate::open::Store;
-use crate::reader::{ManifestPart, ObjectReader};
+use crate::reader::{ManifestPart, ObjectReader, VersionRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChecksumKind {
@@ -523,7 +523,13 @@ impl Store {
                                 version_exists(&tx, bucket_id, &key, seq)?
                             };
                             if still_there {
-                                let reader = ObjectReader::parts(data_dir, uuid, parts, pin);
+                                let version_ref = VersionRef {
+                                    bucket_id,
+                                    bucket_uuid: uuid,
+                                    key,
+                                    seq,
+                                };
+                                let reader = ObjectReader::parts(data_dir, version_ref, parts, pin);
                                 return Ok((version, reader));
                             }
                         }

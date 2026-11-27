@@ -421,3 +421,132 @@ async fn delete_unlinks_every_part_blob() {
     assert_eq!(count_rows(d.path(), "version_parts"), 0);
     assert_eq!(count_rows(d.path(), "versions"), 0);
 }
+
+fn age_dir(dir: &Path, by: Duration) {
+    fs::File::open(dir)
+        .unwrap()
+        .set_modified(SystemTime::now() - by)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reader_survives_delete_bucket() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let bodies = vec![vec![0x01; MIB], vec![0x02; MIB], vec![0x03; MIB]];
+    multipart(&s, &b, "k", &bodies).await;
+    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    assert!(s.delete_object(&b, "k").await.unwrap());
+    s.delete_bucket("a").await.unwrap();
+    assert_eq!(collect(reader, 0..v.size, 64 << 10).await, bodies.concat());
+    assert_emptied(&bucket_dir(d.path(), &b)).await;
+}
+
+#[tokio::test]
+async fn single_blob_reader_survives_delete_bucket() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let body = vec![0x07; 3 * MIB];
+    put(&s, &b, "k", &body).await;
+    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    assert!(s.delete_object(&b, "k").await.unwrap());
+    s.delete_bucket("a").await.unwrap();
+    assert!(!bucket_dir(d.path(), &b).exists());
+    assert_eq!(collect(reader, 0..v.size, 64 << 10).await, body);
+}
+
+#[tokio::test]
+async fn delete_bucket_without_readers_removes_dir() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    multipart(&s, &b, "k", &[b"p1".to_vec(), b"p2".to_vec()]).await;
+    let (_, reader) = s.get_object(&b, "k").await.unwrap();
+    drop(reader);
+    assert!(s.delete_object(&b, "k").await.unwrap());
+    s.delete_bucket("a").await.unwrap();
+    assert!(!bucket_dir(d.path(), &b).exists());
+}
+
+#[tokio::test]
+async fn gc_keeps_pinned_orphan_bucket_dir_until_reader_drops() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open_with_grace(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let bodies = vec![vec![1; 64 << 10], vec![2; 64 << 10]];
+    multipart(&s, &b, "k", &bodies).await;
+    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    assert!(s.delete_object(&b, "k").await.unwrap());
+    s.delete_bucket("a").await.unwrap();
+    let dir = bucket_dir(d.path(), &b);
+    assert!(dir.exists());
+    age_all(&dir, 2 * GRACE);
+    age_dir(&dir, 2 * GRACE);
+    assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
+    assert!(dir.exists());
+    assert_eq!(collect(reader, 0..v.size, 64 << 10).await, bodies.concat());
+    assert_emptied(&dir).await;
+    age_dir(&dir, 2 * GRACE);
+    s.gc().await.unwrap();
+    assert!(!dir.exists());
+}
+
+/// The file of the part whose bytes are `body`.
+fn part_file(dir: &Path, body: &[u8]) -> PathBuf {
+    files_under(dir)
+        .into_iter()
+        .find(|f| fs::read(f).unwrap() == body)
+        .unwrap()
+}
+
+async fn stream_result(reader: ObjectReader, size: u64) -> (usize, bool) {
+    let mut stream = reader.into_stream(0..size, 4);
+    let mut read = 0;
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        match chunk {
+            Ok(c) => read += c.len(),
+            Err(_) => return (read, true),
+        }
+    }
+    (read, false)
+}
+
+#[tokio::test]
+async fn truncated_part_file_is_a_stream_error() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let bodies = vec![
+        b"first---".to_vec(),
+        b"second--".to_vec(),
+        b"third---".to_vec(),
+    ];
+    multipart(&s, &b, "k", &bodies).await;
+    let file = part_file(&bucket_dir(d.path(), &b), b"second--");
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(3)
+        .unwrap();
+    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    let (read, failed) = stream_result(reader, v.size).await;
+    assert!(failed, "stream ended cleanly after {read} bytes");
+    assert!(read < 24);
+}
+
+#[tokio::test]
+async fn removed_part_file_is_a_stream_error() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let bodies = vec![b"first---".to_vec(), b"second--".to_vec()];
+    multipart(&s, &b, "k", &bodies).await;
+    fs::remove_file(part_file(&bucket_dir(d.path(), &b), b"second--")).unwrap();
+    let (v, reader) = s.get_object(&b, "k").await.unwrap();
+    let (read, failed) = stream_result(reader, v.size).await;
+    assert!(failed, "stream ended cleanly after {read} bytes");
+    assert_eq!(read, 8);
+}
