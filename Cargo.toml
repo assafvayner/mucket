@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mucket-store", "crates/mucket-s3", "crates/mucket", "conformance"]
+members = ["crates/mucket-store", "crates/mucket-s3", "crates/mucket", "conformance", "bench"]
 
 [workspace.package]
 edition = "2024"

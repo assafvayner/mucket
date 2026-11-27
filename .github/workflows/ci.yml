@@ -75,6 +75,7 @@ jobs:
           cargo check -p mucket-s3 --locked
           cargo check -p mucket --locked
           cargo check -p conformance --locked
+          cargo check -p mucket-bench --locked
       - run: cargo build --release -p mucket --bin mucket --locked
 
   docker:
