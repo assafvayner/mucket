@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
-use conformance::{RawResponse, case, get_body, put};
+use conformance::{RawResponse, Target, case, get_body, put};
 use http::{Method, StatusCode};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -363,6 +363,52 @@ async fn truncated_put_leaves_previous_object() {
         );
     }
     assert_eq!(&body[..], b"old");
+}
+
+async fn sse_headers(t: &Target) -> [Option<String>; 3] {
+    let bucket = t.fresh_bucket().await;
+    let put = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/k"))
+        .body("x")
+        .send()
+        .await;
+    let get = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    let head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+    [put, get, head].map(|resp| {
+        assert!(resp.status.is_success(), "{}", resp.status);
+        resp.header("x-amz-server-side-encryption")
+            .map(str::to_owned)
+    })
+}
+
+#[tokio::test]
+async fn object_responses_report_sse_s3() {
+    let t = case("object_responses_report_sse_s3").await;
+    if !t.is_aws {
+        return;
+    }
+    for header in sse_headers(&t).await {
+        assert_eq!(header.as_deref(), Some("AES256"));
+    }
+}
+
+#[tokio::test]
+async fn sse_response_header_current_behavior() {
+    let t = case("sse_response_header_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    assert_eq!(sse_headers(&t).await, [None, None, None]);
 }
 
 #[tokio::test]

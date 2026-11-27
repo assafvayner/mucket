@@ -73,10 +73,12 @@ No conformance case has been verified against real AWS S3 yet: every case in `co
 
 Known deviations so far (from the `deviation` entries in `conformance/cases.toml`):
 
-- `health-endpoint`: bucketd answers GET /-/health without authentication; AWS has no such endpoint
+- `health-endpoint`: bucketd answers GET and HEAD /-/health without authentication; AWS has no such endpoint
 - `unsupported-operations`: bucketd answers 501 NotImplemented for operations it does not implement
 - `expected-bucket-owner`: bucketd answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner
-- `unsupported-object-headers`: bucketd answers 501 NotImplemented for SSE, object-lock, tagging, non-STANDARD storage-class and non-private ACL headers; AWS applies them
+- `unsupported-object-headers`: bucketd answers 501 NotImplemented for SSE and SSE-C, object-lock, tagging, non-STANDARD storage-class, non-private ACL and grant, x-amz-website-redirect-location and x-amz-write-offset-bytes headers and If-Match or If-None-Match on PutObject, for versionId, partNumber and SSE-C on GetObject and HeadObject, for versionId, x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them
+- `sse-response-header`: bucketd omits the x-amz-server-side-encryption: AES256 response header that S3 sends on object writes and reads (default SSE-S3); not implemented yet
+- `post-object-unsupported`: POST Object (browser form upload) answers 501 until implemented; S3 supports it
 - `range-unparseable`: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object
 - `conditional-date-invalid`: bucketd answers 400 InvalidArgument for an If-Modified-Since or If-Unmodified-Since value that is not an HTTP date; S3 is believed to ignore the header and serve the object (S3 behavior unverified)
 - `if-match-unquoted`: bucketd answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified

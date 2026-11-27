@@ -42,3 +42,22 @@ fn no_case_is_marked_verified_yet() {
         "no case may be verified before an AWS run: {verified:?}"
     );
 }
+
+#[test]
+fn readme_lists_every_deviation() {
+    let readme = include_str!("../../README.md");
+    let missing: BTreeSet<String> = conformance::cases()
+        .into_values()
+        .filter_map(|c| c.deviation)
+        .filter(|deviation| {
+            let (id, sentence) = deviation
+                .split_once(": ")
+                .expect("deviation is \"id: sentence\"");
+            !readme.contains(&format!("- `{id}`: {sentence}\n"))
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "README.md is missing deviations: {missing:?}"
+    );
+}
