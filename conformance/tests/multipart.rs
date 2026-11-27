@@ -1,15 +1,23 @@
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_sdk_s3::config::retry::RetryConfig;
+use aws_sdk_s3::config::{
+    RequestChecksumCalculation, ResponseChecksumValidation, StalledStreamProtectionConfig,
+};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::complete_multipart_upload::builders::CompleteMultipartUploadFluentBuilder;
-use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::primitives::{ByteStream, SdkBody};
 use aws_sdk_s3::types::{
     ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart, EncodingType, StorageClass,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
 use conformance::{MIB, RawResponse, Target, case, filled, get_body, multipart_put, put};
 use http::{Method, StatusCode};
+use http_body::{Body, Frame, SizeHint};
 use md5::{Digest as _, Md5};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -1762,14 +1770,60 @@ async fn part_number_on_empty_object() {
     );
 }
 
+fn pattern_byte(i: usize) -> u8 {
+    (i % 251) as u8
+}
+
+/// `len` bytes of `pattern_byte`, produced in 64 KiB frames as they are polled.
+struct PatternBody {
+    pos: usize,
+    len: usize,
+}
+
+impl Body for PatternBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let n = (self.len - self.pos).min(64 * 1024);
+        if n == 0 {
+            return Poll::Ready(None);
+        }
+        let chunk: Bytes = (self.pos..self.pos + n).map(pattern_byte).collect();
+        self.pos += n;
+        Poll::Ready(Some(Ok(Frame::data(chunk))))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact((self.len - self.pos) as u64)
+    }
+}
+
+/// A client configured the way mucket-bench configures its own.
+fn bench_client(t: &Target) -> aws_sdk_s3::Client {
+    let config = t
+        .client
+        .config()
+        .to_builder()
+        .force_path_style(true)
+        .retry_config(RetryConfig::disabled())
+        .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
+        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+        .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
+        .build();
+    aws_sdk_s3::Client::from_conf(config)
+}
+
 #[tokio::test]
 async fn three_part_8_mib_upload_round_trips() {
     let t = case("three_part_8_mib_upload_round_trips").await;
     let bucket = t.fresh_bucket().await;
-    let pattern = |len: usize| (0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+    let client = bench_client(&t);
     let sizes = [8 * MIB, 8 * MIB, 4 * MIB];
-    let id = t
-        .client
+    let id = client
         .create_multipart_upload()
         .bucket(&bucket)
         .key("bench.bin")
@@ -1783,10 +1837,13 @@ async fn three_part_8_mib_upload_round_trips() {
     let mut uploads = tokio::task::JoinSet::new();
     for (i, len) in sizes.into_iter().enumerate() {
         let number = i as i32 + 1;
-        let (client, bucket, id) = (t.client.clone(), bucket.clone(), id.clone());
+        let (client, bucket, id) = (client.clone(), bucket.clone(), id.clone());
         let permits = permits.clone();
         uploads.spawn(async move {
             let _permit = permits.acquire().await.unwrap();
+            let body = ByteStream::new(SdkBody::retryable(move || {
+                SdkBody::from_body_1_x(PatternBody { pos: 0, len })
+            }));
             let out = client
                 .upload_part()
                 .bucket(bucket)
@@ -1794,47 +1851,61 @@ async fn three_part_8_mib_upload_round_trips() {
                 .upload_id(id)
                 .part_number(number)
                 .content_length(len as i64)
-                .body(ByteStream::from(pattern(len)))
+                .body(body)
                 .send()
                 .await
-                .unwrap();
-            CompletedPart::builder()
-                .part_number(number)
-                .set_e_tag(out.e_tag().map(str::to_owned))
-                .build()
+                .map_err(|e| format!("part {number}: {e:?}"))?;
+            Ok::<_, String>(
+                CompletedPart::builder()
+                    .part_number(number)
+                    .set_e_tag(out.e_tag().map(str::to_owned))
+                    .build(),
+            )
         });
     }
-    let mut completed = Vec::new();
-    while let Some(part) = uploads.join_next().await {
-        completed.push(part.unwrap());
+    let mut parts = Vec::new();
+    while let Some(joined) = uploads.join_next().await {
+        parts.push(joined.map_err(|e| format!("join: {e}")).and_then(|r| r));
     }
-    completed.sort_by_key(|p| p.part_number());
-    let done = t
-        .client
-        .complete_multipart_upload()
-        .bucket(&bucket)
-        .key("bench.bin")
-        .upload_id(&id)
-        .multipart_upload(
-            CompletedMultipartUpload::builder()
-                .set_parts(Some(completed))
-                .build(),
-        )
-        .send()
-        .await;
-    let head = t
-        .client
-        .head_object()
-        .bucket(&bucket)
-        .key("bench.bin")
-        .send()
-        .await;
-    let body = get_body(&t, &bucket, "bench.bin").await;
+    let completed: Result<Vec<CompletedPart>, String> = parts.into_iter().collect();
+    let (mut done, mut read) = (None, None);
+    if let Ok(completed) = &completed {
+        let mut completed = completed.clone();
+        completed.sort_by_key(|p| p.part_number());
+        let completion = client
+            .complete_multipart_upload()
+            .bucket(&bucket)
+            .key("bench.bin")
+            .upload_id(&id)
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .set_parts(Some(completed))
+                    .build(),
+            )
+            .send()
+            .await;
+        if completion.is_ok() {
+            let head = client
+                .head_object()
+                .bucket(&bucket)
+                .key("bench.bin")
+                .send()
+                .await;
+            let body = get_body(&t, &bucket, "bench.bin").await;
+            read = Some((head, body));
+        }
+        done = Some(completion);
+    }
     t.destroy_bucket(&bucket).await;
 
-    let etag = done.unwrap().e_tag().unwrap().to_owned();
+    completed.unwrap();
+    let etag = done.unwrap().unwrap().e_tag().unwrap().to_owned();
+    let (head, body) = read.unwrap();
     assert!(etag.ends_with("-3\""), "{etag}");
     assert_eq!(head.unwrap().content_length(), Some(20_971_520));
-    let expected: Vec<u8> = sizes.iter().flat_map(|&len| pattern(len)).collect();
+    let expected: Vec<u8> = sizes
+        .iter()
+        .flat_map(|&len| (0..len).map(pattern_byte))
+        .collect();
     assert!(body == expected, "GET body differs from the parts");
 }

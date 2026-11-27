@@ -896,7 +896,7 @@ deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyO
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts", "CompleteMultipartUpload", "GetObject"]
 verified = false
 
-# unverified: three parts of 8, 8 and 4 MiB uploaded two at a time with no checksum options (what mucket-bench put --multipart does) complete with a "-3" ETag and read back identical
+# unverified: three parts of 8, 8 and 4 MiB uploaded two at a time as streamed bodies with Content-Length by a client with WhenRequired checksums and path-style addressing (what mucket-bench put --multipart does) complete with a "-3" ETag and read back identical
 [three_part_8_mib_upload_round_trips]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
 verified = false
