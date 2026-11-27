@@ -668,7 +668,7 @@ verified = false
 
 # source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py (test_multipart_checksum_sha256: a wrong composite header is BadDigest)
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
-# unverified: BadDigest for an x-amz-checksum-type other than the upload's and for a wrong full-object checksum header; the sources above document only the wrong composite header
+# unverified: BadDigest for a wrong full-object checksum header; the sources above document BadDigest for a wrong composite header (s3-tests) and for an x-amz-checksum-type other than the upload's (CompleteMultipartUpload API)
 [complete_checks_checksums]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false

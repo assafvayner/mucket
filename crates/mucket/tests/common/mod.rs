@@ -220,14 +220,21 @@ impl Mucket {
         fs::read_to_string(&self.stderr).unwrap()
     }
 
-    /// The first log line containing `needle`, waiting up to `within` for the process to write it.
+    /// The first complete (newline-terminated) log line containing `needle`, waiting up to `within`
+    /// for the process to write it.
     pub async fn wait_for_log(&mut self, needle: &str, within: Duration) -> String {
         let deadline = Instant::now() + within;
         loop {
-            let logs = fs::read_to_string(&self.stdout).unwrap() + &self.stderr();
-            if let Some(line) = logs.lines().find(|l| l.contains(needle)) {
-                return line.to_owned();
+            let (stdout, stderr) = (fs::read_to_string(&self.stdout).unwrap(), self.stderr());
+            let found = [&stdout, &stderr].into_iter().find_map(|logs| {
+                logs.split_inclusive('\n')
+                    .filter_map(|l| l.strip_suffix('\n'))
+                    .find(|l| l.contains(needle))
+            });
+            if let Some(line) = found {
+                return line.trim_end_matches('\r').to_owned();
             }
+            let logs = stdout + &stderr;
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("mucket exited with {status} before logging {needle:?}: {logs}");
             }
