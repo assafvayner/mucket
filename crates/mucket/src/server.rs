@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use s3s::host::{DomainError, SingleDomain};
 use s3s::region::{InvalidRegion, Region};
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, HttpError, HttpResponse};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 use tracing::Instrument as _;
@@ -38,6 +39,7 @@ const MULTIPART: &[u8] = b"multipart";
 const XML_BODY_LIMIT: usize = 20 * 1024 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 1024;
+const LISTEN_BACKLOG: u32 = 1024;
 /// hyper's per-connection read buffer target, ~400 KiB by default (see "Memory per in-flight
 /// upload" in `docs/notes.md`); hyper may overshoot it by one allocation, so the request head is
 /// capped separately with `max_header_size` (431 above it).
@@ -62,12 +64,17 @@ pub enum ServerError {
     #[error("invalid MUCKET_DOMAIN: {0}")]
     Domain(#[from] DomainError),
     #[error("binding {addr}: {source}")]
-    Bind {
-        addr: SocketAddr,
-        source: std::io::Error,
-    },
+    Bind { addr: SocketAddr, source: io::Error },
     #[error("reading local address: {0}")]
-    LocalAddr(std::io::Error),
+    LocalAddr(io::Error),
+}
+
+/// Socket buffer sizes the listening socket reports after setup; accepted connections inherit them.
+#[derive(Clone, Copy, Debug)]
+struct SocketBuffers {
+    requested: u32,
+    recv: u32,
+    send: u32,
 }
 
 pub struct Server {
@@ -78,6 +85,7 @@ pub struct Server {
     drain_timeout: Duration,
     header_read_timeout: Duration,
     max_connections: usize,
+    socket_buffers: SocketBuffers,
 }
 
 impl Server {
@@ -107,13 +115,11 @@ impl Server {
             s3: builder.build(),
         };
 
-        let listener =
-            TcpListener::bind(config.api_addr)
-                .await
-                .map_err(|source| ServerError::Bind {
-                    addr: config.api_addr,
-                    source,
-                })?;
+        let (listener, socket_buffers) = bind_listener(config.api_addr, config.socket_buffer)
+            .map_err(|source| ServerError::Bind {
+                addr: config.api_addr,
+                source,
+            })?;
         let local_addr = listener.local_addr().map_err(ServerError::LocalAddr)?;
 
         Ok(Server {
@@ -124,6 +130,7 @@ impl Server {
             drain_timeout: GRACEFUL_SHUTDOWN_TIMEOUT,
             header_read_timeout: HEADER_READ_TIMEOUT,
             max_connections: MAX_CONNECTIONS,
+            socket_buffers,
         })
     }
 
@@ -147,6 +154,7 @@ impl Server {
             drain_timeout,
             header_read_timeout,
             max_connections,
+            socket_buffers,
         } = self;
         let mut http = ConnBuilder::new();
         http.timer(TokioTimer::new())
@@ -159,7 +167,15 @@ impl Server {
         let mut connections = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
 
-        tracing::info!(addr = %local_addr, max_connections, "listening");
+        tracing::info!(
+            addr = %local_addr,
+            max_connections,
+            socket_buffer = socket_buffers.requested,
+            autotuning = socket_buffers.requested == 0,
+            so_rcvbuf = socket_buffers.recv,
+            so_sndbuf = socket_buffers.send,
+            "listening"
+        );
         loop {
             let (slot, accepted) = tokio::select! {
                 res = accept_with_slot(&listener, &slots) => res,
@@ -236,6 +252,30 @@ impl Server {
     }
 }
 
+/// Sets `SO_RCVBUF` and `SO_SNDBUF` before `listen()` so accepted sockets inherit them and the TCP
+/// window scale is negotiated for them. Receive buffers are charged to the container's memory and
+/// are not reclaimable, so autotuning (up to `tcp_rmem` max) is turned off unless `socket_buffer`
+/// is 0. Linux doubles the value for bookkeeping and clamps it to `net.core.{r,w}mem_max`.
+fn bind_listener(addr: SocketAddr, socket_buffer: u32) -> io::Result<(TcpListener, SocketBuffers)> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    if socket_buffer > 0 {
+        socket.set_recv_buffer_size(socket_buffer)?;
+        socket.set_send_buffer_size(socket_buffer)?;
+    }
+    socket.bind(addr)?;
+    let buffers = SocketBuffers {
+        requested: socket_buffer,
+        recv: socket.recv_buffer_size()?,
+        send: socket.send_buffer_size()?,
+    };
+    Ok((socket.listen(LISTEN_BACKLOG)?, buffers))
+}
+
 fn s3_config(region: Region) -> S3Config {
     let mut config = S3Config::default();
     config.post_object_max_file_size = 0;
@@ -251,10 +291,7 @@ fn s3_config(region: Region) -> S3Config {
 async fn accept_with_slot(
     listener: &TcpListener,
     slots: &Arc<Semaphore>,
-) -> (
-    OwnedSemaphorePermit,
-    std::io::Result<(TcpStream, SocketAddr)>,
-) {
+) -> (OwnedSemaphorePermit, io::Result<(TcpStream, SocketAddr)>) {
     let slot = Arc::clone(slots)
         .acquire_owned()
         .await
@@ -463,6 +500,50 @@ fn header_value(value: String) -> HeaderValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn proc_u32(path: &str) -> u32 {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// `SO_RCVBUF` and `SO_SNDBUF` of the server side of one loopback connection.
+    async fn accepted_buffers(listener: &TcpListener) -> (u32, u32) {
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let accepted = TcpSocket::from_std_stream(accepted.into_std().unwrap());
+        let buffers = (
+            accepted.recv_buffer_size().unwrap(),
+            accepted.send_buffer_size().unwrap(),
+        );
+        drop(client);
+        buffers
+    }
+
+    #[tokio::test]
+    async fn accepted_connections_inherit_the_socket_buffer() {
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+        let requested = 1 << 20;
+        let (listener, reported) = bind_listener(loopback, requested).unwrap();
+        let recv = 2 * requested.min(proc_u32("/proc/sys/net/core/rmem_max"));
+        let send = 2 * requested.min(proc_u32("/proc/sys/net/core/wmem_max"));
+        assert_eq!((reported.recv, reported.send), (recv, send));
+        assert_eq!(accepted_buffers(&listener).await, (recv, send));
+    }
+
+    #[tokio::test]
+    async fn zero_leaves_the_kernel_default() {
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+        let (listener, reported) = bind_listener(loopback, 0).unwrap();
+        let plain = TcpListener::bind(loopback).await.unwrap();
+        let default = accepted_buffers(&plain).await;
+        assert_eq!(accepted_buffers(&listener).await, default);
+        assert_eq!(reported.requested, 0);
+    }
 
     fn post_with(content_types: &[&[u8]]) -> bool {
         let mut headers = HeaderMap::new();

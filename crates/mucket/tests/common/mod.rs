@@ -107,6 +107,7 @@ pub fn config(data_dir: &Path, access_key: &str, secret_key: &str) -> Config {
         api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         fsync: false,
         log_format: LogFormat::Text,
+        socket_buffer: 1 << 20,
     }
 }
 

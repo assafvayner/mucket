@@ -14,6 +14,8 @@ const DEFAULT_CONFIG_PATH: &str = "/etc/mucket/mucket.toml";
 const DEFAULT_DATA_DIR: &str = "/data";
 const DEFAULT_REGION: &str = "us-east-1";
 const DEFAULT_API_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9000);
+const DEFAULT_SOCKET_BUFFER: u32 = 1 << 20;
+const MAX_SOCKET_BUFFER: u32 = i32::MAX as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogFormat {
@@ -31,6 +33,8 @@ pub struct Config {
     pub api_addr: SocketAddr,
     pub fsync: bool,
     pub log_format: LogFormat,
+    /// `SO_RCVBUF` and `SO_SNDBUF` of API connections in bytes; 0 leaves kernel autotuning on.
+    pub socket_buffer: u32,
 }
 
 impl fmt::Debug for Config {
@@ -44,6 +48,7 @@ impl fmt::Debug for Config {
             .field("api_addr", &self.api_addr)
             .field("fsync", &self.fsync)
             .field("log_format", &self.log_format)
+            .field("socket_buffer", &self.socket_buffer)
             .finish()
     }
 }
@@ -78,6 +83,7 @@ pub struct Sources {
     pub api_addr: Source,
     pub fsync: Source,
     pub log_format: Source,
+    pub socket_buffer: Source,
 }
 
 impl Sources {
@@ -92,6 +98,7 @@ impl Sources {
             api_addr = self.api_addr.as_str(),
             fsync = self.fsync.as_str(),
             log_format = self.log_format.as_str(),
+            socket_buffer = self.socket_buffer.as_str(),
             "configuration loaded"
         );
     }
@@ -178,7 +185,7 @@ impl Config {
         let (api_addr, api_addr_src) = or_default(
             resolver.get(&API_ADDR, "an ip:port socket address", |raw| match raw {
                 Raw::Str(s) => s.parse().ok(),
-                Raw::Bool(_) => None,
+                Raw::Bool(_) | Raw::Int(_) => None,
             })?,
             DEFAULT_API_ADDR,
         );
@@ -186,7 +193,7 @@ impl Config {
             resolver.get(&FSYNC, "on or off", |raw| match raw {
                 Raw::Str("on") | Raw::Bool(true) => Some(true),
                 Raw::Str("off") | Raw::Bool(false) => Some(false),
-                Raw::Str(_) => None,
+                Raw::Str(_) | Raw::Int(_) => None,
             })?,
             true,
         );
@@ -197,6 +204,14 @@ impl Config {
                 _ => None,
             })?,
             LogFormat::Text,
+        );
+        let (socket_buffer, socket_buffer_src) = or_default(
+            resolver.get(
+                &SOCKET_BUFFER,
+                "a whole number of bytes up to 2147483647, 0 for kernel autotuning",
+                socket_buffer,
+            )?,
+            DEFAULT_SOCKET_BUFFER,
         );
         let (root_access_key, root_access_key_src) =
             root_access_key.ok_or_else(|| ROOT_ACCESS_KEY.missing())?;
@@ -213,6 +228,7 @@ impl Config {
                 api_addr,
                 fsync,
                 log_format,
+                socket_buffer,
             },
             sources: Sources {
                 file: path,
@@ -224,6 +240,7 @@ impl Config {
                 api_addr: api_addr_src,
                 fsync: fsync_src,
                 log_format: log_format_src,
+                socket_buffer: socket_buffer_src,
             },
         })
     }
@@ -242,6 +259,7 @@ struct FileValues {
     api_addr: Option<Value>,
     fsync: Option<Value>,
     log_format: Option<Value>,
+    socket_buffer: Option<Value>,
 }
 
 /// One setting: its environment variable, its config-file key and where the file keeps it.
@@ -300,12 +318,18 @@ const LOG_FORMAT: Setting = Setting {
     key: "log_format",
     in_file: |f| f.log_format.as_ref(),
 };
+const SOCKET_BUFFER: Setting = Setting {
+    var: "MUCKET_SOCKET_BUFFER",
+    key: "socket_buffer",
+    in_file: |f| f.socket_buffer.as_ref(),
+};
 
-/// A raw setting value: environment variables are strings, file values may also be booleans.
+/// A raw setting value: environment variables are strings, file values may also be booleans or integers.
 #[derive(Clone, Copy)]
 enum Raw<'a> {
     Str(&'a str),
     Bool(bool),
+    Int(i64),
 }
 
 struct Resolver<'a> {
@@ -350,6 +374,7 @@ impl Resolver<'_> {
         let raw = match value {
             Value::String(s) => Some(Raw::Str(s)),
             Value::Boolean(b) => Some(Raw::Bool(*b)),
+            Value::Integer(i) => Some(Raw::Int(*i)),
             _ => None,
         };
         raw.and_then(parse)
@@ -399,6 +424,15 @@ fn domain(raw: Raw<'_>) -> Option<String> {
     let s = non_empty(raw)?;
     SingleDomain::new(&s).ok()?;
     Some(s)
+}
+
+fn socket_buffer(raw: Raw<'_>) -> Option<u32> {
+    let bytes = match raw {
+        Raw::Str(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
+        Raw::Int(i) => u32::try_from(i).ok()?,
+        _ => return None,
+    };
+    (bytes <= MAX_SOCKET_BUFFER).then_some(bytes)
 }
 
 #[cfg(test)]
@@ -457,6 +491,7 @@ mod tests {
         assert!(c.fsync);
         assert_eq!(c.domain, None);
         assert_eq!(c.log_format, LogFormat::Text);
+        assert_eq!(c.socket_buffer, 1_048_576);
         assert_eq!(
             loaded.sources,
             Sources {
@@ -469,6 +504,7 @@ mod tests {
                 api_addr: Source::Default,
                 fsync: Source::Default,
                 log_format: Source::Default,
+                socket_buffer: Source::Default,
             }
         );
     }
@@ -480,10 +516,11 @@ mod tests {
             ("MUCKET_REGION", "us-west-2"),
             ("MUCKET_FSYNC", "on"),
             ("MUCKET_LOG_FORMAT", "text"),
+            ("MUCKET_SOCKET_BUFFER", "0"),
         ]);
         let loaded = with_file(
             &vars,
-            "region = \"eu-west-1\"\nfsync = false\nlog_format = \"json\"\n",
+            "region = \"eu-west-1\"\nfsync = false\nlog_format = \"json\"\nsocket_buffer = 262144\n",
         )
         .unwrap();
         assert_eq!(loaded.config.region, "us-west-2");
@@ -492,6 +529,8 @@ mod tests {
         assert_eq!(loaded.sources.region, Source::Env);
         assert_eq!(loaded.sources.fsync, Source::Env);
         assert_eq!(loaded.sources.log_format, Source::Env);
+        assert_eq!(loaded.config.socket_buffer, 0);
+        assert_eq!(loaded.sources.socket_buffer, Source::Env);
         assert_eq!(loaded.sources.file, Some(PathBuf::from(FILE)));
     }
 
@@ -506,6 +545,7 @@ mod tests {
             api_addr = "127.0.0.1:9100"
             fsync = "off"
             log_format = "json"
+            socket_buffer = 262144
             "#,
         )
         .unwrap();
@@ -516,6 +556,7 @@ mod tests {
         assert_eq!(c.api_addr, "127.0.0.1:9100".parse::<SocketAddr>().unwrap());
         assert!(!c.fsync);
         assert_eq!(c.log_format, LogFormat::Json);
+        assert_eq!(c.socket_buffer, 262_144);
         let s = loaded.sources;
         for source in [
             s.data_dir,
@@ -524,6 +565,7 @@ mod tests {
             s.api_addr,
             s.fsync,
             s.log_format,
+            s.socket_buffer,
         ] {
             assert_eq!(source, Source::File);
         }
@@ -533,6 +575,22 @@ mod tests {
     fn fsync_accepts_a_toml_boolean() {
         assert!(!with_file(&KEYS, "fsync = false").unwrap().config.fsync);
         assert!(with_file(&KEYS, "fsync = true").unwrap().config.fsync);
+    }
+
+    #[test]
+    fn socket_buffer_accepts_an_integer_or_a_string_of_digits() {
+        for (toml, bytes) in [
+            ("socket_buffer = 0", 0),
+            ("socket_buffer = 65536", 65_536),
+            ("socket_buffer = \"2097152\"", 2_097_152),
+            ("socket_buffer = 2147483647", 2_147_483_647),
+        ] {
+            let loaded = with_file(&KEYS, toml).unwrap();
+            assert_eq!(loaded.config.socket_buffer, bytes, "{toml}");
+        }
+        let mut vars = KEYS.to_vec();
+        vars.push(("MUCKET_SOCKET_BUFFER", "524288"));
+        assert_eq!(load(&vars, &[]).unwrap().config.socket_buffer, 524_288);
     }
 
     #[test]
@@ -590,6 +648,12 @@ mod tests {
             ("region = \"EU-WEST-1\"", "region"),
             ("data_dir = \"\"", "data_dir"),
             ("root_secret_key = 42", "root_secret_key"),
+            ("socket_buffer = -1", "socket_buffer"),
+            ("socket_buffer = 2147483648", "socket_buffer"),
+            ("socket_buffer = \"1MiB\"", "socket_buffer"),
+            ("socket_buffer = true", "socket_buffer"),
+            ("socket_buffer = 1.5", "socket_buffer"),
+            ("fsync = 1", "fsync"),
         ] {
             let err = with_file(&KEYS, toml).unwrap_err();
             assert!(
@@ -660,6 +724,10 @@ mod tests {
             ("MUCKET_LOG_FORMAT", "yaml"),
             ("MUCKET_API_ADDR", "nowhere"),
             ("MUCKET_REGION", "Us-East-1"),
+            ("MUCKET_SOCKET_BUFFER", "-1"),
+            ("MUCKET_SOCKET_BUFFER", "+1024"),
+            ("MUCKET_SOCKET_BUFFER", "1 MiB"),
+            ("MUCKET_SOCKET_BUFFER", "4294967296"),
         ] {
             let mut vars = KEYS.to_vec();
             vars.push((var, value));
@@ -714,6 +782,7 @@ mod tests {
         assert!(logged.contains(r#""root_secret_key":"file""#), "{logged}");
         assert!(logged.contains(r#""root_access_key":"env""#), "{logged}");
         assert!(logged.contains(r#""region":"default""#), "{logged}");
+        assert!(logged.contains(r#""socket_buffer":"default""#), "{logged}");
         assert!(logged.contains(FILE), "{logged}");
     }
 }

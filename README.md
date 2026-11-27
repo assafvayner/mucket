@@ -24,6 +24,7 @@ cargo run --release -p mucket
 | `MUCKET_API_ADDR` | `api_addr` | `0.0.0.0:9000` | Listen address |
 | `MUCKET_FSYNC` | `fsync` | `on` | `off` skips fsyncs, for throwaway test runs; the file also accepts `true`/`false` |
 | `MUCKET_LOG_FORMAT` | `log_format` | `text` | `text` or `json` |
+| `MUCKET_SOCKET_BUFFER` | `socket_buffer` | `1048576` | `SO_RCVBUF` and `SO_SNDBUF` of API connections, in bytes (whole number; the file also accepts a TOML integer); `0` leaves kernel autotuning on |
 | `MUCKET_CONFIG` | | `/etc/mucket/mucket.toml` | Path of the TOML config file |
 | `RUST_LOG` | | `warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off` | Log filter; Mucket logs one `request` line per S3 request with its request id, method, path (no query string), status and duration |
 
@@ -38,6 +39,8 @@ data_dir = "/srv/mucket"
 region = "eu-west-1"
 fsync = true
 ```
+
+**Socket buffers.** Kernel TCP buffers are charged to the container's memory limit and cannot be reclaimed. With autotuning, a connection's receive buffer grows to the host's `net.ipv4.tcp_rmem` maximum (32 MiB on the test host) whenever a client sends faster than the disk drains, which got a 256 MiB container OOM-killed by 16 concurrent large uploads ([docs/notes.md](docs/notes.md)). `socket_buffer` is set on the listening socket, so every API connection inherits it and autotuning is off for them; Linux doubles the value for bookkeeping and caps it at `net.core.rmem_max` / `wmem_max`. Worst case is about connections × 2 × `socket_buffer` for receive plus the same for send (at most 1024 connections). Trade-off: one connection's throughput is capped at roughly buffer / round-trip time, about 20 MiB/s for 1 MiB at 50 ms; the benchmarks ran over loopback, where that cap does not show. For clients on high-latency links, raise the value or set `0` to give the memory budget back to autotuning. At startup the `listening` log line reports the requested value and the `so_rcvbuf` / `so_sndbuf` the kernel applied.
 
 The server speaks HTTP/1.1 only (no HTTP/2, including h2c); a connection that does not deliver complete request headers within 30 seconds, including an idle keep-alive connection, is closed, and at most 1024 connections are served at once.
 

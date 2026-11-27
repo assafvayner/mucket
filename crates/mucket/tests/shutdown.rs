@@ -38,6 +38,7 @@ async fn start_with_drain_timeout(drain_timeout: Option<Duration>) -> Running {
         api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         fsync: false,
         log_format: LogFormat::Text,
+        socket_buffer: 1 << 20,
     })
     .await
     .unwrap();

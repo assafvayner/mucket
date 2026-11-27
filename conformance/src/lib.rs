@@ -322,6 +322,7 @@ fn start_in_process_server() -> InProcess {
         api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         fsync: false,
         log_format: LogFormat::Text,
+        socket_buffer: 1 << 20,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
