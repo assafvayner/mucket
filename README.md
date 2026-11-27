@@ -95,6 +95,19 @@ docker load -i dist/mucket-image.tar
 
 `scripts/docker-smoke.sh [TAG]` runs the image against the smoke client in `conformance/examples/smoke.rs`: put/get/list/delete, data surviving a restart, a second container reading the volume with credentials from a mounted config file, the no-credentials failure, and the uid. It removes every container and volume it creates.
 
+### Sizing
+
+Measured with `scripts/spec-probe.sh`; method, results and caveats in [docs/sizing.md](docs/sizing.md).
+
+| Spec | Memory (no swap) | CPU |
+| --- | --- | --- |
+| Minimum | 128 MiB | 0.25 |
+| Recommended (average case) | 256 MiB | 1 |
+
+Below 96 MiB a single large upload can get the container OOM-killed by its own dirty page cache. Keep `/data` on a volume; metadata costs about 280 bytes per object on top of the object bytes.
+
+`mucket-bench` (`bench/`) is the load generator behind those numbers: `cargo run --release -p mucket-bench -- --help`.
+
 ## Testing
 
 ```bash
