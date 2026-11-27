@@ -100,6 +100,15 @@ async fn sdk_delete_versions(
     bucket: &str,
     entries: &[(&str, Option<&str>)],
 ) -> DeleteObjectsOutput {
+    sdk_delete_entries(t, bucket, entries, false).await
+}
+
+async fn sdk_delete_entries(
+    t: &Target,
+    bucket: &str,
+    entries: &[(&str, Option<&str>)],
+    quiet: bool,
+) -> DeleteObjectsOutput {
     let objects = entries
         .iter()
         .map(|(key, version_id)| {
@@ -116,6 +125,7 @@ async fn sdk_delete_versions(
         .delete(
             Delete::builder()
                 .set_objects(Some(objects))
+                .quiet(quiet)
                 .build()
                 .unwrap(),
         )
@@ -531,7 +541,7 @@ async fn delete_objects_suspended_and_unversioned() {
     assert!(suspended.errors().is_empty());
 }
 
-// unverified: per-entry NoSuchVersion error
+// unverified: per-entry NoSuchVersion error for a malformed or empty VersionId; the other entries proceed. NoSuchVersion for an empty VersionId is this server's extension of the research row (single-object operations answer InvalidArgument for an empty id)
 #[tokio::test]
 async fn delete_objects_bad_version_id() {
     let t = case("delete_objects_bad_version_id").await;
@@ -571,4 +581,98 @@ async fn delete_objects_bad_version_id() {
         listed.iter().filter(|l| l.key == "a").cloned().collect()
     };
     assert_eq!(of_a(&after), of_a(&before));
+}
+
+// unverified: a nonexistent version is reported Deleted
+#[tokio::test]
+async fn delete_objects_nonexistent_version_id() {
+    let t = case("delete_objects_nonexistent_version_id").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "a", b"1").await;
+    let other_id = put_version(&t, &bucket, "other", b"2").await;
+    let before = all_versions(&t, &bucket).await;
+    let out = sdk_delete_versions(&t, &bucket, &[("a", Some(&other_id))]).await;
+    let after = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        deleted_entries(&out),
+        [entry("a", Some(&other_id), None, None)]
+    );
+    assert!(out.errors().is_empty());
+    assert_eq!(shape(&after), shape(&before));
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+#[tokio::test]
+async fn delete_objects_quiet_with_version_ids() {
+    let t = case("delete_objects_quiet_with_version_ids").await;
+    let bucket = versioned_bucket(&t).await;
+    let v1 = put_version(&t, &bucket, "k", b"one").await;
+    let v2 = put_version(&t, &bucket, "k", b"two").await;
+    let out = sdk_delete_entries(&t, &bucket, &[("k", Some(&v1)), ("k", Some("abc"))], true).await;
+    let listed = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert!(out.deleted().is_empty());
+    let errors: Vec<_> = out
+        .errors()
+        .iter()
+        .map(|e| (e.key(), e.version_id(), e.code()))
+        .collect();
+    assert_eq!(errors, [(Some("k"), Some("abc"), Some("NoSuchVersion"))]);
+    assert_eq!(shape(&listed), [("k".to_owned(), v2, true, false)]);
+}
+
+// unverified: VersionId null in a never-versioned bucket deletes the object and is reported Deleted with VersionId null
+#[tokio::test]
+async fn delete_objects_null_version_in_unversioned_bucket() {
+    let t = case("delete_objects_null_version_in_unversioned_bucket").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"x").await;
+    let out = sdk_delete_versions(&t, &bucket, &[("k", Some("null"))]).await;
+    let kept = exists(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        deleted_entries(&out),
+        [entry("k", Some("null"), None, None)]
+    );
+    assert!(out.errors().is_empty());
+    assert!(!kept);
+}
+
+// unverified: each entry without VersionId inserts its own delete marker, also for a key listed twice
+#[tokio::test]
+async fn delete_objects_same_key_twice_creates_two_markers() {
+    let t = case("delete_objects_same_key_twice_creates_two_markers").await;
+    let bucket = versioned_bucket(&t).await;
+    let v1 = put_version(&t, &bucket, "k", b"x").await;
+    let out = sdk_delete_versions(&t, &bucket, &[("k", None), ("k", None)]).await;
+    let listed = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    let entries = deleted_entries(&out);
+    assert!(out.errors().is_empty());
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    let markers: Vec<String> = entries
+        .iter()
+        .map(|(key, version_id, delete_marker, marker_id)| {
+            assert_eq!(
+                (key.as_str(), version_id, delete_marker),
+                ("k", &None, &Some(true))
+            );
+            marker_id.clone().expect("DeleteMarkerVersionId")
+        })
+        .collect();
+    assert_ne!(markers[0], markers[1]);
+    let latest = latest_marker(&listed, "k");
+    assert_eq!(latest.as_ref(), Some(&markers[1]));
+    let mut want = vec![
+        ("k".to_owned(), v1, false, false),
+        ("k".to_owned(), markers[0].clone(), false, true),
+        ("k".to_owned(), markers[1].clone(), true, true),
+    ];
+    want.sort();
+    assert_eq!(shape(&listed), want);
 }

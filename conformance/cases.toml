@@ -535,8 +535,28 @@ verified = false
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning"]
 verified = false
 
-# unverified: per-entry NoSuchVersion error for a malformed or empty VersionId; the other entries proceed
+# unverified: per-entry NoSuchVersion error for a malformed or empty VersionId; the other entries proceed. NoSuchVersion for an empty VersionId is this server's extension of the research row (single-object operations answer InvalidArgument for an empty id)
 [delete_objects_bad_version_id]
+ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# unverified: a nonexistent version is reported Deleted
+[delete_objects_nonexistent_version_id]
+ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+[delete_objects_quiet_with_version_ids]
+ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
+verified = false
+
+# unverified: VersionId null in a never-versioned bucket deletes the object and is reported Deleted with VersionId null
+[delete_objects_null_version_in_unversioned_bucket]
+ops = ["DeleteObjects", "PutObject", "HeadObject"]
+verified = false
+
+# unverified: each entry without VersionId inserts its own delete marker, also for a key listed twice
+[delete_objects_same_key_twice_creates_two_markers]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
 verified = false
 
