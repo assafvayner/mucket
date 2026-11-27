@@ -67,6 +67,27 @@ async fn skewed_clock() {
 }
 
 #[tokio::test]
+async fn wrong_region_in_signature() {
+    let t = case("wrong_region_in_signature").await;
+    let other = if t.region == "eu-west-1" {
+        "us-west-2"
+    } else {
+        "eu-west-1"
+    };
+    let resp = t
+        .raw()
+        .request(Method::GET, "/")
+        .sign_region(other)
+        .send()
+        .await;
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        resp.error_code().as_deref(),
+        Some("AuthorizationHeaderMalformed")
+    );
+}
+
+#[tokio::test]
 async fn unsupported_operation_is_501() {
     let t = case("unsupported_operation_is_501").await;
     if t.is_aws {

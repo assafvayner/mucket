@@ -17,6 +17,7 @@ use hyper_util::server::graceful::GracefulShutdown;
 use rand::Rng as _;
 use s3s::config::{S3Config, StaticConfigProvider};
 use s3s::host::{DomainError, SingleDomain};
+use s3s::region::{InvalidRegion, Region};
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, HttpError, HttpResponse};
 use tokio::net::TcpListener;
@@ -40,6 +41,8 @@ const POST_OBJECT_NOT_IMPLEMENTED: &str = concat!(
 pub enum ServerError {
     #[error("opening store: {0}")]
     Store(#[from] StoreError),
+    #[error("invalid BUCKETD_REGION: {0}")]
+    Region(#[from] InvalidRegion),
     #[error("invalid BUCKETD_DOMAIN: {0}")]
     Domain(#[from] DomainError),
     #[error("binding {addr}: {source}")]
@@ -69,8 +72,11 @@ impl Server {
             },
         )?;
 
+        let region: Region = config.region.parse()?;
         let mut builder = S3ServiceBuilder::new(BucketdS3::new(store.clone(), config.region));
-        builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(s3_config()))));
+        builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(s3_config(
+            region,
+        )))));
         builder.set_auth(RootAuth::new(
             config.root_access_key,
             config.root_secret_key,
@@ -189,9 +195,10 @@ impl Server {
     }
 }
 
-fn s3_config() -> S3Config {
+fn s3_config(region: Region) -> S3Config {
     let mut config = S3Config::default();
     config.post_object_max_file_size = 0;
+    config.expected_region = Some(region);
     config
 }
 

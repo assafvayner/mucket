@@ -273,6 +273,7 @@ pub struct RawRequest {
     signing: Signing,
     time: Option<SystemTime>,
     payload_hash: Option<String>,
+    region: Option<String>,
 }
 
 impl RawClient {
@@ -286,6 +287,7 @@ impl RawClient {
             signing: Signing::Target,
             time: None,
             payload_hash: None,
+            region: None,
         }
     }
 }
@@ -316,6 +318,12 @@ impl RawRequest {
 
     pub fn sign_at(mut self, time: SystemTime) -> Self {
         self.time = Some(time);
+        self
+    }
+
+    /// Signs with this region in the credential scope instead of the target's.
+    pub fn sign_region(mut self, region: &str) -> Self {
+        self.region = Some(region.to_owned());
         self
     }
 
@@ -400,7 +408,7 @@ impl RawRequest {
         settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
         let params = v4::SigningParams::builder()
             .identity(&identity)
-            .region(&self.client.region)
+            .region(self.region.as_deref().unwrap_or(&self.client.region))
             .name("s3")
             .time(self.time.unwrap_or_else(SystemTime::now))
             .settings(settings)

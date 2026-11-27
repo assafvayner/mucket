@@ -19,6 +19,10 @@ verified = false
 ops = ["ListBuckets"]
 verified = false
 
+[wrong_region_in_signature]
+ops = ["ListBuckets"]
+verified = false
+
 [unsupported_operation_is_501]
 ops = ["GetBucketLifecycleConfiguration"]
 verified = false
