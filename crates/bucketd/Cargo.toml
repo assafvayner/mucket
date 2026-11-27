@@ -17,7 +17,7 @@ quick-xml = "0.42"
 rand.workspace = true
 s3s.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "time", "signal"] }
+tokio = { workspace = true, features = ["net", "time", "signal", "sync"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 

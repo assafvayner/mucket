@@ -5,18 +5,90 @@ use std::time::Duration;
 
 use bucketd::Server;
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 const ACCESS_KEY: &str = "hardeningkey";
 const SECRET_KEY: &str = "hardeningsecret";
 
 async fn start() -> (SocketAddr, TempDir) {
+    start_with(|_| {}).await
+}
+
+async fn start_with(tune: impl FnOnce(&mut Server)) -> (SocketAddr, TempDir) {
     let data_dir = tempfile::tempdir().unwrap();
-    let server = Server::bind(common::config(data_dir.path(), ACCESS_KEY, SECRET_KEY))
+    let mut server = Server::bind(common::config(data_dir.path(), ACCESS_KEY, SECRET_KEY))
         .await
         .unwrap();
+    tune(&mut server);
     (common::spawn(server), data_dir)
+}
+
+async fn health_request(stream: &mut TcpStream) {
+    stream
+        .write_all(b"GET /-/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+}
+
+/// Fails unless the server closes `stream` within `within`, discarding anything it sends first.
+async fn assert_closed_by_server(mut stream: TcpStream, within: Duration) {
+    let mut sink = Vec::new();
+    let _read_result = tokio::time::timeout(within, stream.read_to_end(&mut sink))
+        .await
+        .expect("server kept the connection open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_connection_is_closed_after_header_timeout() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_header_read_timeout(Duration::from_millis(200))).await;
+    let stream = TcpStream::connect(addr).await.unwrap();
+    assert_closed_by_server(stream, Duration::from_secs(3)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_request_line_is_closed_after_header_timeout() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_header_read_timeout(Duration::from_millis(200))).await;
+    for prefix in [&b"GET /-/hea"[..], b"PRI * HT"] {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(prefix).await.unwrap();
+        assert_closed_by_server(stream, Duration::from_secs(3)).await;
+    }
+
+    let mut kept_alive = TcpStream::connect(addr).await.unwrap();
+    health_request(&mut kept_alive).await;
+    let resp = common::read_response(&mut kept_alive, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+    kept_alive.write_all(b"GET /-/hea").await.unwrap();
+    assert_closed_by_server(kept_alive, Duration::from_secs(3)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_beyond_the_cap_wait_for_a_free_slot() {
+    let (addr, _data_dir) = start_with(|s| s.set_max_connections(2)).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        health_request(&mut stream).await;
+        let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        held.push(stream);
+    }
+
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    health_request(&mut third).await;
+    let mut buf = [0u8; 64];
+    let early = tokio::time::timeout(Duration::from_millis(500), third.read(&mut buf)).await;
+    assert!(
+        early.is_err(),
+        "third connection served while two were open"
+    );
+
+    drop(held.pop());
+    let resp = common::read_response(&mut third, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
 }
 
 #[tokio::test(flavor = "multi_thread")]

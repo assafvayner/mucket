@@ -11,7 +11,8 @@ use bucketd_store::{Store, StoreError, StoreOptions};
 use http::header::{CONNECTION, CONTENT_RANGE, CONTENT_TYPE};
 use http::{HeaderValue, Method, Request, StatusCode};
 use hyper::body::Incoming;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper::service::{Service as _, service_fn};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
 use rand::Rng as _;
@@ -20,7 +21,8 @@ use s3s::host::{DomainError, SingleDomain};
 use s3s::region::{InvalidRegion, Region};
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, HttpError, HttpResponse};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 use tracing::Instrument as _;
 
@@ -31,6 +33,8 @@ const HEALTH_PATH: &str = "/-/health";
 const REQUEST_ID_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONNECTIONS: usize = 1024;
 const POST_OBJECT_NOT_IMPLEMENTED: &str = concat!(
     r#"<?xml version="1.0" encoding="UTF-8"?>"#,
     "<Error><Code>NotImplemented</Code>",
@@ -60,6 +64,8 @@ pub struct Server {
     service: HttpService,
     store: Store,
     drain_timeout: Duration,
+    header_read_timeout: Duration,
+    max_connections: usize,
 }
 
 impl Server {
@@ -104,6 +110,8 @@ impl Server {
             service,
             store,
             drain_timeout: GRACEFUL_SHUTDOWN_TIMEOUT,
+            header_read_timeout: HEADER_READ_TIMEOUT,
+            max_connections: MAX_CONNECTIONS,
         })
     }
 
@@ -125,16 +133,23 @@ impl Server {
             service,
             store: _,
             drain_timeout,
+            header_read_timeout,
+            max_connections,
         } = self;
-        let http = ConnBuilder::new(TokioExecutor::new());
+        let mut http = ConnBuilder::new(TokioExecutor::new());
+        http.http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(header_read_timeout);
+        http.http2().timer(TokioTimer::new());
+        let slots = Arc::new(Semaphore::new(max_connections));
         let graceful = GracefulShutdown::new();
         let mut connections = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
 
-        tracing::info!(addr = %local_addr, "listening");
+        tracing::info!(addr = %local_addr, max_connections, "listening");
         loop {
-            let accepted = tokio::select! {
-                res = listener.accept() => res,
+            let (slot, accepted) = tokio::select! {
+                res = accept_with_slot(&listener, &slots) => res,
                 Some(res) = connections.join_next(), if !connections.is_empty() => {
                     log_connection_end(res);
                     continue;
@@ -149,11 +164,28 @@ impl Server {
                     continue;
                 }
             };
-            let conn = http.serve_connection(TokioIo::new(socket), service.clone());
+            let first_request = Arc::new(Notify::new());
+            let conn_service = {
+                let first_request = Arc::clone(&first_request);
+                let service = service.clone();
+                service_fn(move |req| {
+                    first_request.notify_one();
+                    service.call(req)
+                })
+            };
+            let conn = http.serve_connection(TokioIo::new(socket), conn_service);
             let conn = graceful.watch(conn.into_owned());
             connections.spawn(async move {
-                if let Err(error) = conn.await {
-                    tracing::debug!(%error, "connection closed with error");
+                let _slot = slot;
+                tokio::select! {
+                    res = conn => {
+                        if let Err(error) = res {
+                            tracing::debug!(%error, "connection closed with error");
+                        }
+                    }
+                    () = no_request_within(&first_request, header_read_timeout) => {
+                        tracing::debug!("closing connection that sent no request in time");
+                    }
                 }
             });
         }
@@ -193,6 +225,18 @@ impl Server {
     pub fn set_drain_timeout(&mut self, timeout: Duration) {
         self.drain_timeout = timeout;
     }
+
+    /// Overrides how long a connection may take to deliver its request headers.
+    #[doc(hidden)]
+    pub fn set_header_read_timeout(&mut self, timeout: Duration) {
+        self.header_read_timeout = timeout;
+    }
+
+    /// Overrides how many connections are served at once.
+    #[doc(hidden)]
+    pub fn set_max_connections(&mut self, max: usize) {
+        self.max_connections = max;
+    }
 }
 
 fn s3_config(region: Region) -> S3Config {
@@ -200,6 +244,29 @@ fn s3_config(region: Region) -> S3Config {
     config.post_object_max_file_size = 0;
     config.expected_region = Some(region);
     config
+}
+
+async fn accept_with_slot(
+    listener: &TcpListener,
+    slots: &Arc<Semaphore>,
+) -> (
+    OwnedSemaphorePermit,
+    std::io::Result<(TcpStream, SocketAddr)>,
+) {
+    let slot = Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .expect("the connection semaphore is never closed");
+    (slot, listener.accept().await)
+}
+
+/// Resolves once `timeout` passes without a first request, which covers clients
+/// that stall before hyper's own header timeout applies (during protocol detection).
+async fn no_request_within(first_request: &Notify, timeout: Duration) {
+    tokio::select! {
+        () = first_request.notified() => std::future::pending().await,
+        () = tokio::time::sleep(timeout) => {}
+    }
 }
 
 fn log_connection_end(res: Result<(), JoinError>) {
