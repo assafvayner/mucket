@@ -32,7 +32,7 @@ The run was stopped by the owner before the end and time-boxed afterwards (see *
 | M: size mix, writes then 80 % reads (3 min each) | c16 | both once |
 | B: `fsync = "off"` | 5 KB and 5 MB × 8, 32 × put / get | all once |
 | C: spec ladder (7 specs) × 3 repeats | 5 KB and 5 MB c32 put / get / mixed, 1 GB put + get | repeats 1 and 2 of every spec; repeat 3 only of 128 MiB / 0.25 (all cells) and 128 MiB / 0.5 (5 KB cells). Every other ladder cell has **2 runs** |
-| 1 GB multipart, 8 MiB parts | pending server support | not measurable: Mucket answers 501 (below) |
+| 1 GB multipart, 8 MiB parts | not run in this round | multipart was not yet implemented (below) |
 | EBS fsync / sequential-write probe | optional | **not run** (stopped before the driver was idle) |
 | Supplementary: earlier sizes 4 KiB, 64 KiB, 1 MiB | superseded matrix | once each (appendix) |
 
@@ -222,19 +222,13 @@ Server CPU in the ladder: 5 KB PUTs use 91 % of 0.25 CPU, 46 % of 0.5, 25 % of 1
 ### Not measured
 
 - **Local NVMe / any non-network disk** (instance store, local SSD): both the fsync-bound small-PUT ceiling and the ~125 MiB/s large-object ceiling are EBS properties here; other EBS types or provisioned IOPS/throughput; other filesystems.
-- **1 GB multipart upload with 8 MiB parts**: pending multipart support in Mucket (below).
+- **1 GB multipart upload with 8 MiB parts**: not run in this round; Mucket had no multipart support then (below).
 - A third repeat for most ladder cells; concurrency above 128 (the cap is 1,024; see risk 2); more than one client host; a client over a real network; TLS.
 - Runs longer than 3–4 minutes, range GETs, deletes at scale, listings under load, many buckets.
 
-## Pending: 1 GB multipart upload, 8 MiB parts
+## Not run: 1 GB multipart upload, 8 MiB parts
 
-Multipart upload is not implemented in Mucket yet. `mucket-bench put --multipart [--part-size 8MiB] [--part-concurrency N]` uploads through CreateMultipartUpload / UploadPart / CompleteMultipartUpload and aborts the upload on failure. Against `mucket:dev` (256 MiB / 1 CPU) it fails cleanly on the first call, with exit code 1, `"errors":{"NotImplemented":1}` and:
-
-```
-first NotImplemented error on put: service error: unhandled error (NotImplemented): Error { code: "NotImplemented", message: "A header you provided implies functionality that is not implemented.", … }
-```
-
-(HTTP 501, `<Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented.</Message>`; no upload id was returned, so there was nothing to abort.) Once multipart is supported, measure it with:
+Mucket now supports multipart upload; the runs above predate it (it answered 501 NotImplemented). `mucket-bench put --multipart [--part-size 8MiB] [--part-concurrency N]` uploads through CreateMultipartUpload / UploadPart / CompleteMultipartUpload and aborts the upload on failure. The same call sequence is pinned by the conformance test `three_part_8_mib_upload_round_trips` (`conformance/tests/multipart.rs`). Measure it with:
 
 ```bash
 PHASES=MP scripts/bench.sh                       # 256 MiB / 1 CPU, one 1 GB upload in 8 MiB parts

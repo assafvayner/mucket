@@ -13,6 +13,7 @@ use http::{Method, StatusCode};
 use md5::{Digest as _, Md5};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 
 fn etag_of(bytes: &[u8]) -> String {
     format!("\"{:x}\"", Md5::digest(bytes))
@@ -1717,4 +1718,81 @@ async fn part_number_on_empty_object() {
         "InvalidPartNumber",
         "partNumber=2",
     );
+}
+
+#[tokio::test]
+async fn three_part_8_mib_upload_round_trips() {
+    let t = case("three_part_8_mib_upload_round_trips").await;
+    let bucket = t.fresh_bucket().await;
+    let pattern = |len: usize| (0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+    let sizes = [8 * MIB, 8 * MIB, 4 * MIB];
+    let id = t
+        .client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key("bench.bin")
+        .send()
+        .await
+        .unwrap()
+        .upload_id()
+        .expect("upload id")
+        .to_owned();
+    let permits = std::sync::Arc::new(Semaphore::new(2));
+    let mut uploads = tokio::task::JoinSet::new();
+    for (i, len) in sizes.into_iter().enumerate() {
+        let number = i as i32 + 1;
+        let (client, bucket, id) = (t.client.clone(), bucket.clone(), id.clone());
+        let permits = permits.clone();
+        uploads.spawn(async move {
+            let _permit = permits.acquire().await.unwrap();
+            let out = client
+                .upload_part()
+                .bucket(bucket)
+                .key("bench.bin")
+                .upload_id(id)
+                .part_number(number)
+                .content_length(len as i64)
+                .body(ByteStream::from(pattern(len)))
+                .send()
+                .await
+                .unwrap();
+            CompletedPart::builder()
+                .part_number(number)
+                .set_e_tag(out.e_tag().map(str::to_owned))
+                .build()
+        });
+    }
+    let mut completed = Vec::new();
+    while let Some(part) = uploads.join_next().await {
+        completed.push(part.unwrap());
+    }
+    completed.sort_by_key(|p| p.part_number());
+    let done = t
+        .client
+        .complete_multipart_upload()
+        .bucket(&bucket)
+        .key("bench.bin")
+        .upload_id(&id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(completed))
+                .build(),
+        )
+        .send()
+        .await;
+    let head = t
+        .client
+        .head_object()
+        .bucket(&bucket)
+        .key("bench.bin")
+        .send()
+        .await;
+    let body = get_body(&t, &bucket, "bench.bin").await;
+    t.destroy_bucket(&bucket).await;
+
+    let etag = done.unwrap().e_tag().unwrap().to_owned();
+    assert!(etag.ends_with("-3\""), "{etag}");
+    assert_eq!(head.unwrap().content_length(), Some(20_971_520));
+    let expected: Vec<u8> = sizes.iter().flat_map(|&len| pattern(len)).collect();
+    assert!(body == expected, "GET body differs from the parts");
 }

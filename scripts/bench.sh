@@ -20,7 +20,7 @@
 #   D   (opt-in) REPEATS-1 more repeats of A's concurrency-32 cells
 #   S   (opt-in, long) sustained writes for SUSTAIN: 5 KB c32, 5 MB c16, 64 MB c4; 1 GB c2 x
 #       SUSTAIN_GB_COUNT; keys wrap (overwrite, which unlinks the old blob) at LIVE_BYTES, at 4 for 1 GB
-#   MP  (opt-in) one 1 GB multipart PUT with MULTIPART_PART_SIZE parts (fails until supported)
+#   MP  (opt-in) one 1 GB multipart PUT with MULTIPART_PART_SIZE parts
 #   custom  each of SPECS with FSYNC, SIZES, CONCURRENCIES, OPS, REPEATS as given
 #
 # Environment (all optional):
