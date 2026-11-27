@@ -36,18 +36,25 @@ Ideas and known issues that are deliberately not being worked on yet. Each entry
 - **GET throughput.** 1 GB GET: 126 MiB/s against 125, within noise (EBS-bound).
 - **Cost.** Server CPU per GiB rose 17 % on 1 GB PUT (this also includes the new CRC64NVME) and 6 % on 1 GB GET. Cached 5 MB GETs, which are CPU-bound, ran 12 % slower (1,111 against 1,262 MiB/s, CPU per GiB +13 %); that is likely the per-64-KiB flush, but it is n = 1.
 
-The fallback below is not needed for throughput. Kernel socket buffers are not bounded by the cap and are now the larger per-upload term; see the next entry.
+The fallback below is not needed for throughput. Kernel socket buffers are not bounded by this cap and were the larger per-upload term; `socket_buffer` now bounds them per connection (next entry).
 
 **Fallback if throughput drops:** keep the 64 KiB cap and replace the tokio file in `BlobWriter` with a std `File` written by one blocking task per blob, fed through a bounded channel of chunks, so memory stays bounded without the small reads costing a blocking-pool hop each.
 
 ## Socket receive buffers can OOM-kill a 256 MiB container
 
-**Seen:** after-Plan-2 rebench ([docs/benchmarks.md](benchmarks.md#defects-after-plan-2)). The size-mix write workload was OOM-killed at 256 MiB / 1 CPU: 16 uploads in flight, 1 % of them 1 GB. Kernel report: `sock 248016896`, `anon 5558272`, dirty + writeback 12.7 MB.
+**Seen:** after-Plan-2 rebench ([docs/benchmarks.md](benchmarks.md#defects-after-plan-2)). The size-mix write workload was OOM-killed at 256 MiB / 1 CPU: 16 uploads in flight, 1 % of them 1 GB. Kernel report: `sock 248016896`, `anon 5558272`, dirty + writeback 12.7 MB. Reproduced on 2026-11-27 with `MUCKET_SOCKET_BUFFER=0` (autotuning, the old behaviour): killed ~104 s in, `sock 246231040`.
 
-**Cause:** the server's TCP receive buffers are charged to the container's cgroup and are not reclaimable. Uploads arrive over loopback faster than the blob writer drains them to EBS, so the kernel grows each connection's receive window (host `tcp_rmem` max 32 MiB). Before Plan 2 the same workload reached ~160 MiB of this memory without a kill. That figure is inferred: `memory.current − anon − kernel − file`. So the 64 KiB cap did not introduce it; whether the cap adds to it is not determined.
+**Cause:** the server's TCP buffers are charged to the container's cgroup and are not reclaimable. Uploads arrive over loopback faster than the blob writer drains them to EBS, and autotuning grows each long-lived connection's receive buffer up to the host's `tcp_rmem` max (32 MiB). Before Plan 2 the same workload reached ~160 MiB of this memory without a kill, so the 64 KiB hyper cap did not introduce it.
 
-**Idea:** bound the receive buffer per connection (`SO_RCVBUF` on accepted sockets, which also disables autotuning for them), or limit concurrent large uploads. Cost: possibly lower single-stream throughput on high-latency links; needs a benchmark.
+**Mitigation:** `crates/mucket/src/server.rs` sets `SO_RCVBUF` and `SO_SNDBUF` on the listening socket before `listen()`, so every accepted API connection inherits them, the window scale is negotiated for them and autotuning is off for them. The size is the new setting `MUCKET_SOCKET_BUFFER` / `socket_buffer` (bytes, default `1048576`; `0` keeps autotuning). Linux doubles the value and caps it at `net.core.rmem_max` / `wmem_max`; the `listening` log line reports what the kernel applied (`so_rcvbuf`, `so_sndbuf`).
 
-**Status:** not fixed; found by the benchmark only.
+**Measured** ([docs/benchmarks.md](benchmarks.md#socket-buffer-cap-2026-11-27), 256 MiB / 1 CPU, n = 1):
+- Size-mix writes c16 for 180 s: no OOM kill, 0 errors at both 1 MiB (`sock` peak 29.5 MiB) and 256 KiB (7.9 MiB). With `0`: OOM-killed again.
+- **The 1 MiB default breaks a cell that passed before:** 5 MB PUT at 128 in flight was OOM-killed within 0.2 s (`sock 257294336`). Each connection fills its full 2 MiB (2 × 1 MiB) while the disk is the bottleneck, and 128 × 2 MiB is the whole 256 MiB limit. At 256 KiB the cell passed (`sock` peak 63 MiB, 128 × 512 KiB) and with autotuning it passed (31 MiB).
+- Throughput is unchanged within noise at 1 MiB and at 256 KiB (1 GB PUT/GET, 5 MB PUT c32 and c128, multipart; all EBS-bound).
 
-**Revisit:** now. It breaks the 256 MiB floor for concurrent large uploads.
+**Remaining exposure:** a fixed buffer is a per-connection bound, not a total one. Worst case ≈ connections × 2 × `socket_buffer` for receive plus the same for send, and only the 1,024-connection cap limits connections: 2 GiB of receive buffers at 1 MiB, 512 MiB at 256 KiB, the same again for send. Slow-draining uploads fill their buffers completely, so a 256 MiB container is safe only while connections × 2 × `socket_buffer` stays well under the limit: ~120 concurrent uploads at 1 MiB, ~480 at 256 KiB, minus everything else. GETs to slow readers fill send buffers the same way (not measured). Over high-latency links a fixed buffer caps one connection at roughly buffer / RTT (1 MiB at 50 ms ≈ 20 MiB/s, 256 KiB ≈ 5 MiB/s); the benchmarks ran over loopback, where this does not show.
+
+**Status:** mitigated, not closed. The 1 MiB default fixes the measured kill but adds a new one at 128 concurrent uploads; 256 KiB passed every measured cell. The default was left at 1 MiB pending the owner's decision. A total bound (a limit on concurrent request bodies, or a connection cap derived from the memory limit) would close it.
+
+**Revisit:** now, to pick the default; and before raising the connection cap or serving clients over high-latency links.

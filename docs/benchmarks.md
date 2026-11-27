@@ -18,7 +18,7 @@ A rebench of `main` at 2a49aa3 (multipart upload, CopyObject, CRC64NVME computed
 - **Memory per in-flight 5 MB PUT fell from ~0.9 MiB to ~0.4 MiB** (anon 138 → 47 MiB at 128 in flight). The 64 KiB cap does what it was meant to.
 - **Cost of the cap:** 5 MB GETs served from the page cache (CPU-bound) ran at 1,111 MiB/s against 1,262 (−12 %, server CPU per GiB +13 %). That is outside the baseline's 1 % 3-run spread, but n = 1 and the ladder's cell at the same spec measured 1,137 (24 % spread), so it is likely but not proven. Server CPU per GiB for 1 GB PUT is +17 % and for 1 GB GET +6 %. Neither costs 1 GB throughput, because those cells are EBS-bound with the CPU at 29–42 % of its quota.
 - **1 GB multipart upload in 8 MiB parts:** 140 MiB/s at 1 part in flight (the tool's default), and 125 MiB/s at 4 and at 8, against 128 MiB/s for a single-stream PUT. CompleteMultipartUpload took 24–25 ms on the server. GET of the multipart object ran at 128 MiB/s, against 126 for a single-blob object.
-- **New defect: OOM kill at 256 MiB.** The size-mix write workload (16 in flight, 1 % of objects 1 GB) was OOM-killed after ~101 s. The kernel charged **237 MiB of socket buffers** (`sock 248016896`) to the container. Anon memory was only 5.3 MiB and dirty + writeback pages 12 MiB. See *Defects (after Plan 2)*.
+- **New defect: OOM kill at 256 MiB.** The size-mix write workload (16 in flight, 1 % of objects 1 GB) was OOM-killed after ~101 s. The kernel charged **237 MiB of socket buffers** (`sock 248016896`) to the container. Anon memory was only 5.3 MiB and dirty + writeback pages 12 MiB. See *Defects (after Plan 2)*; mitigated afterwards, see *Socket buffer cap*.
 
 ### Method deltas
 
@@ -98,7 +98,7 @@ Unchanged from the baseline. Small PUTs are bound by fsync on EBS (CPU 22 %). La
 
 ### Defects (after Plan 2)
 
-1. **OOM kill at 256 MiB from socket buffer memory (new, not fixed).** The size-mix write run (`--size-mix 5000:70,5000000:25,64000000:4,1000000000:1`, 500 keys, c16) was OOM-killed ~101 s into 180 s (exit 137, `OOMKilled=true`). Kernel OOM report: `memory: usage 262152kB, limit 262144kB`, `anon 5558272`, `file 12800000`, `file_dirty 9437184`, `file_writeback 3297280`, **`sock 248016896`**, `Killed process 1024295 (mucket) … anon-rss:5428kB`. The memory went to **TCP receive buffers** of the server's connections, charged to the container's cgroup: 16 uploads of up to 1 GB, sent over loopback faster than the server writes them to EBS. That memory is outside anon, outside the 64 KiB hyper cap, and not reclaimable. The samples show it rising from ~40 to 226 MiB over the last 40 s. The container log has nothing after startup (`dist/bench-plan2/logs/M-256m-1c-mix.log`; the per-request tail is in `.tail.log`). Before Plan 2 the same workload already reached **158–164 MiB** of this unaccounted memory (`dist/bench-main/runs/0051…`, `0052…`), without a kill. So the risk predates the 64 KiB cap; whether the cap made it worse cannot be separated from run-to-run variation with n = 1. Other cells also show it: 5 MB mixed c128 132 MiB (73 before), 64 MB sustained c4 126 MiB (before). The host's `net.ipv4.tcp_rmem` maximum is 32 MiB per socket; the container network namespace's value was not read. Throughput up to the kill (~91 MiB/s over the first 100 s, against 114 for the same span before) is not comparable: the run is bursty (baseline CV 0.78) and was cut short.
+1. **OOM kill at 256 MiB from socket buffer memory (new; mitigated, see *Socket buffer cap* below).** The size-mix write run (`--size-mix 5000:70,5000000:25,64000000:4,1000000000:1`, 500 keys, c16) was OOM-killed ~101 s into 180 s (exit 137, `OOMKilled=true`). Kernel OOM report: `memory: usage 262152kB, limit 262144kB`, `anon 5558272`, `file 12800000`, `file_dirty 9437184`, `file_writeback 3297280`, **`sock 248016896`**, `Killed process 1024295 (mucket) … anon-rss:5428kB`. The memory went to **TCP receive buffers** of the server's connections, charged to the container's cgroup: 16 uploads of up to 1 GB, sent over loopback faster than the server writes them to EBS. That memory is outside anon, outside the 64 KiB hyper cap, and not reclaimable. The samples show it rising from ~40 to 226 MiB over the last 40 s. The container log has nothing after startup (`dist/bench-plan2/logs/M-256m-1c-mix.log`; the per-request tail is in `.tail.log`). Before Plan 2 the same workload already reached **158–164 MiB** of this unaccounted memory (`dist/bench-main/runs/0051…`, `0052…`), without a kill. So the risk predates the 64 KiB cap; whether the cap made it worse cannot be separated from run-to-run variation with n = 1. Other cells also show it: 5 MB mixed c128 132 MiB (73 before), 64 MB sustained c4 126 MiB (before). The host's `net.ipv4.tcp_rmem` maximum is 32 MiB per socket; the container network namespace's value was not read. Throughput up to the kill (~91 MiB/s over the first 100 s, against 114 for the same span before) is not comparable: the run is bursty (baseline CV 0.78) and was cut short.
 2. **5 MB mixed c128 latency collapse persists** (baseline defect 1): PUT p50 14.7 s, p99 20.7 s, 2.1 GiB read back from EBS in 26 s.
 3. No other errors, hangs or exits: every other group stopped cleanly with exit 0. Multipart had no failures.
 
@@ -109,6 +109,29 @@ Unchanged from the baseline. Small PUTs are bound by fsync on EBS (CPU 22 %). La
 - Size-mix writes: lost to the OOM kill. The read phase was not planned.
 - Ranged GET across a part boundary: the tool has no range option.
 - Any repeat: no spread exists for this section's numbers.
+
+### Socket buffer cap (2026-11-27)
+
+Fix for defect 1 above: `SO_RCVBUF` / `SO_SNDBUF` set on the listening socket from the new setting `MUCKET_SOCKET_BUFFER` (default 1 MiB, Linux applies 2 MiB; `0` = autotuning, the previous behaviour). See [docs/notes.md](notes.md#socket-receive-buffers-can-oom-kill-a-256-mib-container).
+
+> Same EBS caveat (every disk write and fsync is a network round trip) and **n = 1 for every cell**; within ~4 % is noise. **Loopback caveat:** client and server share the host, so RTT is ~0 and a fixed buffer costs nothing here. Over a real link one connection is capped at roughly buffer / RTT (1 MiB at 50 ms ≈ 20 MiB/s; 256 KiB ≈ 5 MiB/s).
+
+**Method.** Image `mucket:sockbuf` `sha256:f1a2a93f…`, 19,432,970 bytes, built from bb85524; `mucket-bench` from the same tree. `scripts/bench.sh` gained `PHASES=SOCKBUF` (size-mix writes, then 1 GB put/get c1 × 4, 5 MB put c32 and c128, MP at part concurrency 8), `SOCKET_BUFFER` (passed to every container as `MUCKET_SOCKET_BUFFER`), and `sock` plus `memory.current` in the 0.2 s samples (`sock_peak_mib`, `current_peak_mib` in `results.jsonl`). **Time box:** one 30-minute box, 19:35:26–20:05:26 UTC; measuring took 19:35:26–19:53:02 (17 min 36 s) in three script runs: the `SOCKBUF` preset (19:35–19:41), then, after the c128 kill, follow-up cells at 256 KiB and `0` (19:41:53–19:46:37 and 19:48:14–19:53:02). Nothing planned was skipped. Data: `dist/bench-sockbuf{,-f1…-f8}/`.
+
+| Cell (256 MiB / 1 CPU, fsync on) | After Plan 2 (autotuning) | 1 MiB (default) | 256 KiB | `0` (autotuning, this build) |
+| --- | --- | --- | --- | --- |
+| Size-mix writes c16, 500 keys, 180 s | OOM-killed ~101 s (`sock` 237 MiB) | **122.7 MiB/s, 0 errors**; `sock` peak 29.5 MiB | **122.3 MiB/s, 0 errors**; `sock` 7.9 MiB | OOM-killed ~104 s (`sock 246231040`) |
+| 1 GB PUT c1 (4 objects) | 128.2 MiB/s | 128.3 MiB/s | 128.2 MiB/s | |
+| 1 GB GET c1 (4 keys, from EBS) | 125.6 MiB/s | 125.6 MiB/s | 125.6 MiB/s | |
+| 5 MB PUT c32 | 118.1 MiB/s; unaccounted 26 MiB | 115.5 MiB/s (−2 %); `sock` 61.6 MiB | 116.7 MiB/s; `sock` 15.9 MiB | |
+| 5 MB PUT c128 | 109.1 MiB/s; unaccounted 39 MiB | **OOM-killed within 0.2 s** (`sock 257294336`) | 109.0 MiB/s; `sock` 63.4 MiB | 108.0 MiB/s; `sock` 31.0 MiB |
+| 1 GB multipart, 8 MiB parts, 8 in flight | 125.0 MiB/s (3rd object in its container) | 137.6 MiB/s (1st object) | 137.7 MiB/s (1st object) | |
+| GET of that multipart object | 127.8 MiB/s (pc1 object) | 126.5 MiB/s | 127.6 MiB/s | |
+
+- **Cell (a), the size mix:** fixed at both sizes: 0 errors, no kill, throughput as before Plan 2 (123 MiB/s). At 1 MiB: `memory.peak` 259.7 MiB, which is the page cache filling the limit (`file` peak 238.9 MiB, dirty + writeback 86 MiB), anon 8.2 MiB, anon + kernel 21.8 MiB, `sock` 29.5 MiB. The control with `0` was killed like the original, so the fix, not run-to-run luck, made the difference.
+- **New failure at 1 MiB: 5 MB PUT c128.** While EBS is the bottleneck every connection fills its whole buffer, so `sock` ≈ connections × 2 × `socket_buffer`: 61.6 MiB at c32 (32 × 2 MiB = 64), 63.4 MiB at c128 with 256 KiB (128 × 512 KiB = 64), and 128 × 2 MiB = 256 MiB at c128 with 1 MiB, the whole limit. Kernel report: `anon 8900608`, `file 540672`, `sock 257294336`. Autotuning keeps many short uploads small (31 MiB at c128) and lets few long ones grow large (the size mix), which is why the old behaviour failed the mix but passed c128.
+- **Throughput:** no cell moved beyond noise at 1 MiB or 256 KiB. The multipart pc8 rise (125 → 138 MiB/s) is the arrangement, not the fix: here it was the container's first 1 GB object, which partly fits in dirty page cache, as pc1 (139.9) was in the After-Plan-2 run.
+- **Not measured:** GET at high concurrency to slow readers (send buffers fill the same way); the size mix's read phase; anything over a non-loopback link; a repeat of any cell.
 
 ## Headline numbers (256 MiB, 1 CPU, fsync on, 1 client on the same host)
 
