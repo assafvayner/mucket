@@ -10,7 +10,11 @@
 # fit is not run and is recorded with status "skipped_deadline", and every mucket-bench invocation is
 # killed at the deadline. The default PHASES fit in about 25 minutes, most valuable first.
 #
-# PHASES (default "R M B C"):
+# PHASES (default "R M B C"; a preset name below expands to its phases):
+#   REBENCH  the post-Plan-2 rebench (~15 minutes), most valuable first: at MEM/CPUS, fsync on,
+#       5 KB put/get c32; 5 MB put c32, get c32, mixed c128; 1 GB put and get c1 (4 objects);
+#       5 MB put c128; MP; the size mix writes only (MIX_DURATION default 180s, MIX_KEYS default
+#       500); fsync off 5 KB put c32; 5 MB put c8
 #   R   recommended spec MEM/CPUS, fsync on: 5 KB and 5 MB put/get at c32, one 1 GB put and get
 #   M   size mix SIZE_MIX at c16, MIX_KEYS keys: writes only for MIX_DURATION, then READ_RATIO reads
 #   B   fsync off at MEM/CPUS: 5 KB and 5 MB put at c32
@@ -20,7 +24,9 @@
 #   D   (opt-in) REPEATS-1 more repeats of A's concurrency-32 cells
 #   S   (opt-in, long) sustained writes for SUSTAIN: 5 KB c32, 5 MB c16, 64 MB c4; 1 GB c2 x
 #       SUSTAIN_GB_COUNT; keys wrap (overwrite, which unlinks the old blob) at LIVE_BYTES, at 4 for 1 GB
-#   MP  (opt-in) one 1 GB multipart PUT with MULTIPART_PART_SIZE parts
+#   MP  (opt-in) one 1 GB multipart PUT with MULTIPART_PART_SIZE parts per part concurrency in
+#       MULTIPART_PART_CONCURRENCIES, then one GET of the first; the server's POST log lines
+#       (CreateMultipartUpload, CompleteMultipartUpload with duration_ms) go to logs/MP-posts.log
 #   custom  each of SPECS with FSYNC, SIZES, CONCURRENCIES, OPS, REPEATS as given
 #
 # Environment (all optional):
@@ -35,7 +41,8 @@
 #                  rest overwriting PUTs
 #   DURATION, WARMUP   measured time and the warm-up before it (default 20s and 3s)
 #   MIX_DURATION   length of each M run (default 60s); SIZE_MIX its weights by request count (default
-#                  5000:70,5000000:25,64000000:4,1000000000:1); MIX_KEYS distinct keys (default 200)
+#                  5000:70,5000000:25,64000000:4,1000000000:1); MIX_KEYS distinct keys (default 200);
+#                  MIX_READS 0 skips M's read phase (default 1)
 #   SUSTAIN, SUSTAIN_INTERVAL, SUSTAIN_GB_COUNT   S's length (180s), sample length (5s), 1 GB count (12)
 #   READ_RATIO     GET fraction of mixed runs (default 0.8)
 #   WORKING_SET    bytes of distinct keys written for reads: keys = WORKING_SET / size clamped to
@@ -43,7 +50,7 @@
 #   LIVE_BYTES     cap on live bytes of one overwrite-wrapping write run (default 10 GB)
 #   LARGE_THRESHOLD    bytes from which runs are count-based (default 256MiB)
 #   REPEATS        repeats of D, C and custom (default 1)
-#   MULTIPART_PART_SIZE   (default 8MiB)
+#   MULTIPART_PART_SIZE   (default 8MiB); MULTIPART_PART_CONCURRENCIES (default "1 4 8")
 #   EVICT          1 evicts with `sudo -n` (posix_fadvise DONTNEED on the volume's files) before
 #                  cold reads, 0 only restarts; default 1 if passwordless sudo works
 #   MIN_FREE_GB    stop when / has less free (default 15)
@@ -75,14 +82,16 @@ SUSTAIN="${SUSTAIN:-180s}"
 SUSTAIN_INTERVAL="${SUSTAIN_INTERVAL:-5s}"
 SUSTAIN_GB_COUNT="${SUSTAIN_GB_COUNT:-12}"
 SIZE_MIX="${SIZE_MIX:-5000:70,5000000:25,64000000:4,1000000000:1}"
-MIX_KEYS="${MIX_KEYS:-200}"
-MIX_DURATION="${MIX_DURATION:-60s}"
+MIX_KEYS="${MIX_KEYS:-}"
+MIX_DURATION="${MIX_DURATION:-}"
+MIX_READS="${MIX_READS:-1}"
 READ_RATIO="${READ_RATIO:-0.8}"
 WORKING_SET="${WORKING_SET:-$((128 << 20))}"
 LIVE_BYTES="${LIVE_BYTES:-10000000000}"
 LARGE_THRESHOLD="${LARGE_THRESHOLD:-$((256 << 20))}"
 REPEATS="${REPEATS:-1}"
 MULTIPART_PART_SIZE="${MULTIPART_PART_SIZE:-8MiB}"
+MULTIPART_PART_CONCURRENCIES="${MULTIPART_PART_CONCURRENCIES:-1 4 8}"
 MIN_FREE_GB="${MIN_FREE_GB:-15}"
 OUT="${SUMMARIZE:-${OUT:-${ROOT}/dist/bench-$(date -u +%Y%m%dT%H%M%SZ)}}"
 PREFIX="mucket-bench-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
@@ -367,10 +376,10 @@ amount() {
     fi
 }
 
-# matrix PHASE MEM CPUS FSYNC REP "SIZES" "CONCURRENCIES" "OPS"
+# matrix PHASE MEM CPUS FSYNC REP "SIZES" "CONCURRENCIES" "OPS" ["MIXED_CONCURRENCIES"]
 matrix() {
     PHASE="$1" REP="$5"
-    local mem="$2" cpus="$3" fsync="$4" sizes="$6" concs="$7" ops=" $8 " c n keys tag
+    local mem="$2" cpus="$3" fsync="$4" sizes="$6" concs="$7" ops=" $8 " mixed_concs="${9:-$7}" c n keys tag
     for SIZE in ${sizes}; do
         # shellcheck disable=SC2086
         keys="$(keys_for "${SIZE}" "$(max_of ${concs})")"
@@ -406,7 +415,7 @@ matrix() {
             done
         fi
         if [[ "${ops}" == *" mixed "* ]]; then
-            for c in ${concs}; do
+            for c in ${mixed_concs}; do
                 # shellcheck disable=SC2046
                 run mixed warm "${c}" "${keys}" "$(est_load "${SIZE}" "$((2 * keys))")" --prefix obj/ mixed --size "${SIZE}" --keys "${keys}" \
                     --read-ratio "${READ_RATIO}" -c "${c}" $(amount "${SIZE}" "$((2 * keys))")
@@ -435,31 +444,59 @@ sustained() {
     group_end
 }
 
-# size_mix : writes only, then READ_RATIO reads, over MIX_KEYS keys of SIZE_MIX at c16.
+# size_mix DURATION KEYS : writes only, then (if MIX_READS) READ_RATIO reads, over KEYS keys of
+# SIZE_MIX at c16.
 size_mix() {
     PHASE=M REP=1 SIZE=mix
-    log "M: ${MEM} MiB, ${CPUS} CPU, size mix ${SIZE_MIX} over ${MIX_KEYS} keys, c16"
+    local duration="$1" keys="$2"
+    log "M: ${MEM} MiB, ${CPUS} CPU, size mix ${SIZE_MIX} over ${keys} keys, c16, ${duration}"
     group_begin "M-${MEM}m-${CPUS//./_}c-mix" "${MEM}" "${CPUS}" on
-    local est=$(($(seconds "${MIX_DURATION}") + 60))
-    run put - 16 "${MIX_KEYS}" "${est}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" put \
-        --size-mix "${SIZE_MIX}" -c 16 --keys "${MIX_KEYS}" --duration "${MIX_DURATION}"
-    if ((RUN_OK < MIX_KEYS)); then
-        run populate - 16 "${MIX_KEYS}" "${est}" --prefix mix/ put --size-mix "${SIZE_MIX}" -c 16 \
-            --count "$((MIX_KEYS - RUN_OK))" --offset "${RUN_OK}"
+    local est=$(($(seconds "${duration}") + 60))
+    run put - 16 "${keys}" "${est}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" put \
+        --size-mix "${SIZE_MIX}" -c 16 --keys "${keys}" --duration "${duration}"
+    if ((MIX_READS)); then
+        if ((RUN_OK < keys)); then
+            run populate - 16 "${keys}" "${est}" --prefix mix/ put --size-mix "${SIZE_MIX}" -c 16 \
+                --count "$((keys - RUN_OK))" --offset "${RUN_OK}"
+        fi
+        run mixed warm 16 "${keys}" "${est}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" mixed \
+            --size-mix "${SIZE_MIX}" --keys "${keys}" --read-ratio "${READ_RATIO}" -c 16 \
+            --duration "${duration}"
     fi
-    run mixed warm 16 "${MIX_KEYS}" "${est}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" mixed \
-        --size-mix "${SIZE_MIX}" --keys "${MIX_KEYS}" --read-ratio "${READ_RATIO}" -c 16 \
-        --duration "${MIX_DURATION}"
     group_end
 }
 
+# multipart : one 1 GB multipart PUT per part concurrency, then a GET of the first object.
 multipart() {
     PHASE=MP REP=1 SIZE=1000000000
-    log "MP: ${MEM} MiB, ${CPUS} CPU, 1 GB multipart put, ${MULTIPART_PART_SIZE} parts"
+    local pc first=""
+    log "MP: ${MEM} MiB, ${CPUS} CPU, 1 GB multipart put, ${MULTIPART_PART_SIZE} parts, part concurrency ${MULTIPART_PART_CONCURRENCIES}"
     group_begin "MP-${MEM}m-${CPUS//./_}c-multipart" "${MEM}" "${CPUS}" on
-    run put-multipart - 1 1 "$(est_bytes 1000000000)" --prefix mp/ put --size "${SIZE}" --count 1 --multipart \
-        --part-size "${MULTIPART_PART_SIZE}"
+    for pc in ${MULTIPART_PART_CONCURRENCIES}; do
+        run "put-multipart-pc${pc}" - 1 1 "$(est_bytes 1000000000)" --prefix "mp${pc}/" put --size "${SIZE}" \
+            --count 1 --multipart --part-size "${MULTIPART_PART_SIZE}" --part-concurrency "${pc}"
+        if [[ -z "${first}" ]]; then
+            first="${pc}"
+            ((RUN_OK < 1)) || run get-multipart warm 1 1 "$(est_bytes 1000000000)" --prefix "mp${first}/" get \
+                --size "${SIZE}" --keys 1 --count 1 --verify-every 1
+        fi
+    done
+    if ((!G_SKIP)); then
+        docker logs "${G_NAME}" 2>&1 | grep 'method=POST' >"${OUT}/logs/MP-posts.log" || true
+    fi
     group_end
+}
+
+# rebench : the REBENCH preset (see PHASES).
+rebench() {
+    matrix RB "${MEM}" "${CPUS}" on 1 5000 32 "put get"
+    matrix RB "${MEM}" "${CPUS}" on 1 5000000 32 "put get mixed" 128
+    matrix RB "${MEM}" "${CPUS}" on 1 1000000000 1 "put get"
+    matrix RB "${MEM}" "${CPUS}" on 1 5000000 128 put
+    multipart
+    MIX_READS=0 size_mix "${MIX_DURATION:-180s}" "${MIX_KEYS:-500}"
+    matrix RB "${MEM}" "${CPUS}" off 1 5000 32 put
+    matrix RB "${MEM}" "${CPUS}" on 1 5000000 8 put
 }
 
 summarize() {
@@ -544,7 +581,7 @@ for phase in ${PHASES}; do
             sustained 64000000 4
             sustained 1000000000 2
             ;;
-        M) size_mix ;;
+        M) size_mix "${MIX_DURATION:-60s}" "${MIX_KEYS:-200}" ;;
         B) matrix B "${MEM}" "${CPUS}" off 1 "5000 5000000" 32 put ;;
         D)
             for ((rep = 2; rep <= REPEATS; rep++)); do
@@ -568,6 +605,7 @@ for phase in ${PHASES}; do
             done
             ;;
         MP) multipart ;;
+        REBENCH) rebench ;;
         *) echo "unknown phase ${phase}" >&2; exit 1 ;;
     esac
 done
