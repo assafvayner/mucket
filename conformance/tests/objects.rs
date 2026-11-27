@@ -371,30 +371,43 @@ async fn truncated_put_leaves_previous_object() {
         .request(Method::PUT, &format!("/{bucket}/k"))
         .body(full.clone())
         .into_http();
-    let host = req.headers()[http::header::HOST]
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let addr = if t.endpoint.starts_with("https://") {
-        format!("{host}:80")
+    let host = req.uri().host().expect("endpoint has a host").to_owned();
+    let port = if t.is_aws {
+        80
     } else {
-        host
+        req.uri().port_u16().unwrap_or(80)
     };
     let mut head = format!("PUT {} HTTP/1.1\r\n", req.uri().path());
     for (name, value) in req.headers() {
         head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
     }
     head.push_str(&format!("content-length: {}\r\n\r\n", full.len()));
-    let mut socket = TcpStream::connect(&addr).await.unwrap();
+    let mut socket = TcpStream::connect((host.as_str(), port)).await.unwrap();
     socket.write_all(head.as_bytes()).await.unwrap();
     socket.write_all(&full[..1000]).await.unwrap();
     socket.shutdown().await.unwrap();
     let mut response = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut response)).await;
+    let read =
+        tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut response)).await;
     drop(socket);
 
     let body = get_body(&t, &bucket, "k").await;
     cleanup(&t, &bucket, &["k"]).await;
+    assert!(read.is_ok(), "server did not close the connection");
+    let response = String::from_utf8_lossy(&response);
+    let status_line = response.lines().next().unwrap_or_default();
+    if t.is_aws {
+        assert!(
+            !status_line.starts_with("HTTP/1.1 403") && !status_line.starts_with("HTTP/1.1 200"),
+            "{response}"
+        );
+    } else {
+        assert!(status_line.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(
+            response.contains("<Code>IncompleteBody</Code>"),
+            "{response}"
+        );
+    }
     assert_eq!(&body[..], b"old");
 }
 

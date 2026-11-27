@@ -184,5 +184,9 @@ ops = ["GetObject"]
 verified = false
 
 [response_header_overrides]
-ops = ["GetObject"]
+ops = ["GetObject", "HeadObject"]
+verified = false
+
+[conditional_head]
+ops = ["HeadObject"]
 verified = false

@@ -8,11 +8,11 @@ license.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 bucketd-store = { path = "../bucketd-store" }
-futures-util = { version = "0.3", default-features = false }
+futures-util.workspace = true
 http.workspace = true
 s3s.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util.workspace = true
 tracing.workspace = true
 
 [lints]

@@ -289,18 +289,60 @@ async fn conditional_reads() {
 async fn response_header_overrides() {
     let t = case("response_header_overrides").await;
     let (bucket, _) = bucket_with(&t, "k", BODY).await;
-    let resp = request(
-        &t,
-        Method::GET,
-        &format!(
-            "/{bucket}/k?response-content-type=text%2Fx&response-content-disposition=attachment"
-        ),
-        &[],
-    )
-    .await;
+    let query = "response-content-type=text%2Fx\
+                 &response-content-disposition=attachment\
+                 &response-content-language=fr\
+                 &response-expires=Wed%2C%2021%20Oct%202037%2007%3A28%3A00%20GMT\
+                 &response-cache-control=no-cache\
+                 &response-content-encoding=identity";
+    let path = format!("/{bucket}/k?{query}");
+    let get = request(&t, Method::GET, &path, &[]).await;
+    let head = request(&t, Method::HEAD, &path, &[]).await;
     cleanup(&t, &bucket, "k").await;
-    assert_eq!(resp.status, StatusCode::OK);
-    assert_eq!(resp.header("content-type"), Some("text/x"));
-    assert_eq!(resp.header("content-disposition"), Some("attachment"));
-    assert_eq!(&resp.body[..], BODY);
+
+    assert_eq!(&get.body[..], BODY);
+    assert!(head.body.is_empty());
+    for (what, resp) in [("GET", &get), ("HEAD", &head)] {
+        assert_eq!(resp.status, StatusCode::OK, "{what}");
+        assert_eq!(resp.header("content-type"), Some("text/x"), "{what}");
+        assert_eq!(
+            resp.header("content-disposition"),
+            Some("attachment"),
+            "{what}"
+        );
+        assert_eq!(resp.header("content-language"), Some("fr"), "{what}");
+        assert_eq!(
+            resp.header("expires"),
+            Some("Wed, 21 Oct 2037 07:28:00 GMT"),
+            "{what}"
+        );
+        assert_eq!(resp.header("cache-control"), Some("no-cache"), "{what}");
+        assert_eq!(resp.header("content-encoding"), Some("identity"), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn conditional_head() {
+    let t = case("conditional_head").await;
+    let (bucket, etag) = bucket_with(&t, "k", BODY).await;
+    let path = format!("/{bucket}/k");
+    let none_match = request(&t, Method::HEAD, &path, &[("if-none-match", &etag)]).await;
+    let match_fails = request(&t, Method::HEAD, &path, &[("if-match", "\"nope\"")]).await;
+    let match_any = request(&t, Method::HEAD, &path, &[("if-match", "*")]).await;
+    let none_match_any = request(&t, Method::HEAD, &path, &[("if-none-match", "*")]).await;
+    cleanup(&t, &bucket, "k").await;
+
+    assert_eq!(none_match.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(none_match.header("etag"), Some(etag.as_str()));
+    assert!(none_match.header("last-modified").is_some());
+    assert!(none_match.body.is_empty());
+
+    assert_eq!(match_fails.status, StatusCode::PRECONDITION_FAILED);
+    assert!(match_fails.body.is_empty());
+
+    assert_eq!(match_any.status, StatusCode::OK);
+    assert_eq!(match_any.header("etag"), Some(etag.as_str()));
+
+    assert_eq!(none_match_any.status, StatusCode::NOT_MODIFIED);
+    assert!(none_match_any.body.is_empty());
 }
