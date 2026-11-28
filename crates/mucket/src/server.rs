@@ -51,7 +51,7 @@ const HEALTH_PATH: &str = "/-/health";
 const REQUEST_ID_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
-const MULTIPART: &[u8] = b"multipart";
+const FORM_DATA: &[u8] = b"multipart/form-data";
 const XML_BODY_LIMIT: usize = 20 * 1024 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 1024;
@@ -433,7 +433,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         let peer = peer_info(self.peer, req.headers(), self.trust_forwarded_proto);
         req.extensions_mut().insert(peer);
         let is_preflight = req.method() == Method::OPTIONS;
-        let query = (!is_preflight)
+        let query = (!is_preflight && !is_post_form(req.method(), req.headers()))
             .then(|| query_service(req.headers()))
             .flatten();
         if query.is_some() {
@@ -565,31 +565,27 @@ fn mark_partial_head(method: &Method, resp: &mut HttpResponse) {
     }
 }
 
-/// The POSTs handed to `PostService`. Invariant: s3s never receives a form, because it parses
-/// one (buffering parts of it in memory) before authenticating it. This must therefore match a
-/// superset of what `s3s::ops::is_multipart_post` accepts. s3s decides with the `mime` parser,
-/// whose quirks (for example `+suffix` subtypes counting as `form-data`) are not worth
-/// mirroring, so the test is deliberately structural: any `Content-Type` value containing
-/// `multipart` (case-insensitive) or any byte outside visible ASCII, space and tab. Such a POST
-/// that is not a form for a bucket URL is refused by `PostService` (`405` for an object URL,
-/// `412` for another content type) without reading its body.
+/// The POSTs handed to `PostService`: some `Content-Type` value contains `multipart/form-data`,
+/// ASCII-case-insensitively. Invariant: s3s never receives a form, because it parses one
+/// (buffering parts of it in memory) before authenticating it. s3s 0.17.0 form-parses a POST whose
+/// single, UTF-8 `Content-Type` the `mime` parser reads as `multipart/form-data` (a `+suffix` and
+/// parameters allowed); `mime` needs that literal `type/subtype` at the start of the value, so
+/// this test matches a superset. Every other content type, other `multipart/*` types included,
+/// goes to s3s and is routed by its query. `PostService` answers a form for an object URL or the
+/// service root `405` without reading it.
 fn is_post_form(method: &Method, headers: &HeaderMap) -> bool {
     method == Method::POST
         && headers
             .get_all(CONTENT_TYPE)
             .iter()
-            .any(|value| form_or_opaque(value.as_bytes()))
+            .any(|value| names_form_data(value.as_bytes()))
 }
 
-fn form_or_opaque(value: &[u8]) -> bool {
-    let opaque = !value
-        .iter()
-        .all(|&b| b.is_ascii_graphic() || b == b' ' || b == b'\t');
-    opaque
-        || value
-            .to_ascii_lowercase()
-            .windows(MULTIPART.len())
-            .any(|w| w == MULTIPART)
+fn names_form_data(value: &[u8]) -> bool {
+    value
+        .to_ascii_lowercase()
+        .windows(FORM_DATA.len())
+        .any(|w| w == FORM_DATA)
 }
 
 /// s3s drops the raw bytes of an XML body after parsing it, so `Content-MD5` and
@@ -1125,11 +1121,9 @@ mod tests {
             &[b"multipart/form-data; charset=utf-8; boundary=b; x=y"],
             &["multipart/form-data; boundary=b; x=\"\u{e9}\"".as_bytes()],
             &[b"application/xml", b"multipart/form-data; boundary=b"],
-            &[b"text/plain; x=\"\xff\""],
+            &[b"multipart/form-data; x=\"\xff\""],
             &[b"multipart/form-data+x; boundary=b"],
             &[b"multipart/form-data+"],
-            &[b"Multipart/Mixed; boundary=b"],
-            &[b"application/x-multipart-thing"],
         ] {
             assert!(post_with(content_types), "{content_types:?}");
         }
@@ -1138,9 +1132,7 @@ mod tests {
     #[test]
     fn post_forms_are_dispatched() {
         for content_types in [
-            &[&b"Multipart/Mixed; boundary=b"[..]][..],
-            &[b"application/x-multipart-thing"],
-            &[b"multipart/form-data+x; boundary=b"],
+            &[&b"multipart/form-data+x; boundary=b"[..]][..],
             &[b"multipart/form-data"],
             &[b"application/xml", b"multipart/form-data; boundary=b"],
             &["multipart/form-data; boundary=b; x=\"\u{e9}\"".as_bytes()],
@@ -1163,6 +1155,10 @@ mod tests {
             &[&b"application/xml"[..]][..],
             &[b"application/octet-stream"],
             &[b"text/plain; charset=utf-8"],
+            &[b"text/plain; x=\"\xff\""],
+            &[b"Multipart/Mixed; boundary=b"],
+            &[b"multipart/related; type=text/xml"],
+            &[b"application/x-multipart-thing"],
             &[],
         ] {
             assert!(!post_with(content_types), "{content_types:?}");
@@ -1176,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_everything_mime_parses_as_multipart() {
+    fn takes_everything_mime_parses_as_form_data() {
         let table = [
             "multipart/form-data",
             "multipart/form-data; boundary=b",
@@ -1217,9 +1213,10 @@ mod tests {
         assert!(table.len() >= 30);
         for value in table {
             let parsed = value.parse::<mime::Mime>();
-            if parsed.is_ok_and(|m| m.type_() == mime::MULTIPART) {
+            if parsed.is_ok_and(|m| m.type_() == mime::MULTIPART && m.subtype() == mime::FORM_DATA)
+            {
                 assert!(
-                    form_or_opaque(value.as_bytes()),
+                    names_form_data(value.as_bytes()),
                     "{value:?} slips past the gate"
                 );
             }

@@ -172,12 +172,10 @@ fn assert_s3_error(resp: &common::Response, status_line: &str, code: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn non_form_multipart_post_is_412_without_reading_the_body() {
+async fn unusable_form_post_is_412_without_reading_the_body() {
     let (addr, _data_dir) = start().await;
     for content_types in [
-        &[&b"Multipart/Mixed; boundary=b"[..]][..],
-        &[b"application/x-multipart-thing"],
-        &[b"multipart/form-data+x; boundary=b"],
+        &[&b"multipart/form-data+x; boundary=b"[..]][..],
         &[b"multipart/form-data"],
         &[b"application/xml", b"multipart/form-data; boundary=b"],
         &["multipart/form-data; boundary=b; x=\"\u{e9}\"".as_bytes()],
@@ -191,15 +189,15 @@ async fn non_form_multipart_post_is_412_without_reading_the_body() {
     }
 }
 
-/// A multipart POST to an object URL is not a form upload; it is refused unread, whatever the
-/// operation its query names (deviation `multipart-post-content-type`).
+/// A form POST to an object URL or the service root is refused unread, whatever the operation its
+/// query names (deviation `form-data-post-to-object`).
 #[tokio::test(flavor = "multi_thread")]
 async fn multipart_post_to_an_object_url_is_405_without_reading_the_body() {
     let (addr, _data_dir) = start().await;
     for (path, content_type) in [
         (
             "/nosuchbucketxyz/k?uploads",
-            &b"multipart/related; boundary=b"[..],
+            &b"multipart/form-data; boundary=b"[..],
         ),
         ("/nosuchbucketxyz/k", b"multipart/form-data; boundary=b"),
         ("/", b"multipart/form-data; boundary=b"),
@@ -276,23 +274,25 @@ fn form_dates(time: SystemTime) -> (String, String) {
     (rfc3339.replace(['-', ':'], ""), rfc3339)
 }
 
-/// The fields of a form for `key` in `bucket` signed by the root key, valid for 10 minutes.
-fn root_signed_fields(bucket: &str, key: &str) -> Vec<(String, String)> {
+/// The fields of a form for `key` in `bucket` signed by the root key, valid for 10 minutes, with
+/// `extra` fields covered by `eq` conditions.
+fn root_signed_fields(bucket: &str, key: &str, extra: &[(&str, &str)]) -> Vec<(String, String)> {
     use base64::Engine as _;
     let now = SystemTime::now();
     let (amz_date, _) = form_dates(now);
     let (_, expiration) = form_dates(now + Duration::from_secs(600));
     let credential = format!("{ACCESS_KEY}/{}/us-east-1/s3/aws4_request", &amz_date[..8]);
-    let policy = serde_json::json!({
-        "expiration": expiration,
-        "conditions": [
-            {"bucket": bucket},
-            {"key": key},
-            {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
-            {"x-amz-credential": credential},
-            {"x-amz-date": amz_date},
-        ],
-    });
+    let mut conditions = vec![
+        serde_json::json!({"bucket": bucket}),
+        serde_json::json!({"key": key}),
+        serde_json::json!({"x-amz-algorithm": "AWS4-HMAC-SHA256"}),
+        serde_json::json!({"x-amz-credential": credential}),
+        serde_json::json!({"x-amz-date": amz_date}),
+    ];
+    for (name, value) in extra {
+        conditions.push(serde_json::json!(["eq", format!("${name}"), value]));
+    }
+    let policy = serde_json::json!({"expiration": expiration, "conditions": conditions});
     let policy = base64::engine::general_purpose::STANDARD.encode(policy.to_string());
     let signing_key = v4::generate_signing_key(SECRET_KEY, now, "us-east-1", "s3");
     let signature = v4::calculate_signature(signing_key, policy.as_bytes());
@@ -306,6 +306,11 @@ fn root_signed_fields(bucket: &str, key: &str) -> Vec<(String, String)> {
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value))
+    .chain(
+        extra
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned())),
+    )
     .collect()
 }
 
@@ -320,7 +325,7 @@ async fn truncated_form_upload_stores_nothing() {
         .send()
         .await
         .unwrap();
-    let fields = root_signed_fields("post-bucket", "big");
+    let fields = root_signed_fields("post-bucket", "big", &[]);
     let fields: Vec<(&str, &str)> = fields
         .iter()
         .map(|(n, v)| (n.as_str(), v.as_str()))
@@ -347,11 +352,10 @@ async fn truncated_form_upload_stores_nothing() {
     drop(stream);
 
     let tmp = data_dir.path().join("tmp");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::fs::read_dir(&tmp).unwrap().next().is_some() {
-        assert!(std::time::Instant::now() < deadline, "tmp file left behind");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    common::wait_until("tmp file left behind", Duration::from_secs(5), || {
+        std::fs::read_dir(&tmp).unwrap().next().is_none()
+    })
+    .await;
     let head = client
         .head_object()
         .bucket("post-bucket")
@@ -361,6 +365,95 @@ async fn truncated_form_upload_stores_nothing() {
     assert!(
         head.unwrap_err().into_service_error().is_not_found(),
         "a truncated upload was stored"
+    );
+}
+
+/// An anonymous form for a bucket without a policy, and a form with a bad signature, are refused
+/// while the client still withholds the file it declared.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_form_does_not_wait_for_the_file() {
+    let (addr, data_dir) = start().await;
+    let client = common::client(addr, "us-east-1", ACCESS_KEY, SECRET_KEY);
+    client
+        .create_bucket()
+        .bucket("post-bucket")
+        .send()
+        .await
+        .unwrap();
+    let mut signed = root_signed_fields("post-bucket", "k", &[]);
+    for (name, value) in &mut signed {
+        if name == "x-amz-signature" {
+            *value = "0".repeat(64);
+        }
+    }
+    let anonymous = vec![("key".to_owned(), "k".to_owned())];
+    for (fields, status_line, code) in [
+        (anonymous, "HTTP/1.1 403 Forbidden", "AccessDenied"),
+        (signed, "HTTP/1.1 403 Forbidden", "SignatureDoesNotMatch"),
+    ] {
+        let fields: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        let prefix = form_body("b0und4ry", &fields, b"");
+        let prefix = &prefix[..prefix.len() - "\r\n--b0und4ry--\r\n".len()];
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /post-bucket HTTP/1.1\r\nHost: {addr}\r\n\
+             Content-Type: multipart/form-data; boundary=b0und4ry\r\nContent-Length: {}\r\n\r\n",
+            5u64 << 30
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(prefix).await.unwrap();
+        let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+        assert_s3_error(&resp, status_line, code);
+        assert!(
+            std::fs::read_dir(data_dir.path().join("tmp"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+}
+
+/// Under `MUCKET_DOMAIN`, a form posted to `/` on `<bucket>.<domain>` is answered with a
+/// virtual-host `Location`.
+#[tokio::test(flavor = "multi_thread")]
+async fn virtual_host_form_location() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(data_dir.path(), ACCESS_KEY, SECRET_KEY);
+    config.domain = Some("s3.test".to_owned());
+    let addr = common::spawn(Server::bind(config).await.unwrap());
+    let client = common::client(addr, "us-east-1", ACCESS_KEY, SECRET_KEY);
+    client
+        .create_bucket()
+        .bucket("post-bucket")
+        .send()
+        .await
+        .unwrap();
+    let fields = root_signed_fields("post-bucket", "a b", &[("success_action_status", "201")]);
+    let fields: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    let body = form_body("b0und4ry", &fields, b"hello");
+    let host = format!("post-bucket.s3.test:{}", addr.port());
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: {host}\r\n\
+         Content-Type: multipart/form-data; boundary=b0und4ry\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    let expected = format!("http://{host}/a%20b");
+    assert_eq!(resp.status_line, "HTTP/1.1 201 Created");
+    assert_eq!(resp.header("location"), Some(expected.as_str()));
+    let text = String::from_utf8_lossy(&resp.body);
+    assert!(
+        text.contains(&format!("<Location>{expected}</Location>")),
+        "{text}"
     );
 }
 

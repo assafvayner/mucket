@@ -170,6 +170,15 @@ pub async fn read_response(stream: &mut TcpStream, timeout: Duration) -> Respons
     .expect("no response in time")
 }
 
+/// Polls `done` every 10 ms until it holds; fails with `what` after `within`.
+pub async fn wait_until(what: &str, within: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + within;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 pub fn has_tmp_data(data_dir: &Path) -> bool {
     std::fs::read_dir(data_dir.join("tmp"))
         .unwrap()
