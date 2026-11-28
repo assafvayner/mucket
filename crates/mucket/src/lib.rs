@@ -1,4 +1,5 @@
 mod body_digest;
+pub mod bootstrap;
 mod config;
 mod healthcheck;
 mod request_id;
