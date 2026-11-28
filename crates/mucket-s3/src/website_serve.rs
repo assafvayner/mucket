@@ -14,7 +14,7 @@ use http::header::{
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use mucket_iam::{ConditionKey, Decision, PeerInfo};
 use mucket_store::{Bucket, ObjectReader, ObjectVersion, Store, StoreError, VersionSelector};
-use percent_encoding::{CONTROLS, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use s3s::Body;
 use s3s::dto::{Range, StreamingBlob, Timestamp, TimestampFormat};
 
@@ -35,6 +35,8 @@ const HTML: &str = "text/html; charset=utf-8";
 const ERROR_CODE: &str = "x-amz-error-code";
 const ERROR_MESSAGE: &str = "x-amz-error-message";
 const ERROR_DETAIL_KEY: &str = "x-amz-error-detail-key";
+/// Control characters and `%` itself, so the header value decodes back to the key.
+const DETAIL_KEY_ENCODE: &AsciiSet = &CONTROLS.add(b'%');
 const DOCUMENT_ERROR_HEADING: &str =
     "<h3>An Error Occurred While Attempting to Retrieve a Custom Error Document</h3>\n";
 
@@ -485,7 +487,8 @@ fn error_headers(headers: &mut HeaderMap, err: &PageError) {
     headers.insert(ERROR_CODE, HeaderValue::from_static(err.code));
     headers.insert(ERROR_MESSAGE, HeaderValue::from_static(err.message));
     if let Some(key) = err.key()
-        && let Ok(value) = HeaderValue::from_str(&utf8_percent_encode(key, CONTROLS).to_string())
+        && let Ok(value) =
+            HeaderValue::from_str(&utf8_percent_encode(key, DETAIL_KEY_ENCODE).to_string())
     {
         headers.insert(ERROR_DETAIL_KEY, value);
     }
@@ -1434,6 +1437,9 @@ mod tests {
             quoted.header("x-amz-error-detail-key"),
             "a\"b'c&d%0D%0Ae%C3%A9"
         );
+        let percent = site.get("/100%25%2541").await;
+        assert_page(&percent, &PageError::no_such_key("100%%41"));
+        assert_eq!(percent.header("x-amz-error-detail-key"), "100%25%2541");
         assert_eq!(html_escape("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&#39;");
         assert_page(&site.get("/%ff").await, &PageError::invalid_uri());
     }

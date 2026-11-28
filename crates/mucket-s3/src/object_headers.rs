@@ -482,12 +482,14 @@ impl ObjectHeaders {
     }
 
     /// The headers of a website response: content and caching headers and user metadata, nothing
-    /// about versions, storage, tags or checksums. A value that is not header text is left out.
+    /// about versions, storage, tags or checksums. A tab becomes a space (both are whitespace to
+    /// HTTP); a value that is still not visible ASCII and space is left out.
     pub(crate) fn into_http_headers(self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         let mut put = |name: HeaderName, value: &str| {
-            if is_header_text(value)
-                && let Ok(value) = HeaderValue::from_str(value)
+            let value = value.replace('\t', " ");
+            if value.bytes().all(|b| (0x20..0x7f).contains(&b))
+                && let Ok(value) = HeaderValue::from_str(&value)
             {
                 headers.insert(name, value);
             }
@@ -897,6 +899,26 @@ mod tests {
         assert!(headers.get("expires").is_none());
         assert_eq!(headers.get("content-length").unwrap(), "5");
         assert!(headers.get("content-range").is_none());
+
+        let mut tabbed = version.clone();
+        tabbed
+            .meta
+            .headers
+            .insert(CACHE_CONTROL.to_owned(), "max-age=1,\tpublic".to_owned());
+        tabbed
+            .meta
+            .user_meta
+            .insert("a".to_owned(), "x\ty".to_owned());
+        let headers = ObjectHeaders::new(&tabbed, None, Default::default(), None)
+            .unwrap()
+            .into_http_headers();
+        assert_eq!(headers.get("cache-control").unwrap(), "max-age=1, public");
+        assert_eq!(headers.get("x-amz-meta-a").unwrap(), "=?UTF-8?B?eAl5?=");
+        assert!(
+            headers
+                .values()
+                .all(|v| v.as_bytes().iter().all(|b| (0x20..0x7f).contains(b)))
+        );
     }
 
     #[test]
