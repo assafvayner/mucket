@@ -1,0 +1,32 @@
+# Differences from AWS S3 that no conformance case can show. Input of DEVIATIONS.md:
+# after editing, run `REGEN_DEVIATIONS=1 cargo test -p conformance --test coverage deviations_md_is_current`.
+
+[design]
+single-account-region = "Mucket has one account and one region; there is no cross-account or cross-region behaviour"
+no-throttling = "Mucket is strongly consistent and never answers SlowDown or applies request-rate limits; AWS throttles"
+xml-body-caps = "Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketTagging and PutBucketCors 65,536 bytes each; PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB; every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read, and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies"
+secrets-unencrypted = "Mucket stores the secret keys of access keys and of temporary (session) credentials unencrypted in meta.sqlite in the data directory, a file with mode 0600, because SigV4 verification needs the secret itself; protect the data directory like a credentials file"
+
+[relaxation.default-public-access-block]
+key = "default_public_access_block"
+shipped = "off"
+binary_default = "on"
+sentence = "the image creates buckets without Block Public Access, so a public bucket policy works without DeletePublicAccessBlock first"
+
+# Number of the item under "Known deviations at design time" in the spec -> ids that cover it.
+[spec_items]
+1 = ["storage-class-archive-readable"]
+2 = ["single-account-region"]
+3 = ["policy-reduced-language", "iam-sts-subset", "expired-session-retention"]
+4 = ["unsupported-operations"]
+5 = ["no-throttling"]
+6 = ["sse-s3-label"]
+7 = ["default-public-access-block"]
+8 = ["iam-sts-subset", "sts-root-session"]
+9 = ["list-versions-xml-order"]
+10 = ["policy-canonical-form"]
+11 = ["anonymous-streaming-upload-unsupported"]
+12 = ["xml-body-caps"]
+13 = ["secrets-unencrypted"]
+14 = ["post-unsupported-fields", "form-data-post-to-object"]
+15 = ["website-bare-endpoint", "config-error-bucket-name"]

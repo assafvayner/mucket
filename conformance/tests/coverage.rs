@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use conformance::deviations;
 use mucket_s3::{OP_TABLE, Support};
 
 #[test]
@@ -44,20 +45,128 @@ fn no_case_is_marked_verified_yet() {
 }
 
 #[test]
-fn readme_lists_every_deviation() {
-    let readme = include_str!("../../README.md");
-    let missing: BTreeSet<String> = conformance::cases()
-        .into_values()
-        .filter_map(|c| c.deviation)
-        .filter(|deviation| {
-            let (id, sentence) = deviation
-                .split_once(": ")
-                .expect("deviation is \"id: sentence\"");
-            !readme.contains(&format!("- `{id}`: {sentence}\n"))
+fn deviations_md_is_current() {
+    let generated = deviations::current();
+    let path = deviations::path();
+    if std::env::var_os("REGEN_DEVIATIONS").is_some_and(|v| v == "1") {
+        std::fs::write(&path, &generated).expect("write DEVIATIONS.md");
+        return;
+    }
+    let committed = std::fs::read_to_string(&path).unwrap_or_default();
+    if committed == generated {
+        return;
+    }
+    let mismatch = committed
+        .lines()
+        .zip(generated.lines())
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| committed.lines().count().min(generated.lines().count()));
+    panic!(
+        "DEVIATIONS.md is stale: run REGEN_DEVIATIONS=1 cargo test -p conformance --test coverage deviations_md_is_current (first difference at line {}: committed {:?}, generated {:?})",
+        mismatch + 1,
+        committed.lines().nth(mismatch),
+        generated.lines().nth(mismatch),
+    );
+}
+
+#[test]
+fn deviation_sentences_are_consistent() {
+    if let Err(e) = deviations::deviation_index(&conformance::cases()) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn every_spec_deviation_is_listed() {
+    let spec = include_str!("../../docs/superpowers/specs/2026-11-27-mucket-design.md");
+    let (_, after) = spec
+        .split_once("Known deviations at design time:")
+        .expect("spec has a known-deviations list");
+    let numbers: BTreeSet<u32> = after
+        .lines()
+        .take_while(|l| !l.starts_with("## "))
+        .filter_map(|l| {
+            let (n, _) = l.split_once(". ")?;
+            n.parse().ok()
         })
         .collect();
+    assert!(!numbers.is_empty(), "spec known-deviations list is empty");
+    let design = deviations::design_deviations();
+    let index = deviations::deviation_index(&conformance::cases()).expect("consistent sentences");
+    for n in &numbers {
+        let ids = design
+            .spec_items
+            .get(&n.to_string())
+            .unwrap_or_else(|| panic!("spec deviation {n} has no [spec_items] entry"));
+        assert!(!ids.is_empty(), "spec deviation {n} maps to no id");
+        for id in ids {
+            assert!(
+                index.contains_key(id)
+                    || design.design.contains_key(id)
+                    || design.relaxation.contains_key(id),
+                "spec deviation {n} names unknown id {id}"
+            );
+        }
+    }
+    let extra: Vec<&String> = design
+        .spec_items
+        .keys()
+        .filter(|k| k.parse().map_or(true, |n: u32| !numbers.contains(&n)))
+        .collect();
     assert!(
-        missing.is_empty(),
-        "README.md is missing deviations: {missing:?}"
+        extra.is_empty(),
+        "[spec_items] has numbers the spec does not: {extra:?}"
     );
+}
+
+#[test]
+fn shipped_config_relaxations_are_listed() {
+    let table: toml::Table = toml::from_str(include_str!("../../docker/mucket.toml"))
+        .expect("docker/mucket.toml parses");
+    let render = |v: &toml::Value| match v {
+        toml::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let design = deviations::design_deviations();
+    for (id, r) in &design.relaxation {
+        let shipped = table
+            .get(&r.key)
+            .unwrap_or_else(|| panic!("relaxation {id}: docker/mucket.toml has no {}", r.key));
+        assert_eq!(render(shipped), r.shipped, "relaxation {id}");
+    }
+    const PLAIN: [&str; 6] = [
+        "data_dir",
+        "api_addr",
+        "website_addr",
+        "region",
+        "fsync",
+        "log_format",
+    ];
+    for key in table.keys() {
+        assert!(
+            PLAIN.contains(&key.as_str()) || design.relaxation.values().any(|r| &r.key == key),
+            "docker/mucket.toml sets {key}, which no relaxation in design-deviations.toml lists"
+        );
+    }
+}
+
+#[test]
+fn readme_points_to_deviations_md() {
+    let readme = include_str!("../../README.md");
+    assert!(readme.contains("[DEVIATIONS.md](DEVIATIONS.md)"));
+    let index = deviations::deviation_index(&conformance::cases()).expect("consistent sentences");
+    for line in readme.lines() {
+        for id in index.keys() {
+            assert!(
+                !line.starts_with(&format!("- `{id}`:")),
+                "README.md lists deviation {id}; DEVIATIONS.md is the list"
+            );
+        }
+        for (op, _) in OP_TABLE {
+            assert!(
+                line != format!("- {op}"),
+                "README.md lists operation {op}; DEVIATIONS.md is the list"
+            );
+        }
+    }
 }

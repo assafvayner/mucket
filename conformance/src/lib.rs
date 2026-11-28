@@ -33,7 +33,9 @@ use rand::Rng as _;
 use serde::Deserialize;
 use tempfile::TempDir;
 
-const CASES_TOML: &str = include_str!("../cases.toml");
+pub mod deviations;
+
+pub const CASES_TOML: &str = include_str!("../cases.toml");
 const TEST_ACCESS_KEY: &str = "muckettestkey";
 const TEST_SECRET_KEY: &str = "muckettestsecret";
 const TEST_REGION: &str = "us-east-1";
