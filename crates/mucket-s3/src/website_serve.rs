@@ -458,6 +458,8 @@ fn redirect(req: &WebsiteRequest, bucket: &str, to: &Redirection) -> Result<Resp
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = to.status;
     resp.headers_mut().insert(LOCATION, location);
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
     Ok(resp)
 }
 
