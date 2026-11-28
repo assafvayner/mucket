@@ -40,7 +40,7 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
         | StoreError::NotWritable(..)
         | StoreError::Locked
         | StoreError::UnknownFormat { .. }
-        | StoreError::StaleSchema
+        | StoreError::StaleSchema(_)
         | StoreError::NoSuchEntity
         | StoreError::EntityAlreadyExists
         | StoreError::DeleteConflict(_)

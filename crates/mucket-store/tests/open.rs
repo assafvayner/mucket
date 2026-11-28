@@ -75,7 +75,12 @@ fn stale_schema_is_refused_and_untouched() {
     }
     let before = fs::read(&db).unwrap();
     let res = Store::open(d.path(), StoreOptions::default());
-    assert!(matches!(res, Err(StoreError::StaleSchema)));
+    let message = res.err().expect("stale schema refused").to_string();
+    assert!(
+        message.contains(&d.path().display().to_string())
+            && message.contains("different (older or newer) pre-release build"),
+        "{message}"
+    );
     assert_eq!(fs::read(&db).unwrap(), before);
 }
 
@@ -134,4 +139,56 @@ fn blob_reference_lookups_use_an_index() {
         plan.iter().any(|step| step.contains("versions_blob")),
         "{plan:?}"
     );
+}
+
+fn mode(path: &std::path::Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn assert_private(data_dir: &std::path::Path) {
+    for dir in ["blobs", "tmp"] {
+        assert_eq!(mode(&data_dir.join(dir)), 0o700, "{dir}");
+    }
+    for file in ["meta.sqlite", "meta.sqlite-wal", "meta.sqlite-shm"] {
+        assert_eq!(mode(&data_dir.join(file)), 0o600, "{file}");
+    }
+}
+
+#[test]
+fn created_data_dir_and_database_are_private() {
+    let d = tempfile::tempdir().unwrap();
+    let data_dir = d.path().join("data");
+    let store = Store::open(&data_dir, StoreOptions::default()).unwrap();
+    assert_eq!(mode(&data_dir), 0o700);
+    assert_private(&data_dir);
+    drop(store);
+}
+
+#[test]
+fn existing_data_dir_keeps_its_mode() {
+    let d = tempfile::tempdir().unwrap();
+    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+    assert_eq!(mode(d.path()), 0o755);
+    assert_private(d.path());
+    drop(store);
+}
+
+#[test]
+fn reopen_tightens_an_open_data_dir() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+    drop(store);
+    for dir in ["blobs", "tmp"] {
+        fs::set_permissions(d.path().join(dir), fs::Permissions::from_mode(0o775)).unwrap();
+    }
+    for file in ["meta.sqlite", "meta.sqlite-wal", "meta.sqlite-shm"] {
+        let path = d.path().join(file);
+        if path.exists() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+    assert_private(d.path());
+    drop(store);
 }

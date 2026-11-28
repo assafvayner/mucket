@@ -150,6 +150,7 @@ IAM and STS requests arrive on the API listener and are told apart from S3 by th
 /data/tmp/
 ```
 
+- `blobs/` and `tmp/` are created mode 0700 and `meta.sqlite` (with its `-wal` and `-shm`) mode 0600, also tightened when they exist at startup; the data directory itself is created 0700 and, when it already exists, left as it is with a warning if other users can read it.
 - Blobs are immutable. A blob is one `PutObject` body or one multipart part.
 - **Write:** stream body to `/data/tmp` while computing MD5 and any requested checksum → verify declared digests and length → fsync → rename into `blobs/` → fsync dir → SQLite transaction (conditional checks, version bookkeeping, insert). A failed check deletes the blob.
 - **Delete / overwrite:** transaction first, unlink after commit. A crash leaves an orphan blob, never a row pointing at nothing.

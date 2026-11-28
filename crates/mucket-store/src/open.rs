@@ -1,6 +1,8 @@
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -15,6 +17,9 @@ use crate::schema::{FORMAT_VERSION, SCHEMA, schema_id};
 use crate::version_id::VersionIdKey;
 
 const VERSION_ID_KEY: &str = "version_id_key";
+const PRIVATE_DIR: u32 = 0o700;
+const PRIVATE_FILE: u32 = 0o600;
+const DB_FILE: &str = "meta.sqlite";
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
@@ -63,9 +68,10 @@ impl Store {
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
 
-        let db_path = data_dir.join("meta.sqlite");
+        let db_path = data_dir.join(DB_FILE);
+        private_db_files(data_dir, &db_path).map_err(|e| not_writable(data_dir, e))?;
         let conn = Connection::open(&db_path)?;
-        let version_ids = init_db(&conn, &opts)?;
+        let version_ids = init_db(&conn, &opts, data_dir)?;
         let db = Db::new(conn, &db_path)?;
 
         empty_dir(&tmp)?;
@@ -89,15 +95,52 @@ impl Store {
     }
 }
 
+/// `blobs/` and `tmp/` are made private (0700), also when they exist; the data directory itself
+/// only when this call creates it, since an existing one may be a mount point managed elsewhere.
 fn prepare_dirs(data_dir: &Path, tmp: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(data_dir.join("blobs"))?;
-    fs::create_dir_all(tmp)?;
+    let mut private = DirBuilder::new();
+    private.recursive(true).mode(PRIVATE_DIR);
+    if data_dir.exists() {
+        let mode = fs::metadata(data_dir)?.mode() & 0o777;
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                data_dir = %data_dir.display(),
+                mode = format!("{mode:o}"),
+                "data directory is accessible to other users; it holds secret keys, restrict it to the owner (chmod 700)"
+            );
+        }
+    } else {
+        private.create(data_dir)?;
+    }
+    for dir in [&data_dir.join("blobs"), tmp] {
+        private.create(dir)?;
+        fs::set_permissions(dir, Permissions::from_mode(PRIVATE_DIR))?;
+    }
     let probe = tmp.join(".probe");
     File::create(&probe)?;
     match fs::remove_file(&probe) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// The database holds plaintext secret keys: it is created 0600 before SQLite opens it (SQLite
+/// gives its `-wal` and `-shm` files the database's mode), and an existing database, WAL or
+/// shared-memory file is set to 0600.
+fn private_db_files(data_dir: &Path, db_path: &Path) -> std::io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(PRIVATE_FILE)
+        .open(db_path)?;
+    for name in [DB_FILE, "meta.sqlite-wal", "meta.sqlite-shm"] {
+        match fs::set_permissions(data_dir.join(name), Permissions::from_mode(PRIVATE_FILE)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            res => res?,
+        }
+    }
+    Ok(())
 }
 
 fn not_writable(data_dir: &Path, e: std::io::Error) -> StoreError {
@@ -109,7 +152,11 @@ fn not_writable(data_dir: &Path, e: std::io::Error) -> StoreError {
     }
 }
 
-fn init_db(conn: &Connection, opts: &StoreOptions) -> Result<VersionIdKey, StoreError> {
+fn init_db(
+    conn: &Connection,
+    opts: &StoreOptions,
+    data_dir: &Path,
+) -> Result<VersionIdKey, StoreError> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let has_tables: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table')",
@@ -127,7 +174,7 @@ fn init_db(conn: &Connection, opts: &StoreOptions) -> Result<VersionIdKey, Store
     if !fresh {
         let id: i32 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         if id != schema_id() {
-            return Err(StoreError::StaleSchema);
+            return Err(StoreError::StaleSchema(data_dir.to_path_buf()));
         }
     }
 

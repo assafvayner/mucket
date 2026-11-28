@@ -10,9 +10,9 @@ pub enum StoreError {
     #[error("data format version {found} is not supported (this build supports {supported})")]
     UnknownFormat { found: i32, supported: i32 },
     #[error(
-        "data directory was created by an older pre-release build with a different schema; remove it and start empty"
+        "data directory {0} was created by a different (older or newer) pre-release build with another schema; move it aside or remove it and start with an empty data directory, or run the build that created it"
     )]
-    StaleSchema,
+    StaleSchema(PathBuf),
     #[error("no such bucket")]
     NoSuchBucket,
     #[error("bucket already exists")]

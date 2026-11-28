@@ -21,6 +21,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     export "CC_$(echo "${target}" | tr - _)=musl-gcc"; \
     cargo build --release --locked -p mucket --target "${target}"; \
     mkdir -p /rootfs/usr/local/bin /rootfs/data; \
+    chmod 0700 /rootfs/data; \
     cp "target/${target}/release/mucket" /rootfs/usr/local/bin/mucket; \
     if readelf -lW /rootfs/usr/local/bin/mucket | grep -q 'program interpreter'; then \
         echo "mucket is dynamically linked" >&2; exit 1; \
