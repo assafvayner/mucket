@@ -200,8 +200,9 @@ async fn delete_access_key(call: &Call<'_>) -> Result<(), QueryError> {
 
 async fn list_access_keys(call: &Call<'_>) -> Result<String, QueryError> {
     call.params.only(&["UserName", "MaxItems", "Marker"])?;
-    let name = user_name(&call.params)?;
+    let requested = user_name(&call.params)?;
     let max_items = max_items(&call.params)?;
+    let name = &stored_user_name(call, requested).await?;
     let page = call
         .identities
         .store()
@@ -260,8 +261,9 @@ async fn put_user_policy(call: &Call<'_>) -> Result<(), QueryError> {
 
 async fn get_user_policy(call: &Call<'_>) -> Result<String, QueryError> {
     call.params.only(&["UserName", "PolicyName"])?;
-    let name = user_name(&call.params)?;
+    let requested = user_name(&call.params)?;
     let policy_name = policy_name(&call.params)?;
+    let name = &stored_user_name(call, requested).await?;
     let stored = match call
         .identities
         .store()
@@ -449,8 +451,9 @@ async fn put_role_policy(call: &Call<'_>) -> Result<(), QueryError> {
 
 async fn get_role_policy(call: &Call<'_>) -> Result<String, QueryError> {
     call.params.only(&["RoleName", "PolicyName"])?;
-    let name = role_name(&call.params)?;
+    let requested = role_name(&call.params)?;
     let policy_name = policy_name(&call.params)?;
+    let name = &stored_role_name(call, requested).await?;
     let stored = match call
         .identities
         .store()
@@ -547,6 +550,12 @@ fn role_fields(call: &Call<'_>, role: &IamRole) -> Result<String, QueryError> {
 
 fn no_such_role_policy(policy_name: &str) -> String {
     format!("The role policy with name {policy_name} cannot be found.")
+}
+
+/// The role's name as stored (lookups ignore case).
+async fn stored_role_name(call: &Call<'_>, name: &str) -> Result<String, QueryError> {
+    let role = call.identities.store().get_role(name).await;
+    role.map(|r| r.name).map_err(|e| no_such_role(e, name))
 }
 
 /// `NoSuchEntity` for a role's missing policy: about the role when the role is missing.
@@ -659,6 +668,12 @@ pub(crate) fn encode_document(policy: &Policy, account_id: &str) -> String {
 
 fn no_such_user_policy(policy_name: &str) -> String {
     format!("The user policy with name {policy_name} cannot be found.")
+}
+
+/// The user's name as stored (lookups ignore case).
+async fn stored_user_name(call: &Call<'_>, name: &str) -> Result<String, QueryError> {
+    let user = call.identities.store().get_user(name).await;
+    user.map(|u| u.name).map_err(|e| no_such_user(e, name))
 }
 
 /// `NoSuchEntity` for a user's missing key or policy: about the user when the user is missing.

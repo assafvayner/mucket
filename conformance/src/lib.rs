@@ -917,6 +917,7 @@ fn start_in_process_server() -> InProcess {
         account_id: TEST_ACCOUNT_ID.to_owned(),
         trust_forwarded_proto: false,
         default_public_access_block: true,
+        log_s3s_debug: false,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()

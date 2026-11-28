@@ -43,6 +43,8 @@ pub struct Config {
     pub trust_forwarded_proto: bool,
     /// Whether new buckets get every Block Public Access flag.
     pub default_public_access_block: bool,
+    /// Whether the `s3s` log targets may log below `info`.
+    pub log_s3s_debug: bool,
 }
 
 impl fmt::Debug for Config {
@@ -63,6 +65,7 @@ impl fmt::Debug for Config {
                 "default_public_access_block",
                 &self.default_public_access_block,
             )
+            .field("log_s3s_debug", &self.log_s3s_debug)
             .finish()
     }
 }
@@ -101,6 +104,7 @@ pub struct Sources {
     pub account_id: Source,
     pub trust_forwarded_proto: Source,
     pub default_public_access_block: Source,
+    pub log_s3s_debug: Source,
 }
 
 impl Sources {
@@ -119,6 +123,7 @@ impl Sources {
             account_id = self.account_id.as_str(),
             trust_forwarded_proto = self.trust_forwarded_proto.as_str(),
             default_public_access_block = self.default_public_access_block.as_str(),
+            log_s3s_debug = self.log_s3s_debug.as_str(),
             "configuration loaded"
         );
     }
@@ -231,13 +236,11 @@ impl Config {
             DEFAULT_ACCOUNT_ID.to_owned(),
         );
         let (trust_forwarded_proto, trust_forwarded_proto_src) = or_default(
-            resolver.get(&TRUST_FORWARDED_PROTO, "0 or 1", |raw| match raw {
-                Raw::Str("1") | Raw::Bool(true) | Raw::Int(1) => Some(true),
-                Raw::Str("0") | Raw::Bool(false) | Raw::Int(0) => Some(false),
-                Raw::Str(_) | Raw::Int(_) => None,
-            })?,
+            resolver.get(&TRUST_FORWARDED_PROTO, "0 or 1", zero_one)?,
             false,
         );
+        let (log_s3s_debug, log_s3s_debug_src) =
+            or_default(resolver.get(&LOG_S3S_DEBUG, "0 or 1", zero_one)?, false);
         let (default_public_access_block, default_public_access_block_src) = or_default(
             resolver.get(&DEFAULT_PUBLIC_ACCESS_BLOCK, "on or off", on_off)?,
             true,
@@ -261,6 +264,7 @@ impl Config {
                 account_id,
                 trust_forwarded_proto,
                 default_public_access_block,
+                log_s3s_debug,
             },
             sources: Sources {
                 file: path,
@@ -276,12 +280,21 @@ impl Config {
                 account_id: account_id_src,
                 trust_forwarded_proto: trust_forwarded_proto_src,
                 default_public_access_block: default_public_access_block_src,
+                log_s3s_debug: log_s3s_debug_src,
             },
         })
     }
 }
 
 const NON_EMPTY: &str = "a non-empty string";
+
+fn zero_one(raw: Raw<'_>) -> Option<bool> {
+    match raw {
+        Raw::Str("1") | Raw::Bool(true) | Raw::Int(1) => Some(true),
+        Raw::Str("0") | Raw::Bool(false) | Raw::Int(0) => Some(false),
+        Raw::Str(_) | Raw::Int(_) => None,
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -298,6 +311,7 @@ struct FileValues {
     account_id: Option<Value>,
     trust_forwarded_proto: Option<Value>,
     default_public_access_block: Option<Value>,
+    log_s3s_debug: Option<Value>,
 }
 
 /// One setting: its environment variable, its config-file key and where the file keeps it.
@@ -371,6 +385,11 @@ const TRUST_FORWARDED_PROTO: Setting = Setting {
     var: "MUCKET_TRUST_FORWARDED_PROTO",
     key: "trust_forwarded_proto",
     in_file: |f| f.trust_forwarded_proto.as_ref(),
+};
+const LOG_S3S_DEBUG: Setting = Setting {
+    var: "MUCKET_LOG_S3S_DEBUG",
+    key: "log_s3s_debug",
+    in_file: |f| f.log_s3s_debug.as_ref(),
 };
 const DEFAULT_PUBLIC_ACCESS_BLOCK: Setting = Setting {
     var: "MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK",
@@ -577,6 +596,7 @@ mod tests {
                 account_id: Source::Default,
                 trust_forwarded_proto: Source::Default,
                 default_public_access_block: Source::Default,
+                log_s3s_debug: Source::Default,
             }
         );
     }
@@ -937,6 +957,47 @@ mod tests {
                 "{toml}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn log_s3s_debug_setting() {
+        let loaded = load(&KEYS, &[]).unwrap();
+        assert!(!loaded.config.log_s3s_debug);
+        assert_eq!(loaded.sources.log_s3s_debug, Source::Default);
+        let mut vars = KEYS.to_vec();
+        vars.push(("MUCKET_LOG_S3S_DEBUG", "1"));
+        let loaded = with_file(&vars, "log_s3s_debug = false").unwrap();
+        assert!(loaded.config.log_s3s_debug);
+        assert_eq!(loaded.sources.log_s3s_debug, Source::Env);
+        let loaded = with_file(&KEYS, "log_s3s_debug = true").unwrap();
+        assert!(loaded.config.log_s3s_debug);
+        assert_eq!(loaded.sources.log_s3s_debug, Source::File);
+        for value in ["true", "yes", "2"] {
+            let mut vars = KEYS.to_vec();
+            vars.push(("MUCKET_LOG_S3S_DEBUG", value));
+            let err = load(&vars, &[]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Invalid {
+                        var: "MUCKET_LOG_S3S_DEBUG",
+                        ..
+                    }
+                ),
+                "{value}: {err:?}"
+            );
+        }
+        let err = with_file(&KEYS, "log_s3s_debug = \"on\"").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidKey {
+                    key: "log_s3s_debug",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

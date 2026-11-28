@@ -64,7 +64,9 @@ impl S3Route for QueryRoute {
             .map(|id| id.0.clone())
             .unwrap_or_default();
         let (action, result) = self.answer(service, req).await;
-        let logged = if valid_action_name(&action) {
+        let logged = if action.is_empty() {
+            "<missing>"
+        } else if valid_action_name(&action) {
             action.as_str()
         } else {
             "<invalid>"

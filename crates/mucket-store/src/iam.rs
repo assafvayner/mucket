@@ -270,6 +270,14 @@ fn user_id(conn: &Connection, name: &str) -> Result<i64, StoreError> {
         .ok_or(StoreError::NoSuchEntity)
 }
 
+/// `user_id` and the stored spelling of the name.
+fn user_ref(conn: &Connection, name: &str) -> Result<(i64, String), StoreError> {
+    conn.prepare_cached("SELECT id, name FROM users WHERE name = ?1")?
+        .query_row([name], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or(StoreError::NoSuchEntity)
+}
+
 fn role_id(conn: &Connection, name: &str) -> Result<i64, StoreError> {
     conn.prepare_cached("SELECT id FROM roles WHERE name = ?1")?
         .query_row([name], |r| r.get(0))
@@ -487,7 +495,7 @@ impl Store {
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let id = user_id(&tx, &user_name)?;
+                let (id, user_name) = user_ref(&tx, &user_name)?;
                 let keys: i64 = tx.query_row(
                     "SELECT count(*) FROM access_keys WHERE user_id = ?1",
                     [id],
@@ -561,7 +569,7 @@ impl Store {
             .db
             .read(move |conn| {
                 let tx = conn.transaction()?;
-                let id = user_id(&tx, &user)?;
+                let (id, user) = user_ref(&tx, &user)?;
                 let mut stmt = tx.prepare_cached(
                     "SELECT access_key_id, created_ms FROM access_keys \
                      WHERE user_id = ?1 AND access_key_id > ?2 ORDER BY access_key_id LIMIT ?3",

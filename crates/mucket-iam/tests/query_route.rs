@@ -619,6 +619,27 @@ async fn names_are_looked_up_ignoring_case() {
         "{}",
         got.body
     );
+    let document = r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}}"#;
+    for form in [
+        "Action=CreateAccessKey&UserName=ALICE".to_owned(),
+        "Action=ListAccessKeys&UserName=ALICE".to_owned(),
+        serde_urlencoded::to_string([
+            ("Action", "PutUserPolicy"),
+            ("UserName", "Alice"),
+            ("PolicyName", "p"),
+            ("PolicyDocument", document),
+        ])
+        .unwrap(),
+        "Action=GetUserPolicy&UserName=ALICE&PolicyName=p".to_owned(),
+    ] {
+        let got = answer(&route, request("iam", ROOT_KEY, &form, None)).await;
+        assert_eq!(got.status, StatusCode::OK, "{form}: {}", got.body);
+        assert!(
+            !got.body.contains("ALICE") && !got.body.contains("Alice"),
+            "{form}: {}",
+            got.body
+        );
+    }
 
     let trust = |user: &str| {
         format!(

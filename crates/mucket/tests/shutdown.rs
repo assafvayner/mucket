@@ -42,6 +42,7 @@ async fn start_with_drain_timeout(drain_timeout: Option<Duration>) -> Running {
         account_id: "123456789012".to_owned(),
         trust_forwarded_proto: false,
         default_public_access_block: true,
+        log_s3s_debug: false,
     })
     .await
     .unwrap();

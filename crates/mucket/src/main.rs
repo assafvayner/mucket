@@ -17,9 +17,6 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, fmt};
 
 const DEFAULT_LOG_FILTER: &str = "warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off";
-/// Lets s3s log below `info`: its debug lines print request and response details, among them the
-/// expected signature of a request whose signature does not match.
-const S3S_DEBUG_VAR: &str = "MUCKET_LOG_S3S_DEBUG";
 const GC_INTERVAL: Duration = Duration::from_secs(3600);
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(3);
 const USAGE: &str = "usage: mucket [healthcheck]";
@@ -52,7 +49,7 @@ fn serve_main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    init_tracing(loaded.config.log_format);
+    init_tracing(loaded.config.log_format, loaded.config.log_s3s_debug);
     loaded.sources.log();
 
     match run(loaded.config) {
@@ -86,10 +83,12 @@ fn check_health() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn init_tracing(format: LogFormat) {
+/// `s3s_debug` lets s3s log below `info`: its debug lines print request and response details,
+/// among them the expected signature of a request whose signature does not match.
+fn init_tracing(format: LogFormat, s3s_debug: bool) {
     let filter = log_filter(
         std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref(),
-        std::env::var(S3S_DEBUG_VAR).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        s3s_debug,
     );
     let layer = fmt::layer().with_ansi(std::io::stdout().is_terminal());
     match format {

@@ -111,6 +111,7 @@ pub fn config(data_dir: &Path, access_key: &str, secret_key: &str) -> Config {
         account_id: "123456789012".to_owned(),
         trust_forwarded_proto: false,
         default_public_access_block: true,
+        log_s3s_debug: false,
     }
 }
 

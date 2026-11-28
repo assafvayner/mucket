@@ -271,6 +271,7 @@ Operation → action mapping follows AWS's service authorization reference, incl
 | `MUCKET_TRUST_FORWARDED_PROTO` | `0` | See §8 |
 | `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK` | `on` | Block Public Access flags applied to new buckets |
 | `MUCKET_LOG_FORMAT` | `text` | `text` or `json` |
+| `MUCKET_LOG_S3S_DEBUG` | `0` | `1` lets the `s3s` log targets go below `info` (otherwise clamped); their debug lines include expected signatures, so the log then needs the data directory's protection |
 | `MUCKET_SOCKET_BUFFER` | `262144` | `SO_RCVBUF`/`SO_SNDBUF` in bytes for API connections, `0` or ≥ 65536, set on the listening socket so accepted sockets inherit it; `0` = kernel autotuning. Bounds unreclaimable socket memory charged to the container; caps one connection's throughput at ≈ buffer / RTT (≈ 5 MiB/s at 50 ms; raise it or use `0` for WAN clients) |
 | `MUCKET_CONFIG` | `/etc/mucket/mucket.toml` | Path of the TOML config file |
 
