@@ -1373,6 +1373,21 @@ verified = false
 ops = ["PutPublicAccessBlock", "PutBucketPolicy", "GetObject", "GetBucketPolicyStatus"]
 verified = false
 
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketPolicy.html
+[anonymous_cannot_manage_bucket_policy]
+ops = ["PutBucketPolicy", "GetBucketPolicy", "DeleteBucketPolicy"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+[anonymous_response_overrides_are_refused]
+ops = ["GetObject", "HeadObject", "PutBucketPolicy"]
+verified = false
+
+# unverified: an unsigned PutObject or UploadPart without Content-Length is answered 411 MissingContentLength, as a signed one is
+[anonymous_upload_without_length]
+ops = ["PutObject", "UploadPart", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload", "PutBucketPolicy"]
+verified = false
+
 # unverified: s3:prefix is absent when the request has no prefix parameter (research 36) and "" for an empty one
 [anonymous_condition_on_prefix]
 ops = ["ListObjectsV2", "ListObjects", "PutBucketPolicy"]

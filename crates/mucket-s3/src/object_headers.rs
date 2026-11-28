@@ -212,6 +212,15 @@ impl ResponseOverrides {
     pub(crate) fn take_from_head(input: &mut HeadObjectInput) -> Self {
         overrides_from!(input)
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.content_type.is_none()
+            && self.content_language.is_none()
+            && self.expires.is_none()
+            && self.cache_control.is_none()
+            && self.content_disposition.is_none()
+            && self.content_encoding.is_none()
+    }
 }
 
 /// Response headers shared by GetObject and HeadObject.

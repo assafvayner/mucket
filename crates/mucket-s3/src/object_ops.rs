@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{Stream, StreamExt as _, stream};
 use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
-use mucket_iam::{ConditionKey, Decision};
+use mucket_iam::{Caller, ConditionKey, Decision};
 use mucket_store::{
     Bucket, ChecksumKind, Deletion, ObjectVersion, PendingBlob, Store, StoredChecksum,
     VersionSelector, Written,
@@ -306,6 +306,17 @@ fn check_preconditions<T>(
     }
 }
 
+/// S3 applies `response-*` overrides to signed requests only.
+fn check_anonymous_overrides(authz: &Authz, overrides: &ResponseOverrides) -> S3Result<()> {
+    if *authz.caller() == Caller::Anonymous && !overrides.is_empty() {
+        return Err(s3_error!(
+            InvalidRequest,
+            "Request specific response headers cannot be used for anonymous GET requests."
+        ));
+    }
+    Ok(())
+}
+
 /// The `partNumber` of a read, validated; it excludes `Range`.
 fn requested_part(part_number: Option<i32>, has_range: bool) -> S3Result<Option<u32>> {
     let Some(number) = part_number else {
@@ -338,6 +349,8 @@ pub(crate) async fn get_object(
     let part = requested_part(req.input.part_number, req.input.range.is_some())?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let authz = authz(&req)?.clone();
+    let overrides = ResponseOverrides::take_from_get(&mut req.input);
+    check_anonymous_overrides(&authz, &overrides)?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -366,7 +379,6 @@ pub(crate) async fn get_object(
 
     let bytes = range.clone().unwrap_or(0..version.size);
     let body = StreamingBlob::wrap(reader.into_stream(bytes, READ_CHUNK));
-    let overrides = ResponseOverrides::take_from_get(&mut req.input);
     let mut headers = ObjectHeaders::new(
         &version,
         range.as_ref(),
@@ -419,6 +431,8 @@ pub(crate) async fn head_object(
     let part = requested_part(req.input.part_number, req.input.range.is_some())?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let authz = authz(&req)?.clone();
+    let overrides = ResponseOverrides::take_from_head(&mut req.input);
+    check_anonymous_overrides(&authz, &overrides)?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -454,7 +468,6 @@ pub(crate) async fn head_object(
         Some(location) => Some(location.range.clone()),
         None => resolve_range(req.input.range.as_ref(), version.size)?,
     };
-    let overrides = ResponseOverrides::take_from_head(&mut req.input);
     let mut headers = ObjectHeaders::new(
         &version,
         range.as_ref(),

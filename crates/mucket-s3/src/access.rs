@@ -145,7 +145,7 @@ impl Access {
             }
         } else {
             let context = authz.context(extra);
-            for action in actions {
+            for &action in &actions {
                 let access = PolicyAccess {
                     action,
                     resource: &resource,
@@ -159,9 +159,18 @@ impl Access {
                 }
             }
         }
+        if *authz.caller == Caller::Anonymous && root_exempt(rule, &actions) {
+            return Err(s3_error!(
+                MethodNotAllowed,
+                "The specified method is not allowed against this resource."
+            ));
+        }
         require_declared_length(op, headers)?;
         if *authz.caller == Caller::Anonymous {
             check_unsigned_streaming(headers)?;
+            if matches!(op, "PutObject" | "UploadPart") && declared_length(headers).is_none() {
+                return Err(s3_error!(MissingContentLength));
+            }
         }
         extensions.insert(authz);
         Ok(())
@@ -290,13 +299,6 @@ impl Authz {
         err
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no production reader yet; used by the access tests"
-        )
-    )]
     pub(crate) fn caller(&self) -> &Caller {
         &self.caller
     }
@@ -817,6 +819,142 @@ mod tests {
             .await
         ));
         f.object("HeadObject", "pub/x", None).await.unwrap();
+    }
+
+    /// PutBucketPolicy, GetBucketPolicy and DeleteBucketPolicy: a caller outside the bucket
+    /// owner's account that holds the permission gets 405 MethodNotAllowed.
+    #[tokio::test]
+    async fn anonymous_cannot_manage_the_bucket_policy() {
+        let f = fixture().await;
+        f.set_policy(&policy(&[allow(
+            r#""*""#,
+            r#""s3:*""#,
+            r#"["arn:aws:s3:::b","arn:aws:s3:::b/*"]"#,
+            "",
+        )]))
+        .await;
+        for (op, method) in [
+            ("GetBucketPolicy", Method::GET),
+            ("PutBucketPolicy", Method::PUT),
+            ("DeleteBucketPolicy", Method::DELETE),
+        ] {
+            let err = f
+                .at(op, &path("b", None), None, "/b?policy")
+                .await
+                .unwrap_err();
+            assert_eq!(*err.code(), S3ErrorCode::MethodNotAllowed, "{op} {method}");
+            assert_eq!(
+                err.status_code(),
+                Some(http::StatusCode::METHOD_NOT_ALLOWED),
+                "{op}"
+            );
+        }
+        f.at(
+            "GetBucketPolicyStatus",
+            &path("b", None),
+            None,
+            "/b?policyStatus",
+        )
+        .await
+        .unwrap();
+        f.at(
+            "GetBucketPolicy",
+            &path("b", None),
+            Some(&root()),
+            "/b?policy",
+        )
+        .await
+        .unwrap();
+
+        f.set_policy(&policy(&[allow(
+            r#""*""#,
+            r#""s3:GetObject""#,
+            r#""arn:aws:s3:::b/*""#,
+            "",
+        )]))
+        .await;
+        assert!(denied(
+            f.at("GetBucketPolicy", &path("b", None), None, "/b?policy")
+                .await
+        ));
+    }
+
+    #[tokio::test]
+    async fn anonymous_uploads_need_a_declared_length() {
+        let f = fixture().await;
+        f.set_policy(&policy(&[allow(
+            r#""*""#,
+            r#""s3:PutObject""#,
+            r#""arn:aws:s3:::b/*""#,
+            "",
+        )]))
+        .await;
+        let chunked = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
+            headers
+        };
+        for (op, uri) in [
+            ("PutObject", "/b/k"),
+            ("UploadPart", "/b/k?partNumber=1&uploadId=u"),
+        ] {
+            let result = f
+                .run(
+                    op,
+                    &path("b", Some("k")),
+                    None,
+                    uri,
+                    &chunked(),
+                    &mut peer([10, 0, 0, 9], false),
+                )
+                .await;
+            assert_eq!(
+                code(result),
+                Some(S3ErrorCode::MissingContentLength),
+                "{op}"
+            );
+            f.run(
+                op,
+                &path("b", Some("k")),
+                None,
+                uri,
+                &empty_body(),
+                &mut peer([10, 0, 0, 9], false),
+            )
+            .await
+            .unwrap();
+        }
+        f.run(
+            "PutObject",
+            &path("b", Some("k")),
+            Some(&root()),
+            "/b/k",
+            &chunked(),
+            &mut peer([10, 0, 0, 9], false),
+        )
+        .await
+        .unwrap();
+        f.set_policy(&policy(&[allow(
+            r#""*""#,
+            r#""s3:GetObject""#,
+            r#""arn:aws:s3:::b/*""#,
+            "",
+        )]))
+        .await;
+        assert!(denied(
+            f.run(
+                "PutObject",
+                &path("b", Some("k")),
+                None,
+                "/b/k",
+                &chunked(),
+                &mut peer([10, 0, 0, 9], false)
+            )
+            .await
+        ));
     }
 
     #[tokio::test]

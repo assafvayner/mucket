@@ -1,8 +1,12 @@
+use std::time::Duration;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{RawResponse, Target, case, get_body, put, put_version, versioned_bucket};
 use http::{HeaderMap, Method, StatusCode};
 use mucket_s3::digest_body;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 fn policy(statements: &[String]) -> String {
     format!(
@@ -684,4 +688,188 @@ async fn invalid_query_precedes_authorization() {
         assert_status(resp, status, name);
         assert_eq!(resp.error_code().as_deref(), Some(code), "{name}");
     }
+}
+
+fn public_everything(bucket: &str) -> String {
+    policy(&[format!(
+        r#"{{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::{bucket}","arn:aws:s3:::{bucket}/*"]}}"#
+    )])
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketPolicy.html
+#[tokio::test]
+async fn anonymous_cannot_manage_bucket_policy() {
+    let t = case("anonymous_cannot_manage_bucket_policy").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    let document = public_everything(&bucket);
+    put_policy(&t, &bucket, &document).await;
+    let path = format!("/{bucket}?policy");
+    let before = t.raw().request(Method::GET, &path).send().await;
+    let get = unsigned(&t, Method::GET, &path).await;
+    let put = t
+        .raw()
+        .request(Method::PUT, &path)
+        .body(policy(&[statement(
+            "Deny",
+            r#""s3:*""#,
+            &format!("arn:aws:s3:::{bucket}/*"),
+            "",
+        )]))
+        .unsigned()
+        .send()
+        .await;
+    let delete = unsigned(&t, Method::DELETE, &path).await;
+    let after = t.raw().request(Method::GET, &path).send().await;
+    t.destroy_bucket(&bucket).await;
+
+    for (name, resp) in [("GET", &get), ("PUT", &put), ("DELETE", &delete)] {
+        assert_status(resp, StatusCode::METHOD_NOT_ALLOWED, name);
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("MethodNotAllowed"),
+            "{name}"
+        );
+    }
+    assert_status(&after, StatusCode::OK, "root GET after");
+    assert_eq!(before.body, after.body);
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+#[tokio::test]
+async fn anonymous_response_overrides_are_refused() {
+    let t = case("anonymous_response_overrides_are_refused").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement(
+            "Allow",
+            r#""s3:GetObject""#,
+            &format!("arn:aws:s3:::{bucket}/*"),
+            "",
+        )]),
+    )
+    .await;
+    put(&t, &bucket, "k", b"public").await;
+    let path = format!("/{bucket}/k?response-content-type=text%2Fhtml");
+    let get = unsigned(&t, Method::GET, &path).await;
+    let head = unsigned(&t, Method::HEAD, &path).await;
+    let disposition = unsigned(
+        &t,
+        Method::GET,
+        &format!("/{bucket}/k?response-content-disposition=attachment"),
+    )
+    .await;
+    let plain = unsigned(&t, Method::GET, &format!("/{bucket}/k")).await;
+    let signed = t.raw().request(Method::GET, &path).send().await;
+    t.destroy_bucket(&bucket).await;
+
+    for (name, resp) in [("GET", &get), ("GET disposition", &disposition)] {
+        assert_status(resp, StatusCode::BAD_REQUEST, name);
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("InvalidRequest"),
+            "{name}"
+        );
+    }
+    assert_status(&head, StatusCode::BAD_REQUEST, "HEAD");
+    assert_status(&plain, StatusCode::OK, "GET without overrides");
+    assert_status(&signed, StatusCode::OK, "signed GET");
+    assert_eq!(signed.header("content-type"), Some("text/html"));
+}
+
+/// The status line of an unsigned PUT of `path` framed with `Transfer-Encoding: chunked` and no
+/// `Content-Length`.
+async fn unsigned_transfer_chunked_put(t: &Target, path: &str) -> String {
+    let req = t.raw().request(Method::PUT, path).unsigned().into_http();
+    let host = req.uri().host().expect("endpoint has a host").to_owned();
+    let port = if t.is_aws {
+        80
+    } else {
+        req.uri().port_u16().unwrap_or(80)
+    };
+    let mut head = format!(
+        "PUT {} HTTP/1.1\r\n",
+        req.uri().path_and_query().expect("path").as_str()
+    );
+    for (name, value) in req.headers() {
+        head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
+    }
+    head.push_str("transfer-encoding: chunked\r\nconnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    let mut socket = TcpStream::connect((host.as_str(), port)).await.unwrap();
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut response))
+        .await
+        .expect("no response in time")
+        .unwrap();
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+// unverified: an unsigned PutObject or UploadPart without Content-Length is answered 411 MissingContentLength, as a signed one is
+#[tokio::test]
+async fn anonymous_upload_without_length() {
+    let t = case("anonymous_upload_without_length").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement(
+            "Allow",
+            r#""s3:PutObject""#,
+            &format!("arn:aws:s3:::{bucket}/*"),
+            "",
+        )]),
+    )
+    .await;
+    let upload = t
+        .client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key("mp")
+        .send()
+        .await
+        .unwrap()
+        .upload_id()
+        .unwrap()
+        .to_owned();
+    let put = unsigned_transfer_chunked_put(&t, &format!("/{bucket}/k")).await;
+    let part =
+        unsigned_transfer_chunked_put(&t, &format!("/{bucket}/mp?partNumber=1&uploadId={upload}"))
+            .await;
+    let stored = t.client.head_object().bucket(&bucket).key("k").send().await;
+    let parts = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("mp")
+        .upload_id(&upload)
+        .send()
+        .await
+        .unwrap();
+    t.client
+        .abort_multipart_upload()
+        .bucket(&bucket)
+        .key("mp")
+        .upload_id(&upload)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    for (name, response) in [("PutObject", &put), ("UploadPart", &part)] {
+        assert!(response.starts_with("HTTP/1.1 411"), "{name}: {response}");
+        assert!(
+            response.contains("<Code>MissingContentLength</Code>"),
+            "{name}: {response}"
+        );
+    }
+    assert!(stored.is_err(), "the refused PutObject stored an object");
+    assert!(
+        parts.parts().is_empty(),
+        "the refused UploadPart stored a part"
+    );
 }
