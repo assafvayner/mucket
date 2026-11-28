@@ -2157,6 +2157,11 @@ verified = false
 ops = ["PutBucketWebsite", "HeadObject"]
 verified = false
 
+# unverified: HEAD on the website endpoint answers the status and headers GET does (error pages and redirects included), with an empty body
+[website_head_matches_get]
+ops = ["PutBucketWebsite"]
+verified = false
+
 # unverified: the website endpoint honours If-None-Match (304 with ETag) and Range (206)
 [website_conditionals_and_range]
 ops = ["PutBucketWebsite"]

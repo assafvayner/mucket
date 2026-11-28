@@ -541,6 +541,59 @@ async fn website_methods() {
     assert!(still_there.is_ok(), "{still_there:?}");
 }
 
+// unverified: HEAD on the website endpoint answers the status and headers GET does (error pages and redirects included), with an empty body
+#[tokio::test]
+async fn website_head_matches_get() {
+    let t = case("website_head_matches_get").await;
+    let bucket = site(&t).await;
+    let w = t.website(&bucket);
+    until(&t, || w.get("/a.txt"), status(StatusCode::OK)).await;
+    let mut pairs = Vec::new();
+    for path in ["/missing", "/docs"] {
+        let get = w.get(path).await;
+        let head = w.request(Method::HEAD, path).send().await;
+        pairs.push((path, get, head));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    let comparable = |resp: &RawResponse| {
+        let mut headers: Vec<(String, String)> = resp
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(name.as_str(), "date" | "x-amz-request-id" | "x-amz-id-2")
+            })
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        headers.sort();
+        headers
+    };
+    let [(_, missing, missing_head), (_, docs, docs_head)] = &pairs[..] else {
+        unreachable!()
+    };
+    assert_page(
+        missing,
+        StatusCode::FORBIDDEN,
+        "AccessDenied",
+        "GET /missing",
+    );
+    assert_eq!(docs.status, StatusCode::FOUND, "{}", body(docs));
+    assert_eq!(docs.header("location"), Some("/docs/"));
+    for (path, get, head) in &pairs {
+        assert_eq!(head.status, get.status, "{path}");
+        assert_eq!(comparable(head), comparable(get), "{path}");
+        assert!(head.body.is_empty(), "{path}");
+    }
+    assert!(!missing.body.is_empty());
+    assert_eq!(missing_head.status, StatusCode::FORBIDDEN);
+    assert_eq!(docs_head.header("location"), Some("/docs/"));
+}
+
 // unverified: the website endpoint honours If-None-Match (304 with ETag) and Range (206)
 #[tokio::test]
 async fn website_conditionals_and_range() {
