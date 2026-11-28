@@ -9,6 +9,10 @@ use mucket_store::{
     Store, StoreError, StoreOptions, VersionSelector, WriteCondition,
 };
 
+fn initiator() -> String {
+    "i".to_owned()
+}
+
 const GRACE: Duration = Duration::from_secs(3600);
 const MIB: usize = 1 << 20;
 
@@ -138,7 +142,7 @@ async fn upload_all(
     bodies: &[Vec<u8>],
 ) -> (String, Vec<PartInfo>) {
     let up = s
-        .create_upload(b, key, ObjectMeta::default(), None)
+        .create_upload(b, key, ObjectMeta::default(), None, initiator())
         .await
         .unwrap();
     let mut parts = Vec::new();

@@ -394,7 +394,7 @@ async fn versioning_unsupported_checksums_are_501() {
     assert_eq!(state.status(), None);
 }
 
-// unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors and PutBucketWebsite; Mucket answers 501
+// unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption; Mucket answers 501
 #[tokio::test]
 async fn xml_body_trailer_is_501() {
     let t = case("xml_body_trailer_is_501").await;
@@ -413,6 +413,7 @@ async fn xml_body_trailer_is_501() {
     let public_access_block = "<PublicAccessBlockConfiguration><BlockPublicAcls>false</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>false</BlockPublicPolicy><RestrictPublicBuckets>false</RestrictPublicBuckets></PublicAccessBlockConfiguration>";
     let cors = "<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>";
     let website = "<WebsiteConfiguration><IndexDocument><Suffix>index.html</Suffix></IndexDocument></WebsiteConfiguration>";
+    let encryption = "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault><BucketKeyEnabled>true</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>";
     let mut results = Vec::new();
     for (what, method, path, body) in [
         (
@@ -463,6 +464,12 @@ async fn xml_body_trailer_is_501() {
             format!("/{bucket}?website"),
             website,
         ),
+        (
+            "PutBucketEncryption",
+            Method::PUT,
+            format!("/{bucket}?encryption"),
+            encryption,
+        ),
     ] {
         let resp = t
             .raw()
@@ -504,11 +511,28 @@ async fn xml_body_trailer_is_501() {
         .request(Method::GET, &format!("/{bucket}?website"))
         .send()
         .await;
+    let stored_encryption = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}?encryption"))
+        .send()
+        .await;
     t.destroy_bucket(&bucket).await;
 
     for (what, resp) in results {
         assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", what);
     }
+    assert_eq!(
+        stored_encryption.status,
+        StatusCode::OK,
+        "GetBucketEncryption"
+    );
+    assert!(
+        std::str::from_utf8(&stored_encryption.body)
+            .unwrap()
+            .contains("<BucketKeyEnabled>false</BucketKeyEnabled>"),
+        "encryption changed: {:?}",
+        stored_encryption.body
+    );
     assert_eq!(state.status(), None);
     assert!(tags.is_err(), "{tags:?}");
     assert!(

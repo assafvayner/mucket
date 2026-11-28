@@ -403,6 +403,35 @@ impl Store {
         Ok(())
     }
 
+    pub async fn bucket_encryption(&self, bucket: &Bucket) -> Result<Option<String>, StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        self.inner
+            .db
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT encryption FROM buckets WHERE id = ?1 AND uuid = ?2",
+                    params![bucket_id, uuid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::NoSuchBucket)
+            })
+            .await
+    }
+
+    pub async fn set_bucket_encryption(
+        &self,
+        bucket: &Bucket,
+        encryption: Option<String>,
+    ) -> Result<(), StoreError> {
+        let present = encryption.is_some();
+        self.set_config_column(bucket, "encryption", encryption)
+            .await?;
+        tracing::info!(bucket = %bucket.name, present, "bucket encryption set");
+        Ok(())
+    }
+
     async fn set_config_column(
         &self,
         bucket: &Bucket,

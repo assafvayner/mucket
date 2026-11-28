@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use http::header::HOST;
+use mucket_iam::Caller;
 use mucket_store::{
     Bucket, ChecksumKind, Completion, NewPart, PartInfo, RetriedCompletion, StoreError,
     StoredChecksum, Upload, UploadListQuery, Written,
@@ -13,11 +14,11 @@ use s3s::dto::{
     CommonPrefix, CompleteMultipartUploadInput, CompleteMultipartUploadOutput,
     CreateMultipartUploadInput, CreateMultipartUploadOutput, ETag, Initiator,
     ListMultipartUploadsInput, ListMultipartUploadsOutput, ListPartsInput, ListPartsOutput,
-    MultipartUpload, Owner, Part, UploadPartInput, UploadPartOutput,
+    MultipartUpload, Part, UploadPartInput, UploadPartOutput,
 };
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
-use crate::MucketS3;
+use crate::access::authz;
 use crate::checksum::{self, Algo, HeaderChecksums, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::list_ops::{bucket_owner, parse_encoding, url_encode};
@@ -31,6 +32,7 @@ use crate::unsupported::{
     check_list_multipart_uploads, check_list_parts, check_upload_part,
 };
 use crate::versions::version_header;
+use crate::{MucketS3, OWNER_DISPLAY_NAME};
 
 const MAX_PART_NUMBER: u32 = 10_000;
 pub(crate) const MAX_PARTS: i32 = 1000;
@@ -50,6 +52,7 @@ pub(crate) async fn create_multipart_upload(
     s3: &MucketS3,
     req: S3Request<CreateMultipartUploadInput>,
 ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
+    let initiator = initiator_id(s3, authz(&req)?.caller());
     let mut input = req.input;
     check_create_multipart_upload(&input)?;
     website_redirect(input.website_redirect_location.as_deref())?;
@@ -79,6 +82,7 @@ pub(crate) async fn create_multipart_upload(
             &input.key,
             meta,
             checksum.map(|(algo, kind)| (algo.s3_name().to_owned(), kind)),
+            initiator,
         )
         .await
         .map_err(to_s3_error)?;
@@ -92,6 +96,24 @@ pub(crate) async fn create_multipart_upload(
         checksum_type: checksum.map(|(_, kind)| ChecksumType::from_static(kind.as_str())),
         ..Default::default()
     }))
+}
+
+/// The `Initiator` ID recorded for an upload `caller` creates: the account's canonical id for
+/// root and anonymous callers, else the caller's ARN.
+fn initiator_id(s3: &MucketS3, caller: &Caller) -> String {
+    caller
+        .arn(&s3.account_id)
+        .filter(|_| *caller != Caller::Root)
+        .unwrap_or_else(|| s3.owner_id.clone())
+}
+
+/// The account reports as the bucket owner does; an IAM principal has no display name.
+fn reported_initiator(s3: &MucketS3, id: String) -> Initiator {
+    let display_name = (id == s3.owner_id).then(|| OWNER_DISPLAY_NAME.to_owned());
+    Initiator {
+        id: Some(id),
+        display_name,
+    }
 }
 
 pub(crate) fn valid_part_number(n: i32) -> S3Result<u32> {
@@ -257,10 +279,7 @@ pub(crate) async fn list_parts(
             .checksum
             .as_ref()
             .map(|(_, kind)| ChecksumType::from_static(kind.as_str())),
-        initiator: Some(Initiator {
-            display_name: owner.display_name.clone(),
-            id: owner.id.clone(),
-        }),
+        initiator: Some(reported_initiator(s3, upload.initiator.clone())),
         owner: Some(owner),
         storage_class: Some(reported_storage_class(upload.meta.storage_class.as_deref())),
         parts: Some(
@@ -273,7 +292,8 @@ pub(crate) async fn list_parts(
     }))
 }
 
-fn listed_upload(upload: Upload, encode: bool, owner: Owner) -> MultipartUpload {
+fn listed_upload(s3: &MucketS3, upload: Upload, encode: bool) -> MultipartUpload {
+    let owner = bucket_owner(s3);
     MultipartUpload {
         checksum_algorithm: upload
             .checksum
@@ -284,10 +304,7 @@ fn listed_upload(upload: Upload, encode: bool, owner: Owner) -> MultipartUpload 
             .as_ref()
             .map(|(_, kind)| ChecksumType::from(kind.as_str().to_owned())),
         initiated: Some(whole_seconds(upload.initiated)),
-        initiator: Some(Initiator {
-            display_name: owner.display_name.clone(),
-            id: owner.id.clone(),
-        }),
+        initiator: Some(reported_initiator(s3, upload.initiator)),
         key: Some(if encode {
             url_encode(&upload.key)
         } else {
@@ -345,7 +362,7 @@ pub(crate) async fn list_multipart_uploads(
         uploads: Some(
             page.uploads
                 .into_iter()
-                .map(|u| listed_upload(u, encode, bucket_owner(s3)))
+                .map(|u| listed_upload(s3, u, encode))
                 .collect(),
         ),
         common_prefixes: Some(

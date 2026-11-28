@@ -1127,11 +1127,11 @@ ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
 deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
-# unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors and PutBucketWebsite; Mucket answers 501
+# unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption; Mucket answers 501
 [xml_body_trailer_is_501]
-ops = ["PutBucketVersioning", "PutBucketTagging", "PutObjectTagging", "DeleteObjects", "GetBucketVersioning", "GetBucketTagging", "GetObjectTagging", "PutObject", "HeadObject", "PutBucketPolicy", "GetBucketPolicy", "PutPublicAccessBlock", "GetPublicAccessBlock", "PutBucketCors", "GetBucketCors", "PutBucketWebsite", "GetBucketWebsite"]
+ops = ["PutBucketVersioning", "PutBucketTagging", "PutObjectTagging", "DeleteObjects", "GetBucketVersioning", "GetBucketTagging", "GetObjectTagging", "PutObject", "HeadObject", "PutBucketPolicy", "GetBucketPolicy", "PutPublicAccessBlock", "GetPublicAccessBlock", "PutBucketCors", "GetBucketCors", "PutBucketWebsite", "GetBucketWebsite", "PutBucketEncryption", "GetBucketEncryption"]
 verified = false
-deviation = "xml-body-trailer-unsupported: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors and PutBucketWebsite (trailing checksums on XML request bodies are not implemented); S3 behavior unverified"
+deviation = "xml-body-trailer-unsupported: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption (trailing checksums on XML request bodies are not implemented); S3 behavior unverified"
 
 # unverified: no x-amz-version-id in a never-versioned bucket; x-amz-version-id: null on a Suspended PUT
 [put_returns_version_ids_per_state]
@@ -1795,15 +1795,15 @@ verified = false
 deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html
+# unverified: an assumed-role session's upload reports the session's assumed-role ARN as the Initiator ID (the page documents the IAM user ARN only); a root upload reports the account's canonical id as Initiator and Owner
 [multipart_initiator]
 ops = ["CreateMultipartUpload", "ListParts", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
-deviation = "multipart-initiator-is-owner: Mucket reports the bucket owner as the Initiator of every multipart upload in ListParts and ListMultipartUploads; S3 reports the principal that created the upload (an IAM user's or assumed role's ARN as its ID)"
 
-[multipart_initiator_current_behavior]
-ops = ["CreateMultipartUpload", "ListParts", "ListMultipartUploads", "AbortMultipartUpload"]
+# unverified: an anonymous caller's upload (allowed by a bucket policy naming "*") reports the bucket owner's canonical id as its Initiator ID
+[multipart_initiator_anonymous]
+ops = ["CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
 verified = false
-deviation = "multipart-initiator-is-owner: Mucket reports the bucket owner as the Initiator of every multipart upload in ListParts and ListMultipartUploads; S3 reports the principal that created the upload (an IAM user's or assumed role's ARN as its ID)"
 
 # unverified: one allow row and one deny row per operation class and principal (IAM user, assumed-role session, anonymous through a bucket policy naming "*"); anonymous GetBucketPolicyStatus, Put/DeletePublicAccessBlock and object-version tagging follow a "*" grant (only the three bucket-policy actions answer 405 outside the account); GetObjectAttributes with a versionId needs s3:GetObjectVersion + s3:GetObjectVersionAttributes; aws:SecureTransport is false over plain HTTP; NotPrincipal listing a user and the account ARN exempts that user only; anonymous ListParts and AbortMultipartUpload need their own actions
 [authorization_matrix]
@@ -2227,3 +2227,50 @@ deviation = "website-bare-endpoint: Mucket answers 404 NoSuchBucket for a websit
 ops = []
 verified = false
 deviation = "website-bare-endpoint: Mucket answers 404 NoSuchBucket for a website request whose Host is the bare website domain; AWS redirects it to its product page"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketEncryption.html
+[fresh_bucket_reports_sse_s3]
+ops = ["GetBucketEncryption"]
+verified = false
+
+# unverified: a new bucket reports SSE-C as blocked (announced for April 2026; no recording)
+[fresh_bucket_blocks_sse_c]
+ops = ["GetBucketEncryption"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_api.snapshot.json
+[bucket_encryption_round_trip]
+ops = ["PutBucketEncryption", "GetBucketEncryption", "DeleteBucketEncryption"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_api.snapshot.json
+[put_bucket_encryption_validation]
+ops = ["PutBucketEncryption", "GetBucketEncryption"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketEncryption.html
+[put_bucket_encryption_applies_kms]
+ops = ["PutBucketEncryption", "GetBucketEncryption"]
+verified = false
+deviation = "bucket-encryption-sse-s3-only: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256 or an EncryptionType other than SSE-C; AWS applies them"
+
+# unverified: an SSEAlgorithm other than AES256 (aws:kms, aws:kms:dsse, aws:fsx, aws:backup, unknown values) and an EncryptionType other than SSE-C answer 501 NotImplemented and store nothing
+[put_bucket_encryption_kms_current_behavior]
+ops = ["PutBucketEncryption", "GetBucketEncryption"]
+verified = false
+deviation = "bucket-encryption-sse-s3-only: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256 or an EncryptionType other than SSE-C; AWS applies them"
+
+# source: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html
+[bucket_encryption_needs_permission]
+ops = ["GetBucketEncryption", "PutBucketEncryption", "DeleteBucketEncryption"]
+verified = false
+
+# unverified: BucketKeyEnabled does not change object responses for SSE-S3
+[objects_report_sse_s3_whatever_the_bucket_says]
+ops = ["PutBucketEncryption", "PutObject", "HeadObject"]
+verified = false
+
+# unverified: a PutBucketEncryption body over 4,096 bytes is refused before it is read and stores nothing (plan cap)
+[oversized_encryption_body_stores_nothing]
+ops = ["PutBucketEncryption", "GetBucketEncryption"]
+verified = false

@@ -313,7 +313,7 @@ Known deviations at design time:
 9. `ListObjectVersions` returns every `DeleteMarker` element before every `Version` element (s3s serialization); S3 interleaves them. SDK clients see no difference.
 10. Policies are returned in a canonical re-serialized form, not the bytes that were put.
 11. An unsigned upload with an aws-chunked body is refused (`501`), not decoded.
-12. XML and JSON request bodies are capped per operation (PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, CreateBucket 4,096; PutObjectTagging 16,384; PutBucketTagging and PutBucketCors 65,536; PutBucketWebsite 131,072; DeleteObjects 8 MiB; others 20 MiB) and the capped operations need `Content-Length`.
+12. XML and JSON request bodies are capped per operation (PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, PutBucketEncryption, CreateBucket 4,096; PutObjectTagging 16,384; PutBucketTagging and PutBucketCors 65,536; PutBucketWebsite 131,072; DeleteObjects 8 MiB; others 20 MiB) and the capped operations need `Content-Length`.
 13. Access-key secrets and the secrets of temporary credentials are stored unencrypted in the data dir (SigV4 needs them); protect it like a credentials file.
 14. POST forms: a field for a documented feature Mucket does not implement answers `501` (`post-unsupported-fields`); a `multipart/form-data` POST to an object URL answers `405` (`form-data-post-to-object`).
 15. The bare website domain is `NoSuchBucket`, not a redirect (`website-bare-endpoint`); `NoSuchCORSConfiguration` and `NoSuchWebsiteConfiguration` bodies lack `BucketName` (`config-error-bucket-name`).

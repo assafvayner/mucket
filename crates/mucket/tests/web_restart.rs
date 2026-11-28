@@ -16,7 +16,9 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
     BucketVersioningStatus, Condition, CorsConfiguration, CorsRule, ErrorDocument, IndexDocument,
-    Redirect, RoutingRule, VersioningConfiguration, WebsiteConfiguration,
+    Redirect, RoutingRule, ServerSideEncryption, ServerSideEncryptionByDefault,
+    ServerSideEncryptionConfiguration, ServerSideEncryptionRule, VersioningConfiguration,
+    WebsiteConfiguration,
 };
 use common::Mucket;
 use mucket_store::{Store, StoreOptions};
@@ -1187,4 +1189,72 @@ async fn corrupt_stored_documents_after_restart() {
     assert_eq!(allowed.status_line, "HTTP/1.1 200 OK", "{}", allowed.head);
     drop(client);
     stop(second, Signal::SIGTERM).await;
+}
+
+async fn put_encryption(client: &Client, bucket: &str, bucket_key: bool) {
+    let rule = ServerSideEncryptionRule::builder()
+        .apply_server_side_encryption_by_default(
+            ServerSideEncryptionByDefault::builder()
+                .sse_algorithm(ServerSideEncryption::Aes256)
+                .build()
+                .unwrap(),
+        )
+        .bucket_key_enabled(bucket_key)
+        .build();
+    client
+        .put_bucket_encryption()
+        .bucket(bucket)
+        .server_side_encryption_configuration(
+            ServerSideEncryptionConfiguration::builder()
+                .rules(rule)
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+}
+
+async fn bucket_key_enabled(client: &Client, bucket: &str) -> Option<bool> {
+    let out = client
+        .get_bucket_encryption()
+        .bucket(bucket)
+        .send()
+        .await
+        .unwrap();
+    let rules = out.server_side_encryption_configuration().unwrap().rules();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        rules[0]
+            .apply_server_side_encryption_by_default()
+            .map(|d| d.sse_algorithm()),
+        Some(&ServerSideEncryption::Aes256)
+    );
+    rules[0].bucket_key_enabled()
+}
+
+/// A PutBucketEncryption on `enc-a` and a Put then DeleteBucketEncryption on `enc-b`, each acknowledged
+/// right before a SIGKILL, hold after the restart.
+#[tokio::test]
+async fn bucket_encryption_survives_sigkill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = Site::new(tmp.path().join("data"));
+    let server = site.start(tmp.path(), "start").await;
+    let client = site.client();
+    for bucket in ["enc-a", "enc-b"] {
+        client.create_bucket().bucket(bucket).send().await.unwrap();
+    }
+    put_encryption(&client, "enc-a", true).await;
+    put_encryption(&client, "enc-b", true).await;
+    client
+        .delete_bucket_encryption()
+        .bucket("enc-b")
+        .send()
+        .await
+        .unwrap();
+    let server = restart(&site, server, Signal::SIGKILL, tmp.path(), "after-kill").await;
+    assert_eq!(bucket_key_enabled(&client, "enc-a").await, Some(true));
+    assert_eq!(bucket_key_enabled(&client, "enc-b").await, Some(false));
+    drop(client);
+    stop(server, Signal::SIGTERM).await;
 }

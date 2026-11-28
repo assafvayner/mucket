@@ -19,7 +19,8 @@ CREATE TABLE buckets (
   policy TEXT,
   public_access_block INTEGER,
   cors TEXT,
-  website TEXT
+  website TEXT,
+  encryption TEXT
 );
 CREATE TABLE versions (
   bucket_id INTEGER NOT NULL REFERENCES buckets(id),
@@ -70,7 +71,8 @@ CREATE TABLE uploads (
   tags TEXT NOT NULL,
   storage_class TEXT,
   checksum_algo TEXT,
-  checksum_type TEXT
+  checksum_type TEXT,
+  initiator TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX uploads_by_key ON uploads (bucket_id, key, upload_id);
 CREATE TABLE parts (

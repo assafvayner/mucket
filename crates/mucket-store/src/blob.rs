@@ -474,8 +474,8 @@ mod tests {
         conn.execute_batch(SCHEMA).unwrap();
         conn.execute_batch(
             "INSERT INTO buckets (id, uuid, name, created_ms) VALUES (1, 'u', 'b', 0);
-             INSERT INTO uploads (upload_id, bucket_id, key, initiated_ms, headers, user_meta, tags)
-               VALUES ('up', 1, x'6b', 0, '{}', '{}', '{}');
+             INSERT INTO uploads (upload_id, bucket_id, key, initiated_ms, headers, user_meta, tags,
+               initiator) VALUES ('up', 1, x'6b', 0, '{}', '{}', '{}', 'i');
              INSERT INTO parts (upload_id, part_number, size, etag, blob_id, last_modified_ms,
                crc64nvme) VALUES ('up', 1, 0, '', 'p1', 0, '');",
         )

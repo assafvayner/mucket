@@ -579,7 +579,7 @@ mod tests {
 
     async fn multipart(store: &Store, bucket: &Bucket, key: &str, bodies: &[Vec<u8>]) {
         let upload = store
-            .create_upload(bucket, key, ObjectMeta::default(), None)
+            .create_upload(bucket, key, ObjectMeta::default(), None, "i".to_owned())
             .await
             .unwrap();
         let mut parts = Vec::new();

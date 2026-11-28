@@ -2149,23 +2149,19 @@ async fn copy_of_missing_source_hides_absence() {
     assert_eq!(shown, Err((Some(404), Some("NoSuchKey".to_owned()))));
 }
 
-/// `Initiator` and `Owner` IDs of the upload a user creates, as ListParts and
+/// `Initiator` and `Owner` IDs of an upload `s3` creates in `bucket`, as ListParts and
 /// ListMultipartUploads report them to root.
-async fn initiator_of_user_upload(t: &Target) -> (String, [(Option<String>, Option<String>); 2]) {
-    let bucket = t.fresh_bucket().await;
-    let user = t.fresh_user().await;
-    t.put_user_policy(
-        &user.name,
-        &allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{bucket}/*")),
-    )
-    .await;
-    let s3 = t.s3_as(&user.creds);
+async fn initiator_of_upload(
+    t: &Target,
+    bucket: &str,
+    s3: &aws_sdk_s3::Client,
+) -> [(Option<String>, Option<String>); 2] {
     let upload = settled(
         t,
         || async {
             s3_outcome(
                 s3.create_multipart_upload()
-                    .bucket(&bucket)
+                    .bucket(bucket)
                     .key("mp")
                     .send()
                     .await,
@@ -2174,14 +2170,14 @@ async fn initiator_of_user_upload(t: &Target) -> (String, [(Option<String>, Opti
         Result::is_ok,
     )
     .await
-    .expect("CreateMultipartUpload as the user")
+    .expect("CreateMultipartUpload")
     .upload_id()
     .unwrap()
     .to_owned();
     let parts = t
         .client
         .list_parts()
-        .bucket(&bucket)
+        .bucket(bucket)
         .key("mp")
         .upload_id(&upload)
         .send()
@@ -2190,7 +2186,7 @@ async fn initiator_of_user_upload(t: &Target) -> (String, [(Option<String>, Opti
     let uploads = t
         .client
         .list_multipart_uploads()
-        .bucket(&bucket)
+        .bucket(bucket)
         .send()
         .await
         .unwrap();
@@ -2202,49 +2198,128 @@ async fn initiator_of_user_upload(t: &Target) -> (String, [(Option<String>, Opti
         .clone();
     t.client
         .abort_multipart_upload()
-        .bucket(&bucket)
+        .bucket(bucket)
         .key("mp")
         .upload_id(&upload)
         .send()
         .await
         .unwrap();
-    t.destroy_bucket(&bucket).await;
-    t.destroy_user(&user.name).await;
     let id = |p: Option<&aws_sdk_s3::types::Initiator>| p.and_then(|p| p.id()).map(str::to_owned);
     let owner = |p: Option<&aws_sdk_s3::types::Owner>| p.and_then(|p| p.id()).map(str::to_owned);
-    (
-        user.name,
-        [
-            (id(parts.initiator()), owner(parts.owner())),
-            (id(listed.initiator()), owner(listed.owner())),
-        ],
-    )
+    [
+        (id(parts.initiator()), owner(parts.owner())),
+        (id(listed.initiator()), owner(listed.owner())),
+    ]
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html
+// unverified: an assumed-role session's upload reports the session's assumed-role ARN as the
+// Initiator ID (the page documents the IAM user ARN only)
 #[tokio::test]
 async fn multipart_initiator() {
     let t = case("multipart_initiator").await;
-    if !t.is_aws {
-        return;
+    let bucket = t.fresh_bucket().await;
+    let user = t.fresh_user().await;
+    let put = allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{bucket}/*"));
+    let role = t
+        .fresh_role(&format!(
+            r#"{{"Effect":"Allow","Principal":{{"AWS":"{}"}},"Action":"sts:AssumeRole"}}"#,
+            user_arn(&t, &user.name)
+        ))
+        .await;
+    t.put_role_policy(&role, &put).await;
+    t.put_user_policy(
+        &user.name,
+        &format!(
+            r#"{put},{{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"{}"}}"#,
+            t.role_arn(&role)
+        ),
+    )
+    .await;
+    let session = t
+        .settle(|| t.assume_role(&user.creds, &role, "mp-session", None))
+        .await
+        .expect("AssumeRole");
+    let by_user = initiator_of_upload(&t, &bucket, &t.s3_as(&user.creds)).await;
+    let by_session = initiator_of_upload(&t, &bucket, &t.s3_as(&session)).await;
+    let by_root = initiator_of_upload(&t, &bucket, &t.client).await;
+    t.destroy_bucket(&bucket).await;
+    t.destroy_role(&role).await;
+    t.destroy_user(&user.name).await;
+
+    let session_arn = format!(
+        "arn:aws:sts::{}:assumed-role/{role}/mp-session",
+        t.account_id
+    );
+    let (_, root_owner) = by_root[0].clone();
+    assert!(root_owner.is_some());
+    for (initiator, owner) in by_root {
+        assert_eq!(initiator, root_owner, "root upload");
+        assert_eq!(owner, root_owner);
     }
-    let (name, reported) = initiator_of_user_upload(&t).await;
-    let arn = user_arn(&t, &name);
-    for (initiator, _) in reported {
-        assert_eq!(initiator.as_deref(), Some(arn.as_str()));
+    for (initiator, owner) in by_user {
+        assert_eq!(
+            initiator.as_deref(),
+            Some(user_arn(&t, &user.name).as_str())
+        );
+        assert_eq!(owner, root_owner, "user upload owner");
+    }
+    for (initiator, owner) in by_session {
+        assert_eq!(initiator.as_deref(), Some(session_arn.as_str()));
+        assert_eq!(owner, root_owner, "session upload owner");
     }
 }
 
-// Mucket only: deviation multipart-initiator-is-owner.
+// unverified: an anonymous caller's upload (allowed by a bucket policy naming "*") reports the
+// bucket owner's canonical id as its Initiator ID
 #[tokio::test]
-async fn multipart_initiator_current_behavior() {
-    let t = case("multipart_initiator_current_behavior").await;
-    if t.is_aws {
-        return;
+async fn multipart_initiator_anonymous() {
+    let t = case("multipart_initiator_anonymous").await;
+    let bucket = t.fresh_bucket().await;
+    t.public_read(&bucket, &["s3:PutObject"]).await;
+    let created = until(
+        &t,
+        || {
+            t.raw()
+                .request(Method::POST, &format!("/{bucket}/mp?uploads"))
+                .unsigned()
+        },
+        is(StatusCode::OK),
+    )
+    .await;
+    let upload = String::from_utf8_lossy(&created.body)
+        .split("<UploadId>")
+        .nth(1)
+        .and_then(|rest| rest.split("</UploadId>").next())
+        .map(str::to_owned);
+    let parts = match &upload {
+        Some(id) => Some(
+            t.client
+                .list_parts()
+                .bucket(&bucket)
+                .key("mp")
+                .upload_id(id)
+                .send()
+                .await
+                .unwrap(),
+        ),
+        None => None,
+    };
+    if let Some(id) = &upload {
+        t.client
+            .abort_multipart_upload()
+            .bucket(&bucket)
+            .key("mp")
+            .upload_id(id)
+            .send()
+            .await
+            .unwrap();
     }
-    let (_, reported) = initiator_of_user_upload(&t).await;
-    for (initiator, owner) in reported {
-        assert!(initiator.is_some());
-        assert_eq!(initiator, owner);
-    }
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(created.status, StatusCode::OK, "{:?}", created.body);
+    let parts = parts.expect("upload id in the answer");
+    let owner = parts.owner().and_then(|o| o.id());
+    assert!(owner.is_some());
+    assert_eq!(parts.initiator().and_then(|i| i.id()), owner);
 }

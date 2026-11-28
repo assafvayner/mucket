@@ -68,6 +68,11 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     row("DeleteBucket", Scope::Bucket, &["s3:DeleteBucket"]),
     row("DeleteBucketCors", Scope::Bucket, &["s3:PutBucketCORS"]),
     row(
+        "DeleteBucketEncryption",
+        Scope::Bucket,
+        &["s3:PutEncryptionConfiguration"],
+    ),
+    row(
         "DeleteBucketPolicy",
         Scope::Bucket,
         &["s3:DeleteBucketPolicy"],
@@ -102,6 +107,11 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         &["s3:PutBucketPublicAccessBlock"],
     ),
     row("GetBucketCors", Scope::Bucket, &["s3:GetBucketCORS"]),
+    row(
+        "GetBucketEncryption",
+        Scope::Bucket,
+        &["s3:GetEncryptionConfiguration"],
+    ),
     row(
         "GetBucketLocation",
         Scope::Bucket,
@@ -157,6 +167,11 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     row("ListParts", Scope::Object, &["s3:ListMultipartUploadParts"]),
     tagged("PostObject"),
     row("PutBucketCors", Scope::Bucket, &["s3:PutBucketCORS"]),
+    row(
+        "PutBucketEncryption",
+        Scope::Bucket,
+        &["s3:PutEncryptionConfiguration"],
+    ),
     row("PutBucketPolicy", Scope::Bucket, &["s3:PutBucketPolicy"]),
     row("PutBucketTagging", Scope::Bucket, &["s3:PutBucketTagging"]),
     row(
@@ -418,6 +433,12 @@ mod tests {
             ("DeleteBucket", Bucket, &["s3:DeleteBucket"], &[]),
             ("DeleteBucketCors", Bucket, &["s3:PutBucketCORS"], &[]),
             (
+                "DeleteBucketEncryption",
+                Bucket,
+                &["s3:PutEncryptionConfiguration"],
+                &[],
+            ),
+            (
                 "DeleteBucketPolicy",
                 Bucket,
                 &["s3:DeleteBucketPolicy"],
@@ -450,6 +471,12 @@ mod tests {
                 &[],
             ),
             ("GetBucketCors", Bucket, &["s3:GetBucketCORS"], &[]),
+            (
+                "GetBucketEncryption",
+                Bucket,
+                &["s3:GetEncryptionConfiguration"],
+                &[],
+            ),
             ("GetBucketLocation", Bucket, &["s3:GetBucketLocation"], &[]),
             ("GetBucketPolicy", Bucket, &["s3:GetBucketPolicy"], &[]),
             (
@@ -505,6 +532,12 @@ mod tests {
             ("ListParts", Object, &["s3:ListMultipartUploadParts"], &[]),
             ("PostObject", Object, PUT, &[]),
             ("PutBucketCors", Bucket, &["s3:PutBucketCORS"], &[]),
+            (
+                "PutBucketEncryption",
+                Bucket,
+                &["s3:PutEncryptionConfiguration"],
+                &[],
+            ),
             ("PutBucketPolicy", Bucket, &["s3:PutBucketPolicy"], &[]),
             ("PutBucketTagging", Bucket, &["s3:PutBucketTagging"], &[]),
             (

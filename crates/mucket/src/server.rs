@@ -693,7 +693,8 @@ fn needs_body_digest(method: &Method, uri: &Uri, vh_bucket: Option<&str>) -> boo
                     || has_key("policy")
                     || has_key("publicAccessBlock")
                     || has_key("cors")
-                    || has_key("website"))
+                    || has_key("website")
+                    || has_key("encryption"))
                     && is_bucket_path(uri, vh_bucket))
         }
         Method::POST => has_key("delete"),
@@ -1168,6 +1169,22 @@ mod tests {
         assert!(!needs_body_digest(
             &Method::DELETE,
             &uri("/b?website"),
+            None
+        ));
+        assert!(needs_body_digest(&Method::PUT, &uri("/b?encryption"), None));
+        assert!(!needs_body_digest(
+            &Method::GET,
+            &uri("/b?encryption"),
+            None
+        ));
+        assert!(!needs_body_digest(
+            &Method::DELETE,
+            &uri("/b?encryption"),
+            None
+        ));
+        assert!(!needs_body_digest(
+            &Method::PUT,
+            &uri("/b/k?encryption"),
             None
         ));
     }

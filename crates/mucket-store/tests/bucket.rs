@@ -399,3 +399,38 @@ async fn reopen_preserves_bucket_configs() {
         Some(website)
     );
 }
+
+#[tokio::test]
+async fn encryption_document_round_trips_and_survives_reopen() {
+    let d = tempfile::tempdir().unwrap();
+    let doc = r#"{"bucket_key_enabled":true}"#.to_owned();
+    {
+        let s = open(d.path());
+        let b = s.create_bucket("b").await.unwrap();
+        assert_eq!(s.bucket_encryption(&b).await.unwrap(), None);
+        s.set_bucket_encryption(&b, Some(doc.clone()))
+            .await
+            .unwrap();
+        assert_eq!(s.bucket_encryption(&b).await.unwrap(), Some(doc.clone()));
+    }
+    let s = open(d.path());
+    let b = s.get_bucket("b").await.unwrap();
+    assert_eq!(s.bucket_encryption(&b).await.unwrap(), Some(doc.clone()));
+    s.set_bucket_encryption(&b, None).await.unwrap();
+    assert_eq!(s.bucket_encryption(&b).await.unwrap(), None);
+
+    s.set_bucket_encryption(&b, Some(doc.clone()))
+        .await
+        .unwrap();
+    s.delete_bucket("b").await.unwrap();
+    let new = s.create_bucket("b").await.unwrap();
+    assert!(matches!(
+        s.bucket_encryption(&b).await,
+        Err(StoreError::NoSuchBucket)
+    ));
+    assert!(matches!(
+        s.set_bucket_encryption(&b, Some(doc)).await,
+        Err(StoreError::NoSuchBucket)
+    ));
+    assert_eq!(s.bucket_encryption(&new).await.unwrap(), None);
+}

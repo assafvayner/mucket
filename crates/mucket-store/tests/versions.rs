@@ -11,6 +11,10 @@ use mucket_store::{
     StoreOptions, VersionListQuery, VersionSelector, Versioning, WriteCondition,
 };
 
+fn initiator() -> String {
+    "i".to_owned()
+}
+
 const GRACE: Duration = Duration::from_secs(3600);
 
 fn open(dir: &Path) -> Store {
@@ -1173,7 +1177,7 @@ async fn upload_part_unlinks_its_blob_only_before_commit() {
     let s = open_with_grace(dir);
     let b = bucket(&s, Versioning::Enabled).await;
     let up = s
-        .create_upload(&b, "k", ObjectMeta::default(), None)
+        .create_upload(&b, "k", ObjectMeta::default(), None, initiator())
         .await
         .unwrap();
     let part = |bytes: &'static [u8]| {
@@ -1260,7 +1264,7 @@ async fn writes_report_the_versioning_state_of_their_transaction() {
     assert_eq!(written.version.version_id, "null");
 
     let up = s
-        .create_upload(&stale, "m", ObjectMeta::default(), None)
+        .create_upload(&stale, "m", ObjectMeta::default(), None, initiator())
         .await
         .unwrap();
     let mut w = s.begin_blob().await.unwrap();

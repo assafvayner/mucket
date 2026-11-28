@@ -4,16 +4,17 @@
 
 ## Verification status
 
-- Conformance cases: 453
+- Conformance cases: 462
 - Verified against AWS S3: 0
-- Not yet verified: 453
-- Expectation from a cited source (`# source:`): 171
-- Expectation chosen while planning (`# unverified:`): 157
-- No annotation: 125
+- Not yet verified: 462
+- Expectation from a cited source (`# source:`): 176
+- Expectation chosen while planning (`# unverified:`): 162
+- No annotation: 124
 
 ## Behaviour that differs from AWS S3
 
 - `anonymous-streaming-upload-unsupported`: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload (2 cases)
+- `bucket-encryption-sse-s3-only`: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256 or an EncryptionType other than SSE-C; AWS applies them (2 cases)
 - `bucket-policy-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-confirm-remove-self-bucket-access on PutBucketPolicy; AWS applies it (1 case)
 - `checksum-extra-algorithms`: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified (5 cases)
 - `complete-if-none-match-after-delete`: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted (2 cases)
@@ -33,7 +34,6 @@
 - `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them (2 cases)
 - `list-versions-xml-order`: s3s serializes every DeleteMarker element before every Version element in ListObjectVersions; S3 interleaves them in key order, newest first (SDK clients parse them into separate lists and see no difference) (2 cases)
 - `meta-repeated`: Mucket answers 400 InvalidRequest when an x-amz-meta-* header appears more than once and stores nothing; S3 is believed to join the values with a comma (S3 behavior unverified) (1 case)
-- `multipart-initiator-is-owner`: Mucket reports the bucket owner as the Initiator of every multipart upload in ListParts and ListMultipartUploads; S3 reports the principal that created the upload (an IAM user's or assumed role's ARN as its ID) (2 cases)
 - `multipart-unsupported-inputs`: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer; AWS applies them (1 case)
 - `object-attributes-unsupported-inputs`: Mucket answers 501 NotImplemented for SSE-C and x-amz-request-payer on GetObjectAttributes; AWS applies them (1 case)
 - `policy-canonical-form`: Mucket returns bucket, user, role and trust policies re-serialized in a canonical compact form with principals as ARNs, not the bytes that were put; AWS's exact normalization is unverified (1 case)
@@ -48,14 +48,14 @@
 - `unsupported-operations`: Mucket answers 501 NotImplemented for operations it does not implement (1 case)
 - `versioning-unsupported-inputs`: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented); AWS applies them (1 case)
 - `website-bare-endpoint`: Mucket answers 404 NoSuchBucket for a website request whose Host is the bare website domain; AWS redirects it to its product page (2 cases)
-- `xml-body-trailer-unsupported`: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors and PutBucketWebsite (trailing checksums on XML request bodies are not implemented); S3 behavior unverified (1 case)
+- `xml-body-trailer-unsupported`: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption (trailing checksums on XML request bodies are not implemented); S3 behavior unverified (1 case)
 
 ## By design
 
 - `no-throttling`: Mucket is strongly consistent and never answers SlowDown or applies request-rate limits; AWS throttles
 - `secrets-unencrypted`: Mucket stores the secret keys of access keys and of temporary (session) credentials unencrypted in meta.sqlite in the data directory, a file with mode 0600, because SigV4 verification needs the secret itself; protect the data directory like a credentials file
 - `single-account-region`: Mucket has one account and one region; there is no cross-account or cross-region behaviour
-- `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketTagging and PutBucketCors 65,536 bytes each; PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB; every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read, and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies
+- `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, PutBucketEncryption and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketTagging and PutBucketCors 65,536 bytes each; PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB; every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read, and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies
 
 ## Container image relaxations
 
@@ -63,14 +63,14 @@
 
 ## Operations
 
-### Implemented (44)
+### Implemented (47)
 
-AbortMultipartUpload, CompleteMultipartUpload, CopyObject, CreateBucket, CreateMultipartUpload, DeleteBucket, DeleteBucketCors, DeleteBucketPolicy, DeleteBucketTagging, DeleteBucketWebsite, DeleteObject, DeleteObjectTagging, DeleteObjects, DeletePublicAccessBlock, GetBucketCors, GetBucketLocation, GetBucketPolicy, GetBucketPolicyStatus, GetBucketTagging, GetBucketVersioning, GetBucketWebsite, GetObject, GetObjectAttributes, GetObjectTagging, GetPublicAccessBlock, HeadBucket, HeadObject, ListBuckets, ListMultipartUploads, ListObjectVersions, ListObjects, ListObjectsV2, ListParts, PostObject, PutBucketCors, PutBucketPolicy, PutBucketTagging, PutBucketVersioning, PutBucketWebsite, PutObject, PutObjectTagging, PutPublicAccessBlock, UploadPart, UploadPartCopy
+AbortMultipartUpload, CompleteMultipartUpload, CopyObject, CreateBucket, CreateMultipartUpload, DeleteBucket, DeleteBucketCors, DeleteBucketEncryption, DeleteBucketPolicy, DeleteBucketTagging, DeleteBucketWebsite, DeleteObject, DeleteObjectTagging, DeleteObjects, DeletePublicAccessBlock, GetBucketCors, GetBucketEncryption, GetBucketLocation, GetBucketPolicy, GetBucketPolicyStatus, GetBucketTagging, GetBucketVersioning, GetBucketWebsite, GetObject, GetObjectAttributes, GetObjectTagging, GetPublicAccessBlock, HeadBucket, HeadObject, ListBuckets, ListMultipartUploads, ListObjectVersions, ListObjects, ListObjectsV2, ListParts, PostObject, PutBucketCors, PutBucketEncryption, PutBucketPolicy, PutBucketTagging, PutBucketVersioning, PutBucketWebsite, PutObject, PutObjectTagging, PutPublicAccessBlock, UploadPart, UploadPartCopy
 
 ### Stubbed with a fresh bucket's answer (0)
 
 None.
 
-### Not implemented, `501 NotImplemented` (70)
+### Not implemented, `501 NotImplemented` (67)
 
-CreateBucketMetadataConfiguration, CreateBucketMetadataTableConfiguration, CreateSession, DeleteBucketAnalyticsConfiguration, DeleteBucketEncryption, DeleteBucketIntelligentTieringConfiguration, DeleteBucketInventoryConfiguration, DeleteBucketLifecycle, DeleteBucketMetadataConfiguration, DeleteBucketMetadataTableConfiguration, DeleteBucketMetricsConfiguration, DeleteBucketOwnershipControls, DeleteBucketReplication, DeleteObjectAnnotation, GetBucketAbac, GetBucketAccelerateConfiguration, GetBucketAcl, GetBucketAnalyticsConfiguration, GetBucketEncryption, GetBucketIntelligentTieringConfiguration, GetBucketInventoryConfiguration, GetBucketLifecycleConfiguration, GetBucketLogging, GetBucketMetadataConfiguration, GetBucketMetadataTableConfiguration, GetBucketMetricsConfiguration, GetBucketNotificationConfiguration, GetBucketOwnershipControls, GetBucketReplication, GetBucketRequestPayment, GetObjectAcl, GetObjectAnnotation, GetObjectLegalHold, GetObjectLockConfiguration, GetObjectRetention, GetObjectTorrent, ListBucketAnalyticsConfigurations, ListBucketIntelligentTieringConfigurations, ListBucketInventoryConfigurations, ListBucketMetricsConfigurations, ListDirectoryBuckets, ListObjectAnnotations, ListenBucketNotification, PutBucketAbac, PutBucketAccelerateConfiguration, PutBucketAcl, PutBucketAnalyticsConfiguration, PutBucketEncryption, PutBucketIntelligentTieringConfiguration, PutBucketInventoryConfiguration, PutBucketLifecycleConfiguration, PutBucketLogging, PutBucketMetricsConfiguration, PutBucketNotificationConfiguration, PutBucketOwnershipControls, PutBucketReplication, PutBucketRequestPayment, PutObjectAcl, PutObjectAnnotation, PutObjectLegalHold, PutObjectLockConfiguration, PutObjectRetention, RenameObject, RestoreObject, SelectObjectContent, UpdateBucketMetadataAnnotationTableConfiguration, UpdateBucketMetadataInventoryTableConfiguration, UpdateBucketMetadataJournalTableConfiguration, UpdateObjectEncryption, WriteGetObjectResponse
+CreateBucketMetadataConfiguration, CreateBucketMetadataTableConfiguration, CreateSession, DeleteBucketAnalyticsConfiguration, DeleteBucketIntelligentTieringConfiguration, DeleteBucketInventoryConfiguration, DeleteBucketLifecycle, DeleteBucketMetadataConfiguration, DeleteBucketMetadataTableConfiguration, DeleteBucketMetricsConfiguration, DeleteBucketOwnershipControls, DeleteBucketReplication, DeleteObjectAnnotation, GetBucketAbac, GetBucketAccelerateConfiguration, GetBucketAcl, GetBucketAnalyticsConfiguration, GetBucketIntelligentTieringConfiguration, GetBucketInventoryConfiguration, GetBucketLifecycleConfiguration, GetBucketLogging, GetBucketMetadataConfiguration, GetBucketMetadataTableConfiguration, GetBucketMetricsConfiguration, GetBucketNotificationConfiguration, GetBucketOwnershipControls, GetBucketReplication, GetBucketRequestPayment, GetObjectAcl, GetObjectAnnotation, GetObjectLegalHold, GetObjectLockConfiguration, GetObjectRetention, GetObjectTorrent, ListBucketAnalyticsConfigurations, ListBucketIntelligentTieringConfigurations, ListBucketInventoryConfigurations, ListBucketMetricsConfigurations, ListDirectoryBuckets, ListObjectAnnotations, ListenBucketNotification, PutBucketAbac, PutBucketAccelerateConfiguration, PutBucketAcl, PutBucketAnalyticsConfiguration, PutBucketIntelligentTieringConfiguration, PutBucketInventoryConfiguration, PutBucketLifecycleConfiguration, PutBucketLogging, PutBucketMetricsConfiguration, PutBucketNotificationConfiguration, PutBucketOwnershipControls, PutBucketReplication, PutBucketRequestPayment, PutObjectAcl, PutObjectAnnotation, PutObjectLegalHold, PutObjectLockConfiguration, PutObjectRetention, RenameObject, RestoreObject, SelectObjectContent, UpdateBucketMetadataAnnotationTableConfiguration, UpdateBucketMetadataInventoryTableConfiguration, UpdateBucketMetadataJournalTableConfiguration, UpdateObjectEncryption, WriteGetObjectResponse

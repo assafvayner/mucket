@@ -9,6 +9,10 @@ use mucket_store::{
     WriteCondition,
 };
 
+fn initiator() -> String {
+    "arn:aws:iam::123456789012:user/u".to_owned()
+}
+
 const GRACE: Duration = Duration::from_secs(3600);
 
 fn open(dir: &Path) -> Store {
@@ -68,7 +72,7 @@ fn count_rows(root: &Path, table: &str) -> i64 {
 }
 
 async fn create(s: &Store, b: &Bucket, key: &str) -> Upload {
-    s.create_upload(b, key, ObjectMeta::default(), None)
+    s.create_upload(b, key, ObjectMeta::default(), None, initiator())
         .await
         .unwrap()
 }
@@ -113,7 +117,10 @@ async fn upload_survives_reopen() {
         };
         meta.user_meta.insert("k".to_owned(), "v".to_owned());
         meta.tags.insert("t".to_owned(), "1".to_owned());
-        let up = s.create_upload(&b, "key", meta, None).await.unwrap();
+        let up = s
+            .create_upload(&b, "key", meta, None, initiator())
+            .await
+            .unwrap();
         let info = upload(&s, &b, "key", &up.upload_id, 1, b"hello").await;
         assert_eq!(info.etag, "5d41402abc4b2a76b9719d911017c592");
         assert_eq!(info.size, 5);
@@ -128,6 +135,7 @@ async fn upload_survives_reopen() {
     assert_eq!(up.meta.storage_class.as_deref(), Some("GLACIER"));
     assert_eq!(up.meta.user_meta.get("k").map(String::as_str), Some("v"));
     assert_eq!(up.meta.tags.get("t").map(String::as_str), Some("1"));
+    assert_eq!(up.initiator, initiator());
     assert_eq!(listed.len(), 1);
     let after = &listed[0];
     assert_eq!(after.part_number, 1);
@@ -147,7 +155,10 @@ async fn redirect_location_survives_reopen_of_pending_upload() {
         let b = s.create_bucket("a").await.unwrap();
         let mut meta = ObjectMeta::default();
         meta.headers.insert(REDIRECT.to_owned(), "/mp".to_owned());
-        let up = s.create_upload(&b, "k", meta, None).await.unwrap();
+        let up = s
+            .create_upload(&b, "k", meta, None, initiator())
+            .await
+            .unwrap();
         let p1 = upload(&s, &b, "k", &up.upload_id, 1, b"x").await;
         (b, up.upload_id, p1)
     };
@@ -541,7 +552,10 @@ async fn completed_object_survives_reopen() {
         };
         meta.user_meta.insert("color".to_owned(), "blue".to_owned());
         meta.tags.insert("a".to_owned(), "1".to_owned());
-        let up = s.create_upload(&b, "k", meta, None).await.unwrap();
+        let up = s
+            .create_upload(&b, "k", meta, None, initiator())
+            .await
+            .unwrap();
         let p1 = upload(&s, &b, "k", &up.upload_id, 1, b"first-").await;
         let p2 = upload(&s, &b, "k", &up.upload_id, 2, b"second").await;
         let mut c = completion(&[(1, &p1.etag), (2, &p2.etag)], 0);
@@ -702,6 +716,7 @@ async fn list_uploads_orders_and_pages() {
     assert_eq!(upload_keys(&all), ["a", "a", "b", "x/1", "x/2"]);
     let listed: Vec<&str> = all.uploads.iter().map(|u| u.upload_id.as_str()).collect();
     assert_eq!(listed, [&ids[1], &ids[2], &ids[0], &ids[3], &ids[4]]);
+    assert!(all.uploads.iter().all(|u| u.initiator == initiator()));
     assert!(!all.is_truncated);
     assert!(all.next_key_marker.is_none() && all.next_upload_id_marker.is_none());
 
@@ -872,6 +887,7 @@ async fn part_checksums_survive_reopen_into_manifest() {
             "k",
             ObjectMeta::default(),
             Some(("CRC32".to_owned(), ChecksumKind::Composite)),
+            initiator(),
         )
         .await
         .unwrap();

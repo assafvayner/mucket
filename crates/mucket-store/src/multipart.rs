@@ -25,6 +25,9 @@ pub struct Upload {
     pub initiated: SystemTime,
     pub meta: ObjectMeta,
     pub checksum: Option<(String, ChecksumKind)>,
+    /// The `Initiator` ID: the canonical id of the account or the ARN of the IAM principal that
+    /// created the upload.
+    pub initiator: String,
 }
 
 #[derive(Clone, Debug)]
@@ -74,8 +77,8 @@ pub struct UploadListPage {
     pub next_upload_id_marker: Option<String>,
 }
 
-const UPLOAD_ID_COLUMN: usize = 8;
-const KEY_COLUMN: usize = 9;
+const UPLOAD_ID_COLUMN: usize = 9;
+const KEY_COLUMN: usize = 10;
 const FIRST_UPLOAD_BATCH: usize = 2;
 const MAX_UPLOAD_BATCH: usize = 256;
 
@@ -173,7 +176,7 @@ struct StoredPart {
 }
 
 const UPLOAD_COLUMNS: &str = "initiated_ms, content_type, headers, user_meta, tags, \
-                              storage_class, checksum_algo, checksum_type";
+                              storage_class, checksum_algo, checksum_type, initiator";
 
 const PART_COLUMNS: &str = "part_number, size, etag, last_modified_ms, checksum_value, crc64nvme";
 
@@ -206,6 +209,7 @@ fn upload_from_row(upload_id: &str, key: &str, row: &Row<'_>) -> rusqlite::Resul
             tags: json_map(row, 4)?,
         },
         checksum,
+        initiator: row.get(8)?,
     })
 }
 
@@ -270,6 +274,7 @@ impl Store {
         key: &str,
         meta: ObjectMeta,
         checksum: Option<(String, ChecksumKind)>,
+        initiator: String,
     ) -> Result<Upload, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
@@ -285,6 +290,7 @@ impl Store {
             None => (None, None),
         };
         let random = uuid::Uuid::new_v4().as_u128();
+        let initiator_column = initiator.clone();
         let upload_id = self
             .inner
             .db
@@ -295,8 +301,9 @@ impl Store {
                 let upload_id = format!("{seq:016x}{random:032x}");
                 tx.execute(
                     "INSERT INTO uploads (upload_id, bucket_id, key, initiated_ms, content_type, \
-                     headers, user_meta, tags, storage_class, checksum_algo, checksum_type) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                     headers, user_meta, tags, storage_class, checksum_algo, checksum_type, \
+                     initiator) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![
                         upload_id,
                         bucket_id,
@@ -309,6 +316,7 @@ impl Store {
                         storage_class,
                         algo,
                         kind,
+                        initiator_column,
                     ],
                 )?;
                 tx.commit()?;
@@ -325,6 +333,7 @@ impl Store {
                 ..meta
             },
             checksum,
+            initiator,
         })
     }
 
