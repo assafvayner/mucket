@@ -28,6 +28,7 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [dev-dependencies]
+mucket-store = { path = "../mucket-store", features = ["test-hooks"] }
 aws-credential-types = "1"
 aws-sigv4 = "1"
 aws-sdk-iam = { version = "1", features = ["behavior-version-latest"] }

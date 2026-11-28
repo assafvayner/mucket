@@ -1,12 +1,10 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mucket_store::{Store, StoreError};
+use mucket_store::{SESSION_PURGE_BATCH, Store, StoreError};
 
 /// How long an expired STS session is kept, so that late requests are answered `ExpiredToken`:
 /// the longest presigned URL (Decision 6).
 pub const SESSION_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
-/// `Store::purge_expired_sessions` removes at most this many per call.
-const PURGE_BATCH: u64 = 1000;
 
 /// Sessions that expired strictly before this instant are purged.
 pub fn session_purge_cutoff(now: SystemTime) -> SystemTime {
@@ -22,7 +20,7 @@ pub async fn purge_expired_sessions(store: &Store, now: SystemTime) -> Result<u6
     loop {
         let purged = store.purge_expired_sessions(cutoff).await?;
         total += purged;
-        if purged < PURGE_BATCH {
+        if purged < u64::from(SESSION_PURGE_BATCH) {
             return Ok(total);
         }
     }
@@ -70,7 +68,8 @@ mod tests {
         store.create_user("alice", "AIDAALICE").await.unwrap();
         let now = UNIX_EPOCH + 100 * DAY;
         let cutoff = session_purge_cutoff(now);
-        let old = 2 * PURGE_BATCH + 1;
+        let batch = u64::from(SESSION_PURGE_BATCH);
+        let old = 2 * batch + 1;
         for i in 0..old {
             store
                 .create_session(session(format!("ASIAOLD{i}"), now - 8 * DAY))
@@ -97,7 +96,7 @@ mod tests {
         }
 
         assert_eq!(purge_expired_sessions(&store, now).await.unwrap(), old + 1);
-        for i in [0, PURGE_BATCH, old - 1] {
+        for i in [0, batch, old - 1] {
             let id = format!("ASIAOLD{i}");
             assert!(store.credential(&id).await.unwrap().is_none(), "{id}");
         }

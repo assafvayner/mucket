@@ -17,7 +17,7 @@ pub use bucket::{Bucket, PublicAccessBlock, Versioning};
 pub use error::StoreError;
 pub use iam::{
     AccessKeyInfo, Credential, CredentialOwner, Entity, IamRole, IamUser, NewRole, NewSession,
-    Page, SessionInfo, SessionOwner,
+    Page, SESSION_PURGE_BATCH, SessionInfo, SessionOwner,
 };
 pub use list::{ListPage, ListQuery};
 pub use list_versions::{VersionListPage, VersionListQuery};

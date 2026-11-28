@@ -11,7 +11,7 @@ use crate::open::Store;
 const MAX_ACCESS_KEYS: i64 = 2;
 const MAX_PAGE: u32 = 1000;
 /// Sessions removed by one `purge_expired_sessions` call at most.
-const PURGE_BATCH: i64 = 1000;
+pub const SESSION_PURGE_BATCH: u32 = 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IamUser {
@@ -676,7 +676,9 @@ impl Store {
         Ok(page(items, limit, |r| &r.name))
     }
 
-    /// Creates or replaces the owner's inline policy `name`.
+    /// Creates or replaces the owner's inline policy `name`, without a quota. Test hook (feature
+    /// `test-hooks`): requests go through `put_policy_within`.
+    #[cfg(feature = "test-hooks")]
     pub async fn put_policy(
         &self,
         owner: Entity<'_>,
@@ -688,7 +690,7 @@ impl Store {
             .await
     }
 
-    /// `put_policy`, recording that the document counts `counted_chars` toward the owner's
+    /// Creates or replaces the owner's inline policy `name`, recording that the document counts `counted_chars` toward the owner's
     /// quota, and failing with `LimitExceeded` when the owner's inline policies would count more
     /// than `max_total_chars` in all.
     pub async fn put_policy_within(
@@ -815,13 +817,15 @@ impl Store {
         Ok(page(items, limit, String::as_str))
     }
 
-    /// `NoSuchEntity` when the owning user or role does not exist.
+    /// `NoSuchEntity` when the owning user or role does not exist. Test hook (feature
+    /// `test-hooks`): requests go through `create_session_bound`.
+    #[cfg(feature = "test-hooks")]
     pub async fn create_session(&self, session: NewSession) -> Result<(), StoreError> {
         self.insert_session(session, None).await
     }
 
-    /// `create_session` for an owner that was authorized under `owner_unique_id`: `NoSuchEntity`
-    /// also when the user or role of that name has another unique id (deleted and recreated
+    /// Stores a session for an owner that was authorized under `owner_unique_id`: `NoSuchEntity`
+    /// when the owning user or role does not exist, and also when the user or role of that name has another unique id (deleted and recreated
     /// since), checked in the insert's transaction.
     pub async fn create_session_bound(
         &self,
@@ -945,7 +949,7 @@ impl Store {
     }
 
     /// Removes sessions that expired strictly before `expired_before`, oldest first, at most
-    /// `PURGE_BATCH` (1000) per call; returns how many. Call again while it returns 1000.
+    /// `SESSION_PURGE_BATCH` per call; returns how many. Call again while it returns that many.
     pub async fn purge_expired_sessions(
         &self,
         expired_before: SystemTime,
@@ -960,7 +964,7 @@ impl Store {
                     "DELETE FROM sts_sessions WHERE access_key_id IN \
                      (SELECT access_key_id FROM sts_sessions WHERE expires_ms < ?1 \
                       ORDER BY expires_ms LIMIT ?2)",
-                    params![before_ms, PURGE_BATCH],
+                    params![before_ms, SESSION_PURGE_BATCH],
                 )?;
                 tx.commit()?;
                 Ok(purged as u64)
