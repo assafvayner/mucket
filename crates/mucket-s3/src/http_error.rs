@@ -44,14 +44,17 @@ pub fn s3_error_response(err: &S3Error) -> http::Response<Body> {
 
 /// XML text escaping that keeps the document well-formed XML 1.0 for any input: tab, LF and CR
 /// become character references; the characters XML 1.0 cannot hold at all (other C0 controls,
-/// U+FFFE, U+FFFF) are percent-encoded as UTF-8 bytes (unverified: what S3 does with them).
+/// U+FFFE, U+FFFF) are percent-encoded as UTF-8 bytes (unverified: what S3 does with them). When
+/// any character is percent-encoded, `%` itself is too, so the text decodes back unambiguously.
 pub(crate) fn escape_into(out: &mut String, text: &str) {
+    let percent_encoded = text.chars().any(not_xml);
     for c in text.chars() {
         match c {
             '\t' => out.push_str("&#x9;"),
             '\n' => out.push_str("&#xA;"),
             '\r' => out.push_str("&#xD;"),
-            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
+            '%' if percent_encoded => out.push_str("%25"),
+            c if not_xml(c) => {
                 let mut buf = [0u8; 4];
                 for b in c.encode_utf8(&mut buf).bytes() {
                     out.push_str(&format!("%{b:02X}"));
@@ -65,6 +68,10 @@ pub(crate) fn escape_into(out: &mut String, text: &str) {
             c => out.push(c),
         }
     }
+}
+
+fn not_xml(c: char) -> bool {
+    (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{fffe}' || c == '\u{ffff}'
 }
 
 #[cfg(test)]
@@ -149,5 +156,21 @@ mod tests {
                 ("ResourceType".to_owned(), "OBJECT".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn percent_encoding_is_unambiguous() {
+        let escaped = |text: &str| {
+            let mut out = String::new();
+            escape_into(&mut out, text);
+            out
+        };
+        assert_eq!(escaped("k%01"), "k%01");
+        assert_eq!(escaped("100%"), "100%");
+        assert_eq!(escaped("k\u{1}"), "k%01");
+        assert_eq!(escaped("k%01\u{1}"), "k%2501%01");
+        assert_eq!(escaped("%\u{ffff}&"), "%25%EF%BF%BF&amp;");
+        assert_eq!(escaped("a%\tb"), "a%&#x9;b");
+        assert_ne!(escaped("k%01\u{1}"), escaped("k\u{1}\u{1}"));
     }
 }
