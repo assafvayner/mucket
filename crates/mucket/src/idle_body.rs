@@ -1,3 +1,6 @@
+//! Request-body idle timeout. Invariant: a handler that sees this body fail must not commit
+//! anything; the error is always propagated, never treated as the end of the body.
+
 use std::error::Error as StdError;
 use std::future::Future as _;
 use std::pin::Pin;

@@ -924,7 +924,8 @@ async fn stalled_put_body_times_out() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn slow_but_moving_body_is_served() {
-    let (addr, _data_dir, client) = start_with_bucket(|s| s.set_body_idle_timeout(BODY_IDLE)).await;
+    let (addr, _data_dir, client) =
+        start_with_bucket(|s| s.set_body_idle_timeout(Duration::from_millis(500))).await;
     let body = vec![b'y'; 64 * 1024];
     let mut stream = common::begin_upload(&client, addr, BUCKET, "k", body.len()).await;
     for piece in body.chunks(body.len() / 16) {
@@ -1168,7 +1169,7 @@ async fn stalled_reader_is_closed_and_frees_its_slot() {
         let resp = common::read_response(&mut next, Duration::from_secs(5)).await;
         assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
         drop(next);
-        drop(stalled);
+        assert_closed_by_server(stalled, Duration::from_secs(2)).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

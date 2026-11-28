@@ -80,7 +80,7 @@ Every limit on a slow or silent client is an idle or a pre-authentication bound,
 | Request headers | 30 s | a new connection and the next request on a kept-alive one |
 | Idle keep-alive | 30 s | a connection with no request in flight (the header timeout) |
 | Request body idle | 30 s | no body byte arriving while the server waits for one, on every body it reads (PutObject, UploadPart, XML bodies, POST Object file); `400 RequestTimeout`, connection closed |
-| Response write | 30 s | no response byte accepted by the client, both listeners; connection closed |
+| Response write | 30 s | a pending response write during which the kernel's send queue to the client does not drain at all, both listeners; connection closed (on other systems than Linux: no write accepted, so a reader slower than about a third of the socket's send buffer per 30 s is cut off) |
 | IAM/STS body | 10 s | the whole body (≤ 40 KiB), read before authentication; `408 RequestTimeout` |
 | POST Object fields | 30 s | the fields before the file, read before authentication; `400 RequestTimeout` |
 | Shutdown drain | 30 s | in-flight connections after SIGTERM; the timeouts above never extend it |

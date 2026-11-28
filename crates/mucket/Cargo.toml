@@ -27,6 +27,9 @@ toml = "0.8"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 mucket-store = { path = "../mucket-store", features = ["test-hooks"] }
 aws-credential-types = "1"

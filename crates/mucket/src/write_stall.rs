@@ -6,18 +6,61 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep};
 
 pub(crate) const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The bytes a socket holds that its peer has not acknowledged yet, when the platform says.
+pub(crate) trait SendQueue {
+    fn unsent(&self) -> Option<usize>;
+}
+
+impl SendQueue for TcpStream {
+    #[cfg(target_os = "linux")]
+    fn unsent(&self) -> Option<usize> {
+        use std::os::fd::AsRawFd as _;
+        let mut unsent: libc::c_int = 0;
+        // SAFETY: `TIOCOUTQ` (`SIOCOUTQ`) on a TCP socket writes one `c_int` through the pointer,
+        // which points to a live local; the descriptor is owned by `self` for the whole call.
+        let rc = unsafe { libc::ioctl(self.as_raw_fd(), libc::TIOCOUTQ, &mut unsent) };
+        (rc == 0).then(|| usize::try_from(unsent).ok()).flatten()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn unsent(&self) -> Option<usize> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnDeadline {
+    Rearm,
+    Close,
+}
+
+/// A deadline that fires while the kernel's send queue shrank since the clock was armed is
+/// progress: the client is reading, only more slowly than the socket's writability steps.
+fn on_deadline(armed_with: Option<usize>, now: Option<usize>) -> OnDeadline {
+    match (armed_with, now) {
+        (Some(before), Some(now)) if now < before => OnDeadline::Rearm,
+        _ => OnDeadline::Close,
+    }
+}
+
 /// A connection whose writes fail once the peer has accepted no byte for `timeout`: a client
 /// that stops reading a response cannot hold its connection slot. The clock runs only while a
-/// write, flush or shutdown is pending, and every write that makes progress disarms it.
+/// write, flush or shutdown is pending, and every write that makes progress disarms it. Linux
+/// reports a socket writable only once about a third of its send buffer is free, so a steady but
+/// slow reader may see no ready write for a whole period; there the deadline also counts a send
+/// queue (`SIOCOUTQ`) that shrank since the clock was armed as progress. Elsewhere the floor is
+/// about a third of the send buffer per `timeout`.
 pub(crate) struct WriteStallIo<T> {
     inner: T,
     timeout: Duration,
     sleep: Option<Pin<Box<Sleep>>>,
     armed: bool,
+    armed_with: Option<usize>,
     listener: &'static str,
     peer: SocketAddr,
 }
@@ -34,31 +77,45 @@ impl<T> WriteStallIo<T> {
             timeout,
             sleep: None,
             armed: false,
+            armed_with: None,
             listener,
             peer,
         }
     }
 
-    fn watch<R>(
-        &mut self,
-        cx: &mut Context<'_>,
-        polled: Poll<io::Result<R>>,
-    ) -> Poll<io::Result<R>> {
+    fn arm(&mut self)
+    where
+        T: SendQueue,
+    {
+        let deadline = Instant::now() + self.timeout;
+        match &mut self.sleep {
+            Some(sleep) => sleep.as_mut().reset(deadline),
+            None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+        }
+        self.armed = true;
+        self.armed_with = self.inner.unsent();
+    }
+
+    fn watch<R>(&mut self, cx: &mut Context<'_>, polled: Poll<io::Result<R>>) -> Poll<io::Result<R>>
+    where
+        T: SendQueue,
+    {
         if polled.is_ready() {
             self.armed = false;
             return polled;
         }
         if !self.armed {
-            let deadline = Instant::now() + self.timeout;
-            match &mut self.sleep {
-                Some(sleep) => sleep.as_mut().reset(deadline),
-                None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
-            }
-            self.armed = true;
+            self.arm();
         }
-        let sleep = self.sleep.as_mut().expect("armed above");
-        if sleep.as_mut().poll(cx).is_pending() {
-            return Poll::Pending;
+        loop {
+            let sleep = self.sleep.as_mut().expect("armed above");
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            match on_deadline(self.armed_with, self.inner.unsent()) {
+                OnDeadline::Rearm => self.arm(),
+                OnDeadline::Close => break,
+            }
         }
         self.armed = false;
         tracing::warn!(
@@ -84,7 +141,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for WriteStallIo<T> {
     }
 }
 
-impl<T: AsyncWrite + Unpin> AsyncWrite for WriteStallIo<T> {
+impl<T: AsyncWrite + SendQueue + Unpin> AsyncWrite for WriteStallIo<T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -124,12 +181,69 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteStallIo<T> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+    use tokio::net::{TcpListener, TcpSocket};
 
     use super::*;
 
+    impl SendQueue for DuplexStream {
+        fn unsent(&self) -> Option<usize> {
+            None
+        }
+    }
+
     fn peer() -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], 1))
+    }
+
+    #[test]
+    fn a_shrinking_send_queue_rearms_the_clock() {
+        assert_eq!(on_deadline(Some(4096), Some(4095)), OnDeadline::Rearm);
+        assert_eq!(on_deadline(Some(4096), Some(0)), OnDeadline::Rearm);
+        assert_eq!(on_deadline(Some(4096), Some(4096)), OnDeadline::Close);
+        assert_eq!(on_deadline(Some(4096), Some(8192)), OnDeadline::Close);
+        assert_eq!(on_deadline(Some(0), Some(0)), OnDeadline::Close);
+        assert_eq!(on_deadline(None, Some(0)), OnDeadline::Close);
+        assert_eq!(on_deadline(Some(4096), None), OnDeadline::Close);
+    }
+
+    /// A loopback reader draining 1 KiB every 50 ms keeps a 128 KiB send buffer below the level
+    /// at which Linux reports it writable for longer than the 300 ms timeout, yet is never cut
+    /// off while it reads.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_steady_slow_reader_on_a_real_socket_is_served() {
+        let timeout = Duration::from_millis(300);
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(64 * 1024).unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let listener: TcpListener = socket.listen(1).unwrap();
+        let client = TcpSocket::new_v4().unwrap();
+        client.set_recv_buffer_size(4096).unwrap();
+        let mut client = client
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, peer) = listener.accept().await.unwrap();
+        let total = 2 << 20;
+        let writer = tokio::spawn(async move {
+            let mut io = WriteStallIo::new(server, timeout, "api", peer);
+            io.write_all(&vec![7u8; total]).await?;
+            io.shutdown().await
+        });
+
+        let mut got = 0;
+        let mut buf = [0u8; 1024];
+        let slow_until = std::time::Instant::now() + timeout * 5;
+        while std::time::Instant::now() < slow_until {
+            got += client.read(&mut buf).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!writer.is_finished(), "writer ended after {got} bytes");
+        }
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(got + rest.len(), total);
+        writer.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
