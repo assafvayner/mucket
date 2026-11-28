@@ -797,6 +797,7 @@ async fn post_object_fields() {
             ("tagging", tagging),
             ("x-amz-website-redirect-location", "/x"),
             ("cache-control", "max-age=60"),
+            ("content-language", "en"),
             ("x-amz-server-side-encryption", "AES256"),
             ("acl", "private"),
         ],
@@ -836,6 +837,7 @@ async fn post_object_fields() {
     assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
     assert_eq!(meta.header("x-amz-storage-class"), Some("STANDARD_IA"));
     assert_eq!(meta.header("cache-control"), Some("max-age=60"));
+    assert_eq!(meta.header("content-language"), Some("en"));
     assert_eq!(meta.header("x-amz-website-redirect-location"), Some("/x"));
     assert_eq!(meta.header("x-amz-server-side-encryption"), Some("AES256"));
     assert_eq!(tags, [("a".to_owned(), "1".to_owned())]);
@@ -1222,6 +1224,7 @@ async fn post_unrenderable_fields_are_refused() {
         ("cache-control", "a\0b"),
         ("content-disposition", "\u{e9}"),
         ("content-encoding", "\u{1}"),
+        ("content-language", "e\u{7f}n"),
         ("expires", "zz\n"),
     ]
     .into_iter()

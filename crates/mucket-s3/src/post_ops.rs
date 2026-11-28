@@ -52,11 +52,12 @@ const SIGNING_FIELDS: [&str; 6] = [
 ];
 const MAX_REDIRECT_LEN: usize = 2048;
 /// Fields stored as object headers or read as request headers whose value must be header text.
-const STORED_TEXT_FIELDS: [&str; 10] = [
+const STORED_TEXT_FIELDS: [&str; 11] = [
     "content-type",
     "cache-control",
     "content-disposition",
     "content-encoding",
+    "content-language",
     "expires",
     "content-md5",
     "x-amz-storage-class",
@@ -435,6 +436,7 @@ fn put_input(
         cache_control: get("cache-control"),
         content_disposition: get("content-disposition"),
         content_encoding: get("content-encoding"),
+        content_language: get("content-language"),
         expires: get("expires"),
         content_md5: get("content-md5"),
         metadata: (!metadata.is_empty()).then_some(metadata),

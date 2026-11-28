@@ -364,7 +364,7 @@ pub(crate) enum FieldClass {
 
 /// Fields of the "Fields" table besides `x-amz-meta-*`, the supported checksum values and the
 /// value-checked `acl`, `x-amz-server-side-encryption` and `x-amz-checksum-algorithm`.
-const HANDLED_FIELDS: [&str; 20] = [
+const HANDLED_FIELDS: [&str; 21] = [
     "key",
     "policy",
     "x-amz-algorithm",
@@ -380,6 +380,7 @@ const HANDLED_FIELDS: [&str; 20] = [
     "cache-control",
     "content-disposition",
     "content-encoding",
+    "content-language",
     "expires",
     "content-md5",
     "x-amz-storage-class",
@@ -1155,6 +1156,7 @@ mod tests {
             ("cache-control", "c", Handled),
             ("content-disposition", "c", Handled),
             ("content-encoding", "c", Handled),
+            ("content-language", "en", Handled),
             ("expires", "e", Handled),
             ("content-md5", "m", Handled),
             ("x-amz-meta-color", "blue", Handled),
