@@ -396,6 +396,60 @@ async fn sessions_die_with_their_owner() {
 }
 
 #[tokio::test]
+async fn key_ids_share_one_namespace() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    s.create_user("alice", "AIDAALICE").await.unwrap();
+    s.create_access_key("alice", "KEYA", "ska").await.unwrap();
+    s.create_session(session("KEYS", user_owner("alice"), t(1)))
+        .await
+        .unwrap();
+
+    let r = s
+        .create_session(session("KEYA", user_owner("alice"), t(1)))
+        .await;
+    assert!(matches!(r, Err(StoreError::EntityAlreadyExists)), "{r:?}");
+    let r = s.create_access_key("alice", "KEYS", "other").await;
+    assert!(matches!(r, Err(StoreError::EntityAlreadyExists)), "{r:?}");
+    assert_eq!(s.secret_key("KEYA").await.unwrap().as_deref(), Some("ska"));
+    assert_eq!(
+        s.secret_key("KEYS").await.unwrap().as_deref(),
+        Some("secret-of-KEYS")
+    );
+    let keys = s.list_access_keys("alice", None, 100).await.unwrap();
+    assert_eq!(names(&keys, |k| &k.access_key_id), ["KEYA"]);
+}
+
+#[tokio::test]
+async fn name_listings_use_a_binary_index() {
+    let d = tempfile::tempdir().unwrap();
+    drop(open(d.path()));
+    let conn = rusqlite::Connection::open(d.path().join("meta.sqlite")).unwrap();
+    for table in ["users", "roles"] {
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT * FROM {table} \
+                 WHERE name > 'a' COLLATE BINARY ORDER BY name COLLATE BINARY LIMIT 3"
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains(&format!("{table}_name_binary"))),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn purge_removes_only_old_sessions() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path());
@@ -509,7 +563,7 @@ fn debug_never_shows_secrets() {
         token_sha256: token,
         expires: t(1),
         owner: role_owner("r", "s"),
-        session_policy: Some("doc".to_owned()),
+        session_policy: Some("SESSIONPOLICYBODY".to_owned()),
     };
     let info = SessionInfo {
         token_sha256: token,
@@ -524,8 +578,32 @@ fn debug_never_shows_secrets() {
         session: Some(info.clone()),
         owner: CredentialOwner::User {
             user: user.clone(),
-            policies: vec![],
+            policies: vec!["USERPOLICYBODY".to_owned(), "SECONDBODY".to_owned()],
         },
+    };
+    let role = IamRole {
+        name: "r".to_owned(),
+        unique_id: "AROA".to_owned(),
+        trust_policy: "TRUSTPOLICYBODY".to_owned(),
+        description: Some("described".to_owned()),
+        max_session_secs: 3600,
+        created: t(1),
+    };
+    let role_credential = Credential {
+        session: Some(info.clone()),
+        owner: CredentialOwner::Role {
+            role: role.clone(),
+            session_name: "s".to_owned(),
+            policies: vec!["ROLEPOLICYBODY".to_owned()],
+            session_policy: Some("SESSIONPOLICYBODY".to_owned()),
+        },
+    };
+    let new_role = NewRole {
+        name: "r".to_owned(),
+        unique_id: "AROA".to_owned(),
+        trust_policy: "TRUSTPOLICYBODY".to_owned(),
+        description: None,
+        max_session_secs: 3600,
     };
     let key = AccessKeyInfo {
         access_key_id: "AKIA".to_owned(),
@@ -540,14 +618,38 @@ fn debug_never_shows_secrets() {
         format!("{user:?}"),
         format!("{key:?}"),
         format!("{:?}", new.owner),
+        format!("{role:?}"),
+        format!("{role_credential:?}"),
+        format!("{new_role:?}"),
     ];
     let hex: String = token.iter().map(|b| format!("{b:02x}")).collect();
     for text in &rendered {
-        for secret in ["TOPSECRETVALUE", "167", "a7a7", "A7A7", &hex] {
+        for secret in [
+            "TOPSECRETVALUE",
+            "167",
+            "a7a7",
+            "A7A7",
+            &hex,
+            "POLICYBODY",
+            "SECONDBODY",
+        ] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
     }
     assert!(rendered[0].contains("<redacted>"), "{}", rendered[0]);
     assert!(rendered[1].contains("<redacted>"), "{}", rendered[1]);
     assert!(rendered[0].contains("ASIAID"), "{}", rendered[0]);
+    assert!(
+        rendered[2].contains("2 documents, 24 bytes"),
+        "{}",
+        rendered[2]
+    );
+    assert!(rendered[7].contains("15 bytes"), "{}", rendered[7]);
+    assert!(
+        rendered[8].contains("1 documents, 14 bytes"),
+        "{}",
+        rendered[8]
+    );
+    assert!(rendered[8].contains("17 bytes"), "{}", rendered[8]);
+    assert!(rendered[8].contains("described"), "{}", rendered[8]);
 }

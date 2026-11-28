@@ -92,6 +92,7 @@ CREATE TABLE users (
   unique_id TEXT NOT NULL UNIQUE,
   created_ms INTEGER NOT NULL
 );
+CREATE INDEX users_name_binary ON users (name COLLATE BINARY);
 CREATE TABLE access_keys (
   access_key_id TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
@@ -114,6 +115,7 @@ CREATE TABLE roles (
   max_session_secs INTEGER NOT NULL,
   created_ms INTEGER NOT NULL
 );
+CREATE INDEX roles_name_binary ON roles (name COLLATE BINARY);
 CREATE TABLE role_policies (
   role_id INTEGER NOT NULL REFERENCES roles(id),
   name TEXT NOT NULL,

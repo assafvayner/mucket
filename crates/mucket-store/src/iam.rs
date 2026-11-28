@@ -27,7 +27,7 @@ pub struct AccessKeyInfo {
     pub created: SystemTime,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IamRole {
     pub name: String,
     pub unique_id: String,
@@ -37,13 +37,56 @@ pub struct IamRole {
     pub created: SystemTime,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NewRole {
     pub name: String,
     pub unique_id: String,
     pub trust_policy: String,
     pub description: Option<String>,
     pub max_session_secs: u32,
+}
+
+/// A policy document in `Debug` output: its size, never its text.
+struct Document<'a>(&'a str);
+
+impl fmt::Debug for Document<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
+    }
+}
+
+struct Documents<'a>(&'a [String]);
+
+impl fmt::Debug for Documents<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes: usize = self.0.iter().map(String::len).sum();
+        write!(f, "<{} documents, {bytes} bytes>", self.0.len())
+    }
+}
+
+impl fmt::Debug for IamRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IamRole")
+            .field("name", &self.name)
+            .field("unique_id", &self.unique_id)
+            .field("trust_policy", &Document(&self.trust_policy))
+            .field("description", &self.description)
+            .field("max_session_secs", &self.max_session_secs)
+            .field("created", &self.created)
+            .finish()
+    }
+}
+
+impl fmt::Debug for NewRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewRole")
+            .field("name", &self.name)
+            .field("unique_id", &self.unique_id)
+            .field("trust_policy", &Document(&self.trust_policy))
+            .field("description", &self.description)
+            .field("max_session_secs", &self.max_session_secs)
+            .finish()
+    }
 }
 
 /// The owner of inline policies.
@@ -79,7 +122,7 @@ impl fmt::Debug for NewSession {
             .field("owner", &self.owner)
             .field(
                 "session_policy",
-                &self.session_policy.as_ref().map(|_| ".."),
+                &self.session_policy.as_deref().map(Document),
             )
             .finish()
     }
@@ -101,7 +144,7 @@ impl fmt::Debug for SessionInfo {
 }
 
 /// Who a credential acts as, with the documents of its inline policies ordered by policy name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CredentialOwner {
     User {
         user: IamUser,
@@ -113,6 +156,30 @@ pub enum CredentialOwner {
         policies: Vec<String>,
         session_policy: Option<String>,
     },
+}
+
+impl fmt::Debug for CredentialOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::User { user, policies } => f
+                .debug_struct("User")
+                .field("user", user)
+                .field("policies", &Documents(policies))
+                .finish(),
+            Self::Role {
+                role,
+                session_name,
+                policies,
+                session_policy,
+            } => f
+                .debug_struct("Role")
+                .field("role", role)
+                .field("session_name", session_name)
+                .field("policies", &Documents(policies))
+                .field("session_policy", &session_policy.as_deref().map(Document))
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,6 +274,15 @@ fn role_id(conn: &Connection, name: &str) -> Result<i64, StoreError> {
         .query_row([name], |r| r.get(0))
         .optional()?
         .ok_or(StoreError::NoSuchEntity)
+}
+
+/// Long-term keys and session keys share one id space: s3s resolves either by id alone.
+fn key_id_taken(conn: &Connection, table: &str, access_key_id: &str) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM {table} WHERE access_key_id = ?1)"
+        ))?
+        .query_row([access_key_id], |r| r.get(0))?)
 }
 
 /// The owner's row id and its policy table and owner column.
@@ -408,6 +484,9 @@ impl Store {
                 )?;
                 if keys >= MAX_ACCESS_KEYS {
                     return Err(StoreError::LimitExceeded);
+                }
+                if key_id_taken(&tx, "sts_sessions", &access_key_id)? {
+                    return Err(StoreError::EntityAlreadyExists);
                 }
                 let created_ms = now_ms();
                 tx.execute(
@@ -703,6 +782,9 @@ impl Store {
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if key_id_taken(&tx, "access_keys", &session.access_key_id)? {
+                    return Err(StoreError::EntityAlreadyExists);
+                }
                 let (user, role, session_name) = match &session.owner {
                     SessionOwner::User { name } => (Some(user_id(&tx, name)?), None, None),
                     SessionOwner::Role { name, session_name } => {
