@@ -19,7 +19,12 @@ tokio = { workspace = true, features = ["fs", "io-util"] }
 tracing.workspace = true
 uuid.workspace = true
 
+[features]
+# Test-only store hooks (`Store::set_session_expiry`); never enabled by the `mucket` binary.
+test-hooks = []
+
 [dev-dependencies]
+mucket-store = { path = ".", features = ["test-hooks"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["time"] }
 

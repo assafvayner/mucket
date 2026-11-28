@@ -10,6 +10,7 @@ use aws_credential_types::Credentials;
 use aws_credential_types::provider::ProvideCredentials as _;
 use aws_sdk_iam::error::ProvideErrorMetadata;
 use aws_sdk_s3::config::{BehaviorVersion, Region};
+use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
     BucketLocationConstraint, BucketVersioningStatus, CompletedMultipartUpload, CompletedPart,
@@ -22,7 +23,8 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use mucket::{Config, LogFormat, Server};
+use mucket::{Config, LogFormat, Server, purge_expired_sessions};
+use mucket_store::Store;
 use rand::Rng as _;
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -38,6 +40,8 @@ const AWS_IAM_ENDPOINT: &str = "https://iam.amazonaws.com";
 /// How long `Target::eventually` retries on AWS, and how often.
 const PROPAGATION_TIMEOUT: Duration = Duration::from_secs(60);
 const PROPAGATION_INTERVAL: Duration = Duration::from_secs(2);
+/// How often `Target::expire_session` asks AWS whether a session has expired.
+const EXPIRY_POLL: Duration = Duration::from_secs(30);
 
 pub const MIB: usize = 1 << 20;
 
@@ -531,6 +535,106 @@ impl Target {
         }
     }
 
+    /// AssumeRole as `as_creds` for the role named `role`, with the default duration.
+    #[expect(
+        clippy::result_large_err,
+        reason = "tests read the SDK's error code from it"
+    )]
+    pub async fn assume_role(
+        &self,
+        as_creds: &Creds,
+        role: &str,
+        session: &str,
+        policy: Option<&str>,
+    ) -> Result<Creds, aws_sdk_sts::Error> {
+        let out = self
+            .sts_as(as_creds)
+            .assume_role()
+            .role_arn(self.role_arn(role))
+            .role_session_name(session)
+            .set_policy(policy.map(str::to_owned))
+            .send()
+            .await?;
+        Ok(temporary_creds(out.credentials()))
+    }
+
+    /// GetSessionToken as `as_creds`, for 900 s.
+    pub async fn session_token(&self, as_creds: &Creds) -> Creds {
+        let sts = self.sts_as(as_creds);
+        let out = self
+            .eventually("GetSessionToken", || {
+                sts.get_session_token().duration_seconds(900).send()
+            })
+            .await;
+        temporary_creds(out.credentials())
+    }
+
+    /// Makes the session behind `creds` expired (Decision 14). Mucket: its stored expiry moves to
+    /// one second ago. AWS: with `CONFORMANCE_SLOW=1`, waits until the session answers
+    /// `ExpiredToken`; otherwise `false`, and the case returns early.
+    pub async fn expire_session(&self, creds: &Creds) -> bool {
+        self.expire_session_at(creds, SystemTime::now() - Duration::from_secs(1))
+            .await
+    }
+
+    /// `expire_session` with the stored expiry set to `expires`; on AWS `expires` is ignored.
+    pub async fn expire_session_at(&self, creds: &Creds, expires: SystemTime) -> bool {
+        if !self.is_aws {
+            in_process_store()
+                .set_session_expiry(&creds.access_key, expires)
+                .await
+                .unwrap_or_else(|e| panic!("expiring session {}: {e:?}", creds.access_key));
+            return true;
+        }
+        if std::env::var("CONFORMANCE_SLOW").as_deref() != Ok("1") {
+            return false;
+        }
+        let sts = self.sts_as(creds);
+        loop {
+            match sts.get_caller_identity().send().await {
+                Err(e)
+                    if e.as_service_error().and_then(ProvideErrorMetadata::code)
+                        == Some("ExpiredToken") =>
+                {
+                    return true;
+                }
+                _ => tokio::time::sleep(EXPIRY_POLL).await,
+            }
+        }
+    }
+
+    /// Mucket: the hourly purge of sessions expired for longer than `mucket::SESSION_RETENTION`,
+    /// run now.
+    /// AWS: nothing.
+    pub async fn purge_sessions(&self) {
+        if self.is_aws {
+            return;
+        }
+        purge_expired_sessions(&in_process_store(), SystemTime::now())
+            .await
+            .unwrap_or_else(|e| panic!("purging sessions: {e:?}"));
+    }
+
+    /// A presigned GetObject URL signed with `creds` (path-style on Mucket).
+    pub async fn presign_get(
+        &self,
+        creds: &Creds,
+        bucket: &str,
+        key: &str,
+        expires: Duration,
+    ) -> String {
+        let config = PresigningConfig::expires_in(expires).expect("presigning config");
+        self.s3_as(creds)
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .presigned(config)
+            .await
+            .unwrap_or_else(|e| panic!("presigning GET {bucket}/{key}: {e:?}"))
+            .uri()
+            .to_owned()
+    }
+
     pub fn role_arn(&self, name: &str) -> String {
         format!("arn:aws:iam::{}:role/{name}", self.account_id)
     }
@@ -689,12 +793,17 @@ impl Target {
 
     /// A raw client for the STS endpoint: on Mucket the API endpoint, signed as `sts`.
     pub fn raw_sts(&self) -> RawClient {
+        self.raw_sts_as(&self.creds())
+    }
+
+    /// `raw_sts` signed with `creds` (and their session token, if any).
+    pub fn raw_sts_as(&self, creds: &Creds) -> RawClient {
         let endpoint = if self.is_aws {
             format!("https://sts.{}.amazonaws.com", self.region)
         } else {
             self.endpoint.clone()
         };
-        RawClient::new(&endpoint, &self.region, "sts", &self.creds())
+        RawClient::new(&endpoint, &self.region, "sts", creds)
     }
 
     fn creds(&self) -> Creds {
@@ -703,6 +812,15 @@ impl Target {
             secret_key: self.secret_key.clone(),
             session_token: self.session_token.clone(),
         }
+    }
+}
+
+fn temporary_creds(credentials: Option<&aws_sdk_sts::types::Credentials>) -> Creds {
+    let c = credentials.expect("STS answered without credentials");
+    Creds {
+        access_key: c.access_key_id().to_owned(),
+        secret_key: c.secret_access_key().to_owned(),
+        session_token: Some(c.session_token().to_owned()),
     }
 }
 
@@ -765,6 +883,7 @@ fn sts_client(
 
 struct InProcess {
     addr: SocketAddr,
+    store: Store,
     _data_dir: TempDir,
 }
 
@@ -772,6 +891,13 @@ static IN_PROCESS: OnceLock<InProcess> = OnceLock::new();
 
 fn in_process_server() -> SocketAddr {
     IN_PROCESS.get_or_init(start_in_process_server).addr
+}
+
+fn in_process_store() -> Store {
+    IN_PROCESS
+        .get_or_init(start_in_process_server)
+        .store
+        .clone()
 }
 
 fn start_in_process_server() -> InProcess {
@@ -800,15 +926,16 @@ fn start_in_process_server() -> InProcess {
                 .expect("building server runtime");
             runtime.block_on(async move {
                 let server = Server::bind(config).await.expect("binding server");
-                tx.send(server.local_addr())
+                tx.send((server.local_addr(), server.store()))
                     .expect("test thread waits for the address");
                 server.serve(std::future::pending()).await.expect("serving");
             });
         })
         .expect("spawning server thread");
-    let addr = rx.recv().expect("server thread failed to start");
+    let (addr, store) = rx.recv().expect("server thread failed to start");
     InProcess {
         addr,
+        store,
         _data_dir: data_dir,
     }
 }

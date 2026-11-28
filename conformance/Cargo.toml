@@ -13,6 +13,7 @@ aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-sts = { version = "1", features = ["behavior-version-latest"] }
 aws-sigv4 = "1"
 mucket = { path = "../crates/mucket" }
+mucket-store = { path = "../crates/mucket-store", features = ["test-hooks"] }
 bytes = "1"
 http.workspace = true
 rand.workspace = true

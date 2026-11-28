@@ -7,12 +7,12 @@ use s3s::route::S3Route;
 use s3s::{Body, S3Error, S3Request, S3Response, S3Result};
 
 use crate::eval::{Caller, Context};
-use crate::iam_api;
 use crate::identity::{Identities, PeerInfo};
 use crate::query::{
     Params, QUERY_BODY_LIMIT, QueryError, QueryService, RequestId, failure, is_form_post,
     query_service, success,
 };
+use crate::{iam_api, sts_api};
 
 const X_AMZN_REQUESTID: &str = "x-amzn-requestid";
 const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
@@ -32,12 +32,9 @@ impl QueryRoute {
 /// One authenticated, authorized IAM or STS request.
 pub(crate) struct Call<'a> {
     pub identities: &'a Identities,
-    #[expect(dead_code, reason = "read by the STS actions")]
     pub caller: Caller,
     pub params: Params,
-    #[expect(dead_code, reason = "read by the STS actions")]
     pub context: Context,
-    #[expect(dead_code, reason = "read by the STS actions")]
     pub now: SystemTime,
 }
 
@@ -186,7 +183,7 @@ impl QueryRoute {
         };
         match service {
             QueryService::Iam => iam_api::dispatch(&call, action).await,
-            QueryService::Sts => Err(QueryError::not_implemented(&format!("STS action {action}"))),
+            QueryService::Sts => sts_api::dispatch(&call, action).await,
         }
     }
 }

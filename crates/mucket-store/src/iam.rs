@@ -935,7 +935,9 @@ impl Store {
         Ok(purged)
     }
 
-    #[doc(hidden)]
+    /// Test hook: moves a session's expiry. Compiled only with the `test-hooks` feature, which
+    /// only test crates enable; no request path calls it.
+    #[cfg(feature = "test-hooks")]
     pub async fn set_session_expiry(
         &self,
         access_key_id: &str,

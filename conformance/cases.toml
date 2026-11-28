@@ -1622,3 +1622,93 @@ verified = false
 [deleted_access_key_stops_working]
 ops = ["ListBuckets"]
 verified = false
+
+# unverified: GetCallerIdentity UserId and Arn per research 29 (root: the account id; role session: <role id>:<session>)
+[caller_identity_for_each_principal]
+ops = []
+verified = false
+
+# source: https://docs.aws.amazon.com/STS/latest/APIReference/API_GetSessionToken.html
+[session_token_has_the_users_permissions]
+ops = ["GetObject", "PutObject"]
+verified = false
+
+# unverified: GetSessionToken signed with the root credentials answers 403 AccessDenied (Decision 7)
+[get_session_token_as_root_current_behavior]
+ops = []
+verified = false
+deviation = "sts-root-session: Mucket answers 403 AccessDenied to GetSessionToken signed with the root credentials; AWS issues a session of up to one hour with root permissions"
+
+# source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
+[assume_role_named_directly]
+ops = ["GetObject", "PutObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
+[assume_role_through_account_trust]
+ops = []
+verified = false
+
+# unverified: a trust policy naming * delegates like the account principal, so the caller also needs an identity allow for sts:AssumeRole (Task 13 ruling; AWS's same-account semantics for * unverified)
+[assume_role_wildcard_trust_current_behavior]
+ops = []
+verified = false
+deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, NotPrincipal with Allow, or a trust policy statement that is not an Allow of exactly the action sts:AssumeRole (Deny, NotAction, sts:*, *, sts:AssumeRoleWithWebIdentity and the other STS actions); it matches principals by name, does not check action names against the S3 action list, and treats a * principal in a trust policy like the account principal, so the caller also needs an identity policy allowing sts:AssumeRole on the role; AWS accepts and evaluates all of these"
+
+# source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
+[assume_role_refusals_and_limits]
+ops = []
+verified = false
+
+# unverified: role chaining is allowed; a chained session longer than one hour answers 400 ValidationError (research 26); a trust policy naming a role ARN is delegated on Mucket, so the first role's policy allows sts:AssumeRole
+[assume_role_chaining]
+ops = []
+verified = false
+
+# source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
+# source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic_policy-eval-denyallow.html
+[session_policy_narrows_role]
+ops = ["GetObject", "PutObject", "PutBucketPolicy"]
+verified = false
+
+# unverified: InvalidToken 400 for a missing or foreign token
+[temporary_credentials_need_their_token]
+ops = ["GetObject"]
+verified = false
+
+# unverified: ExpiredToken: 400 on S3, 403 on STS
+[expired_session_is_refused_everywhere]
+ops = ["GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html
+[presigned_url_with_temporary_credentials]
+ops = ["GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html
+[presigned_url_dies_with_session]
+ops = ["GetObject"]
+verified = false
+
+# unverified: deleting a role ends its sessions at once with 403 InvalidAccessKeyId (sessions cascade with their role)
+[session_ends_with_its_role_current_behavior]
+ops = ["GetObject"]
+verified = false
+
+# unverified: deleting a user ends its GetSessionToken sessions at once with 403 InvalidAccessKeyId
+[session_ends_with_its_user_current_behavior]
+ops = ["GetObject"]
+verified = false
+
+# unverified: a session is kept 7 days after it expired (ExpiredToken), then purged (Decision 6)
+[long_expired_session_current_behavior]
+ops = ["GetObject"]
+verified = false
+deviation = "expired-session-retention: Mucket forgets a temporary credential 7 days after it expired and then answers 403 InvalidAccessKeyId; AWS keeps answering 400 ExpiredToken"
+
+# unverified: STS actions other than GetCallerIdentity, GetSessionToken and AssumeRole, and their parameters outside the subset, answer 501 NotImplemented (Decision 8)
+[sts_subset_current_behavior]
+ops = []
+verified = false
+deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request"

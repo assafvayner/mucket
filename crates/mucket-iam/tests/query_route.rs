@@ -238,7 +238,7 @@ async fn protocol_errors() {
         ),
         (
             "sts",
-            "Action=GetCallerIdentity&Version=2011-06-15",
+            "Action=GetFederationToken&Version=2011-06-15",
             StatusCode::NOT_IMPLEMENTED,
             "NotImplemented",
         ),

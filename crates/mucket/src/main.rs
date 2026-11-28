@@ -1,10 +1,12 @@
 use std::io::IsTerminal as _;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
-use mucket::{Config, ConfigError, Loaded, LogFormat, Server, healthcheck, probe_addr};
+use mucket::{
+    Config, ConfigError, Loaded, LogFormat, Server, healthcheck, probe_addr, purge_expired_sessions,
+};
 use mucket_store::Store;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
@@ -147,6 +149,10 @@ async fn collect_garbage(store: Store) {
                 "garbage collection finished"
             ),
             Err(error) => tracing::error!(%error, "garbage collection failed"),
+        }
+        match purge_expired_sessions(&store, SystemTime::now()).await {
+            Ok(purged) => tracing::info!(purged, "expired sessions purge finished"),
+            Err(error) => tracing::error!(%error, "purging expired sessions failed"),
         }
     }
 }

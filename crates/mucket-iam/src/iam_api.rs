@@ -10,7 +10,7 @@ use crate::route::Call;
 
 const MAX_USER_NAME: usize = 64;
 const MAX_POLICY_NAME: usize = 128;
-const MAX_ROLE_NAME: usize = 64;
+pub(crate) const MAX_ROLE_NAME: usize = 64;
 const MAX_DESCRIPTION_CHARS: usize = 1000;
 const DEFAULT_SESSION_SECS: u32 = 3600;
 const MAX_SESSION_SECS: u32 = 43_200;
@@ -20,9 +20,9 @@ const MAX_ITEMS: u32 = 1000;
 const MAX_USER_POLICY_CHARS: usize = 2_048;
 /// All inline policies of one role together, in characters of their stored form.
 const MAX_ROLE_POLICY_CHARS: usize = 10_240;
-/// Key ids generated for one CreateAccessKey before giving up: each attempt fails only on the
-/// root key id or an id already stored, both of probability ~2^-80.
-const KEY_ID_ATTEMPTS: usize = 5;
+/// Key ids generated for one CreateAccessKey, GetSessionToken or AssumeRole before giving up: each
+/// attempt fails only on the root key id or an id already stored, both of probability ~2^-80.
+pub(crate) const KEY_ID_ATTEMPTS: usize = 5;
 /// Everything but RFC 3986's unreserved characters.
 const RFC3986: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')

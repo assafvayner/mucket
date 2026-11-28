@@ -9,6 +9,7 @@ pub mod public;
 pub mod query;
 pub mod route;
 mod s3_actions;
+mod sts_api;
 
 pub use eval::{Access, Caller, Context, Decision, ROOT_EXEMPT_ACTIONS, authorize, may_assume};
 pub use identity::{
