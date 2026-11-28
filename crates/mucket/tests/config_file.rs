@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use aws_sdk_s3::error::ProvideErrorMetadata as _;
 use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
 use common::Mucket;
 
@@ -124,5 +125,61 @@ async fn bad_account_id_is_a_startup_error_naming_the_variable() {
         server.stderr().contains("MUCKET_ACCOUNT_ID"),
         "{}",
         server.stderr()
+    );
+}
+
+async fn new_bucket_public_access_block(setting: &str) -> Result<[Option<bool>; 4], String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = Mucket::spawn(
+        tmp.path(),
+        "server",
+        vec![
+            ("MUCKET_ROOT_ACCESS_KEY", ACCESS_KEY.to_owned()),
+            ("MUCKET_ROOT_SECRET_KEY", SECRET_KEY.to_owned()),
+            (
+                "MUCKET_DATA_DIR",
+                tmp.path().join("data").display().to_string(),
+            ),
+            ("MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK", setting.to_owned()),
+        ],
+    );
+    server.wait_healthy().await;
+    let client = common::client(server.addr, "us-east-1", ACCESS_KEY, SECRET_KEY);
+    client
+        .create_bucket()
+        .bucket("guarded")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}: {}", server.stderr()));
+    match client
+        .get_public_access_block()
+        .bucket("guarded")
+        .send()
+        .await
+    {
+        Ok(out) => {
+            let c = out
+                .public_access_block_configuration()
+                .expect("configuration");
+            Ok([
+                c.block_public_acls(),
+                c.ignore_public_acls(),
+                c.block_public_policy(),
+                c.restrict_public_buckets(),
+            ])
+        }
+        Err(e) => Err(e.code().unwrap_or_default().to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn default_public_access_block_applies_to_new_buckets() {
+    assert_eq!(
+        new_bucket_public_access_block("on").await,
+        Ok([Some(true); 4])
+    );
+    assert_eq!(
+        new_bucket_public_access_block("off").await,
+        Err("NoSuchPublicAccessBlockConfiguration".to_owned())
     );
 }

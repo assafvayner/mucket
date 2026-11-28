@@ -1305,3 +1305,30 @@ deviation = "bucket-policy-unsupported-inputs: Mucket answers 501 NotImplemented
 ops = ["PutBucketPolicy", "GetBucketPolicy"]
 verified = false
 deviation = "policy-canonical-form: Mucket returns bucket, user, role and trust policies re-serialized in a canonical compact form with principals as ARNs, not the bytes that were put; AWS's exact normalization is unverified"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+[new_bucket_blocks_public_access]
+ops = ["GetPublicAccessBlock", "CreateBucket"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetPublicAccessBlock.html
+# unverified: 404 NoSuchPublicAccessBlockConfiguration after Delete; elements absent from a Put read back false
+[put_get_delete_public_access_block]
+ops = ["PutPublicAccessBlock", "GetPublicAccessBlock", "DeletePublicAccessBlock"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+# unverified: the rejection is 403 AccessDenied
+[block_public_policy_rejects_public_policy]
+ops = ["PutBucketPolicy", "PutPublicAccessBlock", "GetBucketPolicy"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+[public_policy_status]
+ops = ["GetBucketPolicyStatus", "PutBucketPolicy", "DeletePublicAccessBlock"]
+verified = false
+
+# unverified: 404 NoSuchBucket on a missing bucket, 400 MalformedXML for a body that is not XML, 400 BadDigest for a wrong Content-MD5
+[public_access_block_errors]
+ops = ["PutPublicAccessBlock", "GetPublicAccessBlock", "DeletePublicAccessBlock"]
+verified = false

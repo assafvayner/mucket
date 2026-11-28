@@ -91,6 +91,11 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         ..row("DeleteObjects", Scope::Bucket, &[])
     },
     row(
+        "DeletePublicAccessBlock",
+        Scope::Bucket,
+        &["s3:PutBucketPublicAccessBlock"],
+    ),
+    row(
         "GetBucketLocation",
         Scope::Bucket,
         &["s3:GetBucketLocation"],
@@ -117,6 +122,11 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         "GetObjectTagging",
         &["s3:GetObjectTagging"],
         &["s3:GetObjectVersionTagging"],
+    ),
+    row(
+        "GetPublicAccessBlock",
+        Scope::Bucket,
+        &["s3:GetBucketPublicAccessBlock"],
     ),
     row("HeadBucket", Scope::Bucket, &["s3:ListBucket"]),
     versioned("HeadObject", &["s3:GetObject"], &["s3:GetObjectVersion"]),
@@ -149,6 +159,11 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         "PutObjectTagging",
         &["s3:PutObjectTagging"],
         &["s3:PutObjectVersionTagging"],
+    ),
+    row(
+        "PutPublicAccessBlock",
+        Scope::Bucket,
+        &["s3:PutBucketPublicAccessBlock"],
     ),
     row("UploadPart", Scope::Object, &["s3:PutObject"]),
     row("UploadPartCopy", Scope::Object, &["s3:PutObject"]),
@@ -415,6 +430,12 @@ mod tests {
                 &["s3:DeleteObjectVersionTagging"],
             ),
             ("DeleteObjects", Bucket, &[], &[]),
+            (
+                "DeletePublicAccessBlock",
+                Bucket,
+                &["s3:PutBucketPublicAccessBlock"],
+                &[],
+            ),
             ("GetBucketLocation", Bucket, &["s3:GetBucketLocation"], &[]),
             ("GetBucketPolicy", Bucket, &["s3:GetBucketPolicy"], &[]),
             (
@@ -442,6 +463,12 @@ mod tests {
                 Object,
                 &["s3:GetObjectTagging"],
                 &["s3:GetObjectVersionTagging"],
+            ),
+            (
+                "GetPublicAccessBlock",
+                Bucket,
+                &["s3:GetBucketPublicAccessBlock"],
+                &[],
             ),
             ("HeadBucket", Bucket, &["s3:ListBucket"], &[]),
             ("HeadObject", Object, OBJ_GET, OBJ_GET_V),
@@ -475,6 +502,12 @@ mod tests {
                 Object,
                 &["s3:PutObjectTagging"],
                 &["s3:PutObjectVersionTagging"],
+            ),
+            (
+                "PutPublicAccessBlock",
+                Bucket,
+                &["s3:PutBucketPublicAccessBlock"],
+                &[],
             ),
             ("UploadPart", Object, PUT, &[]),
             ("UploadPartCopy", Object, PUT, &[]),

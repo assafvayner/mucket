@@ -415,6 +415,17 @@ impl Target {
             .unwrap_or_else(|e| panic!("deleting bucket {name}: {e:?}"));
     }
 
+    /// Deletes the bucket's Block Public Access configuration so that public bucket policies can
+    /// be put.
+    pub async fn allow_public_policies(&self, bucket: &str) {
+        self.client
+            .delete_public_access_block()
+            .bucket(bucket)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("deleting public access block of {bucket}: {e:?}"));
+    }
+
     pub fn raw(&self) -> RawClient {
         RawClient {
             http: reqwest::Client::new(),

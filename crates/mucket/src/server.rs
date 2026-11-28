@@ -494,7 +494,8 @@ fn post_object_not_implemented() -> HttpResponse {
 /// s3s drops the raw bytes of an XML body after parsing it, so `Content-MD5` and `x-amz-checksum-*`
 /// can only be checked against a digest computed while s3s reads the body. The body is wrapped
 /// for every PUT whose query, decoded the way s3s decodes it, names `tagging`, every PUT to a
-/// bucket (not an object: that is a PutObject) whose query names `versioning` or `policy`, and every POST whose
+/// bucket (not an object: that is a PutObject) whose query names `versioning`, `policy` or
+/// `publicAccessBlock`, and every POST whose
 /// query names `delete`, so the wrapper cannot disagree with routing about percent-encoded keys.
 fn needs_body_digest(method: &Method, uri: &Uri, vh_bucket: Option<&str>) -> bool {
     let has_key = |key: &str| {
@@ -505,7 +506,8 @@ fn needs_body_digest(method: &Method, uri: &Uri, vh_bucket: Option<&str>) -> boo
     match *method {
         Method::PUT => {
             has_key("tagging")
-                || ((has_key("versioning") || has_key("policy")) && is_bucket_path(uri, vh_bucket))
+                || ((has_key("versioning") || has_key("policy") || has_key("publicAccessBlock"))
+                    && is_bucket_path(uri, vh_bucket))
         }
         Method::POST => has_key("delete"),
         _ => false,
@@ -720,6 +722,16 @@ mod tests {
             &uri("/b?policyStatus"),
             None
         ));
+        assert!(needs_body_digest(
+            &Method::PUT,
+            &uri("/b?publicAccessBlock"),
+            None
+        ));
+        assert!(!needs_body_digest(
+            &Method::GET,
+            &uri("/b?publicAccessBlock"),
+            None
+        ));
     }
 
     #[test]
@@ -740,6 +752,10 @@ mod tests {
         assert!(!put("/?policy", None));
         assert!(put("/?policy", Some("b")));
         assert!(!put("/k?policy", Some("b")));
+        assert!(put("/b?publicAccessBlock", None));
+        assert!(!put("/b/k?publicAccessBlock", None));
+        assert!(put("/?publicAccessBlock", Some("b")));
+        assert!(!put("/k?publicAccessBlock", Some("b")));
         assert!(put("/b/k?tagging", None));
         assert!(put("/k?tagging", Some("b")));
     }

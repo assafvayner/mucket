@@ -162,7 +162,12 @@ async fn unsigned_xml_put_is_rejected_without_reading_the_body() {
 #[tokio::test(flavor = "multi_thread")]
 async fn declared_length_over_the_limit_is_rejected_immediately() {
     let (addr, _dir) = start().await;
-    for (method, query) in [("PUT", "tagging"), ("POST", "delete"), ("PUT", "policy")] {
+    for (method, query) in [
+        ("PUT", "tagging"),
+        ("POST", "delete"),
+        ("PUT", "policy"),
+        ("PUT", "publicAccessBlock"),
+    ] {
         let path = format!("/{BUCKET}?{query}");
         let headers = signed_headers(addr, method, &path, &[], None);
         let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -181,7 +186,7 @@ async fn declared_length_over_the_limit_is_rejected_immediately() {
 #[tokio::test(flavor = "multi_thread")]
 async fn object_put_with_bucket_level_query_is_not_capped() {
     let (addr, _dir) = start().await;
-    for query in ["delete", "versioning", "policy"] {
+    for query in ["delete", "versioning", "policy", "publicAccessBlock"] {
         let path = format!("/{BUCKET}/k?{query}");
         let headers = signed_headers(addr, "PUT", &path, &[], None);
         let mut stream = TcpStream::connect(addr).await.unwrap();

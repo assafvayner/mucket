@@ -7,6 +7,8 @@ Its goal is fidelity to real AWS S3 behavior on the surface it implements, with 
 
 **Versioning.** A bucket is Unversioned until `PutBucketVersioning` sets it to Enabled or Suspended; once Enabled it can be Suspended but never returns to Unversioned. Version ids are 32 URL-safe characters (`[A-Za-z0-9._]`): random bytes plus the row's sequence number masked with a per-data-dir key, so they reveal nothing about write counts; objects written while the bucket is Unversioned or Suspended have the version id `null`, and a Suspended write replaces the existing `null` version. A `DeleteObject` without a `versionId` in an Enabled or Suspended bucket adds a delete marker that hides the object; deleting the marker by its `versionId` brings the previous version back, and deleting any version by `versionId` removes it permanently. `ListObjectVersions` lists every version and delete marker, and `versionId` selects a version on GET, HEAD, DELETE, DeleteObjects, copy sources, tagging and GetObjectAttributes. MFA delete, lifecycle expiration of noncurrent versions and object lock are not implemented, so noncurrent versions are kept until deleted by `versionId`, and emptying a versioned bucket for `DeleteBucket` means deleting every version and delete marker.
 
+**Block Public Access.** New buckets get all four Block Public Access flags (`BlockPublicAcls`, `IgnorePublicAcls`, `BlockPublicPolicy`, `RestrictPublicBuckets`) unless `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off`; `PutPublicAccessBlock`, `GetPublicAccessBlock` and `DeletePublicAccessBlock` manage them per bucket, and a flag left out of a `PutPublicAccessBlock` document is stored as `false`. `BlockPublicPolicy` is enforced now: `PutBucketPolicy` with a public policy answers `403 AccessDenied` while it is on, and turning it on keeps an existing public policy. `RestrictPublicBuckets` is enforced from the next change on. The two ACL flags are stored only, because ACLs cannot be written.
+
 ## Running
 
 ```bash
@@ -157,6 +159,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - DeleteObject
 - DeleteObjectTagging
 - DeleteObjects
+- DeletePublicAccessBlock
 - GetBucketLocation
 - GetBucketPolicy
 - GetBucketPolicyStatus
@@ -165,6 +168,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - GetObject
 - GetObjectAttributes
 - GetObjectTagging
+- GetPublicAccessBlock
 - HeadBucket
 - HeadObject
 - ListBuckets
@@ -178,6 +182,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - PutBucketVersioning
 - PutObject
 - PutObjectTagging
+- PutPublicAccessBlock
 - UploadPart
 - UploadPartCopy
 
