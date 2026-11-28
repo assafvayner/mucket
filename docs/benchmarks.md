@@ -2,6 +2,8 @@
 
 Throughput and latency of the Mucket container at the recommended spec (256 MiB, 1 CPU) and on a ladder of other specs, measured with `scripts/bench.sh` and `mucket-bench` (`bench/`). It refines [docs/sizing.md](sizing.md); known issues that are deliberately not being fixed are in [docs/notes.md](notes.md).
 
+> **Keep-alive latency caveat (2026-11-28).** Every measurement below predates `TCP_NODELAY` on API connections. Before it, a response whose head and body left in separate writes waited for the client's delayed ACK: 38–40 ms per sequential GET of a 5 KB object on one keep-alive connection (measured in the Plan 4 review). Latencies and small-object request rates measured over keep-alive connections may include that delay; they have not been rerun.
+
 > **Storage caveat.** All data lived on an **AWS EBS volume** (network-attached block storage, `Amazon Elastic Block Store`, 256 GB, NVMe-attached, ext4). Every disk write and every fsync is a network round trip. The ~230 PUT/s ceiling for small objects (fsync latency) and the ~120–140 MiB/s ceiling for large objects (EBS throughput) are properties of this volume, not of Mucket: on local NVMe/SSD both will be different (not measured). Volume type, provisioned IOPS and throughput could not be read without AWS credentials.
 
 ## After Plan 2 (2026-11-27)

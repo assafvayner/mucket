@@ -535,3 +535,44 @@ async fn presigned_parameters_on_a_query_request_are_refused_before_the_body() {
         }
     }
 }
+
+/// Without `TCP_NODELAY` each response of a sequential keep-alive GET waited for the client's
+/// delayed ACK (about 40 ms): its head and body leave in separate writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn sequential_keep_alive_gets_are_not_delayed() {
+    let (addr, _data_dir) = start().await;
+    let s3 = common::client(addr, "us-east-1", ACCESS_KEY, SECRET_KEY);
+    s3.create_bucket().bucket("nodelay").send().await.unwrap();
+    s3.put_object()
+        .bucket("nodelay")
+        .key("k")
+        .body(vec![b'x'; 5 * 1024].into())
+        .send()
+        .await
+        .unwrap();
+    s3.get_object()
+        .bucket("nodelay")
+        .key("k")
+        .send()
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..100 {
+        let out = s3
+            .get_object()
+            .bucket("nodelay")
+            .key("k")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            out.body.collect().await.unwrap().into_bytes().len(),
+            5 * 1024
+        );
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "100 GETs took {elapsed:?}"
+    );
+}

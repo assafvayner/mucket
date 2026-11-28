@@ -354,6 +354,9 @@ fn s3_config(region: Region) -> S3Config {
     config
 }
 
+/// Accepts one connection once a slot is free. `TCP_NODELAY` is set on it: a response's head and
+/// body leave in separate writes, and Nagle's algorithm would hold the body until the client's
+/// delayed ACK of the head (about 40 ms per keep-alive request).
 async fn accept_with_slot(
     listener: &TcpListener,
     slots: &Arc<Semaphore>,
@@ -362,7 +365,12 @@ async fn accept_with_slot(
         .acquire_owned()
         .await
         .expect("the connection semaphore is never closed");
-    (slot, listener.accept().await)
+    let accepted = listener.accept().await.inspect(|(socket, _)| {
+        if let Err(error) = socket.set_nodelay(true) {
+            tracing::warn!(%error, "setting TCP_NODELAY");
+        }
+    });
+    (slot, accepted)
 }
 
 fn log_connection_end(res: Result<(), JoinError>) {
@@ -827,6 +835,19 @@ mod tests {
         let (recv, send) = (2 * requested, 2 * requested);
         assert_eq!((reported.recv, reported.send), (recv, send));
         assert_eq!(accepted_buffers(&listener).await, (recv, send));
+    }
+
+    #[tokio::test]
+    async fn accepted_connections_have_nodelay() {
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+        let (listener, _) = bind_listener(loopback, 0).unwrap();
+        let slots = Arc::new(Semaphore::new(1));
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_slot, accepted) = accept_with_slot(&listener, &slots).await;
+        assert!(accepted.unwrap().0.nodelay().unwrap());
+        drop(client);
     }
 
     #[tokio::test]
