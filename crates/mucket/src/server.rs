@@ -153,7 +153,6 @@ impl Server {
                 &config.website_domain,
             )),
             store: store.clone(),
-            domain: Arc::from(config.website_domain.to_ascii_lowercase()),
             peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             trust_forwarded_proto: config.trust_forwarded_proto,
         };

@@ -211,8 +211,21 @@ impl WebsiteService {
         result.unwrap_or_else(|err| page_response(&err, &req, head))
     }
 
+    /// The bucket `call` resolves from the request's `Host`; `Ok(None)` without one. `Err` is the
+    /// `400 InvalidURI` page `call` answers for a `Host` it refuses.
+    pub fn host_bucket(&self, req: &WebsiteRequest) -> Result<Option<String>, Box<Response>> {
+        match served_host(&req.headers) {
+            Ok(host) => Ok(host.map(|host| website_bucket(&self.domain, &host))),
+            Err(err) => Err(Box::new(page_response(
+                &err,
+                req,
+                req.method == Method::HEAD,
+            ))),
+        }
+    }
+
     async fn serve(&self, req: &WebsiteRequest, head: bool) -> Result<Response, PageError> {
-        let host = request_host(&req.headers)?;
+        let host = served_host(&req.headers)?;
         let key = request_key(req.uri.path())?;
         let Some(host) = host else {
             return Err(PageError::no_such_bucket(""));
@@ -448,9 +461,9 @@ fn redirect(req: &WebsiteRequest, bucket: &str, to: &Redirection) -> Result<Resp
     Ok(resp)
 }
 
-/// The `Host` header, normalised: `None` when absent; more than one, or one that is not text,
-/// cannot be parsed.
-fn request_host(headers: &HeaderMap) -> Result<Option<String>, PageError> {
+/// The `Host` header, normalised: `None` when absent; more than one, one that is not text, or one
+/// that is not a host name is refused.
+fn served_host(headers: &HeaderMap) -> Result<Option<String>, PageError> {
     let mut values = headers.get_all(HOST).iter();
     let Some(value) = values.next() else {
         return Ok(None);
@@ -458,8 +471,11 @@ fn request_host(headers: &HeaderMap) -> Result<Option<String>, PageError> {
     if values.next().is_some() {
         return Err(PageError::invalid_uri());
     }
-    let host = value.to_str().map_err(|_| PageError::invalid_uri())?;
-    Ok(Some(website_host(host)))
+    let host = website_host(value.to_str().map_err(|_| PageError::invalid_uri())?);
+    if Via::new(false, &host).is_none() {
+        return Err(PageError::invalid_uri());
+    }
+    Ok(Some(host))
 }
 
 /// The percent-decoded path without its leading `/`; the query string plays no part.
@@ -823,6 +839,72 @@ mod tests {
     fn assert_body(answer: &Answer, status: StatusCode, body: &str) {
         assert_eq!(answer.status, status, "{}", answer.text());
         assert_eq!(answer.text(), body);
+    }
+
+    #[tokio::test]
+    async fn host_bucket_follows_the_handler() {
+        let site = site().await;
+        let request = |method: Method, hosts: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for host in hosts {
+                headers.append(HOST, HeaderValue::from_str(host).unwrap());
+            }
+            WebsiteRequest {
+                method,
+                uri: "/k".parse().unwrap(),
+                headers,
+                peer: peer(),
+                request_id: "RID".to_owned(),
+                host_id: "HID".to_owned(),
+            }
+        };
+        let bucket = |hosts: &[&str]| {
+            site.service
+                .host_bucket(&request(Method::OPTIONS, hosts))
+                .map_err(|resp| resp.status())
+        };
+        assert_eq!(
+            bucket(&["Site.S3-Website.Localhost.:9001"]),
+            Ok(Some("site".to_owned()))
+        );
+        assert_eq!(
+            bucket(&["www.example.com"]),
+            Ok(Some("www.example.com".to_owned()))
+        );
+        assert_eq!(bucket(&[]), Ok(None));
+        for hosts in [
+            &["evil.com/x"][..],
+            &["a@b.example"],
+            &["h:99999"],
+            &["a.s3-website.localhost", "b.example"],
+        ] {
+            assert_eq!(bucket(hosts), Err(StatusCode::BAD_REQUEST), "{hosts:?}");
+        }
+
+        let options = site
+            .service
+            .host_bucket(&request(Method::OPTIONS, &["evil.com/x"]))
+            .unwrap_err();
+        let get = site.req(Method::GET, Some("evil.com/x"), "/k", &[]).await;
+        assert_eq!(options.headers(), &get.headers);
+        assert_eq!(body_of(*options).await, get.body);
+        assert_eq!(get.text(), page(&PageError::invalid_uri()));
+
+        let head = site
+            .service
+            .host_bucket(&request(Method::HEAD, &["evil.com/x"]))
+            .unwrap_err();
+        assert_eq!(head.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_of(*head).await, b"");
+    }
+
+    async fn body_of(resp: Response) -> Vec<u8> {
+        let (_, mut body) = resp.into_parts();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        bytes
     }
 
     #[tokio::test]

@@ -2167,7 +2167,7 @@ verified = false
 ops = ["PutBucketWebsite", "PutBucketPolicy"]
 verified = false
 
-# unverified: the website endpoint applies the bucket's CORS configuration and answers preflight
+# unverified: the website endpoint applies the bucket's CORS configuration and answers preflight; preflight errors there are S3's XML bodies, not HTML pages
 [website_cors]
 ops = ["PutBucketWebsite", "PutBucketCors"]
 verified = false

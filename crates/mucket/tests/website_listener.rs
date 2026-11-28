@@ -183,6 +183,24 @@ async fn website_has_no_api_surface() {
     assert!(preflight.header("x-amz-request-id").is_some());
     assert!(preflight.header("x-amz-id-2").is_some());
 
+    for method in ["OPTIONS", "GET"] {
+        let (bogus, _) = exchange(
+            web,
+            format!(
+                "{method} /k HTTP/1.1\r\nHost: a@b.example\r\nOrigin: https://a.example\r\n\
+                 Access-Control-Request-Method: GET\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_page(&bogus, "HTTP/1.1 400 Bad Request", "InvalidURI");
+        assert!(
+            !bogus.head.to_ascii_lowercase().contains("access-control-"),
+            "{method}: {}",
+            bogus.head
+        );
+    }
+
     let (api, _) = exchange(
         server.api,
         b"GET /index.html HTTP/1.1\r\nHost: b.s3-website.localhost\r\n\r\n",
