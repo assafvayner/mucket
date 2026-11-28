@@ -1029,19 +1029,46 @@ mod tests {
         (got, true)
     }
 
-    /// `data` sits in `body` right after the empty line ending a part-header block (httparse
-    /// also takes a bare LF as a line end there), contains no delimiter
-    /// and is followed by one: the exact data of some part up to its first full delimiter.
+    /// `data` sits in `body` right after the part-header block of some part (the first empty line
+    /// after a `--boundary` at the start of a line; httparse also takes a bare LF as a line end
+    /// there), contains no delimiter and is followed by one: the exact data of that part up to its
+    /// first full delimiter.
     fn is_file_slice(body: &[u8], data: &[u8]) -> bool {
         let delimiter = format!("\r\n--{B}");
         let delimiter = delimiter.as_bytes();
         let has_delimiter = |s: &[u8]| s.windows(delimiter.len()).any(|w| w == delimiter);
         !has_delimiter(data)
-            && (2..=body.len()).any(|start| {
-                (body[..start].ends_with(b"\n\r\n") || body[..start].ends_with(b"\n\n"))
-                    && body[start..].starts_with(data)
-                    && body[start + data.len()..].starts_with(delimiter)
+            && part_data_starts(body).into_iter().any(|start| {
+                body[start..].starts_with(data) && body[start + data.len()..].starts_with(delimiter)
             })
+    }
+
+    #[test]
+    fn file_slice_oracle_is_anchored_to_part_headers() {
+        let body = form(&[
+            ("name=\"key\"", None, b"a\n\r\nzz"),
+            ("name=\"file\"", None, b"data"),
+        ]);
+        assert!(is_file_slice(&body, b"data"));
+        assert!(is_file_slice(&body, b"a\n\r\nzz"));
+        assert!(!is_file_slice(&body, b"zz"));
+        assert!(!is_file_slice(&body, b"ata"));
+    }
+
+    /// The offsets where a part's data can begin: the end of the first empty line after each
+    /// `--boundary` that starts `body` or a line of it.
+    fn part_data_starts(body: &[u8]) -> Vec<usize> {
+        let dash_boundary = format!("--{B}");
+        let dash_boundary = dash_boundary.as_bytes();
+        (0..body.len())
+            .filter(|&at| {
+                body[at..].starts_with(dash_boundary) && (at == 0 || body[at - 1] == b'\n')
+            })
+            .filter_map(|at| {
+                (at + dash_boundary.len()..=body.len())
+                    .find(|&end| body[..end].ends_with(b"\n\r\n") || body[..end].ends_with(b"\n\n"))
+            })
+            .collect()
     }
 
     #[tokio::test]
