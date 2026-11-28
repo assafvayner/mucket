@@ -1809,3 +1809,8 @@ deviation = "multipart-initiator-is-owner: Mucket reports the bucket owner as th
 ops = ["CreateMultipartUpload", "ListParts", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
 deviation = "multipart-initiator-is-owner: Mucket reports the bucket owner as the Initiator of every multipart upload in ListParts and ListMultipartUploads; S3 reports the principal that created the upload (an IAM user's or assumed role's ARN as its ID)"
+
+# unverified: one allow row and one deny row per operation class and principal (IAM user, assumed-role session, anonymous through a bucket policy naming "*"); anonymous GetBucketPolicyStatus, Put/DeletePublicAccessBlock and object-version tagging follow a "*" grant (only the three bucket-policy actions answer 405 outside the account); GetObjectAttributes with a versionId needs s3:GetObjectVersion + s3:GetObjectVersionAttributes; aws:SecureTransport is false over plain HTTP; NotPrincipal listing a user and the account ARN exempts that user only; anonymous ListParts and AbortMultipartUpload need their own actions
+[authorization_matrix]
+ops = ["PutBucketPolicy", "DeleteBucketPolicy", "GetBucketPolicyStatus", "GetBucketPolicy", "PutPublicAccessBlock", "DeletePublicAccessBlock", "GetPublicAccessBlock", "CreateBucket", "DeleteBucket", "HeadBucket", "PutObjectTagging", "DeleteObjectTagging", "GetObjectTagging", "GetObjectAttributes", "ListObjectsV2", "ListObjectVersions", "GetObject", "PutObject", "DeleteObject", "CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload", "ListMultipartUploads", "DeleteObjects", "CopyObject"]
+verified = false
