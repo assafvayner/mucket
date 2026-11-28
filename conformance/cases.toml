@@ -1648,9 +1648,25 @@ verified = false
 ops = ["CopyObject", "PutBucketPolicy", "DeleteBucketPolicy", "GetObject", "HeadObject"]
 verified = false
 
-# unverified: copying the source's tags (tagging directive COPY, the default) of a tagged source also needs s3:GetObjectTagging (s3:GetObjectVersionTagging with a versionId) on the source; REPLACE and an untagged source do not
+# unverified: copying the source's tags (tagging directive COPY, the default) of a tagged source also needs s3:GetObjectTagging (s3:GetObjectVersionTagging with a versionId) on the source; REPLACE and an untagged source do not; the tag check runs after the source read is authorized, so the 403 tells a caller without tag read that the source has tags
 [copy_of_tags_needs_tag_read_on_source]
 ops = ["CopyObject", "PutObject", "GetObjectTagging", "HeadObject"]
+verified = false
+
+# unverified: a copy of a tagged source onto itself without tag read on the source answers 403 AccessDenied before the self-copy 400 InvalidRequest; with tag read it answers the 400
+[self_copy_of_tagged_source_without_tag_read]
+ops = ["CopyObject", "PutObject"]
+verified = false
+
+# unverified: s3:VersionId is in the request context of each DeleteObjects entry with a VersionId and of a copy source with a versionId (research 10)
+[version_id_condition_on_delete_entries_and_copy_sources]
+ops = ["DeleteObjects", "CopyObject", "PutObject", "GetObject", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+# unverified: a bucket-policy Deny on one key of a DeleteObjects batch denies only that entry
+[delete_objects_explicit_deny_on_one_key]
+ops = ["DeleteObjects", "PutObject", "PutBucketPolicy", "HeadObject"]
 verified = false
 
 # unverified: UploadPartCopy does not carry tags, so a tagged source needs no tag permission
@@ -1681,7 +1697,6 @@ verified = false
 deviation = "sts-root-session: Mucket answers 403 AccessDenied to GetSessionToken signed with the root credentials; AWS issues a session of up to one hour with root permissions"
 
 # source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
-# unverified: PackedPolicySize is always 0 on Mucket (AWS reports a percentage of the packed limit); not asserted
 [assume_role_named_directly]
 ops = ["GetObject", "PutObject"]
 verified = false
@@ -1710,6 +1725,7 @@ verified = false
 
 # source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
 # source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic_policy-eval-denyallow.html
+# unverified: PackedPolicySize is always 0 on Mucket (AWS reports a percentage of the packed limit); the response to an AssumeRole with a session Policy is not checked for it
 [session_policy_narrows_role]
 ops = ["GetObject", "PutObject", "PutBucketPolicy"]
 verified = false

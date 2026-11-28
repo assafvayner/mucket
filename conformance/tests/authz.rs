@@ -1570,6 +1570,7 @@ async fn copy_requires_read_on_source() {
     let readable = settled(&t, || copy(&s3, &source, &dst, "k", None), Result::is_ok).await;
     let versioned_source = format!("{src}/k?versionId={v1}");
     let version_without = copy(&s3, &versioned_source, &dst, "v", None).await;
+    let version_written = exists(&t, &dst, "v").await;
     t.put_user_policy(
         &user.name,
         &[
@@ -1622,6 +1623,10 @@ async fn copy_requires_read_on_source() {
         sdk_denied(&version_without),
         "versionId with s3:GetObject only: {version_without:?}"
     );
+    assert!(
+        !version_written,
+        "a denied versioned copy wrote the destination"
+    );
     assert_eq!(version_with, Ok(()));
     assert_eq!(copied_v1, b"one");
     assert_eq!(by_bucket_policy.status, StatusCode::NO_CONTENT);
@@ -1634,7 +1639,7 @@ async fn copy_requires_read_on_source() {
     assert!(!denied_absent, "a denied copy wrote the destination");
 }
 
-// unverified: copying the source's tags (tagging directive COPY, the default) of a tagged source also needs s3:GetObjectTagging (s3:GetObjectVersionTagging with a versionId) on the source; REPLACE and an untagged source do not
+// unverified: copying the source's tags (tagging directive COPY, the default) of a tagged source also needs s3:GetObjectTagging (s3:GetObjectVersionTagging with a versionId) on the source; REPLACE and an untagged source do not; the tag check runs after the source read is authorized, so the 403 tells a caller without tag read that the source has tags
 #[tokio::test]
 async fn copy_of_tags_needs_tag_read_on_source() {
     let t = case("copy_of_tags_needs_tag_read_on_source").await;
@@ -1750,6 +1755,181 @@ async fn copy_of_tags_needs_tag_read_on_source() {
         "versionId without s3:GetObjectVersionTagging: {version_without:?}"
     );
     assert_eq!(version_with, Ok(()));
+}
+
+// unverified: a copy of a tagged source onto itself without tag read on the source answers 403 AccessDenied before the self-copy 400 InvalidRequest; with tag read it answers the 400
+#[tokio::test]
+async fn self_copy_of_tagged_source_without_tag_read() {
+    let t = case("self_copy_of_tagged_source_without_tag_read").await;
+    let bucket = t.fresh_bucket().await;
+    t.client
+        .put_object()
+        .bucket(&bucket)
+        .key("tagged")
+        .tagging("a=1")
+        .body(ByteStream::from_static(b"tagged"))
+        .send()
+        .await
+        .expect("tagged PutObject");
+    put(&t, &bucket, "plain", b"plain").await;
+    let user = t.fresh_user().await;
+    let objects = format!("arn:aws:s3:::{bucket}/*");
+    let base = allow(r#"["s3:PutObject","s3:GetObject"]"#, &objects);
+    t.put_user_policy(&user.name, &base).await;
+    let s3 = t.s3_as(&user.creds);
+    let tagged = format!("{bucket}/tagged");
+    let plain = format!("{bucket}/plain");
+    let warmup = settled(
+        &t,
+        || copy(&s3, &plain, &bucket, "copy", None),
+        Result::is_ok,
+    )
+    .await;
+    let without_tag_read = copy(&s3, &tagged, &bucket, "tagged", None).await;
+    t.put_user_policy(
+        &user.name,
+        &[base, allow(r#""s3:GetObjectTagging""#, &objects)].join(","),
+    )
+    .await;
+    let with_tag_read = settled(
+        &t,
+        || copy(&s3, &tagged, &bucket, "tagged", None),
+        |r| !sdk_denied(r),
+    )
+    .await;
+    t.destroy_bucket(&bucket).await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(warmup, Ok(()));
+    assert!(
+        sdk_denied(&without_tag_read),
+        "without tag read: {without_tag_read:?}"
+    );
+    assert_eq!(
+        with_tag_read,
+        Err((Some(400), Some("InvalidRequest".to_owned())))
+    );
+}
+
+// unverified: s3:VersionId is in the request context of each DeleteObjects entry with a VersionId and of a copy source with a versionId (research 10)
+#[tokio::test]
+async fn version_id_condition_on_delete_entries_and_copy_sources() {
+    let t = case("version_id_condition_on_delete_entries_and_copy_sources").await;
+    let src = versioned_bucket(&t).await;
+    let dst = t.fresh_bucket().await;
+    let v1 = put_version(&t, &src, "k", b"one").await;
+    let v2 = put_version(&t, &src, "k", b"two").await;
+    let user = t.fresh_user().await;
+    let only_v1 = format!(r#"{{"StringEquals":{{"s3:VersionId":"{v1}"}}}}"#);
+    t.put_user_policy(
+        &user.name,
+        &[
+            allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*")),
+            statement(
+                "Allow",
+                r#"["s3:GetObjectVersion","s3:DeleteObjectVersion"]"#,
+                &format!("arn:aws:s3:::{src}/*"),
+                &only_v1,
+            ),
+        ]
+        .join(","),
+    )
+    .await;
+    let s3 = t.s3_as(&user.creds);
+    let from_v1 = format!("{src}/k?versionId={v1}");
+    let from_v2 = format!("{src}/k?versionId={v2}");
+    let copy_v1 = settled(&t, || copy(&s3, &from_v1, &dst, "c1", None), Result::is_ok).await;
+    let copy_v2 = copy(&s3, &from_v2, &dst, "c2", None).await;
+    let copied = (exists(&t, &dst, "c1").await, exists(&t, &dst, "c2").await);
+    let report = delete_entries(
+        &s3,
+        &src,
+        &[("k", Some(v1.as_str())), ("k", Some(v2.as_str()))],
+        false,
+    )
+    .await;
+    let listed = all_versions(&t, &src).await;
+    t.destroy_bucket(&src).await;
+    t.destroy_bucket(&dst).await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(copy_v1, Ok(()));
+    assert!(sdk_denied(&copy_v2), "copy of V2: {copy_v2:?}");
+    assert_eq!(copied, (true, false));
+    assert_eq!(
+        report,
+        Ok(DeleteReport {
+            deleted: vec![("k".to_owned(), Some(v1.clone()), false)],
+            errors: vec![denied_entry("k", Some(&v2))],
+        })
+    );
+    let of_k: Vec<&str> = listed
+        .iter()
+        .filter(|v| v.key == "k")
+        .map(|v| v.version_id.as_str())
+        .collect();
+    assert_eq!(of_k, [v2.as_str()]);
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+// unverified: a bucket-policy Deny on one key of a DeleteObjects batch denies only that entry
+#[tokio::test]
+async fn delete_objects_explicit_deny_on_one_key() {
+    let t = case("delete_objects_explicit_deny_on_one_key").await;
+    let bucket = t.fresh_bucket().await;
+    for key in ["j", "k", "l"] {
+        put(&t, &bucket, key, b"data").await;
+    }
+    let user = t.fresh_user().await;
+    let principal = format!(r#"{{"AWS":"{}"}}"#, user_arn(&t, &user.name));
+    let deny = put_bucket_policy(
+        &t,
+        &bucket,
+        &bucket_policy(
+            "Deny",
+            &principal,
+            "s3:DeleteObject",
+            &format!("arn:aws:s3:::{bucket}/k"),
+        ),
+    )
+    .await;
+    t.put_user_policy(
+        &user.name,
+        &allow(r#""s3:DeleteObject""#, &format!("arn:aws:s3:::{bucket}/*")),
+    )
+    .await;
+    let s3 = t.s3_as(&user.creds);
+    let warmup = settled(
+        &t,
+        || delete_entries(&s3, &bucket, &[("j", None)], false),
+        |r| matches!(r, Ok(report) if report.errors.is_empty()),
+    )
+    .await;
+    let batch = delete_entries(&s3, &bucket, &[("k", None), ("l", None)], false).await;
+    let left = (
+        exists(&t, &bucket, "k").await,
+        exists(&t, &bucket, "l").await,
+    );
+    delete_bucket_policy(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(deny.status, StatusCode::NO_CONTENT, "{:?}", deny.body);
+    assert_eq!(
+        warmup,
+        Ok(DeleteReport {
+            deleted: vec![deleted_entry("j")],
+            errors: vec![],
+        })
+    );
+    assert_eq!(
+        batch,
+        Ok(DeleteReport {
+            deleted: vec![deleted_entry("l")],
+            errors: vec![denied_entry("k", None)],
+        })
+    );
+    assert_eq!(left, (true, false));
 }
 
 // unverified: UploadPartCopy does not carry tags, so a tagged source needs no tag permission

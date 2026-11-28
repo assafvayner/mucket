@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
-use std::fmt::Debug;
+use std::error::Error;
+use std::fmt::{self, Debug, Display};
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1108,24 +1110,35 @@ impl RawRequest {
         self.try_send().await.unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// `send` that returns a transport failure (`<method> <url>: <error>`) instead of panicking.
-    pub async fn try_send(self) -> Result<RawResponse, String> {
+    /// `send` that returns a transport failure instead of panicking.
+    pub async fn try_send(self) -> Result<RawResponse, SendError> {
         let http = self.client.http.clone();
         let req = self.into_http();
-        let (method, url) = (req.method().clone(), req.uri().to_string());
+        let request = format!("{} {}", req.method(), req.uri());
         let req = reqwest::Request::try_from(req).expect("converting request");
-        let resp = http
-            .execute(req)
-            .await
-            .map_err(|e| format!("{method} {url}: {e}"))?;
-        Ok(RawResponse {
-            status: resp.status(),
-            headers: resp.headers().clone(),
-            body: resp
-                .bytes()
-                .await
-                .map_err(|e| format!("{method} {url}: reading response body: {e}"))?,
-        })
+        let resp = match http.execute(req).await {
+            Ok(resp) => resp,
+            Err(error) => {
+                return Err(SendError {
+                    request,
+                    stage: SendStage::Request,
+                    error,
+                });
+            }
+        };
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        match resp.bytes().await {
+            Ok(body) => Ok(RawResponse {
+                status,
+                headers,
+                body,
+            }),
+            Err(error) => Err(SendError {
+                request,
+                stage: SendStage::ResponseBody,
+                error,
+            }),
+        }
     }
 
     fn sign(&self, req: &mut http::Request<Bytes>, credentials: Credentials) {
@@ -1162,6 +1175,60 @@ impl RawRequest {
         .expect("signable request");
         let (instructions, _signature) = sign(signable, &params).expect("signing").into_parts();
         instructions.apply_to_request_http1x(req);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendStage {
+    /// Before a response head arrived.
+    Request,
+    /// After the response head, while reading its body.
+    ResponseBody,
+}
+
+#[derive(Debug)]
+pub struct SendError {
+    /// `<method> <url>`.
+    pub request: String,
+    pub stage: SendStage,
+    pub error: reqwest::Error,
+}
+
+impl SendError {
+    /// The peer reset the connection or closed it while the request was being written, before any
+    /// response head arrived.
+    pub fn is_reset_while_sending(&self) -> bool {
+        if self.stage != SendStage::Request {
+            return false;
+        }
+        let mut source: Option<&(dyn Error + 'static)> = Some(&self.error);
+        while let Some(error) = source {
+            if let Some(e) = error.downcast_ref::<io::Error>()
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                )
+            {
+                return true;
+            }
+            source = error.source();
+        }
+        false
+    }
+}
+
+impl Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.stage {
+            SendStage::Request => write!(f, "{}: {:?}", self.request, self.error),
+            SendStage::ResponseBody => {
+                write!(
+                    f,
+                    "{}: reading response body: {:?}",
+                    self.request, self.error
+                )
+            }
+        }
     }
 }
 

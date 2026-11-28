@@ -8,7 +8,7 @@ const TAGGING: &str = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag><
 const PUBLIC_ACCESS_BLOCK: &str = r#"<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>"#;
 const VERSIONING: &str = r#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>"#;
 const DELETE: &str = "<Delete><Object><Key>k</Key></Object></Delete>";
-const OVER_ATTEMPTS: usize = 20;
+const OVER_ATTEMPTS: usize = 50;
 
 fn content_md5(body: &[u8]) -> String {
     BASE64.encode(digest_body(&HeaderMap::new(), body).md5)
@@ -32,12 +32,12 @@ async fn send(t: &Target, method: Method, path: &str, body: Vec<u8>) -> RawRespo
 }
 
 /// `send` of a body over its cap. The answer comes before the body is read and the connection is
-/// then closed, so a client still writing a large body can see the reset instead of the answer;
-/// such transport failures are retried.
+/// then closed, so a client still writing a large body can see a reset instead of the answer
+/// (docs/notes.md); only that failure is retried, at most `OVER_ATTEMPTS` times.
 async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> RawResponse {
     let md5 = content_md5(&body);
-    let mut failures = Vec::new();
-    for _ in 0..OVER_ATTEMPTS {
+    let mut resets = Vec::new();
+    while resets.len() < OVER_ATTEMPTS {
         match t
             .raw()
             .request(method.clone(), path)
@@ -47,10 +47,11 @@ async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> Raw
             .await
         {
             Ok(resp) => return resp,
-            Err(e) => failures.push(e),
+            Err(e) if e.is_reset_while_sending() => resets.push(e.to_string()),
+            Err(e) => panic!("{e}"),
         }
     }
-    panic!("no answer in {OVER_ATTEMPTS} attempts: {failures:?}");
+    panic!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}");
 }
 
 // unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps: PutBucketTagging 65,536, PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB)

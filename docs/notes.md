@@ -71,3 +71,15 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **Revisit if:** anonymous uploads through a public-write bucket policy matter to a user (CLI uploads to a drop bucket), or an s3s release decodes unsigned aws-chunked bodies.
 
+
+## An early refusal can reach the client as a connection reset
+
+**Seen:** Task 15 (Plan 4), `conformance/tests/body_caps.rs`. A request refused before its body is read (body cap `400 MaxMessageLengthExceeded`, `411 MissingContentLength`, a `403` decided from the headers) is answered and the connection is then closed with the unread body still arriving. A client that is still writing the body (an 8 MiB DeleteObjects over loopback, often) gets `EPIPE` or `ECONNRESET` on its next write, and its HTTP library reports that transport error instead of the response already sent. The conformance test retries only that send-side failure.
+
+**Cause:** the server does not drain an unread request body before closing the connection. Closing a socket with unread received data, or receiving data on a closed one, makes the kernel send a reset, and a reset can make the client discard a response it has not read yet.
+
+**Idea:** a bounded lingering close: after an early response, keep reading and discarding the request body for a short deadline (a few seconds) or up to a byte budget, then close. It belongs with the planned read timeout on request bodies after authentication (slow-body DoS hardening), which needs the same per-connection deadline. Draining without a deadline would let a client hold a connection open with a slow body.
+
+**Status:** not fixed. Clients that read the response while still sending (or that send `Expect: 100-continue`) see the answer; others may see a reset and, if they retry, the same refusal.
+
+**Revisit with:** the body-read timeout task, or a client report of resets on rejected uploads.
