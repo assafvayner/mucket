@@ -2158,6 +2158,28 @@ mod tests {
     }
 
     #[test]
+    fn identity_deny_on_assume_role() {
+        const R: &str = "arn:aws:iam::123456789012:role/r";
+        let c = ctx();
+        let denied_only = user("alice", &[idp(&[ideny("sts:AssumeRole", R)])]);
+        let named = tp(&[allow("user/alice", "sts:AssumeRole", "")]);
+        assert_eq!(may_assume(&denied_only, &named, R, &c, ACCT), ExplicitDeny);
+
+        let allowed_and_denied = user(
+            "alice",
+            &[
+                idp(&[iallow("sts:AssumeRole", R)]),
+                idp(&[ideny("sts:AssumeRole", "*")]),
+            ],
+        );
+        let anyone = tp(&[allow("*", "sts:AssumeRole", "")]);
+        assert_eq!(
+            may_assume(&allowed_and_denied, &anyone, R, &c, ACCT),
+            ExplicitDeny
+        );
+    }
+
+    #[test]
     fn inconsistent_input_fails_closed() {
         let alice = user("alice", &[]);
         let open = allow("*", "s3:ListBucket", BKT);
