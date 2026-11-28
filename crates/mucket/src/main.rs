@@ -195,8 +195,10 @@ mod tests {
         tracing::subscriber::with_default(subscriber, check);
     }
 
+    /// One test: callsite interest is cached process-wide, so `enabled!` checks under scoped
+    /// subscribers that run on parallel test threads can see each other's filters.
     #[test]
-    fn default_filter_is_info_for_mucket_and_silences_s3s() {
+    fn log_filter_rules() {
         with_filter(None, || {
             assert!(tracing::enabled!(target: "mucket::server", Level::INFO));
             assert!(tracing::enabled!(target: "mucket_s3::object_ops", Level::INFO));
@@ -204,20 +206,12 @@ mod tests {
             assert!(!tracing::enabled!(target: "mucket::server", Level::DEBUG));
             assert!(!tracing::enabled!(target: "s3s::service", Level::ERROR));
         });
-    }
-
-    #[test]
-    fn rust_log_overrides_the_default_filter() {
         with_filter(Some("s3s=info"), || {
             assert!(tracing::enabled!(target: "s3s::service", Level::INFO));
         });
         with_filter(Some(""), || {
             assert!(!tracing::enabled!(target: "s3s::service", Level::ERROR));
         });
-    }
-
-    #[test]
-    fn s3s_stays_at_info_unless_explicitly_allowed() {
         for rust_log in [
             "trace",
             "s3s=debug",
