@@ -391,6 +391,105 @@ async fn expired_session_is_refused() {
 }
 
 #[tokio::test]
+async fn purged_session_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    alice_with_key(&store).await;
+    let expires = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+    let session = new_session(&store, alice_owner(), expires, None).await;
+    let ids = Arc::new(identities(store.clone()));
+    let auth = Auth(ids.clone());
+    let c = creds(&session.key.id, &session.key.secret);
+    let token = hdr(&session.token);
+    let after = expires + Duration::from_secs(1);
+
+    let err = ids
+        .caller(Some(&c), &token, &uri(""), after)
+        .await
+        .unwrap_err();
+    assert_code(&err, S3ErrorCode::ExpiredToken, StatusCode::BAD_REQUEST);
+    assert_eq!(store.purge_expired_sessions(after).await.unwrap(), 1);
+    let err = auth.get_secret_key(&session.key.id).await.unwrap_err();
+    assert_code(&err, S3ErrorCode::InvalidAccessKeyId, StatusCode::FORBIDDEN);
+    let err = ids
+        .caller(Some(&c), &token, &uri(""), after)
+        .await
+        .unwrap_err();
+    assert_code(&err, S3ErrorCode::InvalidAccessKeyId, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn query_token_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    alice_with_key(&store).await;
+    let session = loop {
+        let session = new_session(&store, alice_owner(), far_future(), None).await;
+        if session.token.contains('+') && session.token.contains('/') {
+            break session;
+        }
+    };
+    let ids = identities(store);
+    let now = SystemTime::now();
+    let c = creds(&session.key.id, &session.key.secret);
+
+    let encoded = session.token.replace('+', "%2B").replace('/', "%2F");
+    let by_hand = uri(&format!("?X-Amz-Security-Token={encoded}"));
+    assert!(
+        ids.caller(Some(&c), &HeaderMap::new(), &by_hand, now)
+            .await
+            .is_ok()
+    );
+    let literal = uri(&format!("?X-Amz-Security-Token={}", session.token));
+    let err = ids
+        .caller(Some(&c), &HeaderMap::new(), &literal, now)
+        .await
+        .unwrap_err();
+    assert_code(&err, S3ErrorCode::InvalidToken, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn unparseable_session_policy_is_an_error_not_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    store
+        .create_role(NewRole {
+            name: "reader".to_owned(),
+            unique_id: "AROAREADER".to_owned(),
+            trust_policy: TRUST.to_owned(),
+            description: None,
+            max_session_secs: 3600,
+        })
+        .await
+        .unwrap();
+    let session = new_session(
+        &store,
+        SessionOwner::Role {
+            name: "reader".to_owned(),
+            session_name: "s1".to_owned(),
+        },
+        far_future(),
+        Some("{broken"),
+    )
+    .await;
+    let ids = identities(store);
+    let err = ids
+        .caller(
+            Some(&creds(&session.key.id, &session.key.secret)),
+            &hdr(&session.token),
+            &uri(""),
+            SystemTime::now(),
+        )
+        .await
+        .unwrap_err();
+    assert_code(
+        &err,
+        S3ErrorCode::InternalError,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    );
+}
+
+#[tokio::test]
 async fn deleted_key_is_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path());
