@@ -56,7 +56,7 @@ pub(crate) fn website_redirect(value: Option<&str>) -> S3Result<()> {
     let prefixed = ["/", "http://", "https://"]
         .iter()
         .any(|p| value.starts_with(p));
-    if !prefixed || value.chars().any(char::is_control) {
+    if !prefixed || !value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         return Err(invalid_redirect_location(
             "The website redirect location must have a prefix of 'http://' or 'https://' or '/'.",
         ));
@@ -686,7 +686,8 @@ mod tests {
         {
             assert!(website_redirect(ok).is_ok(), "{ok:?}");
         }
-        let too_long = format!("/{}", "a".repeat(MAX_REDIRECT_LOCATION_LEN));
+        assert_eq!(longest.len(), MAX_REDIRECT_LOCATION_LEN);
+        let too_long = format!("{longest}a");
         for bad in [
             "a",
             "ftp://x",
@@ -694,6 +695,14 @@ mod tests {
             "",
             too_long.as_str(),
             "/a\r\nx: y",
+            "/a\0",
+            "/a\x7f",
+            "/a\tb",
+            "/é",
+            "/\u{2028}",
+            "/\u{200b}",
+            "/\u{202e}",
+            "/\u{85}",
         ] {
             let err = website_redirect(Some(bad)).unwrap_err();
             assert_eq!(

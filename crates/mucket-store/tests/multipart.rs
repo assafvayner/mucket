@@ -139,6 +139,40 @@ async fn upload_survives_reopen() {
 }
 
 #[tokio::test]
+async fn redirect_location_survives_reopen_of_pending_upload() {
+    const REDIRECT: &str = "x-amz-website-redirect-location";
+    let d = tempfile::tempdir().unwrap();
+    let (b, id, p1) = {
+        let s = open(d.path());
+        let b = s.create_bucket("a").await.unwrap();
+        let mut meta = ObjectMeta::default();
+        meta.headers.insert(REDIRECT.to_owned(), "/mp".to_owned());
+        let up = s.create_upload(&b, "k", meta, None).await.unwrap();
+        let p1 = upload(&s, &b, "k", &up.upload_id, 1, b"x").await;
+        (b, up.upload_id, p1)
+    };
+    let s = open(d.path());
+    let (up, _, _) = s.list_parts(&b, "k", &id, 0, 1000).await.unwrap();
+    assert_eq!(
+        up.meta.headers.get(REDIRECT).map(String::as_str),
+        Some("/mp")
+    );
+    s.complete_upload(&b, "k", &id, completion(&[(1, &p1.etag)], 0))
+        .await
+        .unwrap();
+    drop(s);
+    let s = open(d.path());
+    let v = s
+        .head_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
+    assert_eq!(
+        v.meta.headers.get(REDIRECT).map(String::as_str),
+        Some("/mp")
+    );
+}
+
+#[tokio::test]
 async fn reupload_replaces_and_unlinks_old_part() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path());

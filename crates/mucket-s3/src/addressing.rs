@@ -1,6 +1,8 @@
 //! Which bucket and key a request names, for the requests the HTTP layer answers itself (CORS
 //! preflight). The virtual-host bucket comes from s3s's own host parser, so this agrees with routing.
 
+use std::borrow::Cow;
+
 use percent_encoding::percent_decode_str;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,7 +41,7 @@ fn decode(path: &str) -> Option<String> {
     percent_decode_str(path)
         .decode_utf8()
         .ok()
-        .map(|decoded| decoded.into_owned())
+        .map(Cow::into_owned)
 }
 
 #[cfg(test)]
