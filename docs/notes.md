@@ -71,7 +71,6 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **Revisit if:** anonymous uploads through a public-write bucket policy matter to a user (CLI uploads to a drop bucket), or an s3s release decodes unsigned aws-chunked bodies.
 
-
 ## An early refusal can reach the client as a connection reset
 
 **Seen:** Task 15 (Plan 4), `conformance/tests/body_caps.rs`. A request refused before its body is read (body cap `400 MaxMessageLengthExceeded`, `411 MissingContentLength`, a `403` decided from the headers) is answered and the connection is then closed with the unread body still arriving. A client that is still writing the body (an 8 MiB DeleteObjects over loopback, often) gets `EPIPE` or `ECONNRESET` on its next write, and its HTTP library reports that transport error instead of the response already sent. The conformance test retries only that send-side failure.

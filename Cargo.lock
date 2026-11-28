@@ -840,6 +840,7 @@ dependencies = [
  "bytes",
  "http 1.5.0",
  "http-body 1.1.0",
+ "hyper 1.13.0",
  "md-5 0.10.6",
  "mucket",
  "mucket-s3",

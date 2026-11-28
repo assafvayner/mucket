@@ -1209,7 +1209,8 @@ pub struct SendError {
 
 impl SendError {
     /// The peer reset the connection or closed it while the request was being written, before any
-    /// response head arrived.
+    /// response head arrived (seen as a reset, a broken pipe, an unexpected EOF or hyper's
+    /// incomplete message).
     pub fn is_reset_while_sending(&self) -> bool {
         if self.stage != SendStage::Request {
             return false;
@@ -1219,8 +1220,16 @@ impl SendError {
             if let Some(e) = error.downcast_ref::<io::Error>()
                 && matches!(
                     e.kind(),
-                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
                 )
+            {
+                return true;
+            }
+            if error
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_incomplete_message)
             {
                 return true;
             }

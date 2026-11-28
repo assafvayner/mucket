@@ -1509,9 +1509,85 @@ fn matches_history(
             *policies == acked.policies
                 && keys.len() == acked.keys.len() + 1
                 && acked.keys.keys().all(|k| keys.contains(k))
+                && !log.deleted_keys.iter().any(|(id, _)| keys.contains(id))
         }
         Some(call) => *server == projected(&apply(&log.acked, call, None)),
     }
+}
+
+type ServerUser = Option<(BTreeSet<String>, BTreeMap<String, String>)>;
+
+fn expected_user(keys: &[&str], policies: &[(&str, &str)]) -> ServerUser {
+    Some((
+        keys.iter().map(|k| (*k).to_owned()).collect(),
+        policies
+            .iter()
+            .map(|(n, r)| ((*n).to_owned(), (*r).to_owned()))
+            .collect(),
+    ))
+}
+
+/// A user with keys `k1` and policy `p0`; `k0` was created and deleted before.
+fn history(in_flight: Option<IamCall>) -> TaskLog {
+    TaskLog {
+        acked: Some(UserModel {
+            keys: [("k1".to_owned(), "s1".to_owned())].into(),
+            policies: [("p0".to_owned(), "iamb/r1/*".to_owned())].into(),
+        }),
+        in_flight,
+        deleted_keys: vec![("k0".to_owned(), "s0".to_owned())],
+    }
+}
+
+#[test]
+fn history_check_accepts_the_acked_and_in_flight_states() {
+    let p0 = [("p0", "iamb/r1/*")];
+    assert!(matches_history(
+        &history(None),
+        &expected_user(&["k1"], &p0)
+    ));
+    assert!(matches_history(
+        &history(Some(IamCall::CreateAccessKey)),
+        &expected_user(&["k1", "k2"], &p0)
+    ));
+    assert!(matches_history(
+        &history(Some(IamCall::DeleteAccessKey("k1".to_owned()))),
+        &expected_user(&[], &p0)
+    ));
+    assert!(matches_history(
+        &history(Some(IamCall::PutUserPolicy(
+            "p1".to_owned(),
+            "iamb/r2/*".to_owned()
+        ))),
+        &expected_user(&["k1"], &[("p0", "iamb/r1/*"), ("p1", "iamb/r2/*")])
+    ));
+}
+
+#[test]
+fn history_check_refuses_other_states() {
+    let p0 = [("p0", "iamb/r1/*")];
+    assert!(!matches_history(
+        &history(None),
+        &expected_user(&["k1", "k0"], &p0)
+    ));
+    assert!(!matches_history(&history(None), &expected_user(&[], &p0)));
+    assert!(!matches_history(
+        &history(None),
+        &expected_user(&["k1"], &[])
+    ));
+    assert!(!matches_history(&history(None), &None));
+    assert!(!matches_history(
+        &history(Some(IamCall::CreateAccessKey)),
+        &expected_user(&["k1", "k0"], &p0)
+    ));
+    assert!(!matches_history(
+        &history(Some(IamCall::CreateAccessKey)),
+        &expected_user(&["k2"], &p0)
+    ));
+    assert!(!matches_history(
+        &history(Some(IamCall::DeleteAccessKey("k1".to_owned()))),
+        &expected_user(&["k0"], &p0)
+    ));
 }
 
 #[tokio::test]

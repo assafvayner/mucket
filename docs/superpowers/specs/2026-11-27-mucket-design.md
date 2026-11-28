@@ -300,7 +300,7 @@ Known deviations at design time:
 
 1. Storage classes are labels only; archive classes are readable; no `RestoreObject`.
 2. Single account, single region; no cross-account behavior.
-3. IAM: inline policies only; root-only IAM administration; reduced condition-key set (unsupported → rejected at write); principals matched by name; expired sessions forgotten after 7 days.
+3. IAM: inline policies only; root-only IAM administration; reduced condition-key set (unsupported → rejected at write); principals matched by name (deviation `policy-reduced-language`), and a role named in `NotPrincipal` does not exempt its sessions; expired sessions forgotten after 7 days (`expired-session-retention`).
 4. Unsupported features return `NotImplemented` (lists in §2 and §5).
 5. No eventual-consistency or throttling behavior (`SlowDown`), no request-rate limits.
 6. SSE-S3 is reported but data is not encrypted at rest.
