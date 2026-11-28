@@ -71,9 +71,20 @@ async fn send_presigned_head(
     presigned: &PresignedRequest,
     len: usize,
 ) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&presigned_head(presigned, len))
+        .await
+        .unwrap();
+    stream
+}
+
+/// The HTTP/1.1 head of `presigned` declaring `len` body bytes.
+pub fn presigned_head(presigned: &PresignedRequest, len: usize) -> Vec<u8> {
     let uri: http::Uri = presigned.uri().parse().unwrap();
     let mut head = format!(
-        "PUT {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {len}\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {len}\r\n",
+        presigned.method(),
         uri.path_and_query().unwrap(),
         uri.authority().unwrap(),
     );
@@ -81,9 +92,7 @@ async fn send_presigned_head(
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream
+    head.into_bytes()
 }
 
 /// Reads until the server closes the connection and returns the status line.

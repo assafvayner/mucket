@@ -876,3 +876,299 @@ async fn sequential_keep_alive_gets_are_not_delayed() {
         "100 GETs took {elapsed:?}"
     );
 }
+
+const BUCKET: &str = "idle-bucket";
+const BODY_IDLE: Duration = Duration::from_millis(300);
+const REQUEST_TIMEOUT_MESSAGE: &str = "Your socket connection to the server was not read from or written to within the timeout period.";
+
+async fn start_with_bucket(
+    tune: impl FnOnce(&mut Server),
+) -> (SocketAddr, TempDir, aws_sdk_s3::Client) {
+    let (addr, data_dir) = start_with(tune).await;
+    let client = common::client(addr, "us-east-1", ACCESS_KEY, SECRET_KEY);
+    client.create_bucket().bucket(BUCKET).send().await.unwrap();
+    (addr, data_dir, client)
+}
+
+fn assert_request_timeout(resp: &common::Response) {
+    assert_s3_error(resp, "HTTP/1.1 400 Bad Request", "RequestTimeout");
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(
+        body.contains(&format!("<Message>{REQUEST_TIMEOUT_MESSAGE}</Message>")),
+        "{body}"
+    );
+}
+
+async fn assert_not_stored(client: &aws_sdk_s3::Client, key: &str) {
+    let head = client.head_object().bucket(BUCKET).key(key).send().await;
+    assert!(
+        head.unwrap_err().into_service_error().is_not_found(),
+        "a stalled upload was stored"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_put_body_times_out() {
+    let (addr, data_dir, client) = start_with_bucket(|s| s.set_body_idle_timeout(BODY_IDLE)).await;
+    let mut stream = common::begin_upload(&client, addr, BUCKET, "k", 1 << 20).await;
+    stream.write_all(&[b'x'; 64 * 1024]).await.unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(3)).await;
+    assert_request_timeout(&resp);
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+    common::wait_until("tmp data left behind", Duration::from_secs(2), || {
+        !common::has_tmp_data(data_dir.path())
+    })
+    .await;
+    assert_not_stored(&client, "k").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_but_moving_body_is_served() {
+    let (addr, _data_dir, client) = start_with_bucket(|s| s.set_body_idle_timeout(BODY_IDLE)).await;
+    let body = vec![b'y'; 64 * 1024];
+    let mut stream = common::begin_upload(&client, addr, BUCKET, "k", body.len()).await;
+    for piece in body.chunks(body.len() / 16) {
+        stream.write_all(piece).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let resp = common::read_response(&mut stream, Duration::from_secs(3)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+    let got = client
+        .get_object()
+        .bucket(BUCKET)
+        .key("k")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.body.collect().await.unwrap().into_bytes(), body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_part_upload_times_out() {
+    let (addr, _data_dir, client) = start_with_bucket(|s| s.set_body_idle_timeout(BODY_IDLE)).await;
+    let upload = client
+        .create_multipart_upload()
+        .bucket(BUCKET)
+        .key("k")
+        .send()
+        .await
+        .unwrap();
+    let upload_id = upload.upload_id().unwrap();
+    let mut stream =
+        common::begin_upload_part(&client, addr, BUCKET, "k", upload_id, 1, 5 << 20).await;
+    stream.write_all(&[b'x'; 64 * 1024]).await.unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(3)).await;
+    assert_request_timeout(&resp);
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+    let parts = client
+        .list_parts()
+        .bucket(BUCKET)
+        .key("k")
+        .upload_id(upload_id)
+        .send()
+        .await
+        .unwrap();
+    assert!(parts.parts().is_empty(), "{:?}", parts.parts());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_xml_body_times_out() {
+    let (addr, _data_dir, client) = start_with_bucket(|s| s.set_body_idle_timeout(BODY_IDLE)).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&signed_s3_head(addr, "PUT", "/idle-bucket?tagging", 500))
+        .await
+        .unwrap();
+    stream.write_all(&[b' '; 100]).await.unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(3)).await;
+    assert_request_timeout(&resp);
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+    let tags = client.get_bucket_tagging().bucket(BUCKET).send().await;
+    assert!(tags.is_err(), "{tags:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_form_file_times_out() {
+    let (addr, data_dir, _client) = start_with_bucket(|s| s.set_body_idle_timeout(BODY_IDLE)).await;
+    let client = common::client(addr, "us-east-1", ACCESS_KEY, SECRET_KEY);
+    let fields = root_signed_fields(BUCKET, "form", &[]);
+    let fields: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    let declared = form_body("b0und4ry", &fields, &vec![b'x'; 1 << 20]).len();
+    let prefix = form_body("b0und4ry", &fields, b"");
+    let prefix = &prefix[..prefix.len() - "\r\n--b0und4ry--\r\n".len()];
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /idle-bucket HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: multipart/form-data; boundary=b0und4ry\r\nContent-Length: {declared}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(prefix).await.unwrap();
+    stream.write_all(&[b'x'; 64 * 1024]).await.unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(3)).await;
+    assert_request_timeout(&resp);
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+    common::wait_until("tmp data left behind", Duration::from_secs(2), || {
+        !common::has_tmp_data(data_dir.path())
+    })
+    .await;
+    assert_not_stored(&client, "form").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_complete_request_on_a_kept_alive_connection_is_not_timed() {
+    let (addr, _data_dir, client) = start_with_bucket(|s| s.set_body_idle_timeout(BODY_IDLE)).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    for key in ["k1", "k2"] {
+        let presigned = client
+            .put_object()
+            .bucket(BUCKET)
+            .key(key)
+            .presigned(
+                aws_sdk_s3::presigning::PresigningConfig::expires_in(Duration::from_secs(300))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        stream
+            .write_all(&common::presigned_head(&presigned, 5))
+            .await
+            .unwrap();
+        stream.write_all(b"hello").await.unwrap();
+        let resp = common::read_response(&mut stream, Duration::from_secs(3)).await;
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        tokio::time::sleep(BODY_IDLE * 2).await;
+    }
+}
+
+/// The head of an S3 request signed by the root key in its headers, with an unsigned payload of
+/// `len` declared bytes.
+fn signed_s3_head(addr: SocketAddr, method: &str, path: &str, len: usize) -> Vec<u8> {
+    let mut req = http::Request::builder()
+        .method(method)
+        .uri(format!("http://{addr}{path}"))
+        .header("host", addr.to_string())
+        .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .body(())
+        .unwrap();
+    let identity = Credentials::new(ACCESS_KEY, SECRET_KEY, None, None, "test").into();
+    let mut settings = SigningSettings::default();
+    settings.payload_checksum_kind = PayloadChecksumKind::NoHeader;
+    let params = v4::SigningParams::builder()
+        .identity(&identity)
+        .region("us-east-1")
+        .name("s3")
+        .time(SystemTime::now())
+        .settings(settings)
+        .build()
+        .unwrap()
+        .into();
+    let signable = SignableRequest::new(
+        method,
+        req.uri().to_string(),
+        req.headers()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_str().unwrap())),
+        SignableBody::UnsignedPayload,
+    )
+    .unwrap();
+    let (instructions, _) = sign(signable, &params).unwrap().into_parts();
+    instructions.apply_to_request_http1x(&mut req);
+    let mut head = format!("{method} {path} HTTP/1.1\r\n");
+    for (name, value) in req.headers() {
+        head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
+    }
+    head.push_str(&format!("Content-Length: {len}\r\n\r\n"));
+    head.into_bytes()
+}
+
+/// Puts a public 64 MiB object `big` in `BUCKET`, served as its website's content.
+async fn put_public_big_object(client: &aws_sdk_s3::Client) -> usize {
+    client
+        .delete_public_access_block()
+        .bucket(BUCKET)
+        .send()
+        .await
+        .unwrap();
+    client
+        .put_bucket_policy()
+        .bucket(BUCKET)
+        .policy(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::idle-bucket/*"}]}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    client
+        .put_bucket_website()
+        .bucket(BUCKET)
+        .website_configuration(
+            aws_sdk_s3::types::WebsiteConfiguration::builder()
+                .index_document(
+                    aws_sdk_s3::types::IndexDocument::builder()
+                        .suffix("index.html")
+                        .build()
+                        .unwrap(),
+                )
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    let len = 64 << 20;
+    client
+        .put_object()
+        .bucket(BUCKET)
+        .key("big")
+        .body(vec![0x42u8; len].into())
+        .send()
+        .await
+        .unwrap();
+    len
+}
+
+/// A client that requests `big` and never reads loses its connection; the slot it held serves
+/// the next connection, on either listener, under a budget of one.
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_reader_is_closed_and_frees_its_slot() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut server = Server::bind(common::config(data_dir.path(), ACCESS_KEY, SECRET_KEY))
+        .await
+        .unwrap();
+    server.set_write_stall_timeout(BODY_IDLE);
+    server.set_max_connections(1);
+    let web = server.website_local_addr();
+    let addr = common::spawn(server);
+    let client = common::client(addr, "us-east-1", ACCESS_KEY, SECRET_KEY);
+    client.create_bucket().bucket(BUCKET).send().await.unwrap();
+    put_public_big_object(&client).await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    for (target, request) in [
+        (
+            addr,
+            "GET /idle-bucket/big HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ),
+        (
+            web,
+            "GET /big HTTP/1.1\r\nHost: idle-bucket.s3-website.localhost\r\n\r\n",
+        ),
+    ] {
+        let mut stalled = TcpStream::connect(target).await.unwrap();
+        stalled.write_all(request.as_bytes()).await.unwrap();
+        let mut first = [0u8; 12];
+        stalled.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"HTTP/1.1 200");
+
+        let mut next = TcpStream::connect(addr).await.unwrap();
+        health_request(&mut next).await;
+        let resp = common::read_response(&mut next, Duration::from_secs(5)).await;
+        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+        drop(next);
+        drop(stalled);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

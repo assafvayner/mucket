@@ -61,6 +61,16 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **Revisit:** before raising the connection cap, before serving clients over high-latency links, or when a kill shows `sock` near the limit.
 
+## Slow clients hold connection slots
+
+**Seen:** Plan 4 final review. An authenticated request could send its body one byte a minute (probed unbounded at ≥ 45 s), and a client that stopped reading a response stalled its write forever; at about 34 new connections per second such clients hold all 1,024 slots, since only request headers and idle keep-alive had a deadline (30 s).
+
+**Now:** `crates/mucket/src/idle_body.rs` wraps every request body s3s or `PostService` reads (an IAM/STS body is already read whole within 10 s): no byte for 30 s while the server is waiting for one answers `400 RequestTimeout` and closes the connection (time the server spends writing to disk does not count). `crates/mucket/src/write_stall.rs` wraps every accepted socket: a write, flush or shutdown that makes no progress for 30 s fails and the connection is closed, on both listeners. Both are idle bounds: progress resets them.
+
+**Still open:** no total request time (a cap would cut legitimate large transfers on slow links; a client trickling one byte every 29 s still holds a slot), no per-IP connection limit (NAT and proxies; S3 has no analogue), and the bounded lingering close below.
+
+**Revisit if:** slot exhaustion shows up with clients that do make progress, or a deployment needs per-client fairness.
+
 ## Anonymous aws-chunked uploads are refused
 
 **Seen:** Task 9 review (Plan 4). `aws --no-sign-request s3 cp` sends PutObject (and UploadPart) with `x-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER` and an aws-chunked body. s3s 0.17 decodes aws-chunked only inside signature verification, so for an unsigned request the chunk framing and the trailer reached the store as object bytes.
@@ -77,8 +87,8 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **Cause:** the server does not drain an unread request body before closing the connection. Closing a socket with unread received data, or receiving data on a closed one, makes the kernel send a reset, and a reset can make the client discard a response it has not read yet.
 
-**Idea:** a bounded lingering close: after an early response, keep reading and discarding the request body for a short deadline (a few seconds) or up to a byte budget, then close. It belongs with the planned read timeout on request bodies after authentication (slow-body DoS hardening), which needs the same per-connection deadline. Draining without a deadline would let a client hold a connection open with a slow body.
+**Idea:** a bounded lingering close: after an early response, keep reading and discarding the request body for a short deadline (a few seconds) or up to a byte budget, then close. The request-body idle timeout (see *Slow clients hold connection slots*) does not do this: it bounds a body the server is reading, not one it has refused. It needs hyper's `without_shutdown` and a drain outside `GracefulShutdown::watch`. Draining without a deadline would let a client hold a connection open with a slow body.
 
 **Status:** not fixed. Clients that read the response while still sending (or that send `Expect: 100-continue`) see the answer; others may see a reset and, if they retry, the same refusal.
 
-**Revisit with:** the body-read timeout task, or a client report of resets on rejected uploads.
+**Revisit with:** a client report of resets on rejected uploads.

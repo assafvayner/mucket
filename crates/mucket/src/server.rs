@@ -25,6 +25,7 @@ use mucket_iam::route::QueryRoute;
 use mucket_iam::{Auth, Identities, PeerInfo};
 use mucket_s3::addressing::{RequestTarget, request_target};
 use mucket_s3::cors::{grant_for, preflight, preflight_response, probe};
+use mucket_s3::http_error::error_response;
 use mucket_s3::{
     Access, BodyDigestSlot, BodyHasher, MucketS3, PostService, S3Settings, StatusOverride,
     WebsiteService,
@@ -45,8 +46,10 @@ use tracing::Instrument as _;
 
 use crate::body_digest::DigestBody;
 use crate::config::Config;
+use crate::idle_body::{BODY_IDLE_TIMEOUT, IdleFlag, IdleTimeoutBody};
 use crate::request_id::{rewrap_query_error, stamp_error_body};
 use crate::website_listener::WebsiteHttpService;
+use crate::write_stall::{WRITE_STALL_TIMEOUT, WriteStallIo};
 
 const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
 const HEALTH_PATH: &str = "/-/health";
@@ -69,6 +72,7 @@ const LISTEN_BACKLOG: u32 = 1024;
 /// upload" in `docs/notes.md`); hyper may overshoot it by one allocation, so the request head is
 /// capped separately with `max_header_size` (431 above it).
 const MAX_READ_BUFFER: usize = 64 * 1024;
+const REQUEST_TIMEOUT_MESSAGE: &str = "Your socket connection to the server was not read from or written to within the timeout period.";
 const MAX_MESSAGE_LENGTH_EXCEEDED: &str = concat!(
     r#"<?xml version="1.0" encoding="UTF-8"?>"#,
     "<Error><Code>MaxMessageLengthExceeded</Code>",
@@ -118,6 +122,7 @@ pub struct Server {
     store: Store,
     drain_timeout: Duration,
     header_read_timeout: Duration,
+    write_stall_timeout: Duration,
     max_connections: usize,
     socket_buffers: SocketBuffers,
     website_socket_buffers: SocketBuffers,
@@ -127,6 +132,15 @@ pub struct Server {
 enum Which {
     Api,
     Website,
+}
+
+impl Which {
+    fn name(self) -> &'static str {
+        match self {
+            Which::Api => "api",
+            Which::Website => "website",
+        }
+    }
 }
 
 impl Server {
@@ -188,6 +202,7 @@ impl Server {
             peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             trust_forwarded_proto: config.trust_forwarded_proto,
             query_body_timeout: QUERY_BODY_TIMEOUT,
+            body_idle_timeout: BODY_IDLE_TIMEOUT,
         };
 
         let (listener, socket_buffers) = bind_listener(config.api_addr, config.socket_buffer)
@@ -217,6 +232,7 @@ impl Server {
             store,
             drain_timeout: GRACEFUL_SHUTDOWN_TIMEOUT,
             header_read_timeout: HEADER_READ_TIMEOUT,
+            write_stall_timeout: WRITE_STALL_TIMEOUT,
             max_connections: MAX_CONNECTIONS,
             socket_buffers,
             website_socket_buffers,
@@ -249,6 +265,7 @@ impl Server {
             store: _,
             drain_timeout,
             header_read_timeout,
+            write_stall_timeout,
             max_connections,
             socket_buffers,
             website_socket_buffers,
@@ -305,7 +322,12 @@ impl Server {
                     continue;
                 }
             };
-            let io = TokioIo::new(socket);
+            let io = TokioIo::new(WriteStallIo::new(
+                socket,
+                write_stall_timeout,
+                which.name(),
+                peer,
+            ));
             match which {
                 Which::Api => {
                     let conn = graceful.watch(http.serve_connection(
@@ -377,6 +399,18 @@ impl Server {
     #[doc(hidden)]
     pub fn set_query_body_timeout(&mut self, timeout: Duration) {
         self.service.query_body_timeout = timeout;
+    }
+
+    /// Overrides how long a request body may deliver nothing while it is being read.
+    #[doc(hidden)]
+    pub fn set_body_idle_timeout(&mut self, timeout: Duration) {
+        self.service.body_idle_timeout = timeout;
+    }
+
+    /// Overrides how long a response write may make no progress before its connection is closed.
+    #[doc(hidden)]
+    pub fn set_write_stall_timeout(&mut self, timeout: Duration) {
+        self.write_stall_timeout = timeout;
     }
 
     /// Overrides how long a POST form may take to deliver its fields before the file.
@@ -488,6 +522,7 @@ struct HttpService {
     peer: IpAddr,
     trust_forwarded_proto: bool,
     query_body_timeout: Duration,
+    body_idle_timeout: Duration,
 }
 
 pub(crate) type ResponseFuture =
@@ -525,6 +560,12 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             req.extensions_mut().insert(RequestId(request_id.clone()));
         }
         let query_body_timeout = self.query_body_timeout;
+        let body_idle_timeout = self.body_idle_timeout;
+        let idle = IdleFlag::default();
+        let watched = {
+            let idle = idle.clone();
+            move |body: Incoming| IdleTimeoutBody::new(body, body_idle_timeout, idle.clone())
+        };
         let s3 = self.s3.clone();
         let post = self.post.clone();
         let store = self.store.clone();
@@ -538,34 +579,49 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         Box::pin(async move {
             let started = Instant::now();
             let result = async {
-                let mut resp = if is_preflight {
-                    let target = request_target(vh_bucket.as_deref(), req.uri().path());
-                    answer_preflight(&store, target, req).await
-                } else if is_post_form(req.method(), req.headers()) {
-                    let (mut parts, body) = req.into_parts();
-                    if let Some(target) = request_target(vh_bucket.as_deref(), parts.uri.path()) {
-                        parts.extensions.insert(target);
-                    }
-                    post.call(parts, Body::from(body)).await
-                } else if query.is_some() {
-                    match buffer_query_body(req, query_body_timeout).await {
-                        Ok(req) => s3.call(req).await?,
-                        Err(resp) => resp,
-                    }
-                } else if needs_body_digest(req.method(), req.uri(), vh_bucket.as_deref()) {
-                    if declared_length(req.headers()).is_some_and(|len| len > XML_BODY_LIMIT as u64)
-                    {
-                        message_too_large()
-                    } else {
+                let handled = async {
+                    Ok::<_, HttpError>(if is_preflight {
+                        let target = request_target(vh_bucket.as_deref(), req.uri().path());
+                        answer_preflight(&store, target, req).await
+                    } else if is_post_form(req.method(), req.headers()) {
                         let (mut parts, body) = req.into_parts();
-                        let slot = BodyDigestSlot::default();
-                        parts.extensions.insert(slot.clone());
-                        let hasher = BodyHasher::new(&parts.headers);
-                        let body = Body::http_body_unsync(DigestBody::new(body, hasher, slot));
-                        s3.call(Request::from_parts(parts, body)).await?
-                    }
+                        if let Some(target) = request_target(vh_bucket.as_deref(), parts.uri.path())
+                        {
+                            parts.extensions.insert(target);
+                        }
+                        post.call(parts, Body::http_body(watched(body))).await
+                    } else if query.is_some() {
+                        match buffer_query_body(req, query_body_timeout).await {
+                            Ok(req) => s3.call(req).await?,
+                            Err(resp) => resp,
+                        }
+                    } else if needs_body_digest(req.method(), req.uri(), vh_bucket.as_deref()) {
+                        if declared_length(req.headers())
+                            .is_some_and(|len| len > XML_BODY_LIMIT as u64)
+                        {
+                            message_too_large()
+                        } else {
+                            let (mut parts, body) = req.into_parts();
+                            let slot = BodyDigestSlot::default();
+                            parts.extensions.insert(slot.clone());
+                            let hasher = BodyHasher::new(&parts.headers);
+                            let body = Body::http_body_unsync(DigestBody::new(
+                                watched(body),
+                                hasher,
+                                slot,
+                            ));
+                            s3.call(Request::from_parts(parts, body)).await?
+                        }
+                    } else {
+                        s3.call(req.map(|body| Body::http_body(watched(body))))
+                            .await?
+                    })
+                }
+                .await;
+                let mut resp = if idle.timed_out() {
+                    request_timeout()
                 } else {
-                    s3.call(req.map(Body::from)).await?
+                    handled?
                 };
                 if let Some(StatusOverride(status)) = resp.extensions().get().copied() {
                     *resp.status_mut() = status;
@@ -889,6 +945,20 @@ fn message_too_large() -> HttpResponse {
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
     headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    resp
+}
+
+/// S3's answer to a request body that stopped arriving; the rest of the body is never read, so
+/// the connection ends with the response.
+fn request_timeout() -> HttpResponse {
+    let mut resp = error_response(
+        StatusCode::BAD_REQUEST,
+        "RequestTimeout",
+        REQUEST_TIMEOUT_MESSAGE,
+        &[],
+    );
+    resp.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
     resp
 }
 
