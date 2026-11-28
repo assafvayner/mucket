@@ -47,6 +47,17 @@ pub(crate) struct Authz {
     source_ip: IpAddr,
     secure_transport: bool,
     account_id: Arc<str>,
+    /// The request bucket's policy as parsed for the request's own decision.
+    parsed: Option<ParsedPolicy>,
+}
+
+/// A parsed bucket policy and the stored text it came from; reused only for that bucket while
+/// its stored text is the same.
+#[derive(Clone, Debug)]
+struct ParsedPolicy {
+    bucket_id: i64,
+    text: Arc<str>,
+    policy: Arc<Policy>,
 }
 
 impl Access {
@@ -67,6 +78,17 @@ impl Access {
             tracing::error!(op, "operation missing from the operation table");
             return Err(s3_error!(InternalError));
         };
+        if headers
+            .get_all(http::header::AUTHORIZATION)
+            .iter()
+            .nth(1)
+            .is_some()
+        {
+            return Err(s3_error!(
+                InvalidArgument,
+                "Only one auth mechanism allowed; only one Authorization header should be specified"
+            ));
+        }
         let caller = self
             .identities
             .caller(credentials, headers, uri, SystemTime::now())
@@ -116,11 +138,12 @@ impl Access {
             tracing::error!(op, "request without peer information");
             return Err(s3_error!(InternalError));
         };
-        let authz = Authz {
+        let mut authz = Authz {
             caller: Arc::new(caller),
             source_ip: peer.addr,
             secure_transport: peer.secure,
             account_id: Arc::from(self.identities.account_id()),
+            parsed: None,
         };
         let tagging = has_tagging(headers) && (rule.op != "CopyObject" || replaces_tags(headers));
         let actions = request_actions(rule, has_version_id(uri), tagging);
@@ -129,6 +152,14 @@ impl Access {
             Some(bucket) => match stored_bucket_policy(bucket) {
                 Ok(policy) => {
                     let restrict = restricts_public(bucket, policy.as_ref());
+                    let policy = policy.map(Arc::new);
+                    if let (Some(text), Some(policy)) = (&bucket.policy, &policy) {
+                        authz.parsed = Some(ParsedPolicy {
+                            bucket_id: bucket.id,
+                            text: text.clone(),
+                            policy: policy.clone(),
+                        });
+                    }
                     (policy, restrict)
                 }
                 Err(_) if *authz.caller == Caller::Root && root_exempt(rule, &actions) => {
@@ -139,7 +170,7 @@ impl Access {
         };
         if rule.deferred {
             if *authz.caller == Caller::Anonymous
-                && (restrict_public || !policy.as_ref().is_some_and(may_allow_anyone_to_delete))
+                && (restrict_public || !policy.as_deref().is_some_and(may_allow_anyone_to_delete))
             {
                 return Err(s3_error!(AccessDenied));
             }
@@ -152,7 +183,7 @@ impl Access {
                     context: &context,
                     account_id: &authz.account_id,
                 };
-                if authorize(&authz.caller, policy.as_ref(), restrict_public, &access)
+                if authorize(&authz.caller, policy.as_deref(), restrict_public, &access)
                     != Decision::Allow
                 {
                     return Err(s3_error!(AccessDenied));
@@ -246,15 +277,25 @@ impl Authz {
         self.decider(bucket)(action, key, extra)
     }
 
-    /// `decide` for many requests against one bucket, reading its policy once.
+    /// `decide` for many requests against one bucket, parsing its policy at most once.
     pub(crate) fn decider<'a>(
         &'a self,
         bucket: &'a Bucket,
     ) -> impl Fn(&str, Option<&str>, &[(ConditionKey, String)]) -> Decision + 'a {
-        let policy = stored_bucket_policy(bucket).ok();
+        let policy = match &self.parsed {
+            Some(parsed)
+                if parsed.bucket_id == bucket.id
+                    && bucket.policy.as_deref() == Some(&*parsed.text) =>
+            {
+                Some(Some(parsed.policy.clone()))
+            }
+            _ => stored_bucket_policy(bucket)
+                .ok()
+                .map(|policy| policy.map(Arc::new)),
+        };
         let restrict_public = policy
             .as_ref()
-            .is_some_and(|policy| restricts_public(bucket, policy.as_ref()));
+            .is_some_and(|policy| restricts_public(bucket, policy.as_deref()));
         move |action, key, extra| {
             let Some(policy) = &policy else {
                 return Decision::ImplicitDeny;
@@ -270,7 +311,7 @@ impl Authz {
                 context: &context,
                 account_id: &self.account_id,
             };
-            authorize(&self.caller, policy.as_ref(), restrict_public, &access)
+            authorize(&self.caller, policy.as_deref(), restrict_public, &access)
         }
     }
 
@@ -310,6 +351,7 @@ impl Authz {
             source_ip: IpAddr::from(std::net::Ipv4Addr::LOCALHOST),
             secure_transport: false,
             account_id: Arc::from("123456789012"),
+            parsed: None,
         }
     }
 }
@@ -819,6 +861,40 @@ mod tests {
             .await
         ));
         f.object("HeadObject", "pub/x", None).await.unwrap();
+    }
+
+    /// s3s reads a repeated `Authorization` header as no header at all.
+    #[tokio::test]
+    async fn repeated_authorization_header_is_refused() {
+        let f = fixture().await;
+        f.set_policy(&policy(&[allow(
+            r#""*""#,
+            r#""s3:GetObject""#,
+            r#""arn:aws:s3:::b/*""#,
+            "",
+        )]))
+        .await;
+        let mut headers = empty_body();
+        for _ in 0..2 {
+            headers.append(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static("AWS4-HMAC-SHA256 Credential=x"),
+            );
+        }
+        let err = f
+            .run(
+                "GetObject",
+                &path("b", Some("k")),
+                None,
+                "/b/k",
+                &headers,
+                &mut peer([10, 0, 0, 9], false),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+        assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
+        f.object("GetObject", "k", None).await.unwrap();
     }
 
     /// PutBucketPolicy, GetBucketPolicy and DeleteBucketPolicy: a caller outside the bucket
@@ -1462,6 +1538,7 @@ mod tests {
             source_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
             secure_transport: false,
             account_id: Arc::from(ACCOUNT),
+            parsed: None,
         };
         let hidden = |a: &Authz, bucket: &Bucket| {
             a.hide_missing_key(bucket, s3_error!(NoSuchKey))
@@ -1873,6 +1950,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authz_reuses_the_parsed_policy_only_for_the_same_text() {
+        let f = fixture().await;
+        let alice = Some(&f.alice);
+        let grant = |principal: &str| {
+            policy(&[allow(
+                &format!(r#"{{"AWS":"arn:aws:iam::{ACCOUNT}:user/{principal}"}}"#),
+                r#""s3:GetObject""#,
+                r#""arn:aws:s3:::b/*""#,
+                "",
+            )])
+        };
+        f.set_policy(&grant("alice")).await;
+        let mut ext = peer([10, 0, 0, 9], false);
+        f.run(
+            "GetObject",
+            &path("b", Some("k")),
+            alice,
+            "/b/k",
+            &empty_body(),
+            &mut ext,
+        )
+        .await
+        .unwrap();
+        let authz = ext.get::<Authz>().unwrap().clone();
+        assert!(authz.parsed.is_some());
+        let before = f.store.get_bucket("b").await.unwrap();
+        assert_eq!(
+            authz.decide(&before, "s3:GetObject", Some("k"), &[]),
+            Decision::Allow
+        );
+
+        f.store
+            .create_user("bob", &user_id().unwrap())
+            .await
+            .unwrap();
+        f.set_policy(&grant("bob")).await;
+        let after = f.store.get_bucket("b").await.unwrap();
+        assert_eq!(
+            authz.decide(&after, "s3:GetObject", Some("k"), &[]),
+            Decision::ImplicitDeny
+        );
+        f.store.create_bucket("c").await.unwrap();
+        let other = f.store.get_bucket("c").await.unwrap();
+        assert_eq!(
+            authz.decide(&other, "s3:GetObject", Some("k"), &[]),
+            Decision::ImplicitDeny
+        );
+    }
+
+    #[tokio::test]
     async fn authz_decide_on_a_corrupt_policy() {
         let f = fixture().await;
         let bucket = f.store.get_bucket("b").await.unwrap();
@@ -1887,6 +2014,7 @@ mod tests {
                 source_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
                 secure_transport: false,
                 account_id: Arc::from(ACCOUNT),
+                parsed: None,
             };
             for (action, key) in [
                 ("s3:GetObject", Some("k")),
