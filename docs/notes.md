@@ -60,3 +60,14 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 **Idea (open):** limit concurrent request bodies (or connections) from the container's memory limit, so connections × 2 × `socket_buffer` cannot exceed it.
 
 **Revisit:** before raising the connection cap, before serving clients over high-latency links, or when a kill shows `sock` near the limit.
+
+## Anonymous aws-chunked uploads are refused
+
+**Seen:** Task 9 review (Plan 4). `aws --no-sign-request s3 cp` sends PutObject (and UploadPart) with `x-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER` and an aws-chunked body. s3s 0.17 decodes aws-chunked only inside signature verification, so for an unsigned request the chunk framing and the trailer reached the store as object bytes.
+
+**Now:** `Access::decide` answers `501 NotImplemented` to an anonymous request whose `x-amz-content-sha256` starts with `STREAMING-` or whose `Content-Encoding` names `aws-chunked`, after authorization (an unauthorized caller still gets `403`). Deviation `anonymous-streaming-upload-unsupported`. `UNSIGNED-PAYLOAD` uploads work.
+
+**Idea:** decode in the HTTP layer with `s3s::stream::aws_chunked_stream::AwsChunkedStream` in unsigned mode. It needs a signing context it does not use, and its trailing-headers handle cannot be handed to the handler (`S3Request::trailing_headers` is filled by s3s only), so trailer checksums would be unverified unless the decoder is reimplemented or s3s decodes unsigned streams itself.
+
+**Revisit if:** anonymous uploads through a public-write bucket policy matter to a user (CLI uploads to a drop bucket), or an s3s release decodes unsigned aws-chunked bodies.
+

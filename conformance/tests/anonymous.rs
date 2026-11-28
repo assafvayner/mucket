@@ -413,3 +413,117 @@ async fn tagging_count_needs_tag_read() {
     assert_status(&with, StatusCode::OK, "anonymous with tag read");
     assert_eq!(with.header("x-amz-tagging-count"), Some("1"));
 }
+
+const CHUNKED_BODY: &[u8] = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
+
+async fn unsigned_chunked_put(t: &Target, path: &str, trailer: bool) -> RawResponse {
+    let mut req = t
+        .raw()
+        .request(Method::PUT, path)
+        .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+        .header("content-encoding", "aws-chunked")
+        .header("x-amz-decoded-content-length", "5");
+    if trailer {
+        req = req.header("x-amz-trailer", "x-amz-checksum-crc32");
+    }
+    req.body(CHUNKED_BODY).unsigned().send().await
+}
+
+/// Object bytes (or `None` when absent) and part sizes after an anonymous aws-chunked PutObject
+/// and UploadPart into a bucket whose policy lets anyone write.
+async fn streaming_upload(
+    t: &Target,
+    trailer: bool,
+) -> (RawResponse, Option<Vec<u8>>, RawResponse, Vec<i64>) {
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    put_policy(
+        t,
+        &bucket,
+        &policy(&[statement(
+            "Allow",
+            r#""s3:PutObject""#,
+            &format!("arn:aws:s3:::{bucket}/*"),
+            "",
+        )]),
+    )
+    .await;
+    let put = unsigned_chunked_put(t, &format!("/{bucket}/k"), trailer).await;
+    let stored = match t.client.get_object().bucket(&bucket).key("k").send().await {
+        Ok(out) => Some(out.body.collect().await.unwrap().to_vec()),
+        Err(_) => None,
+    };
+    let upload = t
+        .client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key("mp")
+        .send()
+        .await
+        .unwrap()
+        .upload_id()
+        .unwrap()
+        .to_owned();
+    let part = unsigned_chunked_put(
+        t,
+        &format!("/{bucket}/mp?partNumber=1&uploadId={upload}"),
+        trailer,
+    )
+    .await;
+    let parts = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("mp")
+        .upload_id(&upload)
+        .send()
+        .await
+        .unwrap();
+    let sizes = parts.parts().iter().filter_map(|p| p.size()).collect();
+    t.client
+        .abort_multipart_upload()
+        .bucket(&bucket)
+        .key("mp")
+        .upload_id(&upload)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+    (put, stored, part, sizes)
+}
+
+// unverified: AWS stores the decoded payload of an anonymous aws-chunked upload
+#[tokio::test]
+async fn anonymous_streaming_upload() {
+    let t = case("anonymous_streaming_upload").await;
+    if !t.is_aws {
+        return;
+    }
+    let (put, stored, part, sizes) = streaming_upload(&t, true).await;
+    assert_status(&put, StatusCode::OK, "PutObject");
+    assert_eq!(stored.as_deref(), Some(&b"hello"[..]));
+    assert_status(&part, StatusCode::OK, "UploadPart");
+    assert_eq!(sizes, [5]);
+}
+
+// unverified: Mucket refuses an anonymous aws-chunked upload rather than store its framing
+#[tokio::test]
+async fn anonymous_streaming_upload_current_behavior() {
+    let t = case("anonymous_streaming_upload_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    for trailer in [true, false] {
+        let (put, stored, part, sizes) = streaming_upload(&t, trailer).await;
+        for (name, resp) in [("PutObject", &put), ("UploadPart", &part)] {
+            assert_status(resp, StatusCode::NOT_IMPLEMENTED, name);
+            assert_eq!(
+                resp.error_code().as_deref(),
+                Some("NotImplemented"),
+                "{name} {trailer}"
+            );
+        }
+        assert_eq!(stored, None, "the refused PutObject stored an object");
+        assert!(sizes.is_empty(), "the refused UploadPart stored a part");
+    }
+}

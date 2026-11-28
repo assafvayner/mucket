@@ -22,6 +22,7 @@ use crate::error::to_s3_error;
 use crate::list_ops::check_version_id_marker;
 use crate::op_table::{Support, support};
 use crate::policy_ops::stored_bucket_policy;
+use crate::unsupported::check_unsigned_streaming;
 use crate::versions::selector;
 
 const EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
@@ -151,6 +152,9 @@ impl Access {
             }
         }
         require_declared_length(op, headers)?;
+        if *authz.caller == Caller::Anonymous {
+            check_unsigned_streaming(headers)?;
+        }
         extensions.insert(authz);
         Ok(())
     }
@@ -884,6 +888,59 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsigned_streaming_body_is_501() {
+        let f = fixture().await;
+        f.set_policy(&policy(&[allow(
+            r#""*""#,
+            r#""s3:PutObject""#,
+            r#""arn:aws:s3:::b/*""#,
+            "",
+        )]))
+        .await;
+        let put = |name: &'static str, value: &'static str, credentials: Option<Credentials>| {
+            let f = &f;
+            async move {
+                let mut headers = empty_body();
+                headers.insert(name, HeaderValue::from_static(value));
+                f.run(
+                    "PutObject",
+                    &path("b", Some("k")),
+                    credentials.as_ref(),
+                    "/b/k",
+                    &headers,
+                    &mut peer([10, 0, 0, 9], false),
+                )
+                .await
+            }
+        };
+        for (name, value) in [
+            ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+            ("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
+            ("content-encoding", "aws-chunked"),
+            ("content-encoding", "gzip, AWS-Chunked"),
+        ] {
+            assert_eq!(
+                code(put(name, value, None).await),
+                Some(S3ErrorCode::NotImplemented),
+                "{value}"
+            );
+            put(name, value, Some(root())).await.unwrap();
+        }
+        put("x-amz-content-sha256", "UNSIGNED-PAYLOAD", None)
+            .await
+            .unwrap();
+        put("content-encoding", "gzip", None).await.unwrap();
+        f.set_policy(&policy(&[allow(
+            r#""*""#,
+            r#""s3:GetObject""#,
+            r#""arn:aws:s3:::b/*""#,
+            "",
+        )]))
+        .await;
+        assert!(denied(put("content-encoding", "aws-chunked", None).await));
     }
 
     #[tokio::test]

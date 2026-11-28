@@ -17,6 +17,27 @@ fn reject(present: bool, header: &str) -> S3Result<()> {
     Ok(())
 }
 
+/// s3s decodes an aws-chunked body only while it verifies a signature, so an unsigned one would
+/// reach the store with its chunk framing.
+pub fn check_unsigned_streaming(headers: &HeaderMap) -> S3Result<()> {
+    let streaming = headers
+        .get_all("x-amz-content-sha256")
+        .iter()
+        .any(|v| v.as_bytes().starts_with(b"STREAMING-"));
+    let chunked = headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .any(|v| {
+            v.as_bytes()
+                .split(|&b| b == b',')
+                .any(|coding| coding.trim_ascii().eq_ignore_ascii_case(b"aws-chunked"))
+        });
+    reject(
+        streaming || chunked,
+        "an aws-chunked body on an unsigned request",
+    )
+}
+
 /// Headers PutObject and CreateMultipartUpload share that Mucket does not implement.
 macro_rules! check_object_write_input {
     ($input:expr) => {{

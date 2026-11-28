@@ -1437,3 +1437,15 @@ verified = false
 ops = []
 verified = false
 deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request"
+
+# unverified: AWS stores the decoded payload of an anonymous aws-chunked upload (what `aws --no-sign-request s3 cp` sends)
+[anonymous_streaming_upload]
+ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
+verified = false
+deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload"
+
+# unverified: Mucket refuses an anonymous aws-chunked upload rather than store its framing
+[anonymous_streaming_upload_current_behavior]
+ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
+verified = false
+deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload"
