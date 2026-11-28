@@ -10,6 +10,7 @@ base64.workspace = true
 http.workspace = true
 ipnet = "2"
 mucket-store = { path = "../mucket-store" }
+quick-xml = "0.42"
 rand.workspace = true
 s3s.workspace = true
 serde.workspace = true

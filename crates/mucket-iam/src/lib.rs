@@ -1,10 +1,13 @@
 pub mod credentials;
 pub mod eval;
+mod iam_api;
 pub mod identity;
 mod json;
 pub mod pattern;
 pub mod policy;
 pub mod public;
+pub mod query;
+pub mod route;
 mod s3_actions;
 
 pub use eval::{Access, Caller, Context, Decision, ROOT_EXEMPT_ACTIONS, authorize, may_assume};

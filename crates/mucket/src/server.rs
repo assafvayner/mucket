@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -7,19 +8,24 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use http::header::CONTENT_LENGTH;
-use http::header::{CONNECTION, CONTENT_RANGE, CONTENT_TYPE};
+use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, TRANSFER_ENCODING};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
+use http_body::Body as _;
 use hyper::body::Incoming;
 use hyper::server::conn::http1::Builder as ConnBuilder;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
+use mucket_iam::query::{
+    QUERY_BODY_LIMIT, QueryError, QueryService, RequestId, failure, query_service,
+};
+use mucket_iam::route::QueryRoute;
 use mucket_iam::{Auth, Identities, PeerInfo};
 use mucket_s3::{Access, BodyDigestSlot, BodyHasher, MucketS3, S3Settings, StatusOverride};
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
 use rand::Rng as _;
 use s3s::config::{S3Config, StaticConfigProvider};
+use s3s::crypto::{Checksum as _, Sha256};
 use s3s::host::{DomainError, S3Host as _, SingleDomain};
 use s3s::region::{InvalidRegion, Region};
 use s3s::service::{S3Service, S3ServiceBuilder};
@@ -31,7 +37,7 @@ use tracing::Instrument as _;
 
 use crate::body_digest::DigestBody;
 use crate::config::Config;
-use crate::request_id::stamp_error_body;
+use crate::request_id::{rewrap_query_error, stamp_error_body};
 
 const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
 const HEALTH_PATH: &str = "/-/health";
@@ -42,6 +48,12 @@ const MULTIPART: &[u8] = b"multipart";
 const XML_BODY_LIMIT: usize = 20 * 1024 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 1024;
+/// How long an IAM or STS request may take to deliver its form body, which is read before the
+/// request is authenticated.
+const QUERY_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
+const X_AMZN_REQUESTID: &str = "x-amzn-requestid";
+const FORM_URLENCODED: &str = "application/x-www-form-urlencoded";
 const LISTEN_BACKLOG: u32 = 1024;
 /// hyper's per-connection read buffer target, ~400 KiB by default (see "Memory per in-flight
 /// upload" in `docs/notes.md`); hyper may overshoot it by one allocation, so the request head is
@@ -130,6 +142,7 @@ impl Server {
         )))));
         builder.set_auth(Auth(identities.clone()));
         builder.set_access(Access::new(identities.clone(), store.clone()));
+        builder.set_route(QueryRoute::new(identities.clone()));
         let host = match &config.domain {
             Some(domain) => {
                 builder.set_host(SingleDomain::new(domain)?);
@@ -142,6 +155,7 @@ impl Server {
             host,
             peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             trust_forwarded_proto: config.trust_forwarded_proto,
+            query_body_timeout: QUERY_BODY_TIMEOUT,
         };
 
         let (listener, socket_buffers) = bind_listener(config.api_addr, config.socket_buffer)
@@ -288,6 +302,12 @@ impl Server {
         self.header_read_timeout = timeout;
     }
 
+    /// Overrides how long an IAM or STS request may take to deliver its form body.
+    #[doc(hidden)]
+    pub fn set_query_body_timeout(&mut self, timeout: Duration) {
+        self.service.query_body_timeout = timeout;
+    }
+
     /// Overrides how many connections are served at once.
     #[doc(hidden)]
     pub fn set_max_connections(&mut self, max: usize) {
@@ -325,7 +345,8 @@ fn s3_config(region: Region) -> S3Config {
     config.form_max_field_size = 0;
     config.form_max_fields_size = 0;
     config.form_max_parts = 0;
-    config.custom_route_max_body_size = Some(0);
+    config.custom_route_max_body_size = Some(QUERY_BODY_LIMIT as u64);
+    config.sig_v4_allowed_services = ["s3", "sts", "iam"].map(str::to_owned).to_vec();
     config.xml_max_body_size = XML_BODY_LIMIT;
     config.expected_region = Some(region);
     config
@@ -356,6 +377,7 @@ struct HttpService {
     /// The connection's TCP peer; the template in `Server` holds a placeholder.
     peer: IpAddr,
     trust_forwarded_proto: bool,
+    query_body_timeout: Duration,
 }
 
 type ResponseFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
@@ -384,6 +406,11 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         );
         let peer = peer_info(self.peer, req.headers(), self.trust_forwarded_proto);
         req.extensions_mut().insert(peer);
+        let query = query_service(req.headers());
+        if query.is_some() {
+            req.extensions_mut().insert(RequestId(request_id.clone()));
+        }
+        let query_body_timeout = self.query_body_timeout;
         let s3 = self.s3.clone();
         let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers());
         Box::pin(async move {
@@ -391,6 +418,11 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             let result = async {
                 let mut resp = if is_post_object(req.method(), req.headers()) {
                     post_object_not_implemented()
+                } else if query.is_some() {
+                    match buffer_query_body(req, query_body_timeout).await {
+                        Ok(req) => s3.call(req).await?,
+                        Err(resp) => resp,
+                    }
                 } else if needs_body_digest(req.method(), req.uri(), vh_bucket.as_deref()) {
                     if declared_length(req.headers()).is_some_and(|len| len > XML_BODY_LIMIT as u64)
                     {
@@ -409,11 +441,19 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
                 if let Some(StatusOverride(status)) = resp.extensions().get().copied() {
                     *resp.status_mut() = status;
                 }
-                let mut resp = stamp_error_body(&method, resp, &request_id, &id_2).await?;
+                let mut resp = match query {
+                    Some(service) => {
+                        rewrap_query_error(&method, service, resp, &request_id).await?
+                    }
+                    None => stamp_error_body(&method, resp, &request_id, &id_2).await?,
+                };
                 mark_partial_head(&method, &mut resp);
                 let headers = resp.headers_mut();
                 headers.insert("x-amz-request-id", header_value(request_id.clone()));
                 headers.insert("x-amz-id-2", header_value(id_2));
+                if query.is_some() {
+                    headers.insert(X_AMZN_REQUESTID, header_value(request_id.clone()));
+                }
                 Ok(resp)
             }
             .instrument(span)
@@ -549,6 +589,136 @@ fn virtual_host_bucket(host: Option<&SingleDomain>, headers: &HeaderMap) -> Opti
         .ok()?
         .bucket()
         .map(str::to_owned)
+}
+
+/// Prepares an IAM or STS request for s3s, which verifies a header signature only with an
+/// `x-amz-content-sha256` header that stock IAM and STS clients do not send. A form POST has its
+/// body read here, before authentication (at most `QUERY_BODY_LIMIT` bytes within `timeout`), and
+/// the header set to the body's SHA-256, replacing any value the client sent: a client that signed
+/// another payload hash fails the signature check. A request that declares no body gets the hash
+/// of the empty body. Any other request is passed on unchanged.
+#[expect(
+    clippy::result_large_err,
+    reason = "built once per request and moved straight into the response"
+)]
+async fn buffer_query_body(
+    req: Request<Incoming>,
+    timeout: Duration,
+) -> Result<Request<Body>, HttpResponse> {
+    let (mut parts, body) = req.into_parts();
+    let Some(service) = query_service(&parts.headers) else {
+        return Ok(Request::from_parts(parts, Body::from(body)));
+    };
+    let request_id = parts
+        .extensions
+        .get::<RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
+    if !is_form_post(&parts.method, &parts.headers) {
+        if declares_no_body(&parts.headers) {
+            set_payload_hash(&mut parts.headers, &[]);
+        }
+        return Ok(Request::from_parts(parts, Body::from(body)));
+    }
+    let refuse = |status: StatusCode, code: &'static str, message: &str| {
+        let error = QueryError::new(status, code, message);
+        query_error_response(service, &error, &request_id)
+    };
+    let too_large = || {
+        refuse(
+            StatusCode::BAD_REQUEST,
+            "ValidationError",
+            "Request body is too large",
+        )
+    };
+    if declared_length(&parts.headers).is_some_and(|len| len > QUERY_BODY_LIMIT as u64) {
+        return Err(too_large());
+    }
+    let bytes = match tokio::time::timeout(timeout, read_limited(body, QUERY_BODY_LIMIT)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(ReadError::TooLarge)) => return Err(too_large()),
+        Ok(Err(ReadError::Body(error))) => {
+            tracing::debug!(%error, "reading a query-protocol body");
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "ValidationError",
+                "Request body could not be read",
+            ));
+        }
+        Err(_) => {
+            return Err(refuse(
+                StatusCode::REQUEST_TIMEOUT,
+                "RequestTimeout",
+                "Request body was not received in time",
+            ));
+        }
+    };
+    set_payload_hash(&mut parts.headers, &bytes);
+    Ok(Request::from_parts(parts, Body::from(bytes)))
+}
+
+enum ReadError {
+    TooLarge,
+    Body(hyper::Error),
+}
+
+async fn read_limited(mut body: Incoming, limit: usize) -> Result<bytes::Bytes, ReadError> {
+    let mut buf = Vec::new();
+    while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let frame = frame.map_err(ReadError::Body)?;
+        if let Ok(data) = frame.into_data() {
+            if buf.len() + data.len() > limit {
+                return Err(ReadError::TooLarge);
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+    Ok(buf.into())
+}
+
+fn is_form_post(method: &Method, headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    method == Method::POST
+        && value
+            .to_str()
+            .ok()
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case(FORM_URLENCODED))
+}
+
+/// HTTP/1.1 framing without a body: no `Transfer-Encoding` and no or a zero `Content-Length`.
+fn declares_no_body(headers: &HeaderMap) -> bool {
+    !headers.contains_key(TRANSFER_ENCODING)
+        && headers
+            .get_all(CONTENT_LENGTH)
+            .iter()
+            .all(|v| v.as_bytes() == b"0")
+}
+
+fn set_payload_hash(headers: &mut HeaderMap, body: &[u8]) {
+    let hex = Sha256::checksum(body)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
+    headers.insert(X_AMZ_CONTENT_SHA256, header_value(hex));
+}
+
+fn query_error_response(
+    service: QueryService,
+    error: &QueryError,
+    request_id: &str,
+) -> HttpResponse {
+    let mut resp = HttpResponse::new(Body::from(failure(service, error, request_id)));
+    *resp.status_mut() = error.status;
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/xml"));
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    resp
 }
 
 fn declared_length(headers: &HeaderMap) -> Option<u64> {

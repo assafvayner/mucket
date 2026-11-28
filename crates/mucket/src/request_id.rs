@@ -1,6 +1,7 @@
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderValue, Method};
 use http_body::Body as _;
+use mucket_iam::query::{QueryService, rewrap_s3_error};
 use quick_xml::Reader;
 use quick_xml::Writer;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
@@ -33,6 +34,32 @@ pub(crate) async fn stamp_error_body(
         resp.headers_mut()
             .insert(CONTENT_LENGTH, HeaderValue::from(stamped.len()));
         *resp.body_mut() = Body::from(stamped);
+    }
+    Ok(resp)
+}
+
+/// Replaces an S3 `<Error>` document s3s produced for an IAM or STS request (bad signature,
+/// unknown key, …) with the query-protocol error envelope.
+pub(crate) async fn rewrap_query_error(
+    method: &Method,
+    service: QueryService,
+    mut resp: HttpResponse,
+    request_id: &str,
+) -> Result<HttpResponse, HttpError> {
+    if !should_stamp(method, &resp) {
+        return Ok(resp);
+    }
+    let body = resp
+        .body_mut()
+        .store_all_limited(MAX_ERROR_BODY as usize)
+        .await
+        .map_err(HttpError::from_std_error)?;
+    if let Some((status, envelope)) = rewrap_s3_error(service, resp.status(), &body, request_id) {
+        *resp.status_mut() = status;
+        let headers = resp.headers_mut();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/xml"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(envelope.len()));
+        *resp.body_mut() = Body::from(envelope);
     }
     Ok(resp)
 }

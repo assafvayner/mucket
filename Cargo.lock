@@ -220,6 +220,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-iam"
+version = "1.136.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f53b6d3c4f3f04b734a5ae6eea34491e5c356be99bc677fa7fd84eba0cc671b"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-query",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-smithy-xml",
+ "aws-types",
+ "fastrand",
+ "http 1.5.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-s3"
 version = "1.161.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -805,6 +831,7 @@ version = "0.1.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
+ "aws-sdk-iam",
  "aws-sdk-s3",
  "aws-sdk-sts",
  "aws-sigv4",
@@ -821,6 +848,8 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "serde_urlencoded",
+ "sha2",
  "tempfile",
  "tokio",
  "toml",
@@ -1898,6 +1927,7 @@ dependencies = [
  "http 1.5.0",
  "ipnet",
  "mucket-store",
+ "quick-xml",
  "rand 0.9.5",
  "s3s",
  "serde",

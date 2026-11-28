@@ -43,6 +43,22 @@ async fn unsigned_put(t: &Target, path: &str, body: &'static [u8]) -> RawRespons
         .await
 }
 
+/// An anonymous GET of `path`, repeated through `Target::eventually` until it answers `status`.
+async fn anonymous_get_until(t: &Target, path: &str, status: StatusCode) -> RawResponse {
+    t.eventually(
+        &format!("anonymous GET {path} answering {status}"),
+        || async move {
+            let resp = unsigned(t, Method::GET, path).await;
+            if resp.status == status {
+                Ok(resp)
+            } else {
+                Err((resp.status, resp.body))
+            }
+        },
+    )
+    .await
+}
+
 fn assert_denied(resp: &RawResponse, name: &str) {
     assert_eq!(
         resp.status,
@@ -260,7 +276,7 @@ async fn restrict_public_buckets_blocks_anonymous() {
         &policy(&[statement("Allow", r#""s3:GetObject""#, &resource, "")]),
     )
     .await;
-    let before = unsigned(&t, Method::GET, &object).await;
+    let before = anonymous_get_until(&t, &object, StatusCode::OK).await;
     let restrict = t
         .raw()
         .request(Method::PUT, &format!("/{bucket}?publicAccessBlock"))
@@ -274,7 +290,7 @@ async fn restrict_public_buckets_blocks_anonymous() {
         .request(Method::GET, &format!("/{bucket}?policyStatus"))
         .send()
         .await;
-    let restricted = unsigned(&t, Method::GET, &object).await;
+    let restricted = anonymous_get_until(&t, &object, StatusCode::FORBIDDEN).await;
     let root = t.raw().request(Method::GET, &object).send().await;
     let narrowed = if t.is_aws {
         None

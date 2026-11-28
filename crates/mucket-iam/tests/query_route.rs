@@ -1,0 +1,246 @@
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
+use http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use mucket_iam::credentials::{session_token, temp_access_key_id, user_id};
+use mucket_iam::query::RequestId;
+use mucket_iam::route::QueryRoute;
+use mucket_iam::{Identities, PeerInfo};
+use mucket_store::{NewSession, SessionOwner, Store, StoreOptions};
+use s3s::auth::{Credentials, SecretKey};
+use s3s::route::S3Route as _;
+use s3s::{Body, S3Request};
+
+const ROOT_KEY: &str = "rootkey";
+const ROOT_SECRET: &str = "rootsecret";
+
+struct Answer {
+    status: StatusCode,
+    request_id: Option<String>,
+    body: String,
+}
+
+impl Answer {
+    fn code(&self) -> Option<&str> {
+        let start = self.body.find("<Code>")? + "<Code>".len();
+        let end = self.body[start..].find("</Code>")? + start;
+        Some(&self.body[start..end])
+    }
+}
+
+fn fixture() -> (tempfile::TempDir, QueryRoute, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let identities = Arc::new(Identities::new(
+        store.clone(),
+        ROOT_KEY.to_owned(),
+        ROOT_SECRET.to_owned(),
+        "123456789012".to_owned(),
+    ));
+    (dir, QueryRoute::new(identities), store)
+}
+
+fn request(service: &str, key: &str, form: &str, token: Option<&str>) -> S3Request<Body> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!(
+            "AWS4-HMAC-SHA256 Credential={key}/20261127/us-east-1/{service}/aws4_request, SignedHeaders=host;x-amz-date, Signature=00"
+        ))
+        .unwrap(),
+    );
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    if let Some(token) = token {
+        headers.insert(
+            "x-amz-security-token",
+            HeaderValue::from_str(token).unwrap(),
+        );
+    }
+    let mut extensions = Extensions::new();
+    extensions.insert(RequestId("REQ1".to_owned()));
+    extensions.insert(PeerInfo {
+        addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        secure: false,
+    });
+    S3Request {
+        input: Body::from(form.to_owned()),
+        method: Method::POST,
+        uri: Uri::from_static("/"),
+        headers,
+        extensions,
+        credentials: Some(Credentials {
+            access_key: key.to_owned(),
+            secret_key: SecretKey::from("verified-by-s3s"),
+        }),
+        region: None,
+        service: Some(service.to_owned()),
+        trailing_headers: None,
+    }
+}
+
+async fn answer(route: &QueryRoute, req: S3Request<Body>) -> Answer {
+    let mut resp = route.call(req).await.expect("the route always answers");
+    assert_eq!(resp.headers[CONTENT_TYPE], "text/xml");
+    Answer {
+        status: resp.status.expect("status set"),
+        request_id: resp
+            .headers
+            .get("x-amzn-requestid")
+            .map(|v| v.to_str().unwrap().to_owned()),
+        body: String::from_utf8(resp.output.take_bytes().unwrap().to_vec()).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn root_runs_user_actions() {
+    let (_dir, route, store) = fixture();
+    let created = answer(
+        &route,
+        request(
+            "iam",
+            ROOT_KEY,
+            "Action=CreateUser&Version=2010-05-08&UserName=alice",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert_eq!(created.request_id.as_deref(), Some("REQ1"));
+    assert!(
+        created.body.contains(
+            "<CreateUserResult><User><Path>/</Path><UserName>alice</UserName><UserId>AIDA"
+        ),
+        "{}",
+        created.body
+    );
+    assert!(
+        created
+            .body
+            .contains("<Arn>arn:aws:iam::123456789012:user/alice</Arn>"),
+        "{}",
+        created.body
+    );
+    assert!(created.body.contains("<RequestId>REQ1</RequestId>"));
+    store.get_user("alice").await.unwrap();
+}
+
+#[tokio::test]
+async fn iam_is_root_only() {
+    let (_dir, route, store) = fixture();
+    store.create_user("bob", &user_id().unwrap()).await.unwrap();
+    store
+        .create_access_key("bob", "AKIABOBKEY", "bobsecret")
+        .await
+        .unwrap();
+    let denied = answer(
+        &route,
+        request(
+            "iam",
+            "AKIABOBKEY",
+            "Action=CreateUser&UserName=mallory",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.body);
+    assert_eq!(denied.code(), Some("AccessDenied"));
+    assert!(
+        denied.body.contains(
+            "User: arn:aws:iam::123456789012:user/bob is not authorized to perform: iam:CreateUser"
+        ),
+        "{}",
+        denied.body
+    );
+
+    let token = session_token().unwrap();
+    let temp_key = temp_access_key_id().unwrap();
+    store
+        .create_session(NewSession {
+            access_key_id: temp_key.clone(),
+            secret_key: "tempsecret".to_owned(),
+            token_sha256: token.sha256,
+            expires: SystemTime::now() + Duration::from_secs(3600),
+            owner: SessionOwner::User {
+                name: "bob".to_owned(),
+            },
+            session_policy: None,
+        })
+        .await
+        .unwrap();
+    let denied = answer(
+        &route,
+        request("iam", &temp_key, "Action=ListUsers", Some(&token.token)),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.body);
+    assert_eq!(denied.code(), Some("AccessDenied"));
+    assert_eq!(
+        store.get_user("mallory").await.unwrap_err().to_string(),
+        "no such entity"
+    );
+}
+
+#[tokio::test]
+async fn authentication_errors_use_iam_codes() {
+    let (_dir, route, _store) = fixture();
+    let with_token = answer(
+        &route,
+        request("iam", ROOT_KEY, "Action=ListUsers", Some("token")),
+    )
+    .await;
+    assert_eq!(with_token.status, StatusCode::FORBIDDEN);
+    assert_eq!(with_token.code(), Some("InvalidClientTokenId"));
+}
+
+#[tokio::test]
+async fn protocol_errors() {
+    let (_dir, route, _store) = fixture();
+    let cases = [
+        (
+            "iam",
+            "Action=ListUsers&Version=2011-06-15",
+            StatusCode::BAD_REQUEST,
+            "InvalidAction",
+        ),
+        (
+            "iam",
+            "Version=2010-05-08",
+            StatusCode::BAD_REQUEST,
+            "MissingAction",
+        ),
+        (
+            "iam",
+            "Action=CreateGroup&GroupName=g",
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+        ),
+        (
+            "sts",
+            "Action=GetCallerIdentity&Version=2011-06-15",
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+        ),
+    ];
+    for (service, form, status, code) in cases {
+        let got = answer(&route, request(service, ROOT_KEY, form, None)).await;
+        assert_eq!((got.status, got.code()), (status, Some(code)), "{form}");
+    }
+    let sts = answer(&route, request("sts", ROOT_KEY, "Action=X", None)).await;
+    assert!(
+        sts.body
+            .contains(r#"<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">"#),
+        "{}",
+        sts.body
+    );
+
+    let mut bare = request("iam", ROOT_KEY, "Action=ListUsers", None);
+    bare.extensions = Extensions::new();
+    let got = answer(&route, bare).await;
+    assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(got.code(), Some("InternalError"));
+}

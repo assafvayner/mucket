@@ -1,0 +1,576 @@
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use http::header::AUTHORIZATION;
+use http::{HeaderMap, StatusCode};
+use mucket_store::StoreError;
+use quick_xml::Reader;
+use quick_xml::escape::{escape, unescape};
+use quick_xml::events::Event;
+
+const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+const SIGV4_SCHEME: &str = "AWS4-HMAC-SHA256 ";
+const CREDENTIAL: &str = "Credential=";
+const SCOPE_TERMINATOR: &str = "aws4_request";
+const INVALID_CLIENT_TOKEN_ID: &str = "The security token included in the request is invalid.";
+const EXPIRED_TOKEN: &str = "The security token included in the request is expired";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryService {
+    Iam,
+    Sts,
+}
+
+impl QueryService {
+    pub fn namespace(self) -> &'static str {
+        match self {
+            QueryService::Iam => "https://iam.amazonaws.com/doc/2010-05-08/",
+            QueryService::Sts => "https://sts.amazonaws.com/doc/2011-06-15/",
+        }
+    }
+
+    pub fn version(self) -> &'static str {
+        match self {
+            QueryService::Iam => "2010-05-08",
+            QueryService::Sts => "2011-06-15",
+        }
+    }
+}
+
+/// The query-protocol service named by the credential scope of the request's only `Authorization`
+/// header, when that header is a SigV4 header signature.
+pub fn query_service(headers: &HeaderMap) -> Option<QueryService> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let rest = value.to_str().ok()?.strip_prefix(SIGV4_SCHEME)?;
+    let start = rest.find(CREDENTIAL)? + CREDENTIAL.len();
+    let credential = rest[start..].split([',', ' ']).next().unwrap_or_default();
+    let mut scope = credential.rsplitn(5, '/');
+    let (Some(SCOPE_TERMINATOR), Some(service), Some(_region), Some(_date), Some(_key)) = (
+        scope.next(),
+        scope.next(),
+        scope.next(),
+        scope.next(),
+        scope.next(),
+    ) else {
+        return None;
+    };
+    match service {
+        "iam" => Some(QueryService::Iam),
+        "sts" => Some(QueryService::Sts),
+        _ => None,
+    }
+}
+
+pub const QUERY_BODY_LIMIT: usize = 40 * 1024;
+
+/// The request id of the HTTP exchange, inserted into the request extensions by the HTTP layer.
+#[derive(Clone, Debug)]
+pub struct RequestId(pub String);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl QueryError {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "ValidationError", message)
+    }
+
+    pub(crate) fn service_failure() -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ServiceFailure",
+            "The request processing has failed because of an unknown error.",
+        )
+    }
+
+    /// The IAM/STS form of an S3 authentication error code; `None` for other codes.
+    pub(crate) fn authentication(s3_code: &str) -> Option<Self> {
+        match s3_code {
+            "InvalidAccessKeyId" | "InvalidToken" => Some(Self::new(
+                StatusCode::FORBIDDEN,
+                "InvalidClientTokenId",
+                INVALID_CLIENT_TOKEN_ID,
+            )),
+            "ExpiredToken" => Some(Self::new(
+                StatusCode::FORBIDDEN,
+                "ExpiredToken",
+                EXPIRED_TOKEN,
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn not_implemented(what: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            format!("{what} is not implemented"),
+        )
+    }
+}
+
+impl From<StoreError> for QueryError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::NoSuchEntity => Self::new(
+                StatusCode::NOT_FOUND,
+                "NoSuchEntity",
+                "The entity cannot be found.",
+            ),
+            StoreError::EntityAlreadyExists => Self::new(
+                StatusCode::CONFLICT,
+                "EntityAlreadyExists",
+                "The entity already exists.",
+            ),
+            StoreError::DeleteConflict(what) => Self::new(
+                StatusCode::CONFLICT,
+                "DeleteConflict",
+                format!("Cannot delete entity, must delete {what} first."),
+            ),
+            StoreError::LimitExceeded => Self::new(
+                StatusCode::CONFLICT,
+                "LimitExceeded",
+                "A quota was exceeded.",
+            ),
+            e => {
+                tracing::error!(error = %e, "store error in a query-protocol request");
+                Self::service_failure()
+            }
+        }
+    }
+}
+
+/// The request parameters: the query string and the form body, the body winning on a name both
+/// carry.
+pub struct Params {
+    values: BTreeMap<String, String>,
+}
+
+impl Params {
+    pub fn parse(query: Option<&str>, body: &[u8]) -> Result<Params, QueryError> {
+        let malformed = |_| QueryError::validation("The request parameters are not URL-encoded");
+        let mut values = BTreeMap::new();
+        if let Some(query) = query {
+            let pairs: Vec<(String, String)> =
+                serde_urlencoded::from_str(query).map_err(malformed)?;
+            values.extend(pairs);
+        }
+        let pairs: Vec<(String, String)> = serde_urlencoded::from_bytes(body).map_err(malformed)?;
+        values.extend(pairs);
+        Ok(Params { values })
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(String::as_str)
+    }
+
+    pub fn require(&self, name: &str) -> Result<&str, QueryError> {
+        self.get(name)
+            .ok_or_else(|| QueryError::validation(format!("{name} is required")))
+    }
+
+    /// Refuses every parameter besides `Action`, `Version` and `allowed`.
+    pub fn only(&self, allowed: &[&str]) -> Result<(), QueryError> {
+        match self.values.keys().find(|name| {
+            !matches!(name.as_str(), "Action" | "Version") && !allowed.contains(&name.as_str())
+        }) {
+            Some(name) => Err(QueryError::not_implemented(name)),
+            None => Ok(()),
+        }
+    }
+}
+
+pub fn elem(name: &str, text: &str) -> String {
+    format!("<{name}>{}</{name}>", escape(text))
+}
+
+/// `YYYY-MM-DDThh:mm:ssZ`, truncated to whole seconds.
+pub fn iso8601(time: SystemTime) -> String {
+    let secs = time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Gregorian date of a day count since 1970-01-01 (H. Hinnant's `civil_from_days`).
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}
+
+pub fn success(
+    service: QueryService,
+    action: &str,
+    result: Option<&str>,
+    request_id: &str,
+) -> Vec<u8> {
+    let result = result
+        .map(|inner| format!("<{action}Result>{inner}</{action}Result>"))
+        .unwrap_or_default();
+    format!(
+        "{XML_DECL}<{action}Response xmlns=\"{ns}\">{result}<ResponseMetadata>{id}</ResponseMetadata></{action}Response>",
+        ns = service.namespace(),
+        id = elem("RequestId", request_id),
+    )
+    .into_bytes()
+}
+
+pub fn failure(service: QueryService, error: &QueryError, request_id: &str) -> Vec<u8> {
+    error_document(
+        service,
+        error.status,
+        error.code,
+        &error.message,
+        request_id,
+    )
+}
+
+fn error_document(
+    service: QueryService,
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    request_id: &str,
+) -> Vec<u8> {
+    let kind = if status.is_server_error() {
+        "Receiver"
+    } else {
+        "Sender"
+    };
+    format!(
+        "{XML_DECL}<ErrorResponse xmlns=\"{ns}\"><Error>{kind}{code}{message}</Error>{id}</ErrorResponse>",
+        ns = service.namespace(),
+        kind = elem("Type", kind),
+        code = elem("Code", code),
+        message = elem("Message", message),
+        id = elem("RequestId", request_id),
+    )
+    .into_bytes()
+}
+
+/// The query-protocol form of an S3 `<Error>` document s3s produced for an IAM or STS request,
+/// with the authentication codes IAM and STS use; `None` for any other document.
+pub fn rewrap_s3_error(
+    service: QueryService,
+    status: StatusCode,
+    body: &[u8],
+    request_id: &str,
+) -> Option<(StatusCode, Vec<u8>)> {
+    let (code, message) = s3_error_fields(body)?;
+    Some(match QueryError::authentication(&code) {
+        Some(e) => (e.status, failure(service, &e, request_id)),
+        None => (
+            status,
+            error_document(service, status, &code, &message, request_id),
+        ),
+    })
+}
+
+/// `Code` and `Message` of a well-formed document whose root is `Error`.
+fn s3_error_fields(body: &[u8]) -> Option<(String, String)> {
+    let mut reader = Reader::from_reader(body);
+    let (mut code, mut message) = (String::new(), String::new());
+    let mut path: Vec<String> = Vec::new();
+    let mut saw_root = false;
+    loop {
+        let field = match path.get(1).map(String::as_str) {
+            Some("Code") if path.len() == 2 => Some(&mut code),
+            Some("Message") if path.len() == 2 => Some(&mut message),
+            _ => None,
+        };
+        match reader.read_event().ok()? {
+            Event::Eof => break,
+            Event::Start(start) => {
+                let name = start.name().as_ref().to_owned();
+                if path.is_empty() {
+                    if saw_root || name != "Error" {
+                        return None;
+                    }
+                    saw_root = true;
+                }
+                path.push(name);
+            }
+            Event::Empty(_) if path.is_empty() => return None,
+            Event::End(_) => {
+                path.pop()?;
+            }
+            Event::Text(text) => {
+                if let Some(field) = field {
+                    field.push_str(&text.xml10_content());
+                }
+            }
+            Event::GeneralRef(entity) => {
+                if let Some(field) = field {
+                    field.push('&');
+                    field.push_str(entity.as_ref());
+                    field.push(';');
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_root || !path.is_empty() {
+        return None;
+    }
+    let code = unescape(&code).ok()?.into_owned();
+    let message = unescape(&message).ok()?.into_owned();
+    (!code.is_empty()).then_some((code, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use http::HeaderValue;
+    use http::header::AUTHORIZATION;
+
+    use super::*;
+
+    const DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+
+    fn with_auth(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        }
+        headers
+    }
+
+    fn scoped(credential: &str) -> String {
+        format!(
+            "AWS4-HMAC-SHA256 Credential={credential}, SignedHeaders=host;x-amz-date, Signature=ab"
+        )
+    }
+
+    #[test]
+    fn service_from_authorization() {
+        let service = |credential: &str| query_service(&with_auth(&[&scoped(credential)]));
+        assert_eq!(
+            service("AKIDEXAMPLE/20261127/us-east-1/iam/aws4_request"),
+            Some(QueryService::Iam)
+        );
+        assert_eq!(
+            service("AKIDEXAMPLE/20261127/us-east-1/sts/aws4_request"),
+            Some(QueryService::Sts)
+        );
+        assert_eq!(
+            service("AKIDEXAMPLE/20261127/us-east-1/s3/aws4_request"),
+            None
+        );
+        assert_eq!(
+            service("AKID/EX/AMPLE/20261127/us-east-1/iam/aws4_request"),
+            Some(QueryService::Iam)
+        );
+        assert_eq!(
+            query_service(&with_auth(&[
+                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261127/us-east-1/iam/aws4_request,SignedHeaders=host,Signature=ab"
+            ])),
+            Some(QueryService::Iam)
+        );
+        assert_eq!(query_service(&HeaderMap::new()), None);
+        let iam = scoped("AKIDEXAMPLE/20261127/us-east-1/iam/aws4_request");
+        assert_eq!(query_service(&with_auth(&[&iam, &iam])), None);
+        assert_eq!(query_service(&with_auth(&["AWS AKID:sig"])), None);
+        assert_eq!(
+            query_service(&with_auth(&[
+                "AWS4-HMAC-SHA1 Credential=AKIDEXAMPLE/20261127/us-east-1/iam/aws4_request, SignedHeaders=host, Signature=ab"
+            ])),
+            None
+        );
+        assert_eq!(service("AKIDEXAMPLE/20261127/us-east-1/iam/other"), None);
+        assert_eq!(service("iam/aws4_request"), None);
+    }
+
+    #[test]
+    fn params_merge() {
+        let params = Params::parse(Some("Action=A&X=1"), b"X=2&Y=%7B%22a%22%3A1%7D").unwrap();
+        assert_eq!(params.get("Action"), Some("A"));
+        assert_eq!(params.get("X"), Some("2"));
+        assert_eq!(params.get("Y"), Some(r#"{"a":1}"#));
+        let missing = params.require("Z").unwrap_err();
+        assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+        assert_eq!(missing.code, "ValidationError");
+        assert_eq!(params.require("X"), Ok("2"));
+        let extra = params.only(&["X"]).unwrap_err();
+        assert_eq!(extra.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(extra.code, "NotImplemented");
+        assert!(extra.message.contains('Y'), "{}", extra.message);
+        assert_eq!(params.only(&["X", "Y"]), Ok(()));
+    }
+
+    #[test]
+    fn envelopes_are_exact() {
+        assert_eq!(
+            String::from_utf8(success(QueryService::Iam, "DeleteUser", None, "R1")).unwrap(),
+            format!(
+                "{DECL}<DeleteUserResponse xmlns=\"https://iam.amazonaws.com/doc/2010-05-08/\">\
+                 <ResponseMetadata><RequestId>R1</RequestId></ResponseMetadata></DeleteUserResponse>"
+            )
+        );
+        assert_eq!(
+            String::from_utf8(success(
+                QueryService::Iam,
+                "DeleteUser",
+                Some("<A>1</A>"),
+                "R1"
+            ))
+            .unwrap(),
+            format!(
+                "{DECL}<DeleteUserResponse xmlns=\"https://iam.amazonaws.com/doc/2010-05-08/\">\
+                 <DeleteUserResult><A>1</A></DeleteUserResult>\
+                 <ResponseMetadata><RequestId>R1</RequestId></ResponseMetadata></DeleteUserResponse>"
+            )
+        );
+        let denied = QueryError::new(StatusCode::FORBIDDEN, "AccessDenied", "no <b>");
+        assert_eq!(
+            String::from_utf8(failure(QueryService::Sts, &denied, "R2")).unwrap(),
+            format!(
+                "{DECL}<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
+                 <Error><Type>Sender</Type><Code>AccessDenied</Code><Message>no &lt;b&gt;</Message></Error>\
+                 <RequestId>R2</RequestId></ErrorResponse>"
+            )
+        );
+        let internal = QueryError::new(StatusCode::INTERNAL_SERVER_ERROR, "ServiceFailure", "x");
+        let body = String::from_utf8(failure(QueryService::Iam, &internal, "R3")).unwrap();
+        assert!(body.contains("<Type>Receiver</Type>"), "{body}");
+        assert_eq!(elem("N", "a&b"), "<N>a&amp;b</N>");
+        assert_eq!(QueryService::Iam.version(), "2010-05-08");
+        assert_eq!(QueryService::Sts.version(), "2011-06-15");
+    }
+
+    #[test]
+    fn rewrap_maps_codes() {
+        let s3 = |code: &str| {
+            format!("{DECL}<Error><Code>{code}</Code><Message>m &amp; n</Message></Error>")
+        };
+        let rewrap = |status: StatusCode, body: &str| {
+            rewrap_s3_error(QueryService::Iam, status, body.as_bytes(), "R")
+                .map(|(status, body)| (status, String::from_utf8(body).unwrap()))
+        };
+
+        let (status, body) = rewrap(StatusCode::FORBIDDEN, &s3("InvalidAccessKeyId")).unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body,
+            format!(
+                "{DECL}<ErrorResponse xmlns=\"https://iam.amazonaws.com/doc/2010-05-08/\">\
+                 <Error><Type>Sender</Type><Code>InvalidClientTokenId</Code>\
+                 <Message>The security token included in the request is invalid.</Message></Error>\
+                 <RequestId>R</RequestId></ErrorResponse>"
+            )
+        );
+        let (status, body) = rewrap(StatusCode::BAD_REQUEST, &s3("InvalidToken")).unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("<Code>InvalidClientTokenId</Code>"), "{body}");
+
+        let (status, body) = rewrap(StatusCode::FORBIDDEN, &s3("SignatureDoesNotMatch")).unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body.contains("<Code>SignatureDoesNotMatch</Code>"),
+            "{body}"
+        );
+        assert!(body.contains("<Message>m &amp; n</Message>"), "{body}");
+
+        let (status, body) = rewrap(StatusCode::BAD_REQUEST, &s3("ExpiredToken")).unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("<Code>ExpiredToken</Code>"), "{body}");
+        assert!(
+            body.contains(
+                "<Message>The security token included in the request is expired</Message>"
+            ),
+            "{body}"
+        );
+
+        let (status, body) = rewrap(
+            StatusCode::BAD_REQUEST,
+            &format!("{DECL}<Error><Code>InvalidRequest</Code></Error>"),
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("<Message></Message>"), "{body}");
+
+        assert_eq!(
+            rewrap(
+                StatusCode::OK,
+                &format!("{DECL}<ListAllMyBucketsResult></ListAllMyBucketsResult>")
+            ),
+            None
+        );
+        assert_eq!(rewrap(StatusCode::BAD_REQUEST, "not xml"), None);
+        assert_eq!(
+            rewrap(
+                StatusCode::FORBIDDEN,
+                &format!("{DECL}<ErrorResponse><Error><Code>X</Code></Error></ErrorResponse>")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn iso8601_format() {
+        assert_eq!(
+            iso8601(UNIX_EPOCH + Duration::from_millis(1900)),
+            "1970-01-01T00:00:01Z"
+        );
+        assert_eq!(
+            iso8601(UNIX_EPOCH + Duration::from_secs(1_795_780_800)),
+            "2026-11-27T12:00:00Z"
+        );
+        assert_eq!(
+            iso8601(UNIX_EPOCH + Duration::from_secs(951_782_400)),
+            "2000-02-29T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn store_errors_map_to_iam_codes() {
+        let e = QueryError::from(StoreError::NoSuchEntity);
+        assert_eq!((e.status, e.code), (StatusCode::NOT_FOUND, "NoSuchEntity"));
+        let e = QueryError::from(StoreError::EntityAlreadyExists);
+        assert_eq!(
+            (e.status, e.code),
+            (StatusCode::CONFLICT, "EntityAlreadyExists")
+        );
+        let e = QueryError::from(StoreError::DeleteConflict("access keys"));
+        assert_eq!((e.status, e.code), (StatusCode::CONFLICT, "DeleteConflict"));
+        assert_eq!(
+            e.message,
+            "Cannot delete entity, must delete access keys first."
+        );
+        let e = QueryError::from(StoreError::LimitExceeded);
+        assert_eq!((e.status, e.code), (StatusCode::CONFLICT, "LimitExceeded"));
+        let e = QueryError::from(StoreError::Locked);
+        assert_eq!(
+            (e.status, e.code),
+            (StatusCode::INTERNAL_SERVER_ERROR, "ServiceFailure")
+        );
+    }
+}

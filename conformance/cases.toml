@@ -1407,3 +1407,33 @@ verified = false
 [source_expected_bucket_owner]
 ops = ["CopyObject", "UploadPartCopy"]
 verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateUser.html
+[user_lifecycle]
+ops = []
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateUser.html
+[iam_wire_format]
+ops = []
+verified = false
+
+# unverified: SignatureDoesNotMatch and InvalidClientTokenId, 403
+[iam_request_with_tampered_body_is_rejected]
+ops = []
+verified = false
+
+# unverified: ValidationError 400 for a UserName outside 1-64 [\w+=,.@-] and for MaxItems outside 1-1000
+[iam_validation]
+ops = []
+verified = false
+
+# unverified: Marker protocol (Marker of a truncated page passed back as Marker)
+[list_users_pagination]
+ops = []
+verified = false
+
+[iam_subset_current_behavior]
+ops = []
+verified = false
+deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request"

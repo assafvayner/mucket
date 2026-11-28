@@ -251,3 +251,90 @@ async fn request_head_over_64_kib_is_rejected() {
     );
     assert_closed_by_server(stream, Duration::from_secs(2)).await;
 }
+
+fn query_head(service: &str, framing: &str) -> Vec<u8> {
+    format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/20261127/us-east-1/{service}/aws4_request, SignedHeaders=host;x-amz-date, Signature=00\r\n\
+         X-Amz-Date: 20261127T120000Z\r\n\
+         Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n\
+         {framing}\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+async fn assert_query_error(stream: &mut TcpStream, status_line: &str, code: &str) {
+    let resp = common::read_response(stream, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, status_line);
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(body.contains("<ErrorResponse"), "{body}");
+    assert!(body.contains(&format!("<Code>{code}</Code>")), "{body}");
+    let request_id = resp.header("x-amz-request-id").expect("request id");
+    assert_eq!(resp.header("x-amzn-requestid"), Some(request_id));
+    assert!(
+        body.contains(&format!("<RequestId>{request_id}</RequestId>")),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_iam_body_is_refused() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&query_head("iam", "Content-Length: 50000"))
+        .await
+        .unwrap();
+    assert_query_error(&mut stream, "HTTP/1.1 400 Bad Request", "ValidationError").await;
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_chunked_iam_body_is_refused() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&query_head("sts", "Transfer-Encoding: chunked"))
+        .await
+        .unwrap();
+    let chunk = format!("400\r\n{}\r\n", "a".repeat(1024));
+    for _ in 0..41 {
+        stream.write_all(chunk.as_bytes()).await.unwrap();
+    }
+    assert_query_error(&mut stream, "HTTP/1.1 400 Bad Request", "ValidationError").await;
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_iam_body_times_out() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_query_body_timeout(Duration::from_millis(200))).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&query_head("iam", "Content-Length: 100"))
+        .await
+        .unwrap();
+    stream.write_all(&[b'a'; 50]).await.unwrap();
+    assert_query_error(
+        &mut stream,
+        "HTTP/1.1 408 Request Timeout",
+        "RequestTimeout",
+    )
+    .await;
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_scoped_form_post_is_not_buffered() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&query_head("s3", "Content-Length: 50000"))
+        .await
+        .unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(body.contains("<Error>"), "{body}");
+    assert!(!body.contains("ErrorResponse"), "{body}");
+    assert!(resp.header("x-amzn-requestid").is_none());
+}

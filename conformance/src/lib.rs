@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{LazyLock, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aws_config::SdkConfig;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::ProvideCredentials as _;
 use aws_sdk_s3::config::{BehaviorVersion, Region};
@@ -28,6 +31,12 @@ const TEST_ACCESS_KEY: &str = "muckettestkey";
 const TEST_SECRET_KEY: &str = "muckettestsecret";
 const TEST_REGION: &str = "us-east-1";
 const TEST_ACCOUNT_ID: &str = "123456789012";
+/// IAM is a global service signed for us-east-1.
+const IAM_REGION: &str = "us-east-1";
+const AWS_IAM_ENDPOINT: &str = "https://iam.amazonaws.com";
+/// How long `Target::eventually` retries on AWS, and how often.
+const PROPAGATION_TIMEOUT: Duration = Duration::from_secs(60);
+const PROPAGATION_INTERVAL: Duration = Duration::from_secs(2);
 
 pub const MIB: usize = 1 << 20;
 
@@ -63,12 +72,12 @@ pub async fn case(name: &str) -> Target {
     }
 }
 
+pub fn random_user_name() -> String {
+    format!("mucket-u-{}", random_hex(12))
+}
+
 pub fn random_bucket_name() -> String {
-    let mut rng = rand::rng();
-    let suffix: String = (0..20)
-        .map(|_| char::from_digit(rng.random_range(0..16), 16).expect("digit below 16"))
-        .collect();
-    format!("mucket-{suffix}")
+    format!("mucket-{}", random_hex(20))
 }
 
 pub async fn put(t: &Target, bucket: &str, key: &str, body: &'static [u8]) {
@@ -233,8 +242,29 @@ pub async fn all_versions(t: &Target, bucket: &str) -> Vec<Listed> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Creds {
+    pub access_key: String,
+    pub secret_key: String,
+    pub session_token: Option<String>,
+}
+
+impl Creds {
+    fn provider(&self) -> Credentials {
+        Credentials::new(
+            &self.access_key,
+            &self.secret_key,
+            self.session_token.clone(),
+            None,
+            "conformance",
+        )
+    }
+}
+
 pub struct Target {
     pub client: aws_sdk_s3::Client,
+    pub iam: aws_sdk_iam::Client,
+    pub sts: aws_sdk_sts::Client,
     pub endpoint: String,
     pub region: String,
     pub access_key: String,
@@ -243,26 +273,22 @@ pub struct Target {
     /// The account the target's credentials belong to.
     pub account_id: String,
     session_token: Option<String>,
+    /// The AWS SDK configuration; `None` on Mucket.
+    shared: Option<SdkConfig>,
 }
 
 impl Target {
     fn mucket() -> Target {
         let endpoint = format!("http://{}", in_process_server());
-        let sdk_config = aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .endpoint_url(&endpoint)
-            .region(Region::new(TEST_REGION))
-            .credentials_provider(Credentials::new(
-                TEST_ACCESS_KEY,
-                TEST_SECRET_KEY,
-                None,
-                None,
-                "conformance",
-            ))
-            .force_path_style(true)
-            .build();
+        let root = Creds {
+            access_key: TEST_ACCESS_KEY.to_owned(),
+            secret_key: TEST_SECRET_KEY.to_owned(),
+            session_token: None,
+        };
         Target {
-            client: aws_sdk_s3::Client::from_conf(sdk_config),
+            client: s3_client(None, &endpoint, TEST_REGION, &root),
+            iam: iam_client(None, &endpoint, &root),
+            sts: sts_client(None, &endpoint, TEST_REGION, &root),
             endpoint,
             region: TEST_REGION.to_owned(),
             access_key: TEST_ACCESS_KEY.to_owned(),
@@ -270,6 +296,7 @@ impl Target {
             is_aws: false,
             account_id: TEST_ACCOUNT_ID.to_owned(),
             session_token: None,
+            shared: None,
         }
     }
 
@@ -295,6 +322,8 @@ impl Target {
             .to_owned();
         Target {
             client: aws_sdk_s3::Client::new(&shared),
+            iam: aws_sdk_iam::Client::new(&shared),
+            sts: aws_sdk_sts::Client::new(&shared),
             endpoint: format!("https://s3.{region}.amazonaws.com"),
             region,
             access_key: credentials.access_key_id().to_owned(),
@@ -302,6 +331,60 @@ impl Target {
             is_aws: true,
             account_id,
             session_token: credentials.session_token().map(str::to_owned),
+            shared: Some(shared),
+        }
+    }
+
+    pub fn s3_as(&self, creds: &Creds) -> aws_sdk_s3::Client {
+        s3_client(self.shared.as_ref(), &self.endpoint, &self.region, creds)
+    }
+
+    pub fn iam_as(&self, creds: &Creds) -> aws_sdk_iam::Client {
+        iam_client(self.shared.as_ref(), &self.endpoint, creds)
+    }
+
+    pub fn sts_as(&self, creds: &Creds) -> aws_sdk_sts::Client {
+        sts_client(self.shared.as_ref(), &self.endpoint, &self.region, creds)
+    }
+
+    /// Runs `attempt` until it succeeds and returns its value; panics with `what` and the last
+    /// error otherwise. One attempt on Mucket, which applies every change before answering; on
+    /// AWS, where IAM and policy changes propagate with a delay, one every 2 s for up to 60 s.
+    pub async fn eventually<T, E: Debug, F: Future<Output = Result<T, E>>>(
+        &self,
+        what: &str,
+        mut attempt: impl FnMut() -> F,
+    ) -> T {
+        let deadline = Instant::now() + PROPAGATION_TIMEOUT;
+        loop {
+            match attempt().await {
+                Ok(value) => return value,
+                Err(e) if !self.is_aws || Instant::now() >= deadline => panic!("{what}: {e:?}"),
+                Err(_) => tokio::time::sleep(PROPAGATION_INTERVAL).await,
+            }
+        }
+    }
+
+    /// Creates an IAM user named `mucket-u-` + 12 hex characters and returns its name.
+    pub async fn create_user(&self) -> String {
+        let name = random_user_name();
+        self.iam
+            .create_user()
+            .user_name(&name)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("creating user {name}: {e:?}"));
+        name
+    }
+
+    /// Deletes the user; a user that does not exist is not an error.
+    pub async fn destroy_user(&self, name: &str) {
+        match self.iam.delete_user().user_name(name).send().await {
+            Ok(_) => {}
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|e| e.is_no_such_entity_exception()) => {}
+            Err(e) => panic!("deleting user {name}: {e:?}"),
         }
     }
 
@@ -435,15 +518,92 @@ impl Target {
     }
 
     pub fn raw(&self) -> RawClient {
-        RawClient {
-            http: reqwest::Client::new(),
-            endpoint: self.endpoint.clone(),
-            region: self.region.clone(),
+        self.raw_as(&self.creds())
+    }
+
+    pub fn raw_as(&self, creds: &Creds) -> RawClient {
+        RawClient::new(&self.endpoint, &self.region, "s3", creds)
+    }
+
+    /// A raw client for the IAM endpoint: on Mucket the API endpoint, signed as `iam` for
+    /// us-east-1.
+    pub fn raw_iam(&self) -> RawClient {
+        let endpoint = if self.is_aws {
+            AWS_IAM_ENDPOINT
+        } else {
+            &self.endpoint
+        };
+        RawClient::new(endpoint, IAM_REGION, "iam", &self.creds())
+    }
+
+    /// A raw client for the STS endpoint: on Mucket the API endpoint, signed as `sts`.
+    pub fn raw_sts(&self) -> RawClient {
+        let endpoint = if self.is_aws {
+            format!("https://sts.{}.amazonaws.com", self.region)
+        } else {
+            self.endpoint.clone()
+        };
+        RawClient::new(&endpoint, &self.region, "sts", &self.creds())
+    }
+
+    fn creds(&self) -> Creds {
+        Creds {
             access_key: self.access_key.clone(),
             secret_key: self.secret_key.clone(),
             session_token: self.session_token.clone(),
         }
     }
+}
+
+fn random_hex(len: usize) -> String {
+    let mut rng = rand::rng();
+    (0..len)
+        .map(|_| char::from_digit(rng.random_range(0..16), 16).expect("digit below 16"))
+        .collect()
+}
+
+fn s3_client(
+    shared: Option<&SdkConfig>,
+    endpoint: &str,
+    region: &str,
+    creds: &Creds,
+) -> aws_sdk_s3::Client {
+    let builder = match shared {
+        Some(shared) => aws_sdk_s3::config::Builder::from(shared),
+        None => aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(endpoint)
+            .region(Region::new(region.to_owned()))
+            .force_path_style(true),
+    };
+    aws_sdk_s3::Client::from_conf(builder.credentials_provider(creds.provider()).build())
+}
+
+fn iam_client(shared: Option<&SdkConfig>, endpoint: &str, creds: &Creds) -> aws_sdk_iam::Client {
+    let builder = match shared {
+        Some(shared) => aws_sdk_iam::config::Builder::from(shared),
+        None => aws_sdk_iam::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(endpoint)
+            .region(Region::new(IAM_REGION)),
+    };
+    aws_sdk_iam::Client::from_conf(builder.credentials_provider(creds.provider()).build())
+}
+
+fn sts_client(
+    shared: Option<&SdkConfig>,
+    endpoint: &str,
+    region: &str,
+    creds: &Creds,
+) -> aws_sdk_sts::Client {
+    let builder = match shared {
+        Some(shared) => aws_sdk_sts::config::Builder::from(shared),
+        None => aws_sdk_sts::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(endpoint)
+            .region(Region::new(region.to_owned())),
+    };
+    aws_sdk_sts::Client::from_conf(builder.credentials_provider(creds.provider()).build())
 }
 
 struct InProcess {
@@ -501,6 +661,8 @@ pub struct RawClient {
     http: reqwest::Client,
     endpoint: String,
     region: String,
+    /// The SigV4 signing name: `s3`, `iam` or `sts`.
+    service: String,
     access_key: String,
     secret_key: String,
     session_token: Option<String>,
@@ -528,6 +690,18 @@ pub struct RawRequest {
 }
 
 impl RawClient {
+    fn new(endpoint: &str, region: &str, service: &str, creds: &Creds) -> RawClient {
+        RawClient {
+            http: reqwest::Client::new(),
+            endpoint: endpoint.to_owned(),
+            region: region.to_owned(),
+            service: service.to_owned(),
+            access_key: creds.access_key.clone(),
+            secret_key: creds.secret_key.clone(),
+            session_token: creds.session_token.clone(),
+        }
+    }
+
     pub fn request(&self, method: Method, path_and_query: &str) -> RawRequest {
         RawRequest {
             client: self.clone(),
@@ -554,6 +728,16 @@ impl RawRequest {
         self
     }
 
+    /// An `application/x-www-form-urlencoded` body of `pairs`, as IAM and STS clients send it.
+    pub fn form(self, pairs: &[(&str, &str)]) -> Self {
+        let body = serde_urlencoded::to_string(pairs).expect("encoding form");
+        self.header(
+            "content-type",
+            "application/x-www-form-urlencoded; charset=utf-8",
+        )
+        .body(body)
+    }
+
     pub fn unsigned(mut self) -> Self {
         self.signing = Signing::Unsigned;
         self
@@ -578,7 +762,8 @@ impl RawRequest {
         self
     }
 
-    /// Signs with this `x-amz-content-sha256` value instead of the body's hash.
+    /// Signs with this payload hash instead of the body's (sent as `x-amz-content-sha256` when the
+    /// signing name is `s3`).
     pub fn payload_hash(mut self, value: &str) -> Self {
         self.payload_hash = Some(value.to_owned());
         self
@@ -655,12 +840,16 @@ impl RawRequest {
         let identity = credentials.into();
         let mut settings = SigningSettings::default();
         settings.percent_encoding_mode = PercentEncodingMode::Single;
-        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        settings.payload_checksum_kind = if self.client.service == "s3" {
+            PayloadChecksumKind::XAmzSha256
+        } else {
+            PayloadChecksumKind::NoHeader
+        };
         settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
         let params = v4::SigningParams::builder()
             .identity(&identity)
             .region(self.region.as_deref().unwrap_or(&self.client.region))
-            .name("s3")
+            .name(&self.client.service)
             .time(self.time.unwrap_or_else(SystemTime::now))
             .settings(settings)
             .build()
@@ -697,6 +886,24 @@ impl RawResponse {
 
     pub fn error_code(&self) -> Option<String> {
         self.error_field("Code")
+    }
+
+    /// `Code` and `Message` of a query-protocol `ErrorResponse`.
+    pub fn query_error(&self) -> Option<(String, String)> {
+        let text = std::str::from_utf8(&self.body).ok()?;
+        let doc = roxmltree::Document::parse(text).ok()?;
+        let root = doc.root_element();
+        if root.tag_name().name() != "ErrorResponse" {
+            return None;
+        }
+        let error = root.children().find(|n| n.tag_name().name() == "Error")?;
+        let field = |name: &str| {
+            error
+                .children()
+                .find(|n| n.tag_name().name() == name)
+                .map(|n| n.text().unwrap_or_default().to_owned())
+        };
+        Some((field("Code")?, field("Message").unwrap_or_default()))
     }
 
     pub fn error_field(&self, name: &str) -> Option<String> {
