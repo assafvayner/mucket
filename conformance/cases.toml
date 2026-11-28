@@ -1982,6 +1982,7 @@ verified = false
 [post_malformed_requests]
 ops = ["PostObject"]
 verified = false
+deviation = "invalid-argument-detail: Mucket's InvalidArgument error bodies carry Code and Message only; AWS adds ArgumentName and ArgumentValue elements"
 
 # unverified: a form POST that also carries an Authorization header or query-string authentication is refused with 400 InvalidArgument
 [post_with_request_credentials_is_refused]
@@ -2004,6 +2005,7 @@ ops = ["PostObject", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectPOST.html
+# unverified: content-language is stored as on PutObject (Mucket's choice); AWS's POST form fields table does not list it, so AWS likely ignores it (Plan 7 verifies)
 [post_object_fields]
 ops = ["PostObject", "HeadObject", "GetObjectTagging"]
 verified = false
