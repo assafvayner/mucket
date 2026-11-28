@@ -1,8 +1,8 @@
 use http::StatusCode;
 use mucket_iam::{
-    ACCOUNT_PLACEHOLDER, MAX_BUCKET_POLICY_BYTES, Policy, PolicyKind, PrincipalRef, is_public,
+    ACCOUNT_PLACEHOLDER, MAX_BUCKET_POLICY_BYTES, Policy, PolicyKind, is_public, missing_principal,
 };
-use mucket_store::{Bucket, PublicAccessBlock, Store, StoreError};
+use mucket_store::{Bucket, PublicAccessBlock, Store};
 use s3s::dto::{
     DeleteBucketPolicyInput, DeleteBucketPolicyOutput, DeletePublicAccessBlockInput,
     DeletePublicAccessBlockOutput, GetBucketPolicyInput, GetBucketPolicyOutput,
@@ -129,23 +129,11 @@ pub(crate) fn stored_bucket_policy(bucket: &Bucket) -> S3Result<Option<Policy>> 
 }
 
 pub(crate) async fn check_principals_exist(store: &Store, policy: &Policy) -> S3Result<()> {
-    for principal in policy.named_principals() {
-        let found = match principal {
-            PrincipalRef::Anyone | PrincipalRef::Account => continue,
-            PrincipalRef::User(name) => store.get_user(name).await.map(drop),
-            PrincipalRef::Role(role) | PrincipalRef::Session { role, .. } => {
-                store.get_role(role).await.map(drop)
-            }
-        };
-        match found {
-            Ok(()) => {}
-            Err(StoreError::NoSuchEntity) => {
-                return Err(s3_error!(MalformedPolicy, "{INVALID_PRINCIPAL}"));
-            }
-            Err(e) => return Err(to_s3_error(e)),
-        }
+    match missing_principal(store, policy).await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(s3_error!(MalformedPolicy, "{INVALID_PRINCIPAL}")),
+        Err(e) => Err(to_s3_error(e)),
     }
-    Ok(())
 }
 
 pub(crate) async fn put_public_access_block(

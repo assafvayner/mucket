@@ -1,19 +1,25 @@
 use http::StatusCode;
-use mucket_store::{AccessKeyInfo, Entity, IamUser, StoreError};
+use mucket_store::{AccessKeyInfo, Entity, IamRole, IamUser, NewRole, StoreError};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::credentials::{self, CredentialError};
-use crate::identity::user_arn;
+use crate::identity::{missing_principal, role_arn, user_arn};
 use crate::policy::{ACCOUNT_PLACEHOLDER, MAX_IAM_POLICY_BYTES, Policy, PolicyError, PolicyKind};
 use crate::query::{Params, QueryError, elem, iso8601};
 use crate::route::Call;
 
 const MAX_USER_NAME: usize = 64;
 const MAX_POLICY_NAME: usize = 128;
+const MAX_ROLE_NAME: usize = 64;
+const MAX_DESCRIPTION_CHARS: usize = 1000;
+const DEFAULT_SESSION_SECS: u32 = 3600;
+const MAX_SESSION_SECS: u32 = 43_200;
 const DEFAULT_MAX_ITEMS: u32 = 100;
 const MAX_ITEMS: u32 = 1000;
 /// All inline policies of one user together, in characters of their stored form.
 const MAX_USER_POLICY_CHARS: usize = 2_048;
+/// All inline policies of one role together, in characters of their stored form.
+const MAX_ROLE_POLICY_CHARS: usize = 10_240;
 /// Key ids generated for one CreateAccessKey before giving up: each attempt fails only on the
 /// root key id or an id already stored, both of probability ~2^-80.
 const KEY_ID_ATTEMPTS: usize = 5;
@@ -38,6 +44,14 @@ pub(crate) async fn dispatch(call: &Call<'_>, action: &str) -> Result<Option<Str
         "GetUserPolicy" => get_user_policy(call).await.map(Some),
         "DeleteUserPolicy" => delete_user_policy(call).await.map(|()| None),
         "ListUserPolicies" => list_user_policies(call).await.map(Some),
+        "CreateRole" => create_role(call).await.map(Some),
+        "GetRole" => get_role(call).await.map(Some),
+        "DeleteRole" => delete_role(call).await.map(|()| None),
+        "ListRoles" => list_roles(call).await.map(Some),
+        "PutRolePolicy" => put_role_policy(call).await.map(|()| None),
+        "GetRolePolicy" => get_role_policy(call).await.map(Some),
+        "DeleteRolePolicy" => delete_role_policy(call).await.map(|()| None),
+        "ListRolePolicies" => list_role_policies(call).await.map(Some),
         other => Err(QueryError::not_implemented(&format!("IAM action {other}"))),
     }
 }
@@ -309,6 +323,297 @@ async fn list_user_policies(call: &Call<'_>) -> Result<String, QueryError> {
         "<PolicyNames>{members}</PolicyNames>{}",
         truncation(page.next.as_deref())
     ))
+}
+
+async fn create_role(call: &Call<'_>) -> Result<String, QueryError> {
+    call.params.only(&[
+        "RoleName",
+        "AssumeRolePolicyDocument",
+        "Description",
+        "MaxSessionDuration",
+        "Path",
+    ])?;
+    let name = role_name(&call.params)?;
+    root_path(&call.params, "Path")?;
+    let description = description(&call.params)?;
+    let max_session_secs = max_session_duration(&call.params)?;
+    let trust = trust_policy(call, call.params.require("AssumeRolePolicyDocument")?).await?;
+    let unique_id = credentials::role_id().map_err(|_| {
+        tracing::error!("generating a role id");
+        QueryError::service_failure()
+    })?;
+    let role = call
+        .identities
+        .store()
+        .create_role(NewRole {
+            name: name.to_owned(),
+            unique_id,
+            trust_policy: trust.to_json(ACCOUNT_PLACEHOLDER),
+            description: description.map(str::to_owned),
+            max_session_secs,
+        })
+        .await
+        .map_err(|e| match e {
+            StoreError::EntityAlreadyExists => QueryError::new(
+                StatusCode::CONFLICT,
+                "EntityAlreadyExists",
+                format!("Role with name {name} already exists."),
+            ),
+            e => e.into(),
+        })?;
+    role_xml(call, &role)
+}
+
+/// A trust policy as `CreateRole` accepts it: every user and role it names exists.
+async fn trust_policy(call: &Call<'_>, text: &str) -> Result<Policy, QueryError> {
+    let policy = parse_document(text, PolicyKind::Trust, call.identities.account_id())?;
+    if let Some(principal) = missing_principal(call.identities.store(), &policy).await? {
+        tracing::debug!(principal = %principal, "trust policy names a missing principal");
+        return Err(QueryError::new(
+            StatusCode::BAD_REQUEST,
+            "MalformedPolicyDocument",
+            "Invalid principal in policy",
+        ));
+    }
+    Ok(policy)
+}
+
+async fn get_role(call: &Call<'_>) -> Result<String, QueryError> {
+    call.params.only(&["RoleName"])?;
+    let name = role_name(&call.params)?;
+    let role = call
+        .identities
+        .store()
+        .get_role(name)
+        .await
+        .map_err(|e| no_such_role(e, name))?;
+    role_xml(call, &role)
+}
+
+async fn delete_role(call: &Call<'_>) -> Result<(), QueryError> {
+    call.params.only(&["RoleName"])?;
+    let name = role_name(&call.params)?;
+    call.identities
+        .store()
+        .delete_role(name)
+        .await
+        .map_err(|e| no_such_role(e, name))
+}
+
+async fn list_roles(call: &Call<'_>) -> Result<String, QueryError> {
+    call.params.only(&["PathPrefix", "MaxItems", "Marker"])?;
+    root_path(&call.params, "PathPrefix")?;
+    let max_items = max_items(&call.params)?;
+    let page = call
+        .identities
+        .store()
+        .list_roles(call.params.get("Marker"), max_items)
+        .await?;
+    let members = page
+        .items
+        .iter()
+        .map(|role| Ok(format!("<member>{}</member>", role_fields(call, role)?)))
+        .collect::<Result<String, QueryError>>()?;
+    Ok(format!(
+        "<Roles>{members}</Roles>{}",
+        truncation(page.next.as_deref())
+    ))
+}
+
+async fn put_role_policy(call: &Call<'_>) -> Result<(), QueryError> {
+    call.params
+        .only(&["RoleName", "PolicyName", "PolicyDocument"])?;
+    let name = role_name(&call.params)?;
+    let policy_name = policy_name(&call.params)?;
+    let policy = parse_document(
+        call.params.require("PolicyDocument")?,
+        PolicyKind::Identity,
+        call.identities.account_id(),
+    )?;
+    call.identities
+        .store()
+        .put_policy_within(
+            Entity::Role(name),
+            policy_name,
+            &policy.to_json(ACCOUNT_PLACEHOLDER),
+            MAX_ROLE_POLICY_CHARS,
+        )
+        .await
+        .map_err(|e| match e {
+            StoreError::LimitExceeded => QueryError::new(
+                StatusCode::CONFLICT,
+                "LimitExceeded",
+                format!(
+                    "Maximum policy size of {MAX_ROLE_POLICY_CHARS} bytes exceeded for role {name}"
+                ),
+            ),
+            e => no_such_role(e, name),
+        })
+}
+
+async fn get_role_policy(call: &Call<'_>) -> Result<String, QueryError> {
+    call.params.only(&["RoleName", "PolicyName"])?;
+    let name = role_name(&call.params)?;
+    let policy_name = policy_name(&call.params)?;
+    let stored = match call
+        .identities
+        .store()
+        .get_policy(Entity::Role(name), policy_name)
+        .await
+    {
+        Err(StoreError::NoSuchEntity) => {
+            return Err(missing_role(call, name, no_such_role_policy(policy_name)).await);
+        }
+        other => other?,
+    };
+    let policy =
+        Policy::parse(&stored, PolicyKind::Identity, ACCOUNT_PLACEHOLDER).map_err(|_| {
+            tracing::error!(role = %name, policy = %policy_name, "stored policy does not parse");
+            QueryError::service_failure()
+        })?;
+    Ok([
+        elem("RoleName", name),
+        elem("PolicyName", policy_name),
+        elem(
+            "PolicyDocument",
+            &encode_document(&policy, call.identities.account_id()),
+        ),
+    ]
+    .concat())
+}
+
+async fn delete_role_policy(call: &Call<'_>) -> Result<(), QueryError> {
+    call.params.only(&["RoleName", "PolicyName"])?;
+    let name = role_name(&call.params)?;
+    let policy_name = policy_name(&call.params)?;
+    match call
+        .identities
+        .store()
+        .delete_policy(Entity::Role(name), policy_name)
+        .await
+    {
+        Err(StoreError::NoSuchEntity) => {
+            Err(missing_role(call, name, no_such_role_policy(policy_name)).await)
+        }
+        other => Ok(other?),
+    }
+}
+
+async fn list_role_policies(call: &Call<'_>) -> Result<String, QueryError> {
+    call.params.only(&["RoleName", "MaxItems", "Marker"])?;
+    let name = role_name(&call.params)?;
+    let max_items = max_items(&call.params)?;
+    let page = call
+        .identities
+        .store()
+        .list_policies(Entity::Role(name), call.params.get("Marker"), max_items)
+        .await
+        .map_err(|e| no_such_role(e, name))?;
+    let members: String = page.items.iter().map(|p| elem("member", p)).collect();
+    Ok(format!(
+        "<PolicyNames>{members}</PolicyNames>{}",
+        truncation(page.next.as_deref())
+    ))
+}
+
+fn role_xml(call: &Call<'_>, role: &IamRole) -> Result<String, QueryError> {
+    Ok(format!("<Role>{}</Role>", role_fields(call, role)?))
+}
+
+fn role_fields(call: &Call<'_>, role: &IamRole) -> Result<String, QueryError> {
+    let account_id = call.identities.account_id();
+    let trust = Policy::parse(&role.trust_policy, PolicyKind::Trust, ACCOUNT_PLACEHOLDER).map_err(
+        |_| {
+            tracing::error!(role = %role.name, "stored trust policy does not parse");
+            QueryError::service_failure()
+        },
+    )?;
+    let description = role
+        .description
+        .as_deref()
+        .map(|d| elem("Description", d))
+        .unwrap_or_default();
+    Ok([
+        elem("Path", "/"),
+        elem("RoleName", &role.name),
+        elem("RoleId", &role.unique_id),
+        elem("Arn", &role_arn(account_id, &role.name)),
+        elem("CreateDate", &iso8601(role.created)),
+        elem(
+            "AssumeRolePolicyDocument",
+            &encode_document(&trust, account_id),
+        ),
+        description,
+        elem("MaxSessionDuration", &role.max_session_secs.to_string()),
+    ]
+    .concat())
+}
+
+fn no_such_role_policy(policy_name: &str) -> String {
+    format!("The role policy with name {policy_name} cannot be found.")
+}
+
+/// `NoSuchEntity` for a role's missing policy: about the role when the role is missing.
+async fn missing_role(call: &Call<'_>, role: &str, message: String) -> QueryError {
+    match call.identities.store().get_role(role).await {
+        Ok(_) => QueryError::new(StatusCode::NOT_FOUND, "NoSuchEntity", message),
+        Err(e) => no_such_role(e, role),
+    }
+}
+
+fn no_such_role(e: StoreError, name: &str) -> QueryError {
+    match e {
+        StoreError::NoSuchEntity => QueryError::new(
+            StatusCode::NOT_FOUND,
+            "NoSuchEntity",
+            format!("The role with name {name} cannot be found."),
+        ),
+        e => e.into(),
+    }
+}
+
+fn role_name(params: &Params) -> Result<&str, QueryError> {
+    let name = params.require("RoleName")?;
+    check_name(name, "roleName", MAX_ROLE_NAME)?;
+    Ok(name)
+}
+
+/// IAM's description rule: at most 1000 characters of tab, newline, carriage return,
+/// U+0020–U+007E and U+00A1–U+00FF.
+fn description(params: &Params) -> Result<Option<&str>, QueryError> {
+    let Some(value) = params.get("Description") else {
+        return Ok(None);
+    };
+    if value.chars().count() > MAX_DESCRIPTION_CHARS {
+        return Err(QueryError::validation(format!(
+            "1 validation error detected: Value at 'description' failed to satisfy constraint: \
+             Member must have length less than or equal to {MAX_DESCRIPTION_CHARS}"
+        )));
+    }
+    if !value
+        .chars()
+        .all(|c| matches!(c, '\t' | '\n' | '\r' | ' '..='~' | '\u{a1}'..='\u{ff}'))
+    {
+        return Err(QueryError::validation(
+            "1 validation error detected: Value at 'description' failed to satisfy constraint: \
+             Member must satisfy regular expression pattern: [\\u0009\\u000A\\u000D\\u0020-\\u007E\\u00A1-\\u00FF]*",
+        ));
+    }
+    Ok(Some(value))
+}
+
+fn max_session_duration(params: &Params) -> Result<u32, QueryError> {
+    let Some(value) = params.get("MaxSessionDuration") else {
+        return Ok(DEFAULT_SESSION_SECS);
+    };
+    match value.parse::<u32>() {
+        Ok(n) if (DEFAULT_SESSION_SECS..=MAX_SESSION_SECS).contains(&n) => Ok(n),
+        _ => Err(QueryError::validation(format!(
+            "1 validation error detected: Value '{value}' at 'maxSessionDuration' failed to \
+             satisfy constraint: Member must have value between {DEFAULT_SESSION_SECS} and \
+             {MAX_SESSION_SECS}"
+        ))),
+    }
 }
 
 /// A policy document as `PutUserPolicy` and `PutRolePolicy` accept it.

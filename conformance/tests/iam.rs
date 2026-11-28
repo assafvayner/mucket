@@ -1,7 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_sdk_iam::error::{ProvideErrorMetadata, SdkError};
-use conformance::{RawClient, RawResponse, case, random_user_name};
+use aws_sdk_iam::types::Role;
+use conformance::{RawClient, RawResponse, Target, case, random_role_name, random_user_name};
 use http::{Method, StatusCode};
 use sha2::{Digest as _, Sha256};
 
@@ -452,13 +453,40 @@ async fn iam_subset_current_behavior() {
     .unsigned()
     .send()
     .await;
+    let role = random_role_name();
+    let trust = trust_document(&trust_root(&t));
+    let role_with = |extra: (&'static str, &'static str)| {
+        call(
+            &raw,
+            &[
+                ("Action", "CreateRole"),
+                ("Version", VERSION),
+                ("RoleName", &role),
+                ("AssumeRolePolicyDocument", &trust),
+                extra,
+            ],
+        )
+        .send()
+    };
+    let role_with_path = role_with(("Path", "/dept/")).await;
+    let role_with_tags = role_with(("Tags.member.1.Key", "k")).await;
+    let role_with_boundary = role_with((
+        "PermissionsBoundary",
+        "arn:aws:iam::aws:policy/ReadOnlyAccess",
+    ))
+    .await;
+    let made_role = t.iam.get_role().role_name(&role).send().await;
     let user = t.iam.get_user().user_name(&name).send().await;
     t.destroy_user(&name).await;
+    t.destroy_role(&role).await;
 
     for (resp, what) in [
         (&group, "CreateGroup"),
         (&with_path, "Path"),
         (&with_tags, "Tags"),
+        (&role_with_path, "CreateRole Path"),
+        (&role_with_tags, "CreateRole Tags"),
+        (&role_with_boundary, "CreateRole PermissionsBoundary"),
     ] {
         assert_eq!(
             resp.status,
@@ -494,6 +522,12 @@ async fn iam_subset_current_behavior() {
     assert_eq!(unsigned.query_error(), None);
     assert_eq!(
         sdk_error(&user.expect_err("no user was created"))
+            .0
+            .as_deref(),
+        Some("NoSuchEntity")
+    );
+    assert_eq!(
+        sdk_error(&made_role.expect_err("no role was created"))
             .0
             .as_deref(),
         Some("NoSuchEntity")
@@ -1031,4 +1065,580 @@ async fn iam_is_root_only() {
         Some("NoSuchEntity")
     );
     assert_eq!(keys.expect("ListAccessKeys").access_key_metadata().len(), 1);
+}
+
+fn trust_root(t: &Target) -> String {
+    format!(
+        r#"{{"Effect":"Allow","Principal":{{"AWS":"arn:aws:iam::{}:root"}},"Action":"sts:AssumeRole"}}"#,
+        t.account_id
+    )
+}
+
+fn trust_document(statements: &str) -> String {
+    format!(r#"{{"Version":"2012-10-17","Statement":[{statements}]}}"#)
+}
+
+fn sdk_message<T, E: ProvideErrorMetadata>(
+    r: &Result<T, SdkError<E, aws_sdk_iam::config::http::HttpResponse>>,
+) -> String {
+    r.as_ref()
+        .err()
+        .and_then(|e| e.as_service_error())
+        .and_then(ProvideErrorMetadata::message)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Every role of the account, page by page.
+async fn all_roles(iam: &aws_sdk_iam::Client) -> Result<Vec<Role>, String> {
+    let mut roles = Vec::new();
+    let mut marker: Option<String> = None;
+    loop {
+        let page = iam
+            .list_roles()
+            .set_marker(marker.take())
+            .send()
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        roles.extend_from_slice(page.roles());
+        if !page.is_truncated() {
+            return Ok(roles);
+        }
+        marker = Some(
+            page.marker()
+                .ok_or("truncated without a marker")?
+                .to_owned(),
+        );
+    }
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
+#[tokio::test]
+async fn role_lifecycle() {
+    let t = case("role_lifecycle").await;
+    let name = random_role_name();
+    let document = trust_document(&trust_root(&t));
+    let created = t
+        .iam
+        .create_role()
+        .role_name(&name)
+        .assume_role_policy_document(&document)
+        .description("d")
+        .max_session_duration(7200)
+        .send()
+        .await;
+    let (iam, role) = (&t.iam, name.as_str());
+    let fetched = t
+        .settle(|| async move { iam.get_role().role_name(role).send().await })
+        .await;
+    let raw = t.raw_iam();
+    let fetched_raw = call(
+        &raw,
+        &[
+            ("Action", "GetRole"),
+            ("Version", VERSION),
+            ("RoleName", role),
+        ],
+    )
+    .send()
+    .await;
+    let listed = t
+        .settle(|| async move {
+            let roles = all_roles(iam).await?;
+            match roles.into_iter().find(|r| r.role_name() == role) {
+                Some(found) => Ok(found),
+                None => Err(format!("{role} not listed")),
+            }
+        })
+        .await;
+    let again = call(
+        &raw,
+        &[
+            ("Action", "CreateRole"),
+            ("Version", VERSION),
+            ("RoleName", role),
+            ("AssumeRolePolicyDocument", &document),
+        ],
+    )
+    .send()
+    .await;
+    let deleted = t.iam.delete_role().role_name(role).send().await;
+    let gone = t
+        .settle(|| async move {
+            match iam.get_role().role_name(role).send().await {
+                Ok(still) => Err(still),
+                Err(e) => Ok(sdk_error(&e)),
+            }
+        })
+        .await;
+    t.destroy_role(&name).await;
+
+    let created = created.expect("CreateRole");
+    let made = created.role().expect("CreateRole returns the role");
+    assert_eq!(made.role_name(), name);
+    assert_eq!(made.path(), "/");
+    assert_eq!(made.arn(), t.role_arn(&name));
+    assert!(made.role_id().starts_with("AROA"), "{made:?}");
+    assert_eq!(made.max_session_duration(), Some(7200));
+    assert_eq!(made.description(), Some("d"));
+    let trust = decoded_document(made.assume_role_policy_document().expect("trust policy"));
+    assert_eq!(single(statement_field(&trust, "Action")), "sts:AssumeRole");
+    assert_eq!(
+        single(&statement_field(&trust, "Principal")["AWS"]),
+        format!("arn:aws:iam::{}:root", t.account_id)
+    );
+
+    let fetched = fetched.expect("GetRole");
+    let got = fetched.role().expect("GetRole returns the role");
+    assert_eq!(
+        (
+            got.role_name(),
+            got.role_id(),
+            got.arn(),
+            got.path(),
+            got.create_date(),
+            got.description(),
+            got.max_session_duration(),
+        ),
+        (
+            made.role_name(),
+            made.role_id(),
+            made.arn(),
+            made.path(),
+            made.create_date(),
+            made.description(),
+            made.max_session_duration(),
+        )
+    );
+    assert_eq!(
+        decoded_document(got.assume_role_policy_document().expect("trust policy")),
+        trust
+    );
+
+    assert_eq!(fetched_raw.status, StatusCode::OK, "{:?}", fetched_raw.body);
+    let text = std::str::from_utf8(&fetched_raw.body).unwrap();
+    let doc = roxmltree::Document::parse(text).unwrap();
+    let wire = child(child(doc.root_element(), "GetRoleResult"), "Role");
+    let encoded = child(wire, "AssumeRolePolicyDocument")
+        .text()
+        .unwrap_or_default();
+    assert!(encoded.starts_with("%7B"), "{encoded}");
+    assert!(!encoded.contains(['{', '"', ' ', ':']), "{encoded}");
+    assert_eq!(child(wire, "MaxSessionDuration").text(), Some("7200"));
+    assert_eq!(child(wire, "Description").text(), Some("d"));
+
+    let listed = listed.expect("ListRoles lists the role");
+    assert_eq!(listed.role_id(), made.role_id());
+    assert_eq!(listed.max_session_duration(), Some(7200));
+
+    assert_eq!(again.status, StatusCode::CONFLICT, "{:?}", again.body);
+    assert_eq!(
+        again.query_error(),
+        Some((
+            "EntityAlreadyExists".to_owned(),
+            format!("Role with name {name} already exists.")
+        ))
+    );
+    deleted.expect("DeleteRole");
+    assert_eq!(
+        gone.expect("GetRole after DeleteRole fails"),
+        (Some("NoSuchEntity".to_owned()), Some(404))
+    );
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_GetRolePolicy.html
+#[tokio::test]
+async fn role_policy_lifecycle() {
+    let t = case("role_policy_lifecycle").await;
+    let name = t.fresh_role(&trust_root(&t)).await;
+    let (iam, role) = (&t.iam, name.as_str());
+    let put = |action: &'static str| {
+        iam.put_role_policy()
+            .role_name(role)
+            .policy_name("p1")
+            .policy_document(s3_object_policy(action, "arn:aws:s3:::x/*"))
+            .send()
+    };
+    let get = || async move {
+        iam.get_role_policy()
+            .role_name(role)
+            .policy_name("p1")
+            .send()
+            .await
+    };
+    let action_of = |r: &aws_sdk_iam::operation::get_role_policy::GetRolePolicyOutput| {
+        single(statement_field(
+            &decoded_document(r.policy_document()),
+            "Action",
+        ))
+        .to_owned()
+    };
+    let raw = t.raw_iam();
+    let first = put("s3:GetObject").await;
+    let fetched = t.settle(get).await;
+    let listed = t
+        .settle(|| async move {
+            let listed = iam
+                .list_role_policies()
+                .role_name(role)
+                .send()
+                .await
+                .map_err(|e| format!("{e:?}"))?;
+            if listed.policy_names().is_empty() {
+                Err("no policy listed yet".to_owned())
+            } else {
+                Ok(listed)
+            }
+        })
+        .await;
+    let conflict = call(
+        &raw,
+        &[
+            ("Action", "DeleteRole"),
+            ("Version", VERSION),
+            ("RoleName", role),
+        ],
+    )
+    .send()
+    .await;
+    let replaced = put("s3:PutObject").await;
+    let fetched_again = t
+        .settle(|| async move {
+            let r = get().await.map_err(|e| format!("{e:?}"))?;
+            if action_of(&r) == "s3:PutObject" {
+                Ok(r)
+            } else {
+                Err("the old document".to_owned())
+            }
+        })
+        .await;
+    let deleted = iam
+        .delete_role_policy()
+        .role_name(role)
+        .policy_name("p1")
+        .send()
+        .await;
+    let raw = &raw;
+    let gone = t
+        .settle(|| async move {
+            let resp = call(
+                raw,
+                &[
+                    ("Action", "GetRolePolicy"),
+                    ("Version", VERSION),
+                    ("RoleName", role),
+                    ("PolicyName", "p1"),
+                ],
+            )
+            .send()
+            .await;
+            if resp.status == StatusCode::NOT_FOUND {
+                Ok(resp)
+            } else {
+                Err(resp.status)
+            }
+        })
+        .await;
+    let deleted_again = iam
+        .delete_role_policy()
+        .role_name(role)
+        .policy_name("p1")
+        .send()
+        .await;
+    let unknown_role = iam
+        .put_role_policy()
+        .role_name(random_role_name())
+        .policy_name("p1")
+        .policy_document(s3_object_policy("s3:GetObject", "arn:aws:s3:::x/*"))
+        .send()
+        .await;
+    let unknown_role_list = iam
+        .list_role_policies()
+        .role_name(random_role_name())
+        .send()
+        .await;
+    t.destroy_role(&name).await;
+
+    first.expect("PutRolePolicy");
+    let fetched = fetched.expect("GetRolePolicy");
+    assert_eq!(fetched.role_name(), name);
+    assert_eq!(fetched.policy_name(), "p1");
+    let doc = decoded_document(fetched.policy_document());
+    assert_eq!(single(statement_field(&doc, "Action")), "s3:GetObject");
+    assert_eq!(
+        single(statement_field(&doc, "Resource")),
+        "arn:aws:s3:::x/*"
+    );
+    assert_eq!(listed.expect("ListRolePolicies").policy_names(), ["p1"]);
+    assert_eq!(conflict.status, StatusCode::CONFLICT, "{:?}", conflict.body);
+    assert_eq!(
+        conflict.query_error(),
+        Some((
+            "DeleteConflict".to_owned(),
+            "Cannot delete entity, must delete policies first.".to_owned()
+        ))
+    );
+    replaced.expect("second PutRolePolicy");
+    fetched_again.expect("GetRolePolicy returns the new document");
+    deleted.expect("DeleteRolePolicy");
+    let gone = gone.expect("GetRolePolicy after delete fails");
+    assert_eq!(
+        gone.query_error(),
+        Some((
+            "NoSuchEntity".to_owned(),
+            "The role policy with name p1 cannot be found.".to_owned()
+        ))
+    );
+    for (what, r) in [
+        (
+            "delete again",
+            error_of(deleted_again, "second DeleteRolePolicy"),
+        ),
+        (
+            "unknown role",
+            error_of(unknown_role, "PutRolePolicy for an unknown role"),
+        ),
+        (
+            "unknown role list",
+            error_of(unknown_role_list, "ListRolePolicies for an unknown role"),
+        ),
+    ] {
+        assert_eq!(r, (Some("NoSuchEntity".to_owned()), Some(404)), "{what}");
+    }
+}
+
+// unverified: a trust policy that is not JSON, lacks Principal, has Resource, names a non-STS action or a missing user answers 400 MalformedPolicyDocument and creates nothing
+#[tokio::test]
+async fn create_role_rejects_bad_trust_policy() {
+    let t = case("create_role_rejects_bad_trust_policy").await;
+    let root = format!("arn:aws:iam::{}:root", t.account_id);
+    let statement = |principal: &str, action: &str, extra: &str| {
+        trust_document(&format!(
+            r#"{{"Effect":"Allow"{principal},"Action":"{action}"{extra}}}"#
+        ))
+    };
+    let with_root = format!(r#","Principal":{{"AWS":"{root}"}}"#);
+    let missing_user = format!(
+        r#","Principal":{{"AWS":"{}"}}"#,
+        t.user_arn("mucket-u-doesnotexist")
+    );
+    let documents = [
+        ("not json", "not json".to_owned()),
+        ("no Principal", statement("", "sts:AssumeRole", "")),
+        (
+            "Resource",
+            statement(&with_root, "sts:AssumeRole", r#","Resource":"*""#),
+        ),
+        ("s3 action", statement(&with_root, "s3:GetObject", "")),
+        (
+            "missing user",
+            statement(&missing_user, "sts:AssumeRole", ""),
+        ),
+    ];
+    let mut results = Vec::new();
+    for (what, document) in documents {
+        let name = random_role_name();
+        let r = t
+            .iam
+            .create_role()
+            .role_name(&name)
+            .assume_role_policy_document(document)
+            .send()
+            .await;
+        results.push((what, name, r));
+    }
+    let mut created = Vec::new();
+    for (_, name, _) in &results {
+        created.push(t.iam.get_role().role_name(name).send().await.is_ok());
+        t.destroy_role(name).await;
+    }
+
+    for (what, _, r) in results {
+        if what == "missing user" {
+            let message = sdk_message(&r);
+            assert!(message.contains("Invalid principal in policy"), "{message}");
+        }
+        assert_eq!(
+            error_of(r, what),
+            (Some("MalformedPolicyDocument".to_owned()), Some(400)),
+            "{what}"
+        );
+    }
+    assert_eq!(created, [false; 5]);
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
+#[tokio::test]
+async fn create_role_limits() {
+    let t = case("create_role_limits").await;
+    let document = trust_document(&trust_root(&t));
+    let create = |name: String, max: Option<i32>, description: Option<String>| {
+        t.iam
+            .create_role()
+            .role_name(name)
+            .assume_role_policy_document(&document)
+            .set_max_session_duration(max)
+            .set_description(description)
+            .send()
+    };
+    let mut names = Vec::new();
+    let mut refused = Vec::new();
+    for (what, max) in [("3599 s", 3599), ("43201 s", 43201)] {
+        let name = random_role_name();
+        refused.push((what, create(name.clone(), Some(max), None).await));
+        names.push(name);
+    }
+    let long = format!("{}{}", random_role_name(), "x".repeat(44));
+    let longest = format!("{}{}", random_role_name(), "x".repeat(43));
+    for (what, name) in [
+        ("65 characters", long),
+        ("*", format!("{}*", random_role_name())),
+        ("?", format!("{}?", random_role_name())),
+        ("/", format!("{}/x", random_role_name())),
+        (":", format!("{}:x", random_role_name())),
+    ] {
+        refused.push((what, create(name, None, None).await));
+    }
+    let name = random_role_name();
+    refused.push((
+        "1001-character description",
+        create(name.clone(), None, Some("d".repeat(1001))).await,
+    ));
+    names.push(name);
+    let defaulted_name = random_role_name();
+    let defaulted = create(defaulted_name.clone(), None, Some("d".repeat(1000))).await;
+    let longest_made = create(longest.clone(), Some(43200), None).await;
+    names.extend([defaulted_name, longest.clone()]);
+    for name in &names {
+        t.destroy_role(name).await;
+    }
+
+    for (what, r) in refused {
+        assert_eq!(
+            error_of(r, what),
+            (Some("ValidationError".to_owned()), Some(400)),
+            "{what}"
+        );
+    }
+    let defaulted = defaulted.expect("CreateRole without MaxSessionDuration");
+    let defaulted = defaulted.role().expect("role");
+    assert_eq!(defaulted.max_session_duration(), Some(3600));
+    assert_eq!(defaulted.description().map(str::len), Some(1000));
+    assert_eq!(longest.len(), 64);
+    let longest_made = longest_made.expect("CreateRole with a 64-character name");
+    assert_eq!(
+        longest_made.role().expect("role").max_session_duration(),
+        Some(43200)
+    );
+}
+
+// Mucket only: deviation policy-reduced-language.
+#[tokio::test]
+async fn create_role_rejects_unsupported_trust() {
+    let t = case("create_role_rejects_unsupported_trust").await;
+    if t.is_aws {
+        return;
+    }
+    let root = format!(r#"{{"AWS":"arn:aws:iam::{}:root"}}"#, t.account_id);
+    let statement = |principal: &str, action: &str, extra: &str| {
+        trust_document(&format!(
+            r#"{{"Effect":"Allow","Principal":{principal},"Action":"{action}"{extra}}}"#
+        ))
+    };
+    let documents = [
+        (
+            "Service",
+            statement(r#"{"Service":"ec2.amazonaws.com"}"#, "sts:AssumeRole", ""),
+        ),
+        (
+            "Federated",
+            statement(
+                r#"{"Federated":"cognito-identity.amazonaws.com"}"#,
+                "sts:AssumeRole",
+                "",
+            ),
+        ),
+        (
+            "AssumeRoleWithWebIdentity",
+            statement(&root, "sts:AssumeRoleWithWebIdentity", ""),
+        ),
+        (
+            "sts:ExternalId",
+            statement(
+                &root,
+                "sts:AssumeRole",
+                r#","Condition":{"StringEquals":{"sts:ExternalId":"x"}}"#,
+            ),
+        ),
+        (
+            "another account",
+            statement(
+                r#"{"AWS":"arn:aws:iam::111122223333:root"}"#,
+                "sts:AssumeRole",
+                "",
+            ),
+        ),
+    ];
+    let mut results = Vec::new();
+    for (what, document) in documents {
+        let name = random_role_name();
+        let r = t
+            .iam
+            .create_role()
+            .role_name(&name)
+            .assume_role_policy_document(document)
+            .send()
+            .await;
+        t.destroy_role(&name).await;
+        results.push((what, r));
+    }
+
+    for (what, r) in results {
+        assert_eq!(
+            error_of(r, what),
+            (Some("MalformedPolicyDocument".to_owned()), Some(400)),
+            "{what}"
+        );
+    }
+}
+
+// unverified: 10,240 characters for all of a role's inline policies together (research 33, mem); 409 LimitExceeded
+#[tokio::test]
+async fn role_policy_size_limit() {
+    let t = case("role_policy_size_limit").await;
+    let name = t.fresh_role(&trust_root(&t)).await;
+    let put = |policy: &'static str, document: String| {
+        t.iam
+            .put_role_policy()
+            .role_name(&name)
+            .policy_name(policy)
+            .policy_document(document)
+            .send()
+    };
+    let too_big = put("big", sized_policy(400)).await;
+    let first = put("first", sized_policy(230)).await;
+    let second = put("second", sized_policy(230)).await;
+    let shrunk = put("first", sized_policy(100)).await;
+    let second_again = put("second", sized_policy(230)).await;
+    let listed = t.iam.list_role_policies().role_name(&name).send().await;
+    t.destroy_role(&name).await;
+
+    assert_eq!(
+        error_of(too_big, "a 10,500-character policy"),
+        (Some("LimitExceeded".to_owned()), Some(409))
+    );
+    first.expect("a 6,000-character policy");
+    assert_eq!(
+        error_of(
+            second,
+            "a second 6,000-character policy beyond 10,240 in all"
+        ),
+        (Some("LimitExceeded".to_owned()), Some(409))
+    );
+    shrunk.expect("replacing the first policy by a smaller one");
+    second_again.expect("the second policy once the first shrank");
+    assert_eq!(
+        listed.expect("ListRolePolicies").policy_names(),
+        ["first", "second"]
+    );
 }

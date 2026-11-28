@@ -77,6 +77,10 @@ pub fn random_user_name() -> String {
     format!("mucket-u-{}", random_hex(12))
 }
 
+pub fn random_role_name() -> String {
+    format!("mucket-r-{}", random_hex(12))
+}
+
 pub fn random_bucket_name() -> String {
     format!("mucket-{}", random_hex(20))
 }
@@ -360,14 +364,26 @@ impl Target {
     pub async fn eventually<T, E: Debug, F: Future<Output = Result<T, E>>>(
         &self,
         what: &str,
-        mut attempt: impl FnMut() -> F,
+        attempt: impl FnMut() -> F,
     ) -> T {
+        self.settle(attempt)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+    }
+
+    /// `eventually` without the panic: the first `Ok`, or the last `Err` once the attempts are
+    /// over, so that a test can clean up before asserting.
+    pub async fn settle<T, E, F: Future<Output = Result<T, E>>>(
+        &self,
+        mut attempt: impl FnMut() -> F,
+    ) -> Result<T, E> {
         let deadline = Instant::now() + PROPAGATION_TIMEOUT;
         loop {
             match attempt().await {
-                Ok(value) => return value,
-                Err(e) if !self.is_aws || Instant::now() >= deadline => panic!("{what}: {e:?}"),
-                Err(_) => tokio::time::sleep(PROPAGATION_INTERVAL).await,
+                Err(_) if self.is_aws && Instant::now() < deadline => {
+                    tokio::time::sleep(PROPAGATION_INTERVAL).await;
+                }
+                result => return result,
             }
         }
     }
@@ -460,6 +476,67 @@ impl Target {
             Err(e) if is_no_such_entity(&e) => {}
             Err(e) => panic!("deleting user {name}: {e:?}"),
         }
+    }
+
+    /// Creates a role named `mucket-r-` + 12 hex characters whose trust policy has version
+    /// 2012-10-17 and `Statement` the array of `trust_statements_json`; returns its name.
+    pub async fn fresh_role(&self, trust_statements_json: &str) -> String {
+        let name = random_role_name();
+        let document =
+            format!(r#"{{"Version":"2012-10-17","Statement":[{trust_statements_json}]}}"#);
+        self.iam
+            .create_role()
+            .role_name(&name)
+            .assume_role_policy_document(&document)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("creating role {name}: {e:?}"));
+        name
+    }
+
+    /// Puts the role's inline policy `p`, built as in `put_user_policy`.
+    pub async fn put_role_policy(&self, role: &str, statements_json: &str) {
+        let document = format!(r#"{{"Version":"2012-10-17","Statement":[{statements_json}]}}"#);
+        self.iam
+            .put_role_policy()
+            .role_name(role)
+            .policy_name("p")
+            .policy_document(&document)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("putting policy p of {role}: {e:?}"));
+    }
+
+    /// Deletes the role's inline policies and then the role; a role that does not exist is not
+    /// an error.
+    pub async fn destroy_role(&self, name: &str) {
+        let policies = match self.iam.list_role_policies().role_name(name).send().await {
+            Ok(policies) => policies,
+            Err(e) if is_no_such_entity(&e) => return,
+            Err(e) => panic!("listing policies of {name}: {e:?}"),
+        };
+        for policy in policies.policy_names() {
+            self.iam
+                .delete_role_policy()
+                .role_name(name)
+                .policy_name(policy)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("deleting policy {policy} of {name}: {e:?}"));
+        }
+        match self.iam.delete_role().role_name(name).send().await {
+            Ok(_) => {}
+            Err(e) if is_no_such_entity(&e) => {}
+            Err(e) => panic!("deleting role {name}: {e:?}"),
+        }
+    }
+
+    pub fn role_arn(&self, name: &str) -> String {
+        format!("arn:aws:iam::{}:role/{name}", self.account_id)
+    }
+
+    pub fn user_arn(&self, name: &str) -> String {
+        format!("arn:aws:iam::{}:user/{name}", self.account_id)
     }
 
     /// How long to wait so that a timestamp the target takes afterwards falls in a later whole

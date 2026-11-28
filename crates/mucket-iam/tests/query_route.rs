@@ -309,3 +309,61 @@ async fn unbound_bodies_and_other_methods_are_refused() {
     let got = answer(&route, get).await;
     assert_eq!(got.status, StatusCode::OK, "{}", got.body);
 }
+
+#[tokio::test]
+async fn deleted_role_takes_its_sessions() {
+    let (_dir, route, store) = fixture();
+    let trust = r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::123456789012:root"},"Action":"sts:AssumeRole"}}"#;
+    let create = serde_urlencoded::to_string([
+        ("Action", "CreateRole"),
+        ("Version", "2010-05-08"),
+        ("RoleName", "reader"),
+        ("AssumeRolePolicyDocument", trust),
+    ])
+    .unwrap();
+    let created = answer(&route, request("iam", ROOT_KEY, &create, None)).await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+
+    let token = session_token().unwrap();
+    let temp_key = temp_access_key_id().unwrap();
+    store
+        .create_session(NewSession {
+            access_key_id: temp_key.clone(),
+            secret_key: "tempsecret".to_owned(),
+            token_sha256: token.sha256,
+            expires: SystemTime::now() + Duration::from_secs(3600),
+            owner: SessionOwner::Role {
+                name: "reader".to_owned(),
+                session_name: "s1".to_owned(),
+            },
+            session_policy: None,
+        })
+        .await
+        .unwrap();
+    let as_session = || request("iam", &temp_key, "Action=ListUsers", Some(&token.token));
+    let before = answer(&route, as_session()).await;
+    assert_eq!(before.code(), Some("AccessDenied"), "{}", before.body);
+    assert!(
+        before
+            .body
+            .contains("arn:aws:sts::123456789012:assumed-role/reader/s1"),
+        "{}",
+        before.body
+    );
+
+    let deleted = answer(
+        &route,
+        request(
+            "iam",
+            ROOT_KEY,
+            "Action=DeleteRole&Version=2010-05-08&RoleName=reader",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    let after = answer(&route, as_session()).await;
+    assert_eq!(after.status, StatusCode::FORBIDDEN, "{}", after.body);
+    assert_eq!(after.code(), Some("InvalidClientTokenId"));
+    assert_eq!(store.credential(&temp_key).await.unwrap(), None);
+}

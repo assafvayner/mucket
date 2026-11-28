@@ -1479,6 +1479,37 @@ verified = false
 ops = []
 verified = false
 
+# source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
+[role_lifecycle]
+ops = []
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_GetRolePolicy.html
+[role_policy_lifecycle]
+ops = []
+verified = false
+
+# unverified: a trust policy that is not JSON, lacks Principal, has Resource, names a non-STS action or a missing user answers 400 MalformedPolicyDocument and creates nothing
+[create_role_rejects_bad_trust_policy]
+ops = []
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
+[create_role_limits]
+ops = []
+verified = false
+
+# unverified: Mucket rejects these trust policies at write; AWS accepts them
+[create_role_rejects_unsupported_trust]
+ops = []
+verified = false
+deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, or NotPrincipal with Allow; it matches principals by name and does not check action names against the S3 action list; AWS accepts and evaluates all of these"
+
+# unverified: 10,240 characters for all of a role's inline policies together (research 33, mem); 409 LimitExceeded
+[role_policy_size_limit]
+ops = []
+verified = false
+
 # unverified: AWS stores the decoded payload of an anonymous aws-chunked upload (what `aws --no-sign-request s3 cp` sends)
 [anonymous_streaming_upload]
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]

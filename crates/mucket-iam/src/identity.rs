@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use http::{HeaderMap, Uri};
-use mucket_store::{Credential, CredentialOwner, Store};
+use mucket_store::{Credential, CredentialOwner, Store, StoreError};
 use s3s::auth::{Credentials, S3Auth, SecretKey};
 use s3s::crypto::{Checksum as _, Sha256};
 use s3s::{S3Result, s3_error};
 use subtle::ConstantTimeEq as _;
 
 use crate::credentials::token_sha256;
-use crate::{ACCOUNT_PLACEHOLDER, Caller, Policy, PolicyKind};
+use crate::{ACCOUNT_PLACEHOLDER, Caller, Policy, PolicyKind, PrincipalRef};
 
 const TOKEN_HEADER: &str = "x-amz-security-token";
 const TOKEN_QUERY: &str = "X-Amz-Security-Token";
@@ -206,6 +206,28 @@ fn parse_one(doc: &str, kind: PolicyKind<'_>, owner: &str) -> S3Result<Policy> {
 
 fn parse_all(docs: &[String], kind: PolicyKind<'_>, owner: &str) -> S3Result<Vec<Policy>> {
     docs.iter().map(|doc| parse_one(doc, kind, owner)).collect()
+}
+
+/// The first user or role `policy` names that does not exist, as its name; `None` when all exist.
+pub async fn missing_principal(
+    store: &Store,
+    policy: &Policy,
+) -> Result<Option<String>, StoreError> {
+    for principal in policy.named_principals() {
+        let (found, name) = match principal {
+            PrincipalRef::Anyone | PrincipalRef::Account => continue,
+            PrincipalRef::User(name) => (store.get_user(name).await.map(drop), name),
+            PrincipalRef::Role(role) | PrincipalRef::Session { role, .. } => {
+                (store.get_role(role).await.map(drop), role)
+            }
+        };
+        match found {
+            Ok(()) => {}
+            Err(StoreError::NoSuchEntity) => return Ok(Some(name.clone())),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Clone)]
