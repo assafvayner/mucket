@@ -1921,6 +1921,7 @@ dependencies = [
  "mucket-store",
  "percent-encoding",
  "s3s",
+ "serde_urlencoded",
  "tempfile",
  "tokio",
  "tokio-util",

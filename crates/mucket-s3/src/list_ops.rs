@@ -58,7 +58,7 @@ pub(crate) fn parse_encoding(encoding_type: Option<&EncodingType>) -> S3Result<b
     }
 }
 
-fn parse_max_keys(max_keys: Option<i32>) -> S3Result<i32> {
+pub(crate) fn parse_max_keys(max_keys: Option<i32>) -> S3Result<i32> {
     match max_keys {
         None => Ok(MAX_KEYS_LIMIT),
         Some(n) if n < 0 => Err(s3_error!(

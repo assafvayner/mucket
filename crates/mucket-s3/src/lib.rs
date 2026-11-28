@@ -1,4 +1,9 @@
 mod access;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by Access::decide (plan 4, task 9)")
+)]
+mod actions;
 mod attributes;
 mod bucket_ops;
 mod checksum;
