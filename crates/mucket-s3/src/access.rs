@@ -24,7 +24,6 @@ use crate::op_table::{Support, support};
 use crate::policy_ops::stored_bucket_policy;
 use crate::versions::selector;
 
-const DECODED_CONTENT_LENGTH: &str = "x-amz-decoded-content-length";
 const EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
 /// 1,000 entries of a 1,024-byte key plus their XML; DeleteObjects' real maximum is undocumented.
 const DELETE_OBJECTS_CAP: u64 = 2 * 1024 * 1024;
@@ -151,6 +150,7 @@ impl Access {
                 }
             }
         }
+        require_declared_length(op, headers)?;
         extensions.insert(authz);
         Ok(())
     }
@@ -310,20 +310,31 @@ pub(crate) fn body_cap(op: &str) -> Option<u64> {
     }
 }
 
+/// `Content-Length` is the length s3s reads: for an aws-chunked body it has already been replaced
+/// by the decoded length, and `x-amz-decoded-content-length` means nothing for any other body. An
+/// HTTP/1.1 request with neither `Content-Length` nor `Transfer-Encoding` has an empty body.
+fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    match headers.get(http::header::CONTENT_LENGTH) {
+        Some(value) => value.to_str().ok()?.trim().parse().ok(),
+        None if headers.contains_key(http::header::TRANSFER_ENCODING) => None,
+        None => Some(0),
+    }
+}
+
 fn check_body_cap(op: &str, headers: &HeaderMap) -> S3Result<()> {
-    let Some(cap) = body_cap(op) else {
-        return Ok(());
-    };
-    let declared = headers
-        .get(DECODED_CONTENT_LENGTH)
-        .or_else(|| headers.get(http::header::CONTENT_LENGTH))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    if declared.is_some_and(|len| len > cap) {
-        return Err(s3_error!(
+    match (body_cap(op), declared_length(headers)) {
+        (Some(cap), Some(len)) if len > cap => Err(s3_error!(
             MaxMessageLengthExceeded,
             "Your request was too big."
-        ));
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// A capped body of unknown length could only be measured by reading it.
+fn require_declared_length(op: &str, headers: &HeaderMap) -> S3Result<()> {
+    if body_cap(op).is_some() && declared_length(headers).is_none() {
+        return Err(s3_error!(MissingContentLength));
     }
     Ok(())
 }
@@ -484,7 +495,7 @@ mod tests {
                 path,
                 credentials,
                 uri,
-                &HeaderMap::new(),
+                &empty_body(),
                 &mut peer([10, 0, 0, 9], false),
             )
             .await
@@ -499,6 +510,12 @@ mod tests {
             self.at(op, &path("b", Some(key)), credentials, &format!("/b/{key}"))
                 .await
         }
+    }
+
+    fn empty_body() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        headers
     }
 
     fn code(result: S3Result<()>) -> Option<S3ErrorCode> {
@@ -626,7 +643,7 @@ mod tests {
         let f = fixture().await;
         let r = root();
         let owner = |value: &'static str| {
-            let mut headers = HeaderMap::new();
+            let mut headers = empty_body();
             headers.insert(EXPECTED_BUCKET_OWNER, HeaderValue::from_static(value));
             headers
         };
@@ -957,7 +974,7 @@ mod tests {
                     bucket,
                     credentials.as_ref(),
                     "/b?delete",
-                    &HeaderMap::new(),
+                    &empty_body(),
                     &mut ext,
                 )
                 .await
@@ -1032,6 +1049,7 @@ mod tests {
 
     #[tokio::test]
     async fn body_caps() {
+        const DECODED: &str = "x-amz-decoded-content-length";
         assert_eq!(body_cap("PutBucketPolicy"), Some(20_480));
         assert_eq!(body_cap("PutBucketTagging"), Some(65_536));
         assert_eq!(body_cap("PutPublicAccessBlock"), Some(4_096));
@@ -1071,7 +1089,17 @@ mod tests {
         assert_eq!(
             code(
                 put_policy(
-                    &[("content-length", "100"), (DECODED_CONTENT_LENGTH, "20481")],
+                    &[("content-length", "30000"), (DECODED, "20480")],
+                    Some(root())
+                )
+                .await
+            ),
+            too_big
+        );
+        assert_eq!(
+            code(
+                put_policy(
+                    &[("content-length", "30000"), (DECODED, "999999999x")],
                     Some(root())
                 )
                 .await
@@ -1079,21 +1107,27 @@ mod tests {
             too_big
         );
         put_policy(
-            &[
-                ("content-length", "30000"),
-                (DECODED_CONTENT_LENGTH, "20480"),
-            ],
+            &[("content-length", "100"), (DECODED, "20481")],
             Some(root()),
         )
         .await
         .unwrap();
-        put_policy(&[("content-length", "x")], Some(root()))
-            .await
-            .unwrap();
+        let missing = Some(S3ErrorCode::MissingContentLength);
+        for lengths in [
+            &[("transfer-encoding", "chunked")][..],
+            &[("content-length", "x")],
+            &[("transfer-encoding", "chunked"), (DECODED, "5")],
+        ] {
+            assert_eq!(code(put_policy(lengths, Some(root())).await), missing);
+        }
         assert_eq!(
             code(put_policy(&[("content-length", "20481")], None).await),
             too_big
         );
+        put_policy(&[], Some(root())).await.unwrap();
+        assert!(denied(
+            put_policy(&[("transfer-encoding", "chunked")], None).await
+        ));
     }
 
     /// A presigned URL signed with temporary credentials dies with the session, whatever its

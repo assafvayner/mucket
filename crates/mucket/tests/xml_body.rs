@@ -183,6 +183,26 @@ async fn declared_length_over_the_limit_is_rejected_immediately() {
     }
 }
 
+/// `x-amz-decoded-content-length` describes only aws-chunked bodies; on an ordinary body it must not
+/// stand in for `Content-Length` when the per-operation cap is checked.
+#[tokio::test(flavor = "multi_thread")]
+async fn decoded_length_header_does_not_lift_the_cap() {
+    let (addr, _dir) = start().await;
+    for decoded in ["1", "999999999x"] {
+        let path = format!("/{BUCKET}?tagging");
+        let extra = [("x-amz-decoded-content-length", decoded.to_owned())];
+        let headers = signed_headers(addr, "PUT", &path, &extra, None);
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(&head("PUT", &path, &headers, "content-length: 70000"))
+            .await
+            .unwrap();
+        let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+        assert_eq!(resp.status_line, "HTTP/1.1 400 Bad Request", "{decoded}");
+        assert_eq!(code(&resp), "MaxMessageLengthExceeded", "{decoded}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn object_put_with_bucket_level_query_is_not_capped() {
     let (addr, _dir) = start().await;
