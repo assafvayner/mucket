@@ -30,13 +30,16 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 [dev-dependencies]
 aws-credential-types = "1"
 aws-sigv4 = "1"
+aws-sdk-iam = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-sts = { version = "1", features = ["behavior-version-latest"] }
 aws-smithy-checksums = "0.65"
 futures-util = { version = "0.3", default-features = false }
 http-body-util = "0.1"
 md-5.workspace = true
 mime = "=0.3.18"
 nix = { version = "0.31", features = ["signal"] }
+serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "io-util"] }
 
