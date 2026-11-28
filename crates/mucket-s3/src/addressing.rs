@@ -50,6 +50,35 @@ pub fn encode_key_path(key: &str) -> String {
     utf8_percent_encode(key, KEY_PATH).to_string()
 }
 
+/// The bucket a website request names: `<label>.<website_domain>` (case-insensitive, port
+/// ignored) → the label; any other host → the host itself without its port (S3's CNAME rule).
+/// Both lowercased.
+pub fn website_bucket(website_domain: &str, host: &str) -> String {
+    let host = strip_port(host).to_ascii_lowercase();
+    let domain = website_domain.to_ascii_lowercase();
+    match host
+        .strip_suffix(domain.as_str())
+        .and_then(|label| label.strip_suffix('.'))
+    {
+        Some(label) if !label.is_empty() => label.to_owned(),
+        _ => host,
+    }
+}
+
+/// Removes a trailing `:<digits>`; a bracketed IP literal keeps its inner colons.
+fn strip_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port))
+            if !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && (!name.contains(':') || name.ends_with(']')) =>
+        {
+            name
+        }
+        _ => host,
+    }
+}
+
 fn decode(path: &str) -> Option<String> {
     percent_decode_str(path)
         .decode_utf8()
@@ -75,6 +104,33 @@ mod tests {
         assert_eq!(encode_key_path(""), "");
         assert_eq!(encode_key_path("~._-"), "~._-");
         assert_eq!(encode_key_path("a\r\n%"), "a%0D%0A%25");
+    }
+
+    #[test]
+    fn website_buckets() {
+        let domain = "s3-website.localhost";
+        let cases = [
+            ("My-Bucket.s3-website.localhost:9001", "my-bucket"),
+            ("a.b.s3-website.localhost", "a.b"),
+            ("s3-website.localhost", "s3-website.localhost"),
+            ("www.example.com:80", "www.example.com"),
+            ("b.S3-Website.LocalHost", "b"),
+            (".s3-website.localhost", ".s3-website.localhost"),
+            ("bs3-website.localhost", "bs3-website.localhost"),
+            (
+                "b.s3-website.localhost.evil.com",
+                "b.s3-website.localhost.evil.com",
+            ),
+            ("b.s3-website.localhost:x", "b.s3-website.localhost:x"),
+            ("b.s3-website.localhost:", "b.s3-website.localhost:"),
+            ("[::1]:9001", "[::1]"),
+            ("[::1]", "[::1]"),
+            ("::1", "::1"),
+        ];
+        for (host, bucket) in cases {
+            assert_eq!(website_bucket(domain, host), bucket, "{host:?}");
+        }
+        assert_eq!(website_bucket("Web.Example", "b.web.example"), "b");
     }
 
     #[test]

@@ -24,6 +24,14 @@ mod unsupported;
 mod versions;
 pub mod website;
 mod website_ops;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the website handler (Task 11) is its first reader"
+    )
+)]
+mod website_route;
 
 use mucket_iam::owner_id;
 use mucket_store::Store;
