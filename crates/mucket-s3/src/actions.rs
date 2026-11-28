@@ -171,7 +171,6 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
 
 const LIST_OPS: &[&str] = &["ListObjectVersions", "ListObjects", "ListObjectsV2"];
 const STORAGE_CLASS_OPS: &[&str] = &["CopyObject", "CreateMultipartUpload", "PutObject"];
-const COPY_OPS: &[&str] = &["CopyObject", "UploadPartCopy"];
 
 pub(crate) fn rule(op: &str) -> Option<&'static ActionRule> {
     ACTIONS
@@ -199,23 +198,14 @@ pub(crate) fn request_actions(
     actions
 }
 
-/// The action a copy needs on its source object, decided under the source bucket's policy; `None`
-/// for operations that have no source.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by the copy handlers (plan 4, task 15)")
-)]
-pub(crate) fn copy_source_action(
-    rule: &ActionRule,
-    source_has_version_id: bool,
-) -> Option<&'static str> {
-    COPY_OPS
-        .contains(&rule.op)
-        .then_some(if source_has_version_id {
-            "s3:GetObjectVersion"
-        } else {
-            "s3:GetObject"
-        })
+/// The action a copy (CopyObject, UploadPartCopy) needs on its source object, decided under the
+/// source bucket's policy.
+pub(crate) fn copy_source_action(source_has_version_id: bool) -> &'static str {
+    if source_has_version_id {
+        "s3:GetObjectVersion"
+    } else {
+        "s3:GetObject"
+    }
 }
 
 pub(crate) fn bucket_arn(bucket: &str) -> String {
@@ -386,11 +376,7 @@ mod tests {
                 assert!(mucket_iam::S3_ACTIONS.contains(&name), "{action}");
             }
         }
-        for action in ACTIONS
-            .iter()
-            .flat_map(|r| [copy_source_action(r, false), copy_source_action(r, true)])
-            .flatten()
-        {
+        for action in [copy_source_action(false), copy_source_action(true)] {
             let name = action.strip_prefix("s3:").unwrap();
             assert!(mucket_iam::S3_ACTIONS.contains(&name), "{action}");
         }
@@ -565,18 +551,9 @@ mod tests {
         for op in ["CopyObject", "UploadPartCopy"] {
             let r = rule(op).unwrap();
             assert_eq!(request_actions(r, true, false), ["s3:PutObject"], "{op}");
-            assert_eq!(copy_source_action(r, false), Some("s3:GetObject"), "{op}");
-            assert_eq!(
-                copy_source_action(r, true),
-                Some("s3:GetObjectVersion"),
-                "{op}"
-            );
         }
-        for r in ACTIONS {
-            if !matches!(r.op, "CopyObject" | "UploadPartCopy") {
-                assert_eq!(copy_source_action(r, true), None, "{}", r.op);
-            }
-        }
+        assert_eq!(copy_source_action(false), "s3:GetObject");
+        assert_eq!(copy_source_action(true), "s3:GetObjectVersion");
     }
 
     #[test]

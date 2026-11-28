@@ -14,8 +14,8 @@ use s3s::dto::{
     DeleteObjectInput, DeleteObjectOutput, DeleteObjectTaggingInput, DeleteObjectTaggingOutput,
     DeleteObjectsInput, DeleteObjectsOutput, DeletedObject, ETag, Error as DeleteError,
     GetObjectInput, GetObjectOutput, GetObjectTaggingInput, GetObjectTaggingOutput,
-    HeadObjectInput, HeadObjectOutput, PutObjectInput, PutObjectOutput, PutObjectTaggingInput,
-    PutObjectTaggingOutput, StreamingBlob, Timestamp,
+    HeadObjectInput, HeadObjectOutput, ObjectIdentifier, PutObjectInput, PutObjectOutput,
+    PutObjectTaggingInput, PutObjectTaggingOutput, StreamingBlob, Timestamp,
 };
 use s3s::stream::aws_chunked_stream::AwsChunkedStreamError;
 use s3s::stream::upload_stream::UploadStreamError;
@@ -26,6 +26,7 @@ use s3s::{
 
 use crate::MucketS3;
 use crate::access::{Authz, authz};
+use crate::actions::{request_actions, rule};
 use crate::checksum::{
     self, Algo, Hasher, HeaderChecksums, body_digest, set_output_checksum, verify_body_digest,
 };
@@ -394,7 +395,12 @@ pub(crate) async fn get_object(
 }
 
 /// `x-amz-tagging-count` is returned only to a caller allowed to read the object's tags.
-fn may_read_tags(authz: &Authz, bucket: &Bucket, key: &str, version_id: Option<&str>) -> bool {
+pub(crate) fn may_read_tags(
+    authz: &Authz,
+    bucket: &Bucket,
+    key: &str,
+    version_id: Option<&str>,
+) -> bool {
     let (action, extra) = match version_id {
         Some(id) => (
             "s3:GetObjectVersionTagging",
@@ -507,6 +513,7 @@ pub(crate) async fn delete_objects(
     req: S3Request<DeleteObjectsInput>,
 ) -> S3Result<S3Response<DeleteObjectsOutput>> {
     check_delete_objects(&req.input)?;
+    let authz = authz(&req)?.clone();
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -538,6 +545,7 @@ pub(crate) async fn delete_objects(
             })
         })
         .collect();
+    let checked = authorize_entries(&authz, &bucket, &delete.objects, checked)?;
     let targets: Vec<(String, VersionSelector)> = delete
         .objects
         .iter()
@@ -591,6 +599,45 @@ pub(crate) async fn delete_objects(
         errors: (!errors.is_empty()).then_some(errors),
         request_charged: None,
     }))
+}
+
+/// Each entry that passed validation needs `s3:DeleteObject`, or `s3:DeleteObjectVersion` when it
+/// names a version, on its own key; a denied entry is reported and not deleted.
+fn authorize_entries(
+    authz: &Authz,
+    bucket: &Bucket,
+    objects: &[ObjectIdentifier],
+    checked: Vec<Result<VersionSelector, DeleteError>>,
+) -> S3Result<Vec<Result<VersionSelector, DeleteError>>> {
+    let Some(rule) = rule("DeleteObject") else {
+        tracing::error!("DeleteObject has no policy action");
+        return Err(s3_error!(InternalError));
+    };
+    let decide = authz.decider(bucket);
+    Ok(objects
+        .iter()
+        .zip(checked)
+        .map(|(object, check)| {
+            let sel = check?;
+            let version_id = object.version_id.as_deref();
+            let extra: Vec<_> = version_id
+                .map(|id| (ConditionKey::S3VersionId, id.to_owned()))
+                .into_iter()
+                .collect();
+            let allowed = request_actions(rule, version_id.is_some(), false)
+                .into_iter()
+                .all(|action| decide(action, Some(&object.key), &extra) == Decision::Allow);
+            if !allowed {
+                return Err(DeleteError {
+                    code: Some(S3ErrorCode::AccessDenied.as_str().to_owned()),
+                    key: Some(object.key.clone()),
+                    message: Some("Access Denied".to_owned()),
+                    version_id: object.version_id.clone(),
+                });
+            }
+            Ok(sel)
+        })
+        .collect())
 }
 
 pub(crate) async fn get_object_tagging(

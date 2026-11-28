@@ -1105,6 +1105,11 @@ impl RawRequest {
     }
 
     pub async fn send(self) -> RawResponse {
+        self.try_send().await.unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// `send` that returns a transport failure (`<method> <url>: <error>`) instead of panicking.
+    pub async fn try_send(self) -> Result<RawResponse, String> {
         let http = self.client.http.clone();
         let req = self.into_http();
         let (method, url) = (req.method().clone(), req.uri().to_string());
@@ -1112,12 +1117,15 @@ impl RawRequest {
         let resp = http
             .execute(req)
             .await
-            .unwrap_or_else(|e| panic!("{method} {url}: {e}"));
-        RawResponse {
+            .map_err(|e| format!("{method} {url}: {e}"))?;
+        Ok(RawResponse {
             status: resp.status(),
             headers: resp.headers().clone(),
-            body: resp.bytes().await.expect("reading response body"),
-        }
+            body: resp
+                .bytes()
+                .await
+                .map_err(|e| format!("{method} {url}: reading response body: {e}"))?,
+        })
     }
 
     fn sign(&self, req: &mut http::Request<Bytes>, credentials: Credentials) {

@@ -1,14 +1,17 @@
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
-    BucketVersioningStatus, CompletedMultipartUpload, CompletedPart, Tag, Tagging,
-    VersioningConfiguration,
+    BucketVersioningStatus, CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier, Tag,
+    Tagging, TaggingDirective, VersioningConfiguration,
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{
-    RawClient, RawRequest, RawResponse, Target, all_versions, case, put, put_version,
+    RawClient, RawRequest, RawResponse, Target, all_versions, case, get_body, put, put_version,
     versioned_bucket,
 };
-use http::{Method, StatusCode};
+use http::{HeaderMap, Method, StatusCode};
+use mucket_s3::digest_body;
 
 fn statement(effect: &str, actions: &str, resource: &str, condition: &str) -> String {
     let condition = if condition.is_empty() {
@@ -1147,4 +1150,742 @@ async fn deleted_access_key_stops_working() {
     deleted.expect("DeleteAccessKey");
     assert_eq!(after.status, StatusCode::FORBIDDEN, "{:?}", after.body);
     assert_eq!(after.error_code().as_deref(), Some("InvalidAccessKeyId"));
+}
+
+type Failure = (Option<u16>, Option<String>);
+
+/// `attempt()` through `Target::settle` until `ok` holds; the last outcome either way.
+async fn settled<T, Fut: Future<Output = Result<T, Failure>>>(
+    t: &Target,
+    attempt: impl Fn() -> Fut,
+    ok: impl Fn(&Result<T, Failure>) -> bool,
+) -> Result<T, Failure> {
+    let settled = t
+        .settle(|| {
+            let fut = attempt();
+            let ok = &ok;
+            async move {
+                let r = fut.await;
+                if ok(&r) { Ok(r) } else { Err(r) }
+            }
+        })
+        .await;
+    match settled {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// A DeleteObjects answer: `(Key, VersionId, DeleteMarker)` of each `Deleted` and
+/// `(Key, VersionId, Code, Message)` of each `Error`, in response order.
+#[derive(Debug, Default, PartialEq)]
+struct DeleteReport {
+    deleted: Vec<(String, Option<String>, bool)>,
+    errors: Vec<(String, Option<String>, String, String)>,
+}
+
+fn denied_entry(key: &str, version_id: Option<&str>) -> (String, Option<String>, String, String) {
+    (
+        key.to_owned(),
+        version_id.map(str::to_owned),
+        "AccessDenied".to_owned(),
+        "Access Denied".to_owned(),
+    )
+}
+
+fn deleted_entry(key: &str) -> (String, Option<String>, bool) {
+    (key.to_owned(), None, false)
+}
+
+async fn delete_entries(
+    s3: &aws_sdk_s3::Client,
+    bucket: &str,
+    entries: &[(&str, Option<&str>)],
+    quiet: bool,
+) -> Result<DeleteReport, Failure> {
+    let objects = entries
+        .iter()
+        .map(|(key, version_id)| {
+            ObjectIdentifier::builder()
+                .key(*key)
+                .set_version_id(version_id.map(str::to_owned))
+                .build()
+                .unwrap()
+        })
+        .collect();
+    let out = s3_outcome(
+        s3.delete_objects()
+            .bucket(bucket)
+            .delete(
+                Delete::builder()
+                    .set_objects(Some(objects))
+                    .quiet(quiet)
+                    .build()
+                    .unwrap(),
+            )
+            .send()
+            .await,
+    )?;
+    Ok(DeleteReport {
+        deleted: out
+            .deleted()
+            .iter()
+            .map(|d| {
+                (
+                    d.key().unwrap_or_default().to_owned(),
+                    d.version_id().map(str::to_owned),
+                    d.delete_marker().unwrap_or(false),
+                )
+            })
+            .collect(),
+        errors: out
+            .errors()
+            .iter()
+            .map(|e| {
+                (
+                    e.key().unwrap_or_default().to_owned(),
+                    e.version_id().map(str::to_owned),
+                    e.code().unwrap_or_default().to_owned(),
+                    e.message().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect(),
+    })
+}
+
+/// Whether root still finds `key` in `bucket`.
+async fn exists(t: &Target, bucket: &str, key: &str) -> bool {
+    t.client
+        .head_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .is_ok()
+}
+
+// unverified: 200 with per-key AccessDenied errors; a denied entry is not deleted, an allowed entry for a missing key is reported Deleted
+#[tokio::test]
+async fn delete_objects_denies_per_key() {
+    let t = case("delete_objects_denies_per_key").await;
+    let bucket = t.fresh_bucket().await;
+    for key in ["a/1", "a/2", "a/3", "b/1", "b/2"] {
+        put(&t, &bucket, key, b"data").await;
+    }
+    let user = t.fresh_user().await;
+    t.put_user_policy(
+        &user.name,
+        &allow(
+            r#""s3:DeleteObject""#,
+            &format!("arn:aws:s3:::{bucket}/a/*"),
+        ),
+    )
+    .await;
+    let s3 = t.s3_as(&user.creds);
+    let mixed = settled(
+        &t,
+        || {
+            delete_entries(
+                &s3,
+                &bucket,
+                &[
+                    ("a/1", None),
+                    ("b/1", None),
+                    ("a/2", None),
+                    ("a/nope", None),
+                    ("b/nope", None),
+                ],
+                false,
+            )
+        },
+        |r| matches!(r, Ok(report) if report.errors.len() == 2),
+    )
+    .await;
+    let quiet = delete_entries(&s3, &bucket, &[("b/2", None), ("a/3", None)], true).await;
+    let mut left = Vec::new();
+    for key in ["a/1", "a/2", "a/3", "b/1", "b/2"] {
+        left.push((key, exists(&t, &bucket, key).await));
+    }
+    t.destroy_bucket(&bucket).await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(
+        mixed,
+        Ok(DeleteReport {
+            deleted: vec![
+                deleted_entry("a/1"),
+                deleted_entry("a/2"),
+                deleted_entry("a/nope")
+            ],
+            errors: vec![denied_entry("b/1", None), denied_entry("b/nope", None)],
+        })
+    );
+    assert_eq!(
+        quiet,
+        Ok(DeleteReport {
+            deleted: vec![],
+            errors: vec![denied_entry("b/2", None)],
+        })
+    );
+    assert_eq!(
+        left,
+        [
+            ("a/1", false),
+            ("a/2", false),
+            ("a/3", false),
+            ("b/1", true),
+            ("b/2", true)
+        ]
+    );
+}
+
+// unverified: 200 with per-key AccessDenied errors when every entry is denied
+#[tokio::test]
+async fn delete_objects_all_denied_is_200() {
+    let t = case("delete_objects_all_denied_is_200").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "x", b"x").await;
+    put(&t, &bucket, "y", b"y").await;
+    let user = t.fresh_user().await;
+    t.put_user_policy(
+        &user.name,
+        &allow(r#""s3:GetObject""#, &format!("arn:aws:s3:::{bucket}/*")),
+    )
+    .await;
+    let s3 = t.s3_as(&user.creds);
+    let report = settled(
+        &t,
+        || delete_entries(&s3, &bucket, &[("x", None), ("y", None)], false),
+        Result::is_ok,
+    )
+    .await;
+    let left = (
+        exists(&t, &bucket, "x").await,
+        exists(&t, &bucket, "y").await,
+    );
+    t.destroy_bucket(&bucket).await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(
+        report,
+        Ok(DeleteReport {
+            deleted: vec![],
+            errors: vec![denied_entry("x", None), denied_entry("y", None)],
+        })
+    );
+    assert_eq!(left, (true, true));
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+#[tokio::test]
+async fn delete_objects_version_entries_need_their_own_action() {
+    let t = case("delete_objects_version_entries_need_their_own_action").await;
+    let bucket = versioned_bucket(&t).await;
+    let v1 = put_version(&t, &bucket, "k", b"one").await;
+    let v2 = put_version(&t, &bucket, "k", b"two").await;
+    put(&t, &bucket, "k2", b"k2").await;
+    let user = t.fresh_user().await;
+    let objects = format!("arn:aws:s3:::{bucket}/*");
+    let plain = allow(r#""s3:DeleteObject""#, &objects);
+    t.put_user_policy(&user.name, &plain).await;
+    let s3 = t.s3_as(&user.creds);
+    let mixed = [("k", Some(v1.as_str())), ("k2", None)];
+    let version_only = [("k", Some(v1.as_str()))];
+    let without = settled(
+        &t,
+        || delete_entries(&s3, &bucket, &mixed, false),
+        |r| matches!(r, Ok(report) if report.deleted.len() == 1),
+    )
+    .await;
+    t.put_user_policy(
+        &user.name,
+        &[plain, allow(r#""s3:DeleteObjectVersion""#, &objects)].join(","),
+    )
+    .await;
+    let with = settled(
+        &t,
+        || delete_entries(&s3, &bucket, &version_only, false),
+        |r| matches!(r, Ok(report) if report.errors.is_empty()),
+    )
+    .await;
+    let listed = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(
+        without,
+        Ok(DeleteReport {
+            deleted: vec![("k2".to_owned(), None, true)],
+            errors: vec![denied_entry("k", Some(&v1))],
+        })
+    );
+    assert_eq!(
+        with,
+        Ok(DeleteReport {
+            deleted: vec![("k".to_owned(), Some(v1.clone()), false)],
+            errors: vec![],
+        })
+    );
+    let of_k: Vec<&str> = listed
+        .iter()
+        .filter(|v| v.key == "k")
+        .map(|v| v.version_id.as_str())
+        .collect();
+    assert_eq!(of_k, [v2.as_str()]);
+    assert!(
+        listed.iter().any(|v| v.key == "k2" && v.is_delete_marker),
+        "k2 has a delete marker: {listed:?}"
+    );
+}
+
+fn delete_xml(keys: &[&str]) -> String {
+    let objects: String = keys
+        .iter()
+        .map(|k| format!("<Object><Key>{k}</Key></Object>"))
+        .collect();
+    format!("<Delete>{objects}</Delete>")
+}
+
+/// `Deleted/Key` and `(Error/Key, Error/Code)` of a raw DeleteObjects answer.
+fn delete_result(body: &[u8]) -> (Vec<String>, Vec<(String, String)>) {
+    let text = std::str::from_utf8(body).unwrap_or_default();
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Default::default();
+    };
+    let child = |node: roxmltree::Node, name: &str| {
+        node.children()
+            .find(|n| n.tag_name().name() == name)
+            .and_then(|n| n.text())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut deleted = Vec::new();
+    let mut errors = Vec::new();
+    for node in doc.root_element().children() {
+        match node.tag_name().name() {
+            "Deleted" => deleted.push(child(node, "Key")),
+            "Error" => errors.push((child(node, "Key"), child(node, "Code"))),
+            _ => {}
+        }
+    }
+    (deleted, errors)
+}
+
+// unverified: anonymous DeleteObjects without any public grant for s3:DeleteObject* is refused as a whole before the body is read (403); under a grant each entry is decided on its own
+#[tokio::test]
+async fn anonymous_delete_objects() {
+    let t = case("anonymous_delete_objects").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    put(&t, &bucket, "drop/x", b"x").await;
+    put(&t, &bucket, "y", b"y").await;
+    let anonymous_delete = |keys: &[&str]| {
+        let body = delete_xml(keys);
+        let md5 = BASE64.encode(digest_body(&HeaderMap::new(), body.as_bytes()).md5);
+        t.raw()
+            .request(Method::POST, &format!("/{bucket}?delete"))
+            .header("content-md5", &md5)
+            .body(body)
+            .unsigned()
+    };
+    let no_policy = anonymous_delete(&["drop/x"]).send().await;
+    let policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::{bucket}/drop/*"}}]}}"#
+    );
+    let put_policy = put_bucket_policy(&t, &bucket, &policy).await;
+    let public = until(
+        &t,
+        || anonymous_delete(&["drop/x", "y"]),
+        |r| r.status == StatusCode::OK && !delete_result(&r.body).0.is_empty(),
+    )
+    .await;
+    let left = (
+        exists(&t, &bucket, "drop/x").await,
+        exists(&t, &bucket, "y").await,
+    );
+    t.destroy_bucket(&bucket).await;
+
+    assert!(
+        denied(&no_policy),
+        "{} {:?}",
+        no_policy.status,
+        no_policy.body
+    );
+    assert_eq!(
+        put_policy.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        put_policy.body
+    );
+    assert_eq!(public.status, StatusCode::OK, "{:?}", public.body);
+    assert_eq!(
+        delete_result(&public.body),
+        (
+            vec!["drop/x".to_owned()],
+            vec![("y".to_owned(), "AccessDenied".to_owned())]
+        )
+    );
+    assert_eq!(left, (false, true));
+}
+
+/// CopyObject of `source` (`<bucket>/<key>[?versionId=…]`) to `bucket/key` as `s3`.
+async fn copy(
+    s3: &aws_sdk_s3::Client,
+    source: &str,
+    bucket: &str,
+    key: &str,
+    tagging: Option<TaggingDirective>,
+) -> Result<(), Failure> {
+    done(s3_outcome(
+        s3.copy_object()
+            .copy_source(source)
+            .bucket(bucket)
+            .key(key)
+            .set_tagging_directive(tagging)
+            .send()
+            .await,
+    ))
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+#[tokio::test]
+async fn copy_requires_read_on_source() {
+    let t = case("copy_requires_read_on_source").await;
+    let src = versioned_bucket(&t).await;
+    let dst = t.fresh_bucket().await;
+    let v1 = put_version(&t, &src, "k", b"one").await;
+    put_version(&t, &src, "k", b"two").await;
+    let user = t.fresh_user().await;
+    let write = allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*"));
+    let src_objects = format!("arn:aws:s3:::{src}/*");
+    t.put_user_policy(&user.name, &write).await;
+    let s3 = t.s3_as(&user.creds);
+    let source = format!("{src}/k");
+    let unreadable = settled(&t, || copy(&s3, &source, &dst, "k", None), sdk_denied).await;
+    let absent = exists(&t, &dst, "k").await;
+    t.put_user_policy(
+        &user.name,
+        &[write.clone(), allow(r#""s3:GetObject""#, &src_objects)].join(","),
+    )
+    .await;
+    let readable = settled(&t, || copy(&s3, &source, &dst, "k", None), Result::is_ok).await;
+    let versioned_source = format!("{src}/k?versionId={v1}");
+    let version_without = copy(&s3, &versioned_source, &dst, "v", None).await;
+    t.put_user_policy(
+        &user.name,
+        &[
+            write.clone(),
+            allow(r#"["s3:GetObject","s3:GetObjectVersion"]"#, &src_objects),
+        ]
+        .join(","),
+    )
+    .await;
+    let version_with = settled(
+        &t,
+        || copy(&s3, &versioned_source, &dst, "v", None),
+        Result::is_ok,
+    )
+    .await;
+    let copied_v1 = get_body(&t, &dst, "v").await;
+
+    t.put_user_policy(&user.name, &write).await;
+    let principal = format!(r#"{{"AWS":"{}"}}"#, user_arn(&t, &user.name));
+    let grant = format!(
+        r#"{{"Effect":"Allow","Principal":{principal},"Action":"s3:GetObject","Resource":"{src_objects}"}}"#
+    );
+    let by_bucket_policy = put_bucket_policy(
+        &t,
+        &src,
+        &format!(r#"{{"Version":"2012-10-17","Statement":[{grant}]}}"#),
+    )
+    .await;
+    let through_policy = settled(&t, || copy(&s3, &source, &dst, "p", None), Result::is_ok).await;
+    let deny = format!(
+        r#"{{"Effect":"Deny","Principal":{principal},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{src}/k"}}"#
+    );
+    let with_deny = put_bucket_policy(
+        &t,
+        &src,
+        &format!(r#"{{"Version":"2012-10-17","Statement":[{grant},{deny}]}}"#),
+    )
+    .await;
+    let denied_by_policy = settled(&t, || copy(&s3, &source, &dst, "d", None), sdk_denied).await;
+    let denied_absent = exists(&t, &dst, "d").await;
+    delete_bucket_policy(&t, &src).await;
+    t.destroy_bucket(&src).await;
+    t.destroy_bucket(&dst).await;
+    t.destroy_user(&user.name).await;
+
+    assert!(sdk_denied(&unreadable), "without read: {unreadable:?}");
+    assert!(!absent, "a denied copy wrote the destination");
+    assert_eq!(readable, Ok(()));
+    assert!(
+        sdk_denied(&version_without),
+        "versionId with s3:GetObject only: {version_without:?}"
+    );
+    assert_eq!(version_with, Ok(()));
+    assert_eq!(copied_v1, b"one");
+    assert_eq!(by_bucket_policy.status, StatusCode::NO_CONTENT);
+    assert_eq!(through_policy, Ok(()));
+    assert_eq!(with_deny.status, StatusCode::NO_CONTENT);
+    assert!(
+        sdk_denied(&denied_by_policy),
+        "bucket-policy Deny: {denied_by_policy:?}"
+    );
+    assert!(!denied_absent, "a denied copy wrote the destination");
+}
+
+// unverified: copying the source's tags (tagging directive COPY, the default) of a tagged source also needs s3:GetObjectTagging (s3:GetObjectVersionTagging with a versionId) on the source; REPLACE and an untagged source do not
+#[tokio::test]
+async fn copy_of_tags_needs_tag_read_on_source() {
+    let t = case("copy_of_tags_needs_tag_read_on_source").await;
+    let src = versioned_bucket(&t).await;
+    let dst = t.fresh_bucket().await;
+    let tagged_version = t
+        .client
+        .put_object()
+        .bucket(&src)
+        .key("tagged")
+        .tagging("a=1")
+        .body(ByteStream::from_static(b"tagged"))
+        .send()
+        .await
+        .expect("tagged PutObject")
+        .version_id()
+        .unwrap_or_default()
+        .to_owned();
+    put(&t, &src, "plain", b"plain").await;
+    let user = t.fresh_user().await;
+    let base = [
+        allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*")),
+        allow(
+            r#"["s3:GetObject","s3:GetObjectVersion"]"#,
+            &format!("arn:aws:s3:::{src}/*"),
+        ),
+    ]
+    .join(",");
+    t.put_user_policy(&user.name, &base).await;
+    let s3 = t.s3_as(&user.creds);
+    let tagged = format!("{src}/tagged");
+    let plain = format!("{src}/plain");
+    let untagged = settled(&t, || copy(&s3, &plain, &dst, "plain", None), Result::is_ok).await;
+    let default_directive = copy(&s3, &tagged, &dst, "default", None).await;
+    let copy_directive = copy(&s3, &tagged, &dst, "copy", Some(TaggingDirective::Copy)).await;
+    let replace = copy(
+        &s3,
+        &tagged,
+        &dst,
+        "replace",
+        Some(TaggingDirective::Replace),
+    )
+    .await;
+    let denied_left = (
+        exists(&t, &dst, "default").await,
+        exists(&t, &dst, "copy").await,
+    );
+    t.put_user_policy(
+        &user.name,
+        &[
+            base.clone(),
+            allow(r#""s3:GetObjectTagging""#, &format!("arn:aws:s3:::{src}/*")),
+        ]
+        .join(","),
+    )
+    .await;
+    let with_tag_read = settled(
+        &t,
+        || copy(&s3, &tagged, &dst, "default", None),
+        Result::is_ok,
+    )
+    .await;
+    let copied_tags = s3_outcome(
+        t.client
+            .get_object_tagging()
+            .bucket(&dst)
+            .key("default")
+            .send()
+            .await,
+    )
+    .map(|out| {
+        out.tag_set()
+            .iter()
+            .map(|tag| (tag.key().to_owned(), tag.value().to_owned()))
+            .collect::<Vec<_>>()
+    });
+    let versioned_source = format!("{src}/tagged?versionId={tagged_version}");
+    let version_without = copy(&s3, &versioned_source, &dst, "version", None).await;
+    t.put_user_policy(
+        &user.name,
+        &[
+            base,
+            allow(
+                r#"["s3:GetObjectTagging","s3:GetObjectVersionTagging"]"#,
+                &format!("arn:aws:s3:::{src}/*"),
+            ),
+        ]
+        .join(","),
+    )
+    .await;
+    let version_with = settled(
+        &t,
+        || copy(&s3, &versioned_source, &dst, "version", None),
+        Result::is_ok,
+    )
+    .await;
+    t.destroy_bucket(&src).await;
+    t.destroy_bucket(&dst).await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(untagged, Ok(()));
+    assert!(
+        sdk_denied(&default_directive),
+        "default directive: {default_directive:?}"
+    );
+    assert!(sdk_denied(&copy_directive), "COPY: {copy_directive:?}");
+    assert_eq!(replace, Ok(()));
+    assert_eq!(denied_left, (false, false));
+    assert_eq!(with_tag_read, Ok(()));
+    assert_eq!(copied_tags, Ok(vec![("a".to_owned(), "1".to_owned())]));
+    assert!(
+        sdk_denied(&version_without),
+        "versionId without s3:GetObjectVersionTagging: {version_without:?}"
+    );
+    assert_eq!(version_with, Ok(()));
+}
+
+// unverified: UploadPartCopy does not carry tags, so a tagged source needs no tag permission
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+#[tokio::test]
+async fn upload_part_copy_requires_read_on_source() {
+    let t = case("upload_part_copy_requires_read_on_source").await;
+    let src = versioned_bucket(&t).await;
+    let dst = t.fresh_bucket().await;
+    let v1 = t
+        .client
+        .put_object()
+        .bucket(&src)
+        .key("k")
+        .tagging("a=1")
+        .body(ByteStream::from_static(b"one"))
+        .send()
+        .await
+        .expect("tagged PutObject")
+        .version_id()
+        .unwrap_or_default()
+        .to_owned();
+    put_version(&t, &src, "k", b"two").await;
+    let upload_id = t
+        .client
+        .create_multipart_upload()
+        .bucket(&dst)
+        .key("m")
+        .send()
+        .await
+        .expect("CreateMultipartUpload")
+        .upload_id()
+        .unwrap_or_default()
+        .to_owned();
+    let user = t.fresh_user().await;
+    let write = allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*"));
+    t.put_user_policy(&user.name, &write).await;
+    let s3 = t.s3_as(&user.creds);
+    let part_copy = |source: String, part: i32| {
+        let s3 = &s3;
+        let (dst, upload_id) = (&dst, &upload_id);
+        async move {
+            done(s3_outcome(
+                s3.upload_part_copy()
+                    .bucket(dst)
+                    .key("m")
+                    .upload_id(upload_id)
+                    .part_number(part)
+                    .copy_source(source)
+                    .send()
+                    .await,
+            ))
+        }
+    };
+    let source = format!("{src}/k");
+    let versioned_source = format!("{src}/k?versionId={v1}");
+    let unreadable = settled(&t, || part_copy(source.clone(), 1), sdk_denied).await;
+    let parts_after_denial = s3_outcome(
+        t.client
+            .list_parts()
+            .bucket(&dst)
+            .key("m")
+            .upload_id(&upload_id)
+            .send()
+            .await,
+    )
+    .map(|out| out.parts().len());
+    let read = allow(r#""s3:GetObject""#, &format!("arn:aws:s3:::{src}/*"));
+    t.put_user_policy(&user.name, &[write.clone(), read.clone()].join(","))
+        .await;
+    let readable = settled(&t, || part_copy(source.clone(), 1), Result::is_ok).await;
+    let version_without = part_copy(versioned_source.clone(), 2).await;
+    t.put_user_policy(
+        &user.name,
+        &[
+            write,
+            read,
+            allow(r#""s3:GetObjectVersion""#, &format!("arn:aws:s3:::{src}/*")),
+        ]
+        .join(","),
+    )
+    .await;
+    let version_with = settled(&t, || part_copy(versioned_source.clone(), 2), Result::is_ok).await;
+    t.destroy_bucket(&src).await;
+    t.destroy_bucket(&dst).await;
+    t.destroy_user(&user.name).await;
+
+    assert!(sdk_denied(&unreadable), "without read: {unreadable:?}");
+    assert_eq!(parts_after_denial, Ok(0));
+    assert_eq!(readable, Ok(()));
+    assert!(
+        sdk_denied(&version_without),
+        "versionId with s3:GetObject only: {version_without:?}"
+    );
+    assert_eq!(version_with, Ok(()));
+}
+
+// unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to a copy source, decided on the source bucket
+#[tokio::test]
+async fn copy_of_missing_source_hides_absence() {
+    let t = case("copy_of_missing_source_hides_absence").await;
+    let src = t.fresh_bucket().await;
+    let dst = t.fresh_bucket().await;
+    put(&t, &src, "k", b"data").await;
+    let user = t.fresh_user().await;
+    let base = [
+        allow(r#""s3:GetObject""#, &format!("arn:aws:s3:::{src}/*")),
+        allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*")),
+    ]
+    .join(",");
+    t.put_user_policy(&user.name, &base).await;
+    let s3 = t.s3_as(&user.creds);
+    let missing = format!("{src}/nope");
+    let present = format!("{src}/k");
+    let ready = settled(&t, || copy(&s3, &present, &dst, "k", None), Result::is_ok).await;
+    let hidden = copy(&s3, &missing, &dst, "nope", None).await;
+    t.put_user_policy(
+        &user.name,
+        &[
+            base,
+            allow(r#""s3:ListBucket""#, &format!("arn:aws:s3:::{src}")),
+        ]
+        .join(","),
+    )
+    .await;
+    let shown = settled(
+        &t,
+        || copy(&s3, &missing, &dst, "nope", None),
+        |r| matches!(r, Err((Some(404), _))),
+    )
+    .await;
+    t.destroy_bucket(&src).await;
+    t.destroy_bucket(&dst).await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(ready, Ok(()));
+    assert!(sdk_denied(&hidden), "without s3:ListBucket: {hidden:?}");
+    assert_eq!(shown, Err((Some(404), Some("NoSuchKey".to_owned()))));
 }

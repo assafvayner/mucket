@@ -29,8 +29,9 @@ use crate::versions::selector;
 const EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
 /// The ListBuckets resource: matched by `*` and `arn:aws:s3:::*`, never by a bucket's ARN.
 const ALL_BUCKETS: &str = "arn:aws:s3:::*";
-/// 1,000 entries of a 1,024-byte key plus their XML; DeleteObjects' real maximum is undocumented.
-const DELETE_OBJECTS_CAP: u64 = 2 * 1024 * 1024;
+/// 1,000 entries of a 1,024-byte key, every byte up to 5 bytes once XML-escaped, plus version ids
+/// and markup; DeleteObjects' real maximum is undocumented.
+const DELETE_OBJECTS_CAP: u64 = 8 * 1024 * 1024;
 const DEFERRED_ACTIONS: [&str; 2] = ["s3:DeleteObject", "s3:DeleteObjectVersion"];
 
 pub struct Access {
@@ -233,32 +234,37 @@ impl Authz {
         key: Option<&str>,
         extra: &[(ConditionKey, String)],
     ) -> Decision {
-        let Ok(policy) = stored_bucket_policy(bucket) else {
-            return Decision::ImplicitDeny;
-        };
-        let resource = match key {
-            Some(key) => object_arn(&bucket.name, key),
-            None => bucket_arn(&bucket.name),
-        };
-        let context = self.context(extra.to_vec());
-        let access = PolicyAccess {
-            action,
-            resource: &resource,
-            context: &context,
-            account_id: &self.account_id,
-        };
-        authorize(
-            &self.caller,
-            policy.as_ref(),
-            restricts_public(bucket, policy.as_ref()),
-            &access,
-        )
+        self.decider(bucket)(action, key, extra)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by the copy handlers (plan 4, task 15)")
-    )]
+    /// `decide` for many requests against one bucket, reading its policy once.
+    pub(crate) fn decider<'a>(
+        &'a self,
+        bucket: &'a Bucket,
+    ) -> impl Fn(&str, Option<&str>, &[(ConditionKey, String)]) -> Decision + 'a {
+        let policy = stored_bucket_policy(bucket).ok();
+        let restrict_public = policy
+            .as_ref()
+            .is_some_and(|policy| restricts_public(bucket, policy.as_ref()));
+        move |action, key, extra| {
+            let Some(policy) = &policy else {
+                return Decision::ImplicitDeny;
+            };
+            let resource = match key {
+                Some(key) => object_arn(&bucket.name, key),
+                None => bucket_arn(&bucket.name),
+            };
+            let context = self.context(extra.to_vec());
+            let access = PolicyAccess {
+                action,
+                resource: &resource,
+                context: &context,
+                account_id: &self.account_id,
+            };
+            authorize(&self.caller, policy.as_ref(), restrict_public, &access)
+        }
+    }
+
     pub(crate) fn require(
         &self,
         bucket: &Bucket,
@@ -293,6 +299,16 @@ impl Authz {
     )]
     pub(crate) fn caller(&self) -> &Caller {
         &self.caller
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_for_tests() -> Self {
+        Self {
+            caller: Arc::new(Caller::Root),
+            source_ip: IpAddr::from(std::net::Ipv4Addr::LOCALHOST),
+            secure_transport: false,
+            account_id: Arc::from("123456789012"),
+        }
     }
 }
 
@@ -1175,7 +1191,7 @@ mod tests {
         assert_eq!(body_cap("PutBucketTagging"), Some(65_536));
         assert_eq!(body_cap("PutPublicAccessBlock"), Some(4_096));
         assert_eq!(body_cap("PutObjectTagging"), Some(16_384));
-        assert_eq!(body_cap("DeleteObjects"), Some(2 * 1024 * 1024));
+        assert_eq!(body_cap("DeleteObjects"), Some(8 * 1024 * 1024));
         assert_eq!(body_cap("PutObject"), None);
         assert_eq!(body_cap("CompleteMultipartUpload"), None);
 

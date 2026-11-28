@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use mucket_iam::ConditionKey;
 use mucket_store::{
     Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoreError,
     StoredChecksum, WriteCondition, Written,
@@ -12,7 +13,8 @@ use s3s::dto::{
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
-use crate::access::check_owner;
+use crate::access::{Authz, authz, check_owner};
+use crate::actions::copy_source_action;
 use crate::checksum::{Algo, requested_algorithm, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::multipart_ops::{upload_algorithm, valid_part_number};
@@ -20,7 +22,7 @@ use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, known_algo, last_modified, whole_seconds,
 };
 use crate::object_ops::{
-    Ingested, MAX_KEY_LEN, READ_CHUNK, header_tags, ingest_stream, object_meta,
+    Ingested, MAX_KEY_LEN, READ_CHUNK, header_tags, ingest_stream, may_read_tags, object_meta,
 };
 use crate::storage_class::stored_storage_class;
 use crate::unsupported::{check_copy_object, check_copy_source, check_upload_part_copy};
@@ -87,9 +89,11 @@ pub(crate) fn copy_source_location(source: &CopySource) -> S3Result<(&str, &str,
     }
 }
 
-/// Opens the copy source and evaluates `conds` against the opened version.
+/// Opens the copy source, if the caller may read it under the source bucket's policy, and
+/// evaluates `conds` against the opened version.
 pub(crate) async fn open_copy_source(
     s3: &MucketS3,
+    authz: &Authz,
     source: &CopySource,
     expected_owner: Option<&str>,
     conds: CopySourceConditions<'_>,
@@ -100,19 +104,32 @@ pub(crate) async fn open_copy_source(
     if let Some(expected_owner) = expected_owner {
         check_owner(expected_owner, &s3.account_id)?;
     }
+    let extra: Vec<_> = version_id
+        .map(|id| (ConditionKey::S3VersionId, id.to_owned()))
+        .into_iter()
+        .collect();
+    authz.require(
+        &bucket,
+        copy_source_action(version_id.is_some()),
+        Some(key),
+        &extra,
+    )?;
     let (version, reader) = s3
         .store
         .get_object(&bucket, key, &sel)
         .await
-        .map_err(|e| match e {
-            StoreError::DeleteMarker {
-                explicit: false, ..
-            } => s3_error!(NoSuchKey),
-            StoreError::DeleteMarker { explicit: true, .. } => s3_error!(
-                InvalidRequest,
-                "The source of a copy request may not specifically refer to a delete marker by version id."
-            ),
-            e => to_s3_error(e),
+        .map_err(|e| {
+            let err = match e {
+                StoreError::DeleteMarker {
+                    explicit: false, ..
+                } => s3_error!(NoSuchKey),
+                StoreError::DeleteMarker { explicit: true, .. } => s3_error!(
+                    InvalidRequest,
+                    "The source of a copy request may not specifically refer to a delete marker by version id."
+                ),
+                e => to_s3_error(e),
+            };
+            authz.hide_missing_key(&bucket, err)
         })?;
     conds.check(&version)?;
     let explicit = sel.is_explicit();
@@ -198,6 +215,7 @@ pub(crate) async fn upload_part_copy(
     s3: &MucketS3,
     req: S3Request<UploadPartCopyInput>,
 ) -> S3Result<S3Response<UploadPartCopyOutput>> {
+    let authz = authz(&req)?.clone();
     let input = req.input;
     check_upload_part_copy(&input)?;
     check_copy_source(&input.copy_source)?;
@@ -216,6 +234,7 @@ pub(crate) async fn upload_part_copy(
 
     let source = open_copy_source(
         s3,
+        &authz,
         &input.copy_source,
         input.expected_source_bucket_owner.as_deref(),
         CopySourceConditions {
@@ -288,6 +307,7 @@ pub(crate) async fn copy_object(
     s3: &MucketS3,
     req: S3Request<CopyObjectInput>,
 ) -> S3Result<S3Response<CopyObjectOutput>> {
+    let authz = authz(&req)?.clone();
     let mut input = req.input;
     check_copy_object(&input)?;
     check_copy_source(&input.copy_source)?;
@@ -330,6 +350,7 @@ pub(crate) async fn copy_object(
 
     let source = open_copy_source(
         s3,
+        &authz,
         &input.copy_source,
         input.expected_source_bucket_owner.as_deref(),
         CopySourceConditions {
@@ -340,6 +361,17 @@ pub(crate) async fn copy_object(
         },
     )
     .await?;
+    if tagging == Directive::Copy
+        && !source.version.meta.tags.is_empty()
+        && !may_read_tags(
+            &authz,
+            &source.bucket,
+            &source.version.key,
+            copy_source_location(&input.copy_source)?.2,
+        )
+    {
+        return Err(s3_error!(AccessDenied));
+    }
     check_copy_source_size(source.version.size)?;
     let unchanged = metadata == Directive::Copy
         && input.storage_class.is_none()
@@ -618,9 +650,15 @@ mod tests {
             };
             opened.push((
                 key,
-                open_copy_source(&s3, &source, None, no_conditions())
-                    .await
-                    .unwrap(),
+                open_copy_source(
+                    &s3,
+                    &Authz::root_for_tests(),
+                    &source,
+                    None,
+                    no_conditions(),
+                )
+                .await
+                .unwrap(),
             ));
         }
         for key in ["mp", "single"] {

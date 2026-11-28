@@ -1547,7 +1547,7 @@ verified = false
 ops = ["GetObject", "ListObjectsV2", "PutObject"]
 verified = false
 
-# unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps; DeleteObjects 2 MiB by controller ruling)
+# unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps; DeleteObjects 8 MiB by controller ruling)
 [oversized_xml_bodies_are_refused]
 ops = ["PutBucketTagging", "PutObjectTagging", "PutPublicAccessBlock", "PutBucketVersioning", "DeleteObjects", "CreateBucket", "HeadBucket"]
 verified = false
@@ -1623,6 +1623,47 @@ verified = false
 ops = ["ListBuckets"]
 verified = false
 
+# unverified: 200 with per-key AccessDenied errors; a denied entry is not deleted, an allowed entry for a missing key is reported Deleted
+[delete_objects_denies_per_key]
+ops = ["DeleteObjects", "PutObject", "HeadObject"]
+verified = false
+
+# unverified: 200 with per-key AccessDenied errors when every entry is denied
+[delete_objects_all_denied_is_200]
+ops = ["DeleteObjects", "PutObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+[delete_objects_version_entries_need_their_own_action]
+ops = ["DeleteObjects", "PutObject", "ListObjectVersions"]
+verified = false
+
+# unverified: anonymous DeleteObjects without any public grant for s3:DeleteObject* is refused as a whole before the body is read (403); under a grant each entry is decided on its own
+[anonymous_delete_objects]
+ops = ["DeleteObjects", "PutBucketPolicy", "DeletePublicAccessBlock", "PutObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+[copy_requires_read_on_source]
+ops = ["CopyObject", "PutBucketPolicy", "DeleteBucketPolicy", "GetObject", "HeadObject"]
+verified = false
+
+# unverified: copying the source's tags (tagging directive COPY, the default) of a tagged source also needs s3:GetObjectTagging (s3:GetObjectVersionTagging with a versionId) on the source; REPLACE and an untagged source do not
+[copy_of_tags_needs_tag_read_on_source]
+ops = ["CopyObject", "PutObject", "GetObjectTagging", "HeadObject"]
+verified = false
+
+# unverified: UploadPartCopy does not carry tags, so a tagged source needs no tag permission
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+[upload_part_copy_requires_read_on_source]
+ops = ["UploadPartCopy", "CreateMultipartUpload", "ListParts"]
+verified = false
+
+# unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to a copy source, decided on the source bucket
+[copy_of_missing_source_hides_absence]
+ops = ["CopyObject"]
+verified = false
+
 # unverified: GetCallerIdentity UserId and Arn per research 29 (root: the account id; role session: <role id>:<session>)
 [caller_identity_for_each_principal]
 ops = []
@@ -1640,6 +1681,7 @@ verified = false
 deviation = "sts-root-session: Mucket answers 403 AccessDenied to GetSessionToken signed with the root credentials; AWS issues a session of up to one hour with root permissions"
 
 # source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
+# unverified: PackedPolicySize is always 0 on Mucket (AWS reports a percentage of the packed limit); not asserted
 [assume_role_named_directly]
 ops = ["GetObject", "PutObject"]
 verified = false
@@ -1656,6 +1698,7 @@ verified = false
 deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, NotPrincipal with Allow, or a trust policy statement that is not an Allow of exactly the action sts:AssumeRole (Deny, NotAction, sts:*, *, sts:AssumeRoleWithWebIdentity and the other STS actions); it matches principals by name, does not check action names against the S3 action list, and treats a * principal in a trust policy like the account principal, so the caller also needs an identity policy allowing sts:AssumeRole on the role; AWS accepts and evaluates all of these"
 
 # source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
+# unverified: a session policy over 2,048 characters (whitespace between tokens not counted) answers 400 PackedPolicyTooLarge (AWS may answer ValidationError); an unknown role and an untrusted caller answer the identical 403 AccessDenied, before any role-specific DurationSeconds check; root is refused (research 27)
 [assume_role_refusals_and_limits]
 ops = []
 verified = false
@@ -1681,8 +1724,8 @@ verified = false
 ops = ["GetObject"]
 verified = false
 
-# unverified: PackedPolicySize is always 0 on Mucket (AWS reports a percentage of the packed limit); not asserted
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html
+# unverified: a URL presigned with another session's token answers 400 InvalidToken
 [presigned_url_with_temporary_credentials]
 ops = ["GetObject"]
 verified = false
@@ -1698,7 +1741,6 @@ ops = ["GetObject"]
 verified = false
 
 # unverified: deleting a user ends its GetSessionToken sessions at once with 403 InvalidAccessKeyId
-# unverified: a session policy over 2,048 characters (whitespace between tokens not counted) answers 400 PackedPolicyTooLarge (AWS may answer ValidationError); an unknown role and an untrusted caller answer the identical 403 AccessDenied, before any role-specific DurationSeconds check; root is refused (research 27)
 [session_ends_with_its_user_current_behavior]
 ops = ["GetObject"]
 verified = false
@@ -1714,4 +1756,3 @@ deviation = "expired-session-retention: Mucket forgets a temporary credential 7 
 ops = []
 verified = false
 deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request"
-# unverified: a URL presigned with another session's token answers 400 InvalidToken
