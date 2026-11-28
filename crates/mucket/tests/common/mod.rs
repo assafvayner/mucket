@@ -212,9 +212,13 @@ pub struct Mucket {
 
 impl Mucket {
     /// Adds `MUCKET_WEBSITE_ADDR=127.0.0.1:0` unless `vars` or the config file they name set the
-    /// website address, so two servers never compete for the default port.
+    /// website address, so two servers never compete for the default port. The API listens on
+    /// `MUCKET_API_ADDR` from `vars`, else on a free loopback port.
     pub fn spawn(logs: &Path, name: &str, mut vars: Vec<(&'static str, String)>) -> Mucket {
-        let addr = free_addr();
+        let addr = vars
+            .iter()
+            .find(|(var, _)| *var == "MUCKET_API_ADDR")
+            .map_or_else(free_addr, |(_, addr)| addr.parse().unwrap());
         let stdout = logs.join(format!("{name}.stdout"));
         let stderr = logs.join(format!("{name}.stderr"));
         let file_sets_website_addr = vars
