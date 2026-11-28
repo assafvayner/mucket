@@ -18,6 +18,7 @@ enum Op {
     PutBucketPolicy,
     DeleteBucketPolicy,
     GetBucketPolicyStatus,
+    GetBucketAcl,
     PutPublicAccessBlock,
     DeletePublicAccessBlock,
     CreateBucket,
@@ -155,6 +156,8 @@ fn rows() -> Vec<Row> {
         row(A, ListParts, r#""s3:PutObject""#, O, DENIED),
         row(A, AbortMultipartUpload, r#""s3:AbortMultipartUpload""#, O, (204, None)),
         row(A, AbortMultipartUpload, r#""s3:PutObject""#, O, DENIED),
+        row(A, GetBucketAcl, r#""s3:GetBucketAcl""#, B, (200, None)),
+        row(A, GetBucketAcl, r#""s3:GetBucketPolicy""#, B, DENIED),
     ]);
     rows
 }
@@ -256,6 +259,7 @@ fn request(t: &Target, creds: Option<&Creds>, ctx: &Ctx, op: Op) -> RawRequest {
         }
         Op::DeleteBucketPolicy => req(Method::DELETE, format!("/{b}?policy")),
         Op::GetBucketPolicyStatus => req(Method::GET, format!("/{b}?policyStatus")),
+        Op::GetBucketAcl => req(Method::GET, format!("/{b}?acl")),
         Op::PutPublicAccessBlock => {
             with_md5(req(Method::PUT, format!("/{b}?publicAccessBlock")), PAB_OFF)
         }
@@ -426,7 +430,7 @@ async fn fixture(t: &Target, row: &Row) -> Ctx {
 // s3:GetObjectVersion + s3:GetObjectVersionAttributes (the API page says "if the bucket is
 // versioned"); aws:SecureTransport is false over plain HTTP; NotPrincipal listing a user and the
 // account ARN exempts that user only; anonymous ListParts and AbortMultipartUpload need their own
-// actions, not s3:PutObject.
+// actions, not s3:PutObject; an anonymous stub read (GetBucketAcl) follows a "*" grant of its action.
 #[tokio::test]
 async fn authorization_matrix() {
     let t = case("authorization_matrix").await;

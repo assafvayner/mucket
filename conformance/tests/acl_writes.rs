@@ -89,12 +89,11 @@ async fn put_acl(
     for (name, value) in headers {
         req = req.header(name, value);
     }
-    if let Some(body) = body {
-        req = req
-            .header("content-md5", &content_md5(body))
-            .body(body.to_owned());
-    }
-    req.send().await
+    let body = body.unwrap_or_default();
+    req.header("content-md5", &content_md5(body))
+        .body(body.to_owned())
+        .send()
+        .await
 }
 
 async fn owner_id(t: &Target) -> String {
@@ -190,6 +189,25 @@ fn assert_not_supported(resp: &RawResponse, what: &str) {
 }
 
 #[track_caller]
+fn assert_code(resp: &RawResponse, code: &str, what: &str) {
+    assert_eq!(
+        resp.status,
+        StatusCode::BAD_REQUEST,
+        "{what}: {:?}",
+        resp.body
+    );
+    assert_eq!(resp.error_code().as_deref(), Some(code), "{what}");
+}
+
+/// Owner-only XML bodies the server must refuse for their form, not their grants.
+fn malformed_xml(owner: &str) -> String {
+    format!(
+        r#"<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><AccessControlList><Grant>{}<Permission>FULL_CONTROL</Permission></Grant></AccessControlList></AccessControlPolicy>"#,
+        grantee("CanonicalUser", &format!("<ID>{owner}</ID>"))
+    )
+}
+
+#[track_caller]
 fn assert_ok(resp: &RawResponse, what: &str) {
     assert!(
         resp.status.is_success(),
@@ -270,6 +288,7 @@ async fn object_writes_accept_owner_only_acls() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
+// unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument
 #[tokio::test]
 async fn object_writes_refuse_other_acls() {
     let t = case("object_writes_refuse_other_acls").await;
@@ -326,6 +345,12 @@ async fn object_writes_refuse_other_acls() {
     for (_, _, path) in &results {
         stored.push(head(&t, path).await);
     }
+    let unknown = raw
+        .request(Method::PUT, &format!("/{bucket}/unknown"))
+        .header("x-amz-acl", "bogus")
+        .body("x")
+        .send()
+        .await;
     let uploads = t
         .client
         .list_multipart_uploads()
@@ -340,10 +365,11 @@ async fn object_writes_refuse_other_acls() {
         assert_eq!(stored, StatusCode::NOT_FOUND, "{what} stored an object");
     }
     assert!(uploads.uploads().is_empty(), "{uploads:?}");
+    assert_code(&unknown, "InvalidArgument", "x-amz-acl: bogus");
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: CreateBucket with a canned ACL other than private or a grant header answers 400 AccessControlListNotSupported
+// unverified: every grant header (also one naming only the owner) is refused like a public canned ACL; an unknown canned ACL is 400 InvalidArgument
 #[tokio::test]
 async fn create_bucket_refuses_acls() {
     let t = case("create_bucket_refuses_acls").await;
@@ -370,6 +396,7 @@ async fn create_bucket_refuses_acls() {
         ("x-amz-grant-read-acp", GRANT_VALUE),
         ("x-amz-grant-write", GRANT_VALUE),
         ("x-amz-grant-write-acp", GRANT_VALUE),
+        ("x-amz-acl", "bogus"),
     ] {
         let name_ = random_bucket_name();
         let resp = raw
@@ -388,13 +415,29 @@ async fn create_bucket_refuses_acls() {
     assert_ok(&accepted, "x-amz-acl: private");
     assert_eq!(private_acl, Some(owner_full_control(&owner)));
     for (what, resp, exists) in &results {
-        assert_not_supported(resp, what);
+        let code = if what.ends_with("bogus") {
+            "InvalidArgument"
+        } else {
+            "InvalidBucketAclWithObjectOwnership"
+        };
+        assert_code(resp, code, what);
         assert_eq!(*exists, StatusCode::NOT_FOUND, "{what} created the bucket");
     }
+    let ownership = results
+        .iter()
+        .find(|(what, _, _)| what.starts_with("x-amz-acl: public-read"))
+        .map(|(_, resp, _)| resp.error_field("Message"));
+    assert_eq!(
+        ownership,
+        Some(Some(
+            "Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting"
+                .to_owned()
+        ))
+    );
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: x-amz-acl private and an AccessControlPolicy granting only the owner FULL_CONTROL answer 200 and change nothing; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported
+// unverified: x-amz-acl private and an AccessControlPolicy granting only the owner FULL_CONTROL answer 200 and change nothing; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also an object-only one) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest
 #[tokio::test]
 async fn put_bucket_acl_accepts_only_owner_full_control() {
     let t = case("put_bucket_acl_accepts_only_owner_full_control").await;
@@ -405,11 +448,19 @@ async fn put_bucket_acl_accepts_only_owner_full_control() {
     let canned = put_acl(&raw, &path, &[("x-amz-acl", "private")], None).await;
     let xml = put_acl(&raw, &path, &[], Some(&owner_only_xml(&owner))).await;
     let mut refused = Vec::new();
-    for acl in REJECTED_CANNED.iter().chain(&["bucket-owner-full-control"]) {
+    for acl in ["public-read", "public-read-write", "authenticated-read"] {
         refused.push((
             format!("x-amz-acl: {acl}"),
             put_acl(&raw, &path, &[("x-amz-acl", acl)], None).await,
         ));
+    }
+    let mut object_only = Vec::new();
+    for acl in [
+        "aws-exec-read",
+        "bucket-owner-read",
+        "bucket-owner-full-control",
+    ] {
+        object_only.push((acl, put_acl(&raw, &path, &[("x-amz-acl", acl)], None).await));
     }
     for header in GRANT_HEADERS.iter().chain(&["x-amz-grant-write"]) {
         refused.push((
@@ -424,6 +475,7 @@ async fn put_bucket_acl_accepts_only_owner_full_control() {
         ));
     }
     refused.push(("nothing".to_owned(), put_acl(&raw, &path, &[], None).await));
+    let other = form_errors(&raw, &path, &owner).await;
     let after = bucket_acl(&t, &bucket).await;
     t.destroy_bucket(&bucket).await;
 
@@ -432,11 +484,56 @@ async fn put_bucket_acl_accepts_only_owner_full_control() {
     for (what, resp) in &refused {
         assert_not_supported(resp, what);
     }
+    for (acl, resp) in &object_only {
+        assert_code(resp, "InvalidArgument", acl);
+    }
+    assert_form_errors(&other);
     assert_eq!(after, owner_full_control(&owner));
 }
 
+/// The requests refused for their form: `(expected code, what, response)`.
+async fn form_errors(
+    raw: &RawClient,
+    path: &str,
+    owner: &str,
+) -> Vec<(&'static str, &'static str, RawResponse)> {
+    let xml = owner_only_xml(owner);
+    vec![
+        (
+            "UnexpectedContent",
+            "canned ACL with a body",
+            put_acl(raw, path, &[("x-amz-acl", "private")], Some(&xml)).await,
+        ),
+        (
+            "MalformedACLError",
+            "body without Owner",
+            put_acl(raw, path, &[], Some(&malformed_xml(owner))).await,
+        ),
+        (
+            "InvalidArgument",
+            "unknown canned ACL",
+            put_acl(raw, path, &[("x-amz-acl", "bogus")], None).await,
+        ),
+        (
+            "InvalidRequest",
+            "no Content-MD5",
+            raw.request(Method::PUT, path)
+                .header("x-amz-acl", "private")
+                .send()
+                .await,
+        ),
+    ]
+}
+
+#[track_caller]
+fn assert_form_errors(results: &[(&str, &str, RawResponse)]) {
+    for (code, what, resp) in results {
+        assert_code(resp, code, what);
+    }
+}
+
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: PutObjectAcl with private, bucket-owner-full-control or an owner-only AccessControlPolicy answers 200 and changes nothing; it reads the object as HeadObject does (404 NoSuchKey, versionId)
+// unverified: PutObjectAcl with private, bucket-owner-full-control or an owner-only AccessControlPolicy answers 200 and changes nothing; it reads the object as HeadObject does (404 NoSuchKey, versionId); the form errors of PutBucketAcl apply
 #[tokio::test]
 async fn put_object_acl_accepts_only_owner_full_control() {
     let t = case("put_object_acl_accepts_only_owner_full_control").await;
@@ -493,6 +590,7 @@ async fn put_object_acl_accepts_only_owner_full_control() {
         None,
     )
     .await;
+    let other = form_errors(&raw, &path, &owner).await;
     let after = object_acl(&t, &bucket, "k").await;
     let body = conformance::get_body(&t, &bucket, "k").await;
     t.destroy_bucket(&bucket).await;
@@ -505,6 +603,7 @@ async fn put_object_acl_accepts_only_owner_full_control() {
     }
     assert_eq!(missing.status, StatusCode::NOT_FOUND, "{:?}", missing.body);
     assert_eq!(missing.error_code().as_deref(), Some("NoSuchKey"));
+    assert_form_errors(&other);
     assert_eq!(after, owner_full_control(&owner));
     assert_eq!(body, b"two");
 }

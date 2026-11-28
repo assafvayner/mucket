@@ -1805,9 +1805,9 @@ verified = false
 ops = ["CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
 verified = false
 
-# unverified: one allow row and one deny row per operation class and principal (IAM user, assumed-role session, anonymous through a bucket policy naming "*"); anonymous GetBucketPolicyStatus, Put/DeletePublicAccessBlock and object-version tagging follow a "*" grant (only the three bucket-policy actions answer 405 outside the account); GetObjectAttributes with a versionId needs s3:GetObjectVersion + s3:GetObjectVersionAttributes; aws:SecureTransport is false over plain HTTP; NotPrincipal listing a user and the account ARN exempts that user only; anonymous ListParts and AbortMultipartUpload need their own actions
+# unverified: one allow row and one deny row per operation class and principal (IAM user, assumed-role session, anonymous through a bucket policy naming "*"); anonymous GetBucketPolicyStatus, Put/DeletePublicAccessBlock and object-version tagging follow a "*" grant (only the three bucket-policy actions answer 405 outside the account); GetObjectAttributes with a versionId needs s3:GetObjectVersion + s3:GetObjectVersionAttributes; aws:SecureTransport is false over plain HTTP; NotPrincipal listing a user and the account ARN exempts that user only; anonymous ListParts and AbortMultipartUpload need their own actions; an anonymous stub read (GetBucketAcl) follows a "*" grant of its action
 [authorization_matrix]
-ops = ["PutBucketPolicy", "DeleteBucketPolicy", "GetBucketPolicyStatus", "GetBucketPolicy", "PutPublicAccessBlock", "DeletePublicAccessBlock", "GetPublicAccessBlock", "CreateBucket", "DeleteBucket", "HeadBucket", "PutObjectTagging", "DeleteObjectTagging", "GetObjectTagging", "GetObjectAttributes", "ListObjectsV2", "ListObjectVersions", "GetObject", "PutObject", "DeleteObject", "CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload", "ListMultipartUploads", "DeleteObjects", "CopyObject"]
+ops = ["PutBucketPolicy", "DeleteBucketPolicy", "GetBucketPolicyStatus", "GetBucketAcl", "GetBucketPolicy", "PutPublicAccessBlock", "DeletePublicAccessBlock", "GetPublicAccessBlock", "CreateBucket", "DeleteBucket", "HeadBucket", "PutObjectTagging", "DeleteObjectTagging", "GetObjectTagging", "GetObjectAttributes", "ListObjectsV2", "ListObjectVersions", "GetObject", "PutObject", "DeleteObject", "CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload", "ListMultipartUploads", "DeleteObjects", "CopyObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketCors.html
@@ -2365,24 +2365,25 @@ ops = ["PutObject", "CopyObject", "CreateMultipartUpload", "PostObject", "GetObj
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
+# unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument
 [object_writes_refuse_other_acls]
 ops = ["PutObject", "CopyObject", "CreateMultipartUpload", "PostObject", "HeadObject", "ListMultipartUploads"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-# unverified: CreateBucket with a canned ACL other than private or a grant header answers 400 AccessControlListNotSupported
+# unverified: every grant header (also one naming only the owner) is refused like a public canned ACL; an unknown canned ACL is 400 InvalidArgument
 [create_bucket_refuses_acls]
 ops = ["CreateBucket", "GetBucketAcl", "HeadBucket"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-# unverified: x-amz-acl private and an AccessControlPolicy granting only the owner FULL_CONTROL answer 200 and change nothing; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported
+# unverified: x-amz-acl private and an AccessControlPolicy granting only the owner FULL_CONTROL answer 200 and change nothing; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also an object-only one) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest
 [put_bucket_acl_accepts_only_owner_full_control]
 ops = ["PutBucketAcl", "GetBucketAcl"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-# unverified: PutObjectAcl with private, bucket-owner-full-control or an owner-only AccessControlPolicy answers 200 and changes nothing; it reads the object as HeadObject does (404 NoSuchKey, versionId)
+# unverified: PutObjectAcl with private, bucket-owner-full-control or an owner-only AccessControlPolicy answers 200 and changes nothing; it reads the object as HeadObject does (404 NoSuchKey, versionId); the form errors of PutBucketAcl apply
 [put_object_acl_accepts_only_owner_full_control]
 ops = ["PutObjectAcl", "GetObjectAcl", "GetObject"]
 verified = false
