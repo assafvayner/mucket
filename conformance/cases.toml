@@ -2040,7 +2040,7 @@ ops = ["CreateMultipartUpload"]
 verified = false
 deviation = "form-data-post-to-object: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 behavior unverified"
 
-# unverified: Mucket refuses a multipart/form-data POST to an object URL unread
+# unverified: Mucket refuses a multipart/form-data POST to an object URL unread; one to a bucket URL with a query (?delete) takes the form path, so a signed one is 400 InvalidArgument (only one auth mechanism)
 [form_data_post_to_object_url_current_behavior]
 ops = ["CreateMultipartUpload", "ListMultipartUploads"]
 verified = false

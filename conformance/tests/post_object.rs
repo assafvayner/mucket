@@ -1154,6 +1154,12 @@ async fn form_data_post_to_object_url_current_behavior() {
         .send()
         .await
         .unwrap();
+    let bucket_query = t
+        .raw()
+        .request(Method::POST, &format!("/{bucket}?delete"))
+        .header("content-type", "multipart/form-data; boundary=b")
+        .send()
+        .await;
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(
@@ -1164,6 +1170,12 @@ async fn form_data_post_to_object_url_current_behavior() {
         )
     );
     assert!(uploads.uploads().is_empty());
+    assert_eq!(status_and_code(&bucket_query), bad("InvalidArgument"));
+    assert!(
+        message(&bucket_query).starts_with("Only one auth mechanism allowed"),
+        "{}",
+        message(&bucket_query)
+    );
 }
 
 #[tokio::test]
