@@ -1925,6 +1925,9 @@ mod tests {
         call("PutObject").await.unwrap();
     }
 
+    // unverified: the GetObjectAttributes page words the versioned pair as "if the bucket is
+    // versioned"; Mucket asks for s3:GetObjectVersion + s3:GetObjectVersionAttributes when the
+    // request carries a versionId, as for every other versioned read.
     #[tokio::test]
     async fn get_object_attributes_needs_both_actions() {
         let f = fixture().await;

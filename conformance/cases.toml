@@ -1451,7 +1451,7 @@ verified = false
 [iam_subset_current_behavior]
 ops = []
 verified = false
-deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request"
+deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header"
 
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateAccessKey.html
 [access_key_lifecycle]
@@ -1552,7 +1552,7 @@ deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImple
 ops = ["GetObject"]
 verified = false
 
-# unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to HEAD of a part, GetObjectAttributes, the three object-tagging operations and a missing version
+# unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to HEAD of a part, GetObjectAttributes, the three object-tagging operations and a missing version; s3:ListBucket is decided without s3:prefix, so a caller whose ListBucket grant is conditioned on a prefix gets 403 for a missing key under that prefix
 [missing_key_hidden_on_every_read]
 ops = ["GetObject", "HeadObject", "GetObjectAttributes", "GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutBucketPolicy", "PutBucketVersioning", "DeleteObject"]
 verified = false
@@ -1782,8 +1782,30 @@ ops = ["GetObject"]
 verified = false
 deviation = "expired-session-retention: Mucket forgets a temporary credential 7 days after it expired and then answers 403 InvalidAccessKeyId; AWS keeps answering 400 ExpiredToken"
 
+# source: https://docs.aws.amazon.com/IAM/latest/UserGuide/create-signed-request.html
+[presigned_sts_request]
+ops = []
+verified = false
+deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header"
+
+[presigned_sts_request_current_behavior]
+ops = []
+verified = false
+deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header"
+
 # unverified: STS actions other than GetCallerIdentity, GetSessionToken and AssumeRole, and their parameters outside the subset, answer 501 NotImplemented (Decision 8)
 [sts_subset_current_behavior]
 ops = []
 verified = false
-deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request"
+deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html
+[multipart_initiator]
+ops = ["CreateMultipartUpload", "ListParts", "ListMultipartUploads", "AbortMultipartUpload"]
+verified = false
+deviation = "multipart-initiator-is-owner: Mucket reports the bucket owner as the Initiator of every multipart upload in ListParts and ListMultipartUploads; S3 reports the principal that created the upload (an IAM user's or assumed role's ARN as its ID)"
+
+[multipart_initiator_current_behavior]
+ops = ["CreateMultipartUpload", "ListParts", "ListMultipartUploads", "AbortMultipartUpload"]
+verified = false
+deviation = "multipart-initiator-is-owner: Mucket reports the bucket owner as the Initiator of every multipart upload in ListParts and ListMultipartUploads; S3 reports the principal that created the upload (an IAM user's or assumed role's ARN as its ID)"

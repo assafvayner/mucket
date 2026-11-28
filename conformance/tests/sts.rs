@@ -1211,3 +1211,56 @@ async fn sts_subset_current_behavior() {
         assert!(namespace, "{what}: {body:?}");
     }
 }
+
+async fn presigned_get_caller_identity(t: &Target) -> RawResponse {
+    t.raw_sts()
+        .request(
+            Method::GET,
+            &format!("/?Action=GetCallerIdentity&Version={STS_VERSION}"),
+        )
+        .presigned()
+        .send()
+        .await
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/UserGuide/create-signed-request.html
+#[tokio::test]
+async fn presigned_sts_request() {
+    let t = case("presigned_sts_request").await;
+    if !t.is_aws {
+        return;
+    }
+    let resp = presigned_get_caller_identity(&t).await;
+    assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(body.contains("<GetCallerIdentityResponse"), "{body}");
+}
+
+// Mucket only: deviation iam-sts-subset.
+#[tokio::test]
+async fn presigned_sts_request_current_behavior() {
+    let t = case("presigned_sts_request_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    let resp = presigned_get_caller_identity(&t).await;
+    let as_s3 = t
+        .raw_sts()
+        .request(
+            Method::GET,
+            &format!("/?Action=GetCallerIdentity&Version={STS_VERSION}"),
+        )
+        .payload_hash("UNSIGNED-PAYLOAD")
+        .presigned()
+        .send()
+        .await;
+
+    // s3s verifies a presigned URL as S3 does, over UNSIGNED-PAYLOAD, not the empty-body hash
+    // STS clients sign.
+    assert_eq!(resp.status, StatusCode::FORBIDDEN, "{:?}", resp.body);
+    assert_eq!(resp.error_code().as_deref(), Some("SignatureDoesNotMatch"));
+    assert!(resp.query_error().is_none(), "{:?}", resp.body);
+    assert_eq!(as_s3.status, StatusCode::FORBIDDEN, "{:?}", as_s3.body);
+    assert_eq!(as_s3.error_code().as_deref(), Some("AccessDenied"));
+    assert!(as_s3.query_error().is_none(), "{:?}", as_s3.body);
+}

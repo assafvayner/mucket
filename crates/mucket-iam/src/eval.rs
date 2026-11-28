@@ -1844,6 +1844,8 @@ mod tests {
     }
 
     // unverified (controller ruling): `NotPrincipal` exempts a session only by its session ARN.
+    // unverified: AWS documents that the account ARN must be listed too for a user or session to
+    // be exempt; Mucket exempts a user or session whose own ARN alone is listed.
     #[test]
     fn not_principal_matches_exactly() {
         let deny_except = |principal: &str| {

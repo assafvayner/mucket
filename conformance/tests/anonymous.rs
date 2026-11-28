@@ -602,7 +602,7 @@ async fn missing_reads(
     ]
 }
 
-// unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to HEAD of a part, GetObjectAttributes, the three object-tagging operations and a missing version
+// unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to HEAD of a part, GetObjectAttributes, the three object-tagging operations and a missing version; s3:ListBucket is decided without s3:prefix, so a caller whose ListBucket grant is conditioned on a prefix gets 403 for a missing key under that prefix
 #[tokio::test]
 async fn missing_key_hidden_on_every_read() {
     let t = case("missing_key_hidden_on_every_read").await;

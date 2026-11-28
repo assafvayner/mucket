@@ -2148,3 +2148,103 @@ async fn copy_of_missing_source_hides_absence() {
     assert!(sdk_denied(&hidden), "without s3:ListBucket: {hidden:?}");
     assert_eq!(shown, Err((Some(404), Some("NoSuchKey".to_owned()))));
 }
+
+/// `Initiator` and `Owner` IDs of the upload a user creates, as ListParts and
+/// ListMultipartUploads report them to root.
+async fn initiator_of_user_upload(t: &Target) -> (String, [(Option<String>, Option<String>); 2]) {
+    let bucket = t.fresh_bucket().await;
+    let user = t.fresh_user().await;
+    t.put_user_policy(
+        &user.name,
+        &allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{bucket}/*")),
+    )
+    .await;
+    let s3 = t.s3_as(&user.creds);
+    let upload = settled(
+        t,
+        || async {
+            s3_outcome(
+                s3.create_multipart_upload()
+                    .bucket(&bucket)
+                    .key("mp")
+                    .send()
+                    .await,
+            )
+        },
+        Result::is_ok,
+    )
+    .await
+    .expect("CreateMultipartUpload as the user")
+    .upload_id()
+    .unwrap()
+    .to_owned();
+    let parts = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("mp")
+        .upload_id(&upload)
+        .send()
+        .await
+        .unwrap();
+    let uploads = t
+        .client
+        .list_multipart_uploads()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
+    let listed = uploads
+        .uploads()
+        .iter()
+        .find(|u| u.upload_id() == Some(upload.as_str()))
+        .expect("upload listed")
+        .clone();
+    t.client
+        .abort_multipart_upload()
+        .bucket(&bucket)
+        .key("mp")
+        .upload_id(&upload)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+    t.destroy_user(&user.name).await;
+    let id = |p: Option<&aws_sdk_s3::types::Initiator>| p.and_then(|p| p.id()).map(str::to_owned);
+    let owner = |p: Option<&aws_sdk_s3::types::Owner>| p.and_then(|p| p.id()).map(str::to_owned);
+    (
+        user.name,
+        [
+            (id(parts.initiator()), owner(parts.owner())),
+            (id(listed.initiator()), owner(listed.owner())),
+        ],
+    )
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html
+#[tokio::test]
+async fn multipart_initiator() {
+    let t = case("multipart_initiator").await;
+    if !t.is_aws {
+        return;
+    }
+    let (name, reported) = initiator_of_user_upload(&t).await;
+    let arn = user_arn(&t, &name);
+    for (initiator, _) in reported {
+        assert_eq!(initiator.as_deref(), Some(arn.as_str()));
+    }
+}
+
+// Mucket only: deviation multipart-initiator-is-owner.
+#[tokio::test]
+async fn multipart_initiator_current_behavior() {
+    let t = case("multipart_initiator_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    let (_, reported) = initiator_of_user_upload(&t).await;
+    for (initiator, owner) in reported {
+        assert!(initiator.is_some());
+        assert_eq!(initiator, owner);
+    }
+}

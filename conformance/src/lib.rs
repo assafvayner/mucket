@@ -19,8 +19,8 @@ use aws_sdk_s3::types::{
     CreateBucketConfiguration, VersioningConfiguration,
 };
 use aws_sigv4::http_request::{
-    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
-    UriPathNormalizationMode, sign,
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation,
+    SigningSettings, UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
 use bytes::Bytes;
@@ -973,6 +973,7 @@ pub struct RawRequest {
     time: Option<SystemTime>,
     payload_hash: Option<String>,
     region: Option<String>,
+    presigned: bool,
 }
 
 impl RawClient {
@@ -999,6 +1000,7 @@ impl RawClient {
             time: None,
             payload_hash: None,
             region: None,
+            presigned: false,
         }
     }
 }
@@ -1045,6 +1047,13 @@ impl RawRequest {
     /// Signs with this region in the credential scope instead of the target's.
     pub fn sign_region(mut self, region: &str) -> Self {
         self.region = Some(region.to_owned());
+        self
+    }
+
+    /// Signs in the query string (`X-Amz-Signature`, 15 minutes) instead of the `Authorization`
+    /// header.
+    pub fn presigned(mut self) -> Self {
+        self.presigned = true;
         self
     }
 
@@ -1151,6 +1160,10 @@ impl RawRequest {
             PayloadChecksumKind::NoHeader
         };
         settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+        if self.presigned {
+            settings.signature_location = SignatureLocation::QueryParams;
+            settings.expires_in = Some(Duration::from_secs(900));
+        }
         let params = v4::SigningParams::builder()
             .identity(&identity)
             .region(self.region.as_deref().unwrap_or(&self.client.region))
