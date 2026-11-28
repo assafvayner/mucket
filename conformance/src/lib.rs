@@ -34,6 +34,7 @@ use serde::Deserialize;
 use tempfile::TempDir;
 
 pub mod deviations;
+pub mod sweep;
 
 pub const CASES_TOML: &str = include_str!("../cases.toml");
 const TEST_ACCESS_KEY: &str = "muckettestkey";
@@ -341,7 +342,7 @@ impl Target {
         }
     }
 
-    async fn aws() -> Target {
+    pub async fn aws() -> Target {
         let shared = aws_config::load_defaults(BehaviorVersion::latest()).await;
         let region = shared
             .region()

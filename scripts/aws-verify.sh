@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Runs the conformance suite against real AWS S3, IAM and STS. OWNER-RUN: agents and CI never
+# execute this script (it spends money in an AWS account). Verified by agents with `bash -n` only.
+# Runbook (account, permissions, cost, cleanup): docs/aws-verification.md.
+#
+# Usage:
+#   CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 scripts/aws-verify.sh --i-accept-the-cost [ARGS...]
+#
+# ARGS are passed to every test binary after `--` (the continuation command printed at the end
+# uses them for `--exact --skip <case>`).
+#
+# Environment:
+#   CONFORMANCE_TARGET   must be aws
+#   AWS_REGION           required; credentials from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or
+#                        AWS_PROFILE (an IAM user's long-term keys, see the runbook)
+#   CONFORMANCE_SLOW     1 adds the session-expiry cases (a 15-minute sleep each); run it as a
+#                        separate invocation
+#   CONFORMANCE_WEBSITE_SUFFIX  overrides the website endpoint suffix of the region
+#   MAX_MINUTES          time box of the test run (default 30); the test binaries run one at a
+#                        time in value order, so the box cuts the least valuable last
+#
+# Output: dist/aws-verify/<UTC>.log (full cargo output), then the passed, failed and not-run
+# cases, the cases to review by hand (their test mentions is_aws or expire_session, so a pass
+# may be an early return), the command that continues with what did not pass, and an aws_sweep
+# dry run.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MAX_MINUTES="${MAX_MINUTES:-30}"
+ORDER=(objects get_semantics list_v2 list_v1 multipart multipart_checksums copy checksums
+    conditional_writes tagging versioning list_versions delete_objects attributes storage_class
+    buckets auth)
+
+die() { echo "aws-verify: $*" >&2; exit 2; }
+
+[[ "${1:-}" == "--i-accept-the-cost" ]] || die "refusing to start: the first argument must be --i-accept-the-cost (this run is billed to your AWS account)"
+shift
+[[ "${CONFORMANCE_TARGET:-}" == "aws" ]] || die "refusing to start: CONFORMANCE_TARGET must be aws"
+[[ -n "${AWS_REGION:-}" ]] || die "refusing to start: AWS_REGION must be set"
+for tool in aws cargo timeout tee; do
+    command -v "${tool}" >/dev/null || die "${tool} not found in PATH"
+done
+export CONFORMANCE_TARGET AWS_REGION
+
+cd "${ROOT}"
+account="$(aws sts get-caller-identity --query Account --output text)"
+echo "account ${account} region ${AWS_REGION}"
+
+binaries=("${ORDER[@]}")
+for file in conformance/tests/*.rs; do
+    name="$(basename "${file}" .rs)"
+    [[ " ${ORDER[*]} " == *" ${name} "* ]] || binaries+=("${name}")
+done
+for name in "${ORDER[@]}"; do
+    [[ -f "conformance/tests/${name}.rs" ]] || die "conformance/tests/${name}.rs does not exist"
+done
+tests=()
+for name in "${binaries[@]}"; do tests+=(--test "${name}"); done
+
+mkdir -p dist/aws-verify
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+LOG="dist/aws-verify/${stamp}.log"
+echo "log ${LOG}"
+
+echo "building the test binaries (outside the time box)"
+cargo test -p conformance --no-run "${tests[@]}" 2>&1 | tee -a "${LOG}" >/dev/null
+
+deadline=$(($(date +%s) + MAX_MINUTES * 60))
+incomplete=""
+for name in "${binaries[@]}"; do
+    left=$((deadline - $(date +%s)))
+    if ((left <= 0)); then
+        incomplete="${name}"
+        break
+    fi
+    echo "=== ${name} (${left} s left)" | tee -a "${LOG}"
+    status=0
+    timeout "${left}" cargo test -p conformance --no-fail-fast --test "${name}" -- --test-threads 4 "$@" \
+        2>&1 | tee -a "${LOG}" || status=$?
+    if ((status == 124)); then
+        incomplete="${name}"
+        break
+    fi
+done
+
+cases="$(sed -n 's/^\[\([a-z0-9_]*\)\]$/\1/p' conformance/cases.toml | sort -u)"
+passed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. ok$/\1/p' "${LOG}" | sort -u)"
+failed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. FAILED$/\1/p' "${LOG}" | sort -u)"
+not_run="$(comm -23 <(echo "${cases}") <(printf '%s\n%s\n' "${passed}" "${failed}" | sort -u) | sed '/^$/d')"
+review="$(awk '
+    /^(async )?fn [a-z0-9_]+/ { match($0, /fn [a-z0-9_]+/); f = substr($0, RSTART + 3, RLENGTH - 3) }
+    /is_aws|expire_session/ && f != "" { print f }
+' conformance/tests/*.rs | sort -u | comm -12 - <(echo "${cases}"))"
+
+count() { sed '/^$/d' <<<"$1" | wc -l | tr -d ' '; }
+section() {
+    echo
+    echo "## $1 ($(count "$2"))"
+    [[ -z "$2" ]] || sed 's/^/  /' <<<"$2"
+}
+section "passed" "${passed}"
+section "failed" "${failed}"
+section "not run" "${not_run}"
+section "review by hand before marking verified (test mentions is_aws or expire_session)" "${review}"
+
+echo
+if [[ -n "${incomplete}" ]]; then
+    echo "INCOMPLETE: the ${MAX_MINUTES}-minute box ended in ${incomplete}"
+fi
+skip_file="dist/aws-verify/${stamp}.skip"
+sed '/^$/d; s/^/--skip /' <<<"${passed}" | tr '\n' ' ' >"${skip_file}"
+echo "continue with what did not pass:"
+echo "  CONFORMANCE_TARGET=aws AWS_REGION=${AWS_REGION} scripts/aws-verify.sh --i-accept-the-cost --exact \$(cat ${skip_file})"
+
+echo
+echo "aws_sweep dry run:"
+cargo run --quiet -p conformance --example aws_sweep || echo "aws_sweep failed (exit $?)"
+
+[[ -z "${failed}" && -z "${incomplete}" ]]

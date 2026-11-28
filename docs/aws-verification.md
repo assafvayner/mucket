@@ -1,0 +1,126 @@
+# AWS verification runbook
+
+## 1. What this is
+
+The conformance suite in `conformance/` runs unchanged against in-process Mucket and against real AWS S3, IAM and STS (spec §12). Every expectation in it was written from AWS documentation, recorded third-party observations or prior knowledge: no case is trusted before it has passed here, and every case in `conformance/cases.toml` is still `verified = false`. Plan 6 delivered this runbook, `scripts/aws-verify.sh` and the `aws_sweep` cleanup tool without making a single AWS call; the first run is the owner's.
+
+## 2. Account
+
+Use a sandbox account that holds nothing else of value. Two hard requirements; without them the cases named stay unverified:
+
+- **(a) Long-term access keys of an IAM *user*.** `GetSessionToken` must be called with an IAM user's long-term credentials; it cannot be called with a role session or an SSO session, and temporary credentials can call no STS API but `AssumeRole` and `GetCallerIdentity` (AWS behaviour research 27). With a role or SSO session, the session cases of `sts.rs` (and `post_with_temporary_credentials` in `post_object.rs`) cannot pass and stay unverified.
+- **(b) Account-level Block Public Access with `BlockPublicPolicy` and `RestrictPublicBuckets` off (or absent).** The suite turns Block Public Access off per test bucket, which the account-level setting overrides. With either flag on, `anonymous.rs`, `website.rs` and the public-policy cases of `bucket_policy.rs` and `post_object.rs` cannot pass. An organization SCP that denies `s3:PutBucketPublicAccessBlock` or `s3:PutBucketPolicy` has the same effect.
+
+## 3. Permissions
+
+The complete identity policy of the IAM user that runs the suite. It reaches only resources whose names have the suite's shapes (`mucket-` buckets, `mucket-u-` users, `mucket-r-` roles), plus the account-wide listings and STS calls that cannot be scoped:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TestBuckets",
+      "Effect": "Allow",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::mucket-*", "arn:aws:s3:::mucket-*/*"]
+    },
+    {
+      "Sid": "ListBuckets",
+      "Effect": "Allow",
+      "Action": "s3:ListAllMyBuckets",
+      "Resource": "*"
+    },
+    {
+      "Sid": "TestUsersAndRoles",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateUser",
+        "iam:GetUser",
+        "iam:DeleteUser",
+        "iam:ListUsers",
+        "iam:CreateAccessKey",
+        "iam:DeleteAccessKey",
+        "iam:ListAccessKeys",
+        "iam:PutUserPolicy",
+        "iam:GetUserPolicy",
+        "iam:DeleteUserPolicy",
+        "iam:ListUserPolicies",
+        "iam:CreateRole",
+        "iam:GetRole",
+        "iam:DeleteRole",
+        "iam:ListRoles",
+        "iam:PutRolePolicy",
+        "iam:GetRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:ListRolePolicies"
+      ],
+      "Resource": ["arn:aws:iam::*:user/mucket-u-*", "arn:aws:iam::*:role/mucket-r-*"]
+    },
+    {
+      "Sid": "AccountWide",
+      "Effect": "Allow",
+      "Action": ["iam:ListUsers", "iam:ListRoles", "sts:GetCallerIdentity", "sts:GetSessionToken"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "AssumeTestRoles",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::*:role/mucket-r-*"
+    }
+  ]
+}
+```
+
+The users and roles the suite creates get their own inline policies from the tests; they never need more than the runner has. S3-only credentials (spec §12) leave the IAM, STS, website and anonymous cases unverified: `iam.rs`, `sts.rs`, `authz.rs`, `authorization_matrix.rs` and every other case that calls `fresh_user` or `fresh_role` fail at their first IAM call, and without `s3:PutBucketPublicAccessBlock` / `s3:DeleteBucketPublicAccessBlock` on the test buckets `anonymous.rs`, `website.rs` and the public-policy cases cannot pass.
+
+## 4. Environment
+
+| Variable | Value |
+|---|---|
+| `CONFORMANCE_TARGET` | `aws` (required; `mucket` or unset runs the in-process server) |
+| `AWS_REGION` | required. Recommended `us-east-1`: the suite's location and website-host expectations were written for it; any region works |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, or `AWS_PROFILE` | the IAM user's long-term keys (section 2 a); no `AWS_SESSION_TOKEN` |
+| `CONFORMANCE_SLOW` | `1` adds the expiry cases (`expire_session` waits until the session answers `ExpiredToken`: one 15-minute sleep). Run it as a second invocation so the 30-minute box holds |
+| `CONFORMANCE_WEBSITE_SUFFIX` | overrides the website endpoint suffix (default derived from the region: `s3-website-<region>.amazonaws.com` or `s3-website.<region>.amazonaws.com`) |
+| `MAX_MINUTES` | time box of `scripts/aws-verify.sh` (default `30`) |
+
+## 5. Run
+
+```bash
+CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 scripts/aws-verify.sh --i-accept-the-cost
+```
+
+The script refuses to start without `CONFORMANCE_TARGET=aws`, `AWS_REGION` and `--i-accept-the-cost` as its first argument, prints the account id the harness will use, builds the test binaries, then runs `cargo test -p conformance --no-fail-fast --test <binary> -- --test-threads 4` one binary at a time under a 30-minute box (`MAX_MINUTES`), in value order: `objects get_semantics list_v2 list_v1 multipart multipart_checksums copy checksums conditional_writes tagging versioning list_versions delete_objects attributes storage_class buckets auth`, then every other file under `conformance/tests/` alphabetically, so the box cuts the least valuable last. The output goes to `dist/aws-verify/<UTC>.log`. Afterwards it prints the passed, failed and not-run cases, the cases whose test mentions `is_aws` or `expire_session` (section 8), and an `aws_sweep` dry run.
+
+A run cut by the box says `INCOMPLETE`. A second run continues with `-- --exact --skip <case>` of everything that passed; the script prints that command (the skip list is written next to the log). The expiry cases run in their own invocation with `CONFORMANCE_SLOW=1`, for example `CONFORMANCE_SLOW=1 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance --test sts --test post_object -- --exact expired_session_is_refused_everywhere presigned_url_dies_with_session post_with_temporary_credentials`.
+
+## 6. Cost
+
+An estimate, with its arithmetic:
+
+- Requests: 484 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 14,520 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.07 USD.
+- Storage: the largest case writes tens of MiB for minutes: < 0.01 USD.
+- Transfer out: < 1 GiB: < 0.10 USD.
+- IAM and STS: free.
+
+Expected total: under 1 USD per full run. The only open-ended cost is leaked buckets (section 7).
+
+## 7. Cleanup
+
+Every test destroys its bucket, users and roles before asserting, so a failing assertion leaks nothing; a panic before that point (a failed setup call, a timeout of the box) leaks them. The sweeper lists and removes what was leaked:
+
+```bash
+CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo run -p conformance --example aws_sweep              # dry run
+CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo run -p conformance --example aws_sweep -- --delete
+```
+
+It touches only names of the three exact shapes (`mucket-` + 20 lowercase hex digits, `mucket-u-` + 12, `mucket-r-` + 12) that are older than one hour (`--min-age`, default `1h`), so a running suite is never swept; a dry run prints `dry run: <n> resources would be deleted`. Deleting goes through the harness's own `destroy_bucket`, `destroy_role` and `destroy_user` (objects, versions and uploads first; policies and access keys first).
+
+## 8. After the run (Plan 7)
+
+- A case flips to `verified = true` only when it ran its assertions on AWS and passed: not a Mucket-only case (`if t.is_aws { return; }`), not a case that returned early on AWS (an `expire_session` case without `CONFORMANCE_SLOW=1`). The script lists the candidates to check by hand.
+- A failing case is a wrong expectation or a wrong server: fix both, in that order — first the expectation from what AWS answered, then the server behind it.
+- `DEVIATIONS.md` is regenerated (`cargo run -p conformance --example deviations`) and its counts move.
+- `no_case_is_marked_verified_yet` is replaced by a test tied to a committed record of the run.

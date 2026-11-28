@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use conformance::deviations;
 use mucket_s3::{OP_TABLE, Support};
@@ -268,5 +269,128 @@ fn s3_tests_expected_failures_file_is_well_formed() {
                 "{line:?}: docs/notes.md has no \"## s3-tests: {anchor}\""
             );
         }
+    }
+}
+
+fn read_repo_file(path: &str) -> String {
+    let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path);
+    std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {e}", full.display()))
+}
+
+fn conformance_variables(text: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("CONFORMANCE_") {
+        let tail = &rest[at..];
+        let len = tail
+            .char_indices()
+            .find(|(_, c)| !(c.is_ascii_uppercase() || *c == '_'))
+            .map_or(tail.len(), |(i, _)| i);
+        let name = tail[..len].trim_end_matches('_');
+        if name.len() > "CONFORMANCE_".len() {
+            found.insert(name.to_owned());
+        }
+        rest = &tail[len.max(1)..];
+    }
+    found
+}
+
+#[test]
+fn runbook_documents_every_conformance_variable() {
+    let runbook = read_repo_file("docs/aws-verification.md");
+    let mut used = BTreeSet::new();
+    for dir in ["conformance/src", "conformance/tests"] {
+        let full = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(dir);
+        for entry in std::fs::read_dir(&full).unwrap_or_else(|e| panic!("{dir}: {e}")) {
+            let path = entry.expect("directory entry").path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                used.extend(conformance_variables(&text));
+            }
+        }
+    }
+    assert!(used.contains("CONFORMANCE_TARGET"), "{used:?}");
+    for name in used {
+        assert!(
+            runbook.contains(&name),
+            "docs/aws-verification.md does not document {name}"
+        );
+    }
+}
+
+fn spec_iam_actions() -> BTreeSet<String> {
+    let spec = read_repo_file("docs/superpowers/specs/2026-11-27-mucket-design.md");
+    let (_, section) = spec
+        .split_once("### IAM API subset")
+        .expect("spec has an IAM API subset section");
+    let line = section
+        .lines()
+        .find(|l| l.starts_with("`CreateUser`"))
+        .expect("spec lists the IAM actions");
+    let actions: BTreeSet<String> = line
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(|a| format!("iam:{a}"))
+        .collect();
+    assert_eq!(actions.len(), 19, "{actions:?}");
+    actions
+}
+
+fn as_strings(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::String(s) => vec![s.clone()],
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|v| v.as_str().expect("a string").to_owned())
+            .collect(),
+        other => panic!("not a string or a list: {other}"),
+    }
+}
+
+#[test]
+fn runbook_policy_is_json_and_scoped() {
+    let runbook = read_repo_file("docs/aws-verification.md");
+    let (_, after) = runbook
+        .split_once("```json\n")
+        .expect("the runbook has a json block");
+    let (block, _) = after.split_once("\n```").expect("the json block is closed");
+    let policy: serde_json::Value = serde_json::from_str(block).expect("the policy is JSON");
+    let global: BTreeSet<&str> = [
+        "s3:ListAllMyBuckets",
+        "iam:ListUsers",
+        "iam:ListRoles",
+        "sts:GetCallerIdentity",
+        "sts:GetSessionToken",
+    ]
+    .into();
+    let scoped = [
+        "arn:aws:s3:::mucket-",
+        "arn:aws:iam::*:user/mucket-u-",
+        "arn:aws:iam::*:role/mucket-r-",
+    ];
+    let mut actions = BTreeSet::new();
+    let statements = policy["Statement"].as_array().expect("Statement is a list");
+    assert!(!statements.is_empty());
+    for statement in statements {
+        assert_eq!(statement["Effect"], "Allow", "{statement}");
+        let these = as_strings(&statement["Action"]);
+        for resource in as_strings(&statement["Resource"]) {
+            if resource == "*" {
+                for action in &these {
+                    assert!(global.contains(action.as_str()), "{action} on *");
+                }
+            } else {
+                assert!(
+                    scoped.iter().any(|p| resource.starts_with(p)),
+                    "{resource} is not scoped to test resources"
+                );
+            }
+        }
+        actions.extend(these);
+    }
+    for action in spec_iam_actions() {
+        assert!(actions.contains(&action), "{action} is missing");
     }
 }
