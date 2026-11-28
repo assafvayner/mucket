@@ -17,7 +17,9 @@ CREATE TABLE buckets (
     CHECK (versioning IN ('unversioned', 'enabled', 'suspended')),
   tags TEXT,
   policy TEXT,
-  public_access_block INTEGER
+  public_access_block INTEGER,
+  cors TEXT,
+  website TEXT
 );
 CREATE TABLE versions (
   bucket_id INTEGER NOT NULL REFERENCES buckets(id),

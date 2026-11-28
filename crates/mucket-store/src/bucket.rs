@@ -350,6 +350,84 @@ impl Store {
         Ok(())
     }
 
+    pub async fn bucket_cors(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let name = name.to_owned();
+        self.inner
+            .db
+            .read(move |conn| {
+                conn.query_row("SELECT cors FROM buckets WHERE name = ?1", [&name], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or(StoreError::NoSuchBucket)
+            })
+            .await
+    }
+
+    pub async fn set_bucket_cors(
+        &self,
+        bucket: &Bucket,
+        cors: Option<String>,
+    ) -> Result<(), StoreError> {
+        let present = cors.is_some();
+        self.set_config_column(bucket, "cors", cors).await?;
+        tracing::info!(bucket = %bucket.name, present, "bucket cors set");
+        Ok(())
+    }
+
+    pub async fn bucket_website(&self, bucket: &Bucket) -> Result<Option<String>, StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        self.inner
+            .db
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT website FROM buckets WHERE id = ?1 AND uuid = ?2",
+                    params![bucket_id, uuid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::NoSuchBucket)
+            })
+            .await
+    }
+
+    pub async fn set_bucket_website(
+        &self,
+        bucket: &Bucket,
+        website: Option<String>,
+    ) -> Result<(), StoreError> {
+        let present = website.is_some();
+        self.set_config_column(bucket, "website", website).await?;
+        tracing::info!(bucket = %bucket.name, present, "bucket website set");
+        Ok(())
+    }
+
+    async fn set_config_column(
+        &self,
+        bucket: &Bucket,
+        column: &'static str,
+        document: Option<String>,
+    ) -> Result<(), StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        self.inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let updated = tx.execute(
+                    &format!("UPDATE buckets SET {column} = ?3 WHERE id = ?1 AND uuid = ?2"),
+                    params![bucket_id, uuid, document],
+                )?;
+                if updated == 0 {
+                    return Err(StoreError::NoSuchBucket);
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn set_bucket_versioning(
         &self,
         bucket: &Bucket,

@@ -298,3 +298,104 @@ async fn bucket_policy_and_public_access_block_columns() {
         Some(doc)
     );
 }
+
+#[tokio::test]
+async fn cors_and_website_documents_round_trip() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("b").await.unwrap();
+    assert_eq!(s.bucket_cors("b").await.unwrap(), None);
+    assert_eq!(s.bucket_website(&b).await.unwrap(), None);
+
+    let cors = r#"{"rules":[]}"#.to_owned();
+    s.set_bucket_cors(&b, Some(cors.clone())).await.unwrap();
+    assert_eq!(s.bucket_cors("b").await.unwrap(), Some(cors.clone()));
+    assert_eq!(s.bucket_website(&b).await.unwrap(), None);
+
+    s.set_bucket_website(&b, Some("w".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(s.bucket_website(&b).await.unwrap().as_deref(), Some("w"));
+    assert_eq!(s.bucket_cors("b").await.unwrap(), Some(cors));
+
+    s.set_bucket_cors(&b, None).await.unwrap();
+    assert_eq!(s.bucket_cors("b").await.unwrap(), None);
+    assert_eq!(s.bucket_website(&b).await.unwrap().as_deref(), Some("w"));
+    s.set_bucket_website(&b, None).await.unwrap();
+    assert_eq!(s.bucket_website(&b).await.unwrap(), None);
+
+    let big = "x".repeat(200_000);
+    s.set_bucket_cors(&b, Some(big.clone())).await.unwrap();
+    s.set_bucket_website(&b, Some(big.clone())).await.unwrap();
+    assert_eq!(s.bucket_cors("b").await.unwrap().as_ref(), Some(&big));
+    assert_eq!(s.bucket_website(&b).await.unwrap(), Some(big));
+}
+
+#[tokio::test]
+async fn config_accessors_check_the_bucket() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    assert!(matches!(
+        s.bucket_cors("nope").await,
+        Err(StoreError::NoSuchBucket)
+    ));
+
+    let old = s.create_bucket("b").await.unwrap();
+    s.set_bucket_cors(&old, Some("c".to_owned())).await.unwrap();
+    s.set_bucket_website(&old, Some("w".to_owned()))
+        .await
+        .unwrap();
+    s.delete_bucket("b").await.unwrap();
+    assert!(matches!(
+        s.bucket_cors("b").await,
+        Err(StoreError::NoSuchBucket)
+    ));
+    let new = s.create_bucket("b").await.unwrap();
+
+    assert!(matches!(
+        s.set_bucket_cors(&old, Some("c2".to_owned())).await,
+        Err(StoreError::NoSuchBucket)
+    ));
+    assert!(matches!(
+        s.set_bucket_website(&old, Some("w2".to_owned())).await,
+        Err(StoreError::NoSuchBucket)
+    ));
+    assert!(matches!(
+        s.bucket_website(&old).await,
+        Err(StoreError::NoSuchBucket)
+    ));
+    assert_eq!(s.bucket_cors("b").await.unwrap(), None);
+    assert_eq!(s.bucket_website(&new).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn reopen_preserves_bucket_configs() {
+    let d = tempfile::tempdir().unwrap();
+    let cors = r#"{"rules":[{"origins":["*"]}]}"#;
+    let website = r#"{"index":"index.html"}"#;
+    {
+        let s = open(d.path());
+        let b = s.create_bucket("b").await.unwrap();
+        s.set_bucket_cors(&b, Some(cors.to_owned())).await.unwrap();
+        s.set_bucket_website(&b, Some(website.to_owned()))
+            .await
+            .unwrap();
+    }
+    {
+        let s = open(d.path());
+        let b = s.get_bucket("b").await.unwrap();
+        assert_eq!(s.bucket_cors("b").await.unwrap().as_deref(), Some(cors));
+        assert_eq!(
+            s.bucket_website(&b).await.unwrap().as_deref(),
+            Some(website)
+        );
+        s.set_bucket_cors(&b, None).await.unwrap();
+    }
+    let s = open(d.path());
+    let b = s.get_bucket("b").await.unwrap();
+    assert_eq!(s.bucket_cors("b").await.unwrap(), None);
+    assert_eq!(
+        s.bucket_website(&b).await.unwrap().as_deref(),
+        Some(website)
+    );
+}
