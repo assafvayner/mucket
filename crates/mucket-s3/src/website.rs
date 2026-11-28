@@ -98,7 +98,7 @@ impl WebsiteConfig {
                 return Err(malformed());
             }
             let protocol = all.protocol.as_ref().map(Protocol::parse).transpose()?;
-            return Ok(WebsiteConfig {
+            let config = WebsiteConfig {
                 index_suffix: None,
                 error_key: None,
                 redirect_all: Some(RedirectAll {
@@ -106,7 +106,9 @@ impl WebsiteConfig {
                     protocol,
                 }),
                 rules: Vec::new(),
-            });
+            };
+            config.validate_model()?;
+            return Ok(config);
         }
         let Some(index) = &dto.index_document else {
             return Err(s3_error!(
@@ -226,12 +228,88 @@ impl WebsiteConfig {
                 }
             })
             .collect();
-        Ok(WebsiteConfig {
+        let config = WebsiteConfig {
             index_suffix: Some(index.suffix.clone()),
             error_key: dto.error_document.as_ref().map(|e| e.key.clone()),
             redirect_all: None,
             rules,
-        })
+        };
+        config.validate_model()?;
+        Ok(config)
+    }
+
+    /// Every invariant a stored configuration holds, with the PutBucketWebsite error of the
+    /// "Validation" row it breaks. `from_dto` checks the same predicates in row order on the DTO
+    /// (where the raw values name the error) and ends with this; `from_json` ends with it too.
+    pub fn validate_model(&self) -> S3Result<()> {
+        if let Some(all) = &self.redirect_all {
+            if self.index_suffix.is_some() || self.error_key.is_some() || !self.rules.is_empty() {
+                return Err(s3_error!(
+                    InvalidArgument,
+                    "RedirectAllRequestsTo cannot be provided in conjunction with other Routing Rules."
+                ));
+            }
+            return if valid_host_name(&all.host_name) {
+                Ok(())
+            } else {
+                Err(malformed())
+            };
+        }
+        let Some(suffix) = &self.index_suffix else {
+            return Err(s3_error!(
+                InvalidArgument,
+                "A value for IndexDocument Suffix must be provided if RedirectAllRequestsTo is empty"
+            ));
+        };
+        if suffix.contains('/') || !valid_key(suffix) {
+            return Err(s3_error!(
+                InvalidArgument,
+                "The IndexDocument Suffix is not well formed"
+            ));
+        }
+        if self.error_key.as_deref().is_some_and(|k| !valid_key(k))
+            || self.rules.iter().any(|r| !r.well_formed())
+        {
+            return Err(malformed());
+        }
+        if self.rules.iter().any(|r| {
+            r.redirect.replace_key_prefix_with.is_some() && r.redirect.replace_key_with.is_some()
+        }) {
+            return Err(s3_error!(
+                InvalidRequest,
+                "You can only define ReplaceKeyPrefix or ReplaceKey but not both."
+            ));
+        }
+        if let Some(code) = self
+            .rules
+            .iter()
+            .filter_map(|r| r.redirect.http_redirect_code)
+            .find(|c| !REDIRECT_CODES.contains(c))
+        {
+            return Err(s3_error!(
+                InvalidRequest,
+                "The provided HTTP redirect code ({code}) is not valid. Valid codes are 3XX except 300."
+            ));
+        }
+        if let Some(code) = self
+            .rules
+            .iter()
+            .filter_map(|r| r.error_code)
+            .find(|c| !(400..=599).contains(c))
+        {
+            return Err(s3_error!(
+                InvalidRequest,
+                "The provided HTTP error code ({code}) is not valid. Valid codes are 4XX or 5XX."
+            ));
+        }
+        if self.rules.len() > MAX_ROUTING_RULES {
+            return Err(s3_error!(
+                InvalidRequest,
+                "{} routing rules provided, the number of routing rules in a website configuration is limited to {MAX_ROUTING_RULES}.",
+                self.rules.len()
+            ));
+        }
+        Ok(())
     }
 
     pub fn to_output(&self) -> GetBucketWebsiteOutput {
@@ -254,12 +332,39 @@ impl WebsiteConfig {
         serde_json::to_string(self).expect("website configuration serializes")
     }
 
+    /// A stored document that parses but breaks an invariant of `validate_model` is an error too.
     pub fn from_json(text: &str) -> Result<WebsiteConfig, serde_json::Error> {
-        serde_json::from_str(text)
+        let config: WebsiteConfig = serde_json::from_str(text)?;
+        config.validate_model().map_err(|e| {
+            serde::de::Error::custom(format_args!(
+                "invalid website configuration: {}",
+                e.message().unwrap_or("")
+            ))
+        })?;
+        Ok(config)
     }
 }
 
 impl RoutingRule {
+    /// A redirect with at least one member and bounded values (see `well_formed` for the DTO).
+    fn well_formed(&self) -> bool {
+        let r = &self.redirect;
+        let has_member = r.protocol.is_some()
+            || r.host_name.is_some()
+            || r.replace_key_prefix_with.is_some()
+            || r.replace_key_with.is_some()
+            || r.http_redirect_code.is_some();
+        has_member
+            && r.host_name.as_deref().is_none_or(valid_host_name)
+            && [
+                &self.key_prefix,
+                &r.replace_key_prefix_with,
+                &r.replace_key_with,
+            ]
+            .into_iter()
+            .all(|v| v.as_deref().is_none_or(bounded_text))
+    }
+
     fn to_dto(&self) -> DtoRule {
         let condition =
             (self.key_prefix.is_some() || self.error_code.is_some()).then(|| Condition {
@@ -304,20 +409,60 @@ fn well_formed(rule: &DtoRule) -> bool {
             .is_none_or(|c| optional_key(&c.key_prefix_equals))
 }
 
-/// Non-empty, at most `MAX_KEY_LEN` bytes, no control character.
+/// Non-empty, at most `MAX_KEY_LEN` bytes, no control character or line separator.
 fn valid_key(key: &str) -> bool {
     !key.is_empty() && bounded_text(key)
 }
 
 fn bounded_text(text: &str) -> bool {
-    text.len() <= MAX_KEY_LEN && !text.chars().any(char::is_control)
+    text.len() <= MAX_KEY_LEN
+        && !text
+            .chars()
+            .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
 }
 
-/// Non-empty, at most `MAX_HOST_NAME_LEN` bytes of visible ASCII.
+/// At most `MAX_HOST_NAME_LEN` bytes: dot-separated non-empty labels of `[A-Za-z0-9_-]`, or a
+/// bracketed IPv6 literal, each with an optional `:<port>` (1–5 digits, at most 65535). Nothing
+/// that could change the authority or path of a `Location` built from it.
 fn valid_host_name(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= MAX_HOST_NAME_LEN
-        && host.bytes().all(|b| b.is_ascii_graphic())
+    if host.is_empty() || host.len() > MAX_HOST_NAME_LEN {
+        return false;
+    }
+    let (name_ok, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((literal, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let literal_ok = !literal.is_empty()
+            && literal
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
+        let port = match after {
+            "" => None,
+            _ => match after.strip_prefix(':') {
+                Some(port) => Some(port),
+                None => return false,
+            },
+        };
+        (literal_ok, port)
+    } else {
+        let (name, port) = match host.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        };
+        let name_ok = name.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+        (name_ok, port)
+    };
+    name_ok
+        && port.is_none_or(|p| {
+            (1..=5).contains(&p.len())
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| n <= 65_535)
+        })
 }
 
 fn three_digits(value: &str) -> Option<u16> {
@@ -461,7 +606,33 @@ mod tests {
                 None,
             );
         }
-        for host in ["", "a b", "h\r\nx", "hé", &"h".repeat(256)] {
+        let long_host = format!("{}.example", "h".repeat(248));
+        for host in [
+            "",
+            "a b",
+            "h\r\nx",
+            "hé",
+            &long_host,
+            "evil.com/x",
+            "evil.com?",
+            "evil.com#f",
+            "a@b.com",
+            "h\\x",
+            "h%2f",
+            "h<x>",
+            ".example.com",
+            "a..b",
+            "example.com.",
+            "host:",
+            "host:99999",
+            "host:123456",
+            "host:8o",
+            "host:80:80",
+            "[]",
+            "[::1",
+            "[::1]x",
+            "[::g]",
+        ] {
             refused(
                 &WebsiteConfiguration {
                     redirect_all_requests_to: all(host, None),
@@ -482,7 +653,12 @@ mod tests {
             None,
         );
         refused(&with_rule(rule(None, None, redirect())), MalformedXML, None);
-        for long in ["k".repeat(1_025), "a\u{7}b".to_owned()] {
+        for long in [
+            "k".repeat(1_025),
+            "a\u{7}b".to_owned(),
+            "a\u{2028}b".to_owned(),
+            "a\u{2029}b".to_owned(),
+        ] {
             refused(
                 &with_rule(rule(
                     None,
@@ -691,6 +867,93 @@ mod tests {
                 .as_deref(),
             Some("")
         );
+    }
+
+    #[test]
+    fn host_names_accepted() {
+        for host in [
+            "example.com",
+            "example.com:8080",
+            "sub-domain.example_x.com",
+            "localhost:1",
+            "[::1]:9000",
+            "[2001:db8::1]",
+            "[::ffff:1.2.3.4]",
+        ] {
+            assert!(valid_host_name(host), "{host}");
+            assert!(
+                WebsiteConfig::from_dto(&with_rule(rule(None, None, host_redirect(host)))).is_ok(),
+                "{host}"
+            );
+        }
+        assert!(valid_host_name(&format!("{}.e", "h".repeat(253))));
+        assert!(!valid_host_name(&format!("{}.e", "h".repeat(254))));
+    }
+
+    #[test]
+    fn from_json_revalidates() {
+        let valid = accepted(&with_rule(rule(Some("docs/"), None, host_redirect("h"))));
+        assert_eq!(WebsiteConfig::from_json(&valid.to_json()).unwrap(), valid);
+        let all = WebsiteConfig {
+            index_suffix: None,
+            error_key: None,
+            redirect_all: Some(RedirectAll {
+                host_name: "example.com".to_owned(),
+                protocol: None,
+            }),
+            rules: vec![],
+        };
+        let crlf_host = WebsiteConfig {
+            redirect_all: Some(RedirectAll {
+                host_name: "example.com\r\nSet-Cookie: x".to_owned(),
+                protocol: None,
+            }),
+            ..all.clone()
+        };
+        let all_with_rules = WebsiteConfig {
+            rules: valid.rules.clone(),
+            ..all.clone()
+        };
+        let mut rule_crlf = valid.clone();
+        rule_crlf.rules[0].redirect.host_name = Some("h\r\nx".to_owned());
+        let mut code_399 = valid.clone();
+        code_399.rules[0].redirect.http_redirect_code = Some(399);
+        let mut error_600 = valid.clone();
+        error_600.rules[0].error_code = Some(600);
+        let mut both = valid.clone();
+        both.rules[0].redirect.replace_key_with = Some("a".to_owned());
+        both.rules[0].redirect.replace_key_prefix_with = Some("b".to_owned());
+        let mut no_member = valid.clone();
+        no_member.rules[0].redirect.host_name = None;
+        let mut many = valid.clone();
+        many.rules = vec![valid.rules[0].clone(); 51];
+        let empty_suffix = WebsiteConfig {
+            index_suffix: Some(String::new()),
+            ..valid.clone()
+        };
+        let neither = WebsiteConfig {
+            index_suffix: None,
+            ..valid.clone()
+        };
+        let mut separator = valid.clone();
+        separator.rules[0].key_prefix = Some("a\u{2028}".to_owned());
+        assert!(WebsiteConfig::from_json(&all.to_json()).is_ok());
+        for (what, bad) in [
+            ("CR/LF in RedirectAll host_name", crlf_host),
+            ("redirect_all with rules", all_with_rules),
+            ("CR/LF in rule host_name", rule_crlf),
+            ("redirect code 399", code_399),
+            ("error code 600", error_600),
+            ("both replace members", both),
+            ("redirect without member", no_member),
+            ("51 rules", many),
+            ("empty suffix", empty_suffix),
+            ("no suffix, no redirect_all", neither),
+            ("line separator in prefix", separator),
+        ] {
+            assert!(bad.validate_model().is_err(), "{what}");
+            assert!(WebsiteConfig::from_json(&bad.to_json()).is_err(), "{what}");
+        }
     }
 
     #[test]
