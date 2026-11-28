@@ -77,6 +77,8 @@ jobs:
           cargo check -p conformance --locked
           cargo check -p mucket-bench --locked
       - run: cargo build --release -p mucket --bin mucket --locked
+      - name: Keep test hooks out of the binary and default builds
+        run: scripts/check-test-hooks.sh
 
   docker:
     runs-on: ubuntu-latest

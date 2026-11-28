@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/mucket-store", "crates/mucket-s3", "crates/mucket-iam", "crates/mucket", "conformance", "bench"]
+# `cargo build` / `cargo build --release` at the root: the product crates only, so `conformance` (which
+# enables `mucket-store/test-hooks`) is built only with `--workspace` or `-p conformance`.
+default-members = ["crates/mucket-store", "crates/mucket-s3", "crates/mucket-iam", "crates/mucket", "bench"]
 
 [workspace.package]
 edition = "2024"
