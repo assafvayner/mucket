@@ -77,11 +77,11 @@ const MAX_MESSAGE_LENGTH_EXCEEDED: &str = concat!(
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
-    #[error("opening store: {0}")]
+    #[error("opening store")]
     Store(#[from] StoreError),
-    #[error("invalid MUCKET_REGION: {0}")]
+    #[error("invalid MUCKET_REGION")]
     Region(#[from] InvalidRegion),
-    #[error("invalid MUCKET_DOMAIN: {0}")]
+    #[error("invalid MUCKET_DOMAIN")]
     Domain(#[from] DomainError),
     #[error("binding {addr}")]
     Bind { addr: SocketAddr, source: io::Error },
@@ -934,6 +934,15 @@ pub(crate) fn header_value(value: String) -> HeaderValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_errors_print_their_cause_once() {
+        let error = anyhow::Error::from(ServerError::from(StoreError::Locked));
+        assert_eq!(
+            format!("{error:#}"),
+            "opening store: data directory is in use by another process"
+        );
+    }
 
     #[test]
     fn preflight_body_closes_the_connection() {

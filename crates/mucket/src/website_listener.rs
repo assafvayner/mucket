@@ -12,6 +12,7 @@ use mucket_store::Store;
 use s3s::{HttpError, HttpResponse};
 use tracing::Instrument as _;
 
+use crate::request_id::stamp_error_body;
 use crate::server::{
     ResponseFuture, close_after_preflight, header_value, new_id_2, new_request_id, peer_info,
 };
@@ -66,9 +67,14 @@ impl hyper::service::Service<Request<Incoming>> for WebsiteHttpService {
                     Ok(bucket) => {
                         let target = bucket.and_then(|bucket| request_target(Some(&bucket), &path));
                         if req.method == Method::OPTIONS {
-                            preflight_response(
-                                &preflight(&store, target.as_ref(), &req.headers).await,
+                            let answer = preflight(&store, target.as_ref(), &req.headers).await;
+                            stamp_error_body(
+                                &req.method,
+                                preflight_response(&answer),
+                                &request_id,
+                                &id_2,
                             )
+                            .await?
                         } else {
                             let cors_probe = req
                                 .headers
@@ -91,10 +97,10 @@ impl hyper::service::Service<Request<Incoming>> for WebsiteHttpService {
                 }
                 headers.insert("x-amz-request-id", header_value(request_id.clone()));
                 headers.insert("x-amz-id-2", header_value(id_2));
-                resp
+                Ok::<_, HttpError>(resp)
             }
             .instrument(span)
-            .await;
+            .await?;
             tracing::info!(
                 listener = "website",
                 request_id,

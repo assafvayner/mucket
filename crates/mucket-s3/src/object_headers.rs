@@ -483,15 +483,11 @@ impl ObjectHeaders {
     }
 
     /// The headers of a website response: content and caching headers and user metadata, nothing
-    /// about versions, storage, tags or checksums. A tab becomes a space (both are whitespace to
-    /// HTTP); a value that is still not visible ASCII and space is left out.
+    /// about versions, storage, tags or checksums, each through [`website_header_value`].
     pub(crate) fn into_http_headers(self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         let mut put = |name: HeaderName, value: &str| {
-            let value = value.replace('\t', " ");
-            if value.bytes().all(|b| (0x20..0x7f).contains(&b))
-                && let Ok(value) = HeaderValue::from_str(&value)
-            {
+            if let Some(value) = website_header_value(value) {
                 headers.insert(name, value);
             }
         };
@@ -523,6 +519,17 @@ impl ObjectHeaders {
             }
         }
         headers
+    }
+}
+
+/// A stored header value as the website sends it: a tab becomes a space (both are whitespace to
+/// HTTP); a value that is still not visible ASCII and space is left out.
+pub(crate) fn website_header_value(value: &str) -> Option<HeaderValue> {
+    let value = value.replace('\t', " ");
+    if value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        HeaderValue::from_str(&value).ok()
+    } else {
+        None
     }
 }
 

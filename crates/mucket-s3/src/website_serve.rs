@@ -22,7 +22,7 @@ use crate::access::{Authz, reveals_missing_keys};
 use crate::addressing::{website_bucket, website_host};
 use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, header_list, last_modified, not_modified,
-    resolve_range, stored_redirect,
+    resolve_range, stored_redirect, website_header_value,
 };
 use crate::object_ops::READ_CHUNK;
 use crate::website::{MAX_KEY_LEN, WebsiteConfig};
@@ -402,8 +402,10 @@ where
                     .map_err(|error| internal(self.req, &self.bucket.name, error))?;
                 let mut resp = Response::new(Body::empty());
                 *resp.status_mut() = StatusCode::NOT_MODIFIED;
-                if let Some(headers) = err.headers() {
-                    *resp.headers_mut() = headers.clone();
+                for (name, value) in err.headers().into_iter().flatten() {
+                    if let Some(value) = value.to_str().ok().and_then(website_header_value) {
+                        resp.headers_mut().insert(name, value);
+                    }
                 }
                 return Ok(resp);
             }
@@ -1741,6 +1743,31 @@ mod tests {
         let docs = site.get("/docs").await;
         assert_page(&docs, &PageError::access_denied());
         assert!(docs.headers.get("location").is_none());
+    }
+
+    #[tokio::test]
+    async fn not_modified_maps_stored_headers_like_200() {
+        let site = w().await;
+        let bucket = site.bucket("w").await;
+        let mut writer = site.store.begin_blob().await.unwrap();
+        writer.write(b"hello").await.unwrap();
+        let blob = writer.finish().await.unwrap();
+        let meta = ObjectMeta {
+            headers: [("cache-control".to_owned(), "max-age=1,\tpublic".to_owned())].into(),
+            ..Default::default()
+        };
+        site.store
+            .put_object(&bucket, "t.txt", blob, meta)
+            .await
+            .unwrap();
+        let ok = site.get("/t.txt").await;
+        let not_modified = site
+            .with(Method::GET, "/t.txt", &[("if-none-match", HELLO_ETAG)])
+            .await;
+        assert_body(&not_modified, StatusCode::NOT_MODIFIED, "");
+        for resp in [&ok, &not_modified] {
+            assert_eq!(resp.header("cache-control"), "max-age=1, public");
+        }
     }
 
     #[tokio::test]

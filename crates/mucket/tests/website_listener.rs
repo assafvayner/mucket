@@ -179,9 +179,16 @@ async fn website_has_no_api_surface() {
     )
     .await;
     assert_eq!(preflight.status_line, "HTTP/1.1 400 Bad Request");
-    assert!(String::from_utf8_lossy(&preflight.body).contains("<Code>BadRequest</Code>"));
-    assert!(preflight.header("x-amz-request-id").is_some());
-    assert!(preflight.header("x-amz-id-2").is_some());
+    let body = String::from_utf8_lossy(&preflight.body);
+    assert!(body.contains("<Code>BadRequest</Code>"), "{body}");
+    let request_id = preflight.header("x-amz-request-id").expect("request id");
+    let id_2 = preflight.header("x-amz-id-2").expect("id 2");
+    assert!(
+        body.ends_with(&format!(
+            "<RequestId>{request_id}</RequestId><HostId>{id_2}</HostId></Error>"
+        )),
+        "{body}"
+    );
 
     for method in ["OPTIONS", "GET"] {
         let (bogus, _) = exchange(
