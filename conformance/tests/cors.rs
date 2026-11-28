@@ -914,7 +914,19 @@ async fn no_cors_headers_without_a_match() {
     assert_eq!(&no_config.body[..], b"plain");
 }
 
-// unverified: CORS headers accompany 403, 404 and 304 responses
+/// The body with the `RequestId` and `HostId` elements removed.
+fn without_ids(resp: &RawResponse) -> String {
+    let mut text = String::from_utf8_lossy(&resp.body).into_owned();
+    for name in ["RequestId", "HostId"] {
+        let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+        if let (Some(start), Some(end)) = (text.find(&open), text.find(&close)) {
+            text.replace_range(start..end + close.len(), "");
+        }
+    }
+    text
+}
+
+// unverified: CORS headers accompany 403, 404 and 304 responses; a 404 for an origin no rule matches has neither CORS headers nor Vary, and its body is the plain error body
 #[tokio::test]
 async fn cors_headers_on_errors_and_304() {
     let t = case("cors_headers_on_errors_and_304").await;
@@ -927,6 +939,15 @@ async fn cors_headers_on_errors_and_304() {
         with_origin(&t, Method::GET, &missing_key, &origin, b"")
     })
     .await;
+    let evil = with_origin(
+        &t,
+        Method::GET,
+        &missing_key,
+        &[("origin", "https://evil.example")],
+        b"",
+    )
+    .await;
+    let plain_missing = with_origin(&t, Method::GET, &missing_key, &[], b"").await;
     let mut anonymous = t
         .raw()
         .request(Method::GET, &format!("/{bucket}/k"))
@@ -953,6 +974,8 @@ async fn cors_headers_on_errors_and_304() {
 
     assert_actual_grant(&missing, StatusCode::NOT_FOUND, "missing key");
     assert_eq!(missing.error_code().as_deref(), Some("NoSuchKey"));
+    assert_no_grant(&evil, StatusCode::NOT_FOUND, "missing key, other origin");
+    assert_eq!(without_ids(&evil), without_ids(&plain_missing));
     assert_actual_grant(&anonymous, StatusCode::FORBIDDEN, "unsigned");
     assert_eq!(anonymous.error_code().as_deref(), Some("AccessDenied"));
     assert_actual_grant(&not_modified, StatusCode::NOT_MODIFIED, "If-None-Match");

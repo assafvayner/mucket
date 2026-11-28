@@ -1892,7 +1892,7 @@ verified = false
 ops = ["PutBucketCors", "GetObject", "DeleteObject"]
 verified = false
 
-# unverified: CORS headers accompany 403, 404 and 304 responses
+# unverified: CORS headers accompany 403, 404 and 304 responses; a 404 for an origin no rule matches has neither CORS headers nor Vary, and its body is the plain error body
 [cors_headers_on_errors_and_304]
 ops = ["PutBucketCors", "GetObject"]
 verified = false
