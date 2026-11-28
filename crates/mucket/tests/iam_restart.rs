@@ -1,15 +1,18 @@
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use aws_sdk_iam::primitives::DateTime;
+use aws_sdk_s3::config::retry::RetryConfig;
+use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::PresigningConfig;
@@ -28,8 +31,8 @@ const ROOT_SECRET: &str = "r00t-secret-0123456789abcdef";
 const ACCOUNT: &str = "123456789012";
 const REGION: &str = "us-east-1";
 const IAM_REGION: &str = "us-east-1";
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 const BUCKET: &str = "iamb";
-const CHURN_USERS: [&str; 4] = ["churn0", "churn1", "churn2", "churn3"];
 const CHURN_TASKS: usize = 6;
 const CHURN_ACKED_BEFORE_KILL: usize = 150;
 const CHURN_SESSIONS_BEFORE_KILL: usize = 20;
@@ -122,8 +125,13 @@ fn clients(addr: SocketAddr, access_key: &str, secret_key: &str, token: Option<&
         "test",
     );
     let endpoint = format!("http://{addr}");
+    let timeouts = TimeoutConfig::builder()
+        .operation_timeout(OPERATION_TIMEOUT)
+        .build();
     let s3 = aws_sdk_s3::Config::builder()
         .behavior_version(BehaviorVersion::latest())
+        .timeout_config(timeouts.clone())
+        .retry_config(RetryConfig::disabled())
         .endpoint_url(&endpoint)
         .region(Region::new(REGION))
         .credentials_provider(creds.clone())
@@ -131,12 +139,16 @@ fn clients(addr: SocketAddr, access_key: &str, secret_key: &str, token: Option<&
         .build();
     let iam = aws_sdk_iam::Config::builder()
         .behavior_version(BehaviorVersion::latest())
+        .timeout_config(timeouts.clone())
+        .retry_config(RetryConfig::disabled())
         .endpoint_url(&endpoint)
         .region(Region::new(IAM_REGION))
         .credentials_provider(creds.clone())
         .build();
     let sts = aws_sdk_sts::Config::builder()
         .behavior_version(BehaviorVersion::latest())
+        .timeout_config(timeouts)
+        .retry_config(RetryConfig::disabled())
         .endpoint_url(&endpoint)
         .region(Region::new(REGION))
         .credentials_provider(creds)
@@ -274,19 +286,26 @@ async fn code_of_get(s3: &aws_sdk_s3::Client, bucket: &str, key: &str) -> String
     }
 }
 
-/// The status code of an unsigned (or presigned) GET of `path_and_query`.
-async fn raw_get_status(addr: SocketAddr, path_and_query: &str) -> u16 {
+/// The status and, for an error, the `<Code>` of an unsigned (or presigned) GET of
+/// `path_and_query`.
+async fn raw_get(addr: SocketAddr, path_and_query: &str) -> (u16, Option<String>) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let request =
         format!("GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let response = common::read_response(&mut stream, Duration::from_secs(10)).await;
-    response
+    let status = response
         .status_line
         .split(' ')
         .nth(1)
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| panic!("bad status line {:?}", response.status_line))
+        .unwrap_or_else(|| panic!("bad status line {:?}", response.status_line));
+    let body = String::from_utf8_lossy(&response.body);
+    let code = body
+        .split_once("<Code>")
+        .and_then(|(_, rest)| rest.split_once("</Code>"))
+        .map(|(code, _)| code.to_owned());
+    (status, code)
 }
 
 async fn caller_arn(c: &Clients) -> Result<String, String> {
@@ -568,19 +587,46 @@ async fn identities_survive_restart(signal: Signal) {
     let bob = clients(addr, &bob_key, &bob_secret, None);
     assert_eq!(code_of_get(&bob.s3, BUCKET, "priv/a").await, "AccessDenied");
 
-    let s = s.clients(addr);
-    assert_eq!(put(&s.s3, BUCKET, "up/x").await, Ok(()));
+    let s_clients = s.clients(addr);
+    assert_eq!(put(&s_clients.s3, BUCKET, "up/x").await, Ok(()));
     assert_eq!(
-        put(&s.s3, BUCKET, "up/y").await,
+        put(&s_clients.s3, BUCKET, "up/y").await,
         Err("AccessDenied".to_owned())
     );
-    let arn = caller_arn(&s).await.unwrap();
+    let arn = caller_arn(&s_clients).await.unwrap();
     assert!(arn.ends_with(":assumed-role/r/s1"), "{arn}");
-    let g = g.clients(addr);
-    assert_eq!(code_of_get(&g.s3, BUCKET, "priv/a").await, "200");
+    let g_clients = g.clients(addr);
+    assert_eq!(code_of_get(&g_clients.s3, BUCKET, "priv/a").await, "200");
+    assert_eq!(
+        put(&g_clients.s3, BUCKET, "priv/b").await,
+        Err("AccessDenied".to_owned())
+    );
+    assert_eq!(
+        caller_arn(&g_clients).await.unwrap(),
+        settings.user_arn("alice")
+    );
 
-    assert_eq!(raw_get_status(addr, "/iamb/pub/a").await, 200);
-    assert_eq!(raw_get_status(addr, "/iamb/priv/a").await, 403);
+    let s_without_token = clients(addr, &s.access_key, &s.secret_key, None);
+    assert_eq!(
+        put(&s_without_token.s3, BUCKET, "up/x").await,
+        Err("InvalidToken".to_owned())
+    );
+    let g_without_token = clients(addr, &g.access_key, &g.secret_key, None);
+    assert_eq!(
+        code_of_get(&g_without_token.s3, BUCKET, "priv/a").await,
+        "InvalidToken"
+    );
+    let s_wrong_token = clients(addr, &s.access_key, &s.secret_key, Some(&g.token));
+    assert_eq!(
+        put(&s_wrong_token.s3, BUCKET, "up/x").await,
+        Err("InvalidToken".to_owned())
+    );
+
+    assert_eq!(raw_get(addr, "/iamb/pub/a").await, (200, None));
+    assert_eq!(
+        raw_get(addr, "/iamb/priv/a").await,
+        (403, Some("AccessDenied".to_owned()))
+    );
     assert_eq!(
         put_bucket_policy(&root, BUCKET, &public_read(BUCKET, "priv/")).await,
         Err("AccessDenied".to_owned()),
@@ -689,8 +735,8 @@ async fn expired_session_answers_expired_token_after_restart() {
     );
     assert_eq!(code_of_get(&s2.clients(addr).s3, BUCKET, "k").await, "200");
     assert_eq!(
-        raw_get_status(addr, uri.path_and_query().unwrap().as_str()).await,
-        400
+        raw_get(addr, uri.path_and_query().unwrap().as_str()).await,
+        (400, Some("ExpiredToken".to_owned()))
     );
     assert_eq!(
         code_of_get(&old.clients(addr).s3, BUCKET, "k").await,
@@ -1078,6 +1124,8 @@ async fn account_id_change_rerenders_arns() {
         .send()
         .await
         .unwrap();
+    let keys: Vec<&str> = listed.contents().iter().filter_map(|o| o.key()).collect();
+    assert_eq!(keys, ["home/alice/x", "k"]);
     for object in listed.contents() {
         assert_eq!(
             object.owner().and_then(|o| o.id()),
@@ -1151,6 +1199,20 @@ async fn root_credentials_are_not_stored() {
     let users = root.iam.list_users().send().await.unwrap();
     let names: Vec<&str> = users.users().iter().map(|u| u.user_name()).collect();
     assert_eq!(names, ["alice"]);
+
+    stop(second, Signal::SIGKILL).await;
+    assert_eq!(
+        files_containing(
+            &settings.data_dir,
+            &[
+                ROOT_KEY,
+                ROOT_SECRET,
+                settings.access_key,
+                settings.secret_key
+            ]
+        ),
+        []
+    );
 }
 
 #[tokio::test]
@@ -1177,85 +1239,198 @@ async fn default_public_access_block_applies_only_at_creation() {
         .unwrap();
 }
 
-#[derive(Default)]
-struct ChurnLog {
-    /// Acknowledged IAM calls.
-    acked: usize,
-    /// Access key id → (user, secret) of every acknowledged CreateAccessKey.
-    keys: HashMap<String, (String, String)>,
-    /// CreateAccessKey calls sent that got no answer from the server.
-    keys_unanswered: usize,
-    sessions: Vec<(String, Temp)>,
+/// One churn task's user as the server should show it; `None` when the user does not exist.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct UserModel {
+    /// Access key id → secret.
+    keys: BTreeMap<String, String>,
+    /// Policy name → the `Resource` of its single statement.
+    policies: BTreeMap<String, String>,
 }
 
-async fn iam_churn(root: Clients, log: Arc<Mutex<ChurnLog>>) {
+#[derive(Clone, Debug)]
+enum IamCall {
+    CreateUser,
+    DeleteUser,
+    CreateAccessKey,
+    DeleteAccessKey(String),
+    PutUserPolicy(String, String),
+    DeleteUserPolicy(String),
+}
+
+/// The serial history of one churn task: the state after its last acknowledged call, and the
+/// call that was sent but not answered when the server died.
+#[derive(Default)]
+struct TaskLog {
+    acked: Option<UserModel>,
+    in_flight: Option<IamCall>,
+    /// Acknowledged DeleteAccessKey calls: (key id, secret).
+    deleted_keys: Vec<(String, String)>,
+}
+
+fn pick<T: Clone>(items: &[T]) -> T {
+    items[rand::random_range(0..items.len())].clone()
+}
+
+fn next_call(state: &Option<UserModel>) -> IamCall {
+    let Some(user) = state else {
+        return IamCall::CreateUser;
+    };
+    let mut calls = vec![IamCall::PutUserPolicy(
+        pick(&["p0", "p1"]).to_owned(),
+        format!("iamb/r{}/*", rand::random_range(0..1000)),
+    )];
+    if user.keys.len() < 2 {
+        calls.push(IamCall::CreateAccessKey);
+    }
+    if !user.keys.is_empty() {
+        let keys: Vec<&String> = user.keys.keys().collect();
+        calls.push(IamCall::DeleteAccessKey(pick(&keys).clone()));
+    }
+    if !user.policies.is_empty() {
+        let names: Vec<&String> = user.policies.keys().collect();
+        calls.push(IamCall::DeleteUserPolicy(pick(&names).clone()));
+    }
+    if user.keys.is_empty() && user.policies.is_empty() {
+        calls.push(IamCall::DeleteUser);
+    }
+    pick(&calls)
+}
+
+/// The state after `call` succeeded on `state`; `new_key` is CreateAccessKey's (id, secret).
+fn apply(
+    state: &Option<UserModel>,
+    call: &IamCall,
+    new_key: Option<(String, String)>,
+) -> Option<UserModel> {
+    if matches!(call, IamCall::CreateUser) {
+        return Some(UserModel::default());
+    }
+    if matches!(call, IamCall::DeleteUser) {
+        return None;
+    }
+    let mut user = state.clone().expect("call on a user that does not exist");
+    match call {
+        IamCall::CreateAccessKey => {
+            let (id, secret) = new_key.expect("CreateAccessKey without a key");
+            user.keys.insert(id, secret);
+        }
+        IamCall::DeleteAccessKey(id) => {
+            user.keys.remove(id);
+        }
+        IamCall::PutUserPolicy(name, resource) => {
+            user.policies.insert(name.clone(), resource.clone());
+        }
+        IamCall::DeleteUserPolicy(name) => {
+            user.policies.remove(name);
+        }
+        IamCall::CreateUser | IamCall::DeleteUser => unreachable!(),
+    }
+    Some(user)
+}
+
+/// Sends `call`; `Ok` carries CreateAccessKey's (id, secret).
+async fn send_call(
+    root: &Clients,
+    user: &str,
+    call: &IamCall,
+) -> Result<Option<(String, String)>, String> {
+    let iam = &root.iam;
+    let failed = |e: &dyn Debug| format!("{call:?} on {user}: {e:?}");
+    match call {
+        IamCall::CreateUser => iam
+            .create_user()
+            .user_name(user)
+            .send()
+            .await
+            .map(|_| None)
+            .map_err(|e| failed(&e)),
+        IamCall::DeleteUser => iam
+            .delete_user()
+            .user_name(user)
+            .send()
+            .await
+            .map(|_| None)
+            .map_err(|e| failed(&e)),
+        IamCall::CreateAccessKey => iam
+            .create_access_key()
+            .user_name(user)
+            .send()
+            .await
+            .map(|out| {
+                let key = out.access_key().unwrap();
+                Some((
+                    key.access_key_id().to_owned(),
+                    key.secret_access_key().to_owned(),
+                ))
+            })
+            .map_err(|e| failed(&e)),
+        IamCall::DeleteAccessKey(id) => iam
+            .delete_access_key()
+            .user_name(user)
+            .access_key_id(id)
+            .send()
+            .await
+            .map(|_| None)
+            .map_err(|e| failed(&e)),
+        IamCall::PutUserPolicy(name, resource) => iam
+            .put_user_policy()
+            .user_name(user)
+            .policy_name(name)
+            .policy_document(document(&allow("s3:GetObject", resource)))
+            .send()
+            .await
+            .map(|_| None)
+            .map_err(|e| failed(&e)),
+        IamCall::DeleteUserPolicy(name) => iam
+            .delete_user_policy()
+            .user_name(user)
+            .policy_name(name)
+            .send()
+            .await
+            .map(|_| None)
+            .map_err(|e| failed(&e)),
+    }
+}
+
+/// Runs random calls on `user`, one at a time, until the server is killed. Every call is valid
+/// for the acknowledged state, so any error before the kill fails the test.
+async fn iam_churn(
+    root: Clients,
+    user: String,
+    log: Arc<Mutex<TaskLog>>,
+    acks: Arc<AtomicUsize>,
+    killed: Arc<AtomicBool>,
+) {
     loop {
-        let user = CHURN_USERS[rand::random_range(0..CHURN_USERS.len())];
-        let policy = ["p0", "p1"][rand::random_range(0..2)];
-        let acked = match rand::random_range(0..6) {
-            0 => root.iam.create_user().user_name(user).send().await.is_ok(),
-            1 => {
-                log.lock().unwrap().keys_unanswered += 1;
-                let result = root.iam.create_access_key().user_name(user).send().await;
-                let mut log = log.lock().unwrap();
-                match result {
-                    Ok(out) => {
-                        let key = out.access_key().unwrap();
-                        log.keys.insert(
-                            key.access_key_id().to_owned(),
-                            (user.to_owned(), key.secret_access_key().to_owned()),
-                        );
-                        log.keys_unanswered -= 1;
-                        true
-                    }
-                    Err(e) => {
-                        if e.as_service_error().is_some() {
-                            log.keys_unanswered -= 1;
-                        }
-                        false
-                    }
-                }
-            }
-            2 => root
-                .iam
-                .put_user_policy()
-                .user_name(user)
-                .policy_name(policy)
-                .policy_document(document(&allow("s3:GetObject", "iamb/*")))
-                .send()
-                .await
-                .is_ok(),
-            3 => root
-                .iam
-                .delete_user_policy()
-                .user_name(user)
-                .policy_name(policy)
-                .send()
-                .await
-                .is_ok(),
-            4 => match root.iam.list_access_keys().user_name(user).send().await {
-                Ok(keys) => match keys.access_key_metadata().first() {
-                    Some(key) => root
-                        .iam
-                        .delete_access_key()
-                        .user_name(user)
-                        .access_key_id(key.access_key_id().unwrap())
-                        .send()
-                        .await
-                        .is_ok(),
-                    None => false,
-                },
-                Err(_) => false,
-            },
-            _ => root.iam.delete_user().user_name(user).send().await.is_ok(),
+        let call = {
+            let mut log = log.lock().unwrap();
+            let call = next_call(&log.acked);
+            log.in_flight = Some(call.clone());
+            call
         };
-        if acked {
-            log.lock().unwrap().acked += 1;
+        match send_call(&root, &user, &call).await {
+            Ok(new_key) => {
+                let mut log = log.lock().unwrap();
+                if let IamCall::DeleteAccessKey(id) = &call {
+                    let secret = log.acked.as_ref().unwrap().keys[id].clone();
+                    log.deleted_keys.push((id.clone(), secret));
+                }
+                log.acked = apply(&log.acked, &call, new_key);
+                log.in_flight = None;
+                acks.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(_) if killed.load(Ordering::SeqCst) => return,
+            Err(e) => panic!("before the kill: {e}"),
         }
     }
 }
 
-async fn assume_churn(stable: Clients, role_arn: String, log: Arc<Mutex<ChurnLog>>) {
+async fn assume_churn(
+    stable: Clients,
+    role_arn: String,
+    sessions: Arc<Mutex<Vec<(String, Temp)>>>,
+) {
     for i in 0..=u64::MAX {
         let name = format!("c{i}");
         let out = stable
@@ -1266,9 +1441,76 @@ async fn assume_churn(stable: Clients, role_arn: String, log: Arc<Mutex<ChurnLog
             .send()
             .await;
         if let Ok(out) = out {
-            let mut log = log.lock().unwrap();
-            log.sessions.push((name, temp(out.credentials())));
+            sessions
+                .lock()
+                .unwrap()
+                .push((name, temp(out.credentials())));
         }
+    }
+}
+
+/// The user as the server shows it: key ids and policy name → `Resource`.
+async fn server_user(
+    root: &Clients,
+    user: &str,
+) -> Option<(BTreeSet<String>, BTreeMap<String, String>)> {
+    match root.iam.get_user().user_name(user).send().await {
+        Ok(_) => {}
+        Err(e) if code(&e) == "NoSuchEntity" => return None,
+        Err(e) => panic!("GetUser {user}: {e:?}"),
+    }
+    let keys = root
+        .iam
+        .list_access_keys()
+        .user_name(user)
+        .send()
+        .await
+        .unwrap()
+        .access_key_metadata()
+        .iter()
+        .map(|k| k.access_key_id().unwrap().to_owned())
+        .collect();
+    let policies = user_policies(root, user)
+        .await
+        .into_iter()
+        .map(|(name, doc)| {
+            let statement = match &doc["Statement"] {
+                Value::Array(statements) => statements[0].clone(),
+                statement => statement.clone(),
+            };
+            let resource = statement["Resource"].as_str().unwrap();
+            let resource = resource.strip_prefix("arn:aws:s3:::").unwrap().to_owned();
+            (name, resource)
+        })
+        .collect();
+    Some((keys, policies))
+}
+
+fn projected(model: &Option<UserModel>) -> Option<(BTreeSet<String>, BTreeMap<String, String>)> {
+    model
+        .as_ref()
+        .map(|u| (u.keys.keys().cloned().collect(), u.policies.clone()))
+}
+
+/// Whether `server` is the state after `log`'s last acknowledged call or after its in-flight one.
+fn matches_history(
+    log: &TaskLog,
+    server: &Option<(BTreeSet<String>, BTreeMap<String, String>)>,
+) -> bool {
+    if *server == projected(&log.acked) {
+        return true;
+    }
+    match &log.in_flight {
+        None => false,
+        Some(IamCall::CreateAccessKey) => {
+            let (Some(acked), Some((keys, policies))) = (&log.acked, server) else {
+                return false;
+            };
+            *policies == acked.policies
+                && keys.len() == acked.keys.len() + 1
+                && acked.keys.keys().all(|k| keys.contains(k))
+        }
+        Some(call) => *server == projected(&apply(&log.acked, call, None)),
     }
 }
 
@@ -1288,26 +1530,43 @@ async fn sigkill_during_iam_churn_leaves_consistent_tables() {
     )
     .await;
 
-    let log = Arc::new(Mutex::new(ChurnLog::default()));
-    let mut tasks: Vec<_> = (0..CHURN_TASKS)
-        .map(|_| tokio::spawn(iam_churn(settings.root(&first), log.clone())))
+    let users: Vec<String> = (0..CHURN_TASKS).map(|i| format!("churn{i}")).collect();
+    let logs: Vec<Arc<Mutex<TaskLog>>> = users.iter().map(|_| Arc::default()).collect();
+    let acks = Arc::new(AtomicUsize::new(0));
+    let killed = Arc::new(AtomicBool::new(false));
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let mut tasks: Vec<_> = users
+        .iter()
+        .zip(&logs)
+        .map(|(user, log)| {
+            tokio::spawn(iam_churn(
+                settings.root(&first),
+                user.clone(),
+                log.clone(),
+                acks.clone(),
+                killed.clone(),
+            ))
+        })
         .collect();
     tasks.push(tokio::spawn(assume_churn(
         clients(first.addr, &key, &secret, None),
         settings.role_arn("churn-r"),
-        log.clone(),
+        sessions.clone(),
     )));
     let deadline = Instant::now() + Duration::from_secs(30);
-    while {
-        let log = log.lock().unwrap();
-        log.acked < CHURN_ACKED_BEFORE_KILL || log.sessions.len() < CHURN_SESSIONS_BEFORE_KILL
-    } {
+    while acks.load(Ordering::SeqCst) < CHURN_ACKED_BEFORE_KILL
+        || sessions.lock().unwrap().len() < CHURN_SESSIONS_BEFORE_KILL
+    {
         assert!(Instant::now() < deadline, "churn too slow");
-        if let Some(task) = tasks.iter().find(|t| t.is_finished()) {
-            panic!("a churn task ended before the kill: {task:?}");
+        if let Some(i) = tasks.iter().position(|t| t.is_finished()) {
+            match tasks.swap_remove(i).await {
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                other => panic!("a churn task ended before the kill: {other:?}"),
+            }
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    killed.store(true, Ordering::SeqCst);
     stop(first, Signal::SIGKILL).await;
     for task in tasks {
         task.abort();
@@ -1317,48 +1576,45 @@ async fn sigkill_during_iam_churn_leaves_consistent_tables() {
             std::panic::resume_unwind(e.into_panic());
         }
     }
-    let log = Arc::try_unwrap(log)
-        .unwrap_or_else(|_| panic!("churn log still shared"))
-        .into_inner()
-        .unwrap();
+    let sessions = std::mem::take(&mut *sessions.lock().unwrap());
+    let logs: Vec<TaskLog> = logs
+        .into_iter()
+        .map(|log| {
+            Arc::try_unwrap(log)
+                .unwrap_or_else(|_| panic!("task log still shared"))
+                .into_inner()
+                .unwrap()
+        })
+        .collect();
 
     let second = settings.start(tmp.path(), "second").await;
     let addr = second.addr;
     let root = settings.root(&second);
-    let users = root.iam.list_users().send().await.unwrap();
-    let mut unknown_keys = 0;
-    let mut checked_keys = 0;
-    for user in users.users().iter().map(|u| u.user_name()) {
-        if user == "stable" {
-            continue;
-        }
-        user_policies(&root, user).await;
-        let keys = root
-            .iam
-            .list_access_keys()
-            .user_name(user)
-            .send()
-            .await
-            .unwrap();
-        for listed in keys.access_key_metadata() {
-            let id = listed.access_key_id().unwrap();
-            let Some((owner, secret)) = log.keys.get(id) else {
-                unknown_keys += 1;
-                continue;
-            };
-            assert_eq!(owner, user, "{id}");
-            let arn = caller_arn(&clients(addr, id, secret, None)).await.unwrap();
-            assert_eq!(arn, settings.user_arn(user));
-            checked_keys += 1;
+    for (user, log) in users.iter().zip(&logs) {
+        let server = server_user(&root, user).await;
+        assert!(
+            matches_history(log, &server),
+            "{user}: server {server:?}, acknowledged {:?}, in flight {:?}",
+            log.acked,
+            log.in_flight
+        );
+        let listed = server.map(|(keys, _)| keys).unwrap_or_default();
+        let known = log.acked.iter().flat_map(|u| u.keys.iter());
+        for (id, secret) in known.chain(log.deleted_keys.iter().map(|(id, s)| (id, s))) {
+            let identity = caller_arn(&clients(addr, id, secret, None)).await;
+            if listed.contains(id) {
+                assert_eq!(identity, Ok(settings.user_arn(user)), "{user} {id}");
+            } else {
+                assert_eq!(
+                    identity,
+                    Err("InvalidClientTokenId".to_owned()),
+                    "{user} {id}"
+                );
+            }
         }
     }
-    assert!(
-        unknown_keys <= log.keys_unanswered,
-        "{unknown_keys} listed keys whose CreateAccessKey was never answered (at most {} in flight)",
-        log.keys_unanswered
-    );
-    assert!(!log.sessions.is_empty(), "no AssumeRole acknowledged");
-    for (name, session) in &log.sessions {
+    assert!(!sessions.is_empty(), "no AssumeRole acknowledged");
+    for (name, session) in &sessions {
         let arn = caller_arn(&session.clients(addr)).await.unwrap();
         assert!(
             arn.ends_with(&format!(":assumed-role/churn-r/{name}")),
@@ -1366,20 +1622,20 @@ async fn sigkill_during_iam_churn_leaves_consistent_tables() {
         );
     }
 
-    for user in CHURN_USERS {
-        let Ok(keys) = root.iam.list_access_keys().user_name(user).send().await else {
+    for user in &users {
+        let Some((keys, policies)) = server_user(&root, user).await else {
             continue;
         };
-        for k in keys.access_key_metadata() {
+        for id in keys {
             root.iam
                 .delete_access_key()
                 .user_name(user)
-                .access_key_id(k.access_key_id().unwrap())
+                .access_key_id(id)
                 .send()
                 .await
                 .unwrap();
         }
-        for (policy, _) in user_policies(&root, user).await {
+        for policy in policies.into_keys() {
             root.iam
                 .delete_user_policy()
                 .user_name(user)
@@ -1390,7 +1646,7 @@ async fn sigkill_during_iam_churn_leaves_consistent_tables() {
         }
         root.iam.delete_user().user_name(user).send().await.unwrap();
     }
-    let users = root.iam.list_users().send().await.unwrap();
-    let names: Vec<&str> = users.users().iter().map(|u| u.user_name()).collect();
-    assert_eq!(names, ["stable"], "checked {checked_keys} keys");
+    let listed = root.iam.list_users().send().await.unwrap();
+    let names: Vec<&str> = listed.users().iter().map(|u| u.user_name()).collect();
+    assert_eq!(names, ["stable"]);
 }
