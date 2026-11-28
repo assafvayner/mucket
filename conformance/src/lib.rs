@@ -1259,6 +1259,14 @@ impl PostFormBuilder {
         self
     }
 
+    /// The value of a field already added.
+    pub fn value(&self, name: &str) -> Option<String> {
+        self.fields
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    }
+
     pub fn remove(mut self, name: &str) -> Self {
         self.fields.retain(|(n, _)| n != name);
         self

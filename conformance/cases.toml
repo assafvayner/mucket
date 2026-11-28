@@ -2034,17 +2034,17 @@ deviation = "post-unsupported-fields: Mucket answers 501 NotImplemented for a PO
 ops = ["PostObject", "PutBucketCors"]
 verified = false
 
-# unverified: S3 routes a POST with a multipart/related Content-Type by its query string
-[multipart_typed_post_to_object_url]
+# unverified: S3 performs CreateMultipartUpload for an object whose Content-Type is multipart/form-data
+[form_data_post_to_object_url]
 ops = ["CreateMultipartUpload"]
 verified = false
-deviation = "multipart-post-content-type: Mucket takes every POST whose Content-Type names a multipart type (or holds a byte outside visible ASCII) for a browser form upload and answers 405 MethodNotAllowed when it is sent to an object URL, without reading its body (for example CreateMultipartUpload of a multipart/related object); S3 performs the operation the query string names"
+deviation = "form-data-post-to-object: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 behavior unverified"
 
-# unverified: Mucket refuses a multipart-typed POST to an object URL unread
-[multipart_typed_post_to_object_url_current_behavior]
+# unverified: Mucket refuses a multipart/form-data POST to an object URL unread
+[form_data_post_to_object_url_current_behavior]
 ops = ["CreateMultipartUpload", "ListMultipartUploads"]
 verified = false
-deviation = "multipart-post-content-type: Mucket takes every POST whose Content-Type names a multipart type (or holds a byte outside visible ASCII) for a browser form upload and answers 405 MethodNotAllowed when it is sent to an object URL, without reading its body (for example CreateMultipartUpload of a multipart/related object); S3 performs the operation the query string names"
+deviation = "form-data-post-to-object: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 behavior unverified"
 
 # unverified: x-amz-expected-bucket-owner applies to a POST form request as to PutObject
 [post_expected_bucket_owner]
@@ -2070,4 +2070,34 @@ verified = false
 # unverified: a missing bucket answers NoSuchBucket on the three operations; an IAM user without policies is denied all three; Content-MD5 is checked when sent and not required
 [bucket_website_errors]
 ops = ["PutBucketWebsite", "GetBucketWebsite", "DeleteBucketWebsite"]
+verified = false
+
+# unverified: the object's Content-Type comes only from the Content-Type field; the file part's own Content-Type is ignored
+[post_content_type_from_field_only]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# unverified: a field that would be stored as a header S3 could not return is refused with 400 InvalidArgument
+[post_unrenderable_fields_are_refused]
+ops = ["PostObject", "GetObject"]
+verified = false
+
+# unverified: S3 routes a POST with a multipart Content-Type other than multipart/form-data by its query string
+[multipart_content_types_reach_s3]
+ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject", "DeleteObjects"]
+verified = false
+
+# unverified: codes for malformed signing fields; an uppercase-hex signature does not match
+[post_signing_field_checks]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# unverified: repeated fields are joined with a comma before verification (research row 17)
+[post_duplicated_fields]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# unverified: a policy without a bucket condition is accepted on any bucket the signer may write to
+[post_policy_replay_across_buckets]
+ops = ["PostObject", "HeadObject"]
 verified = false
