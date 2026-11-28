@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use mucket::bootstrap::{self, BootstrapError, Report, Settings};
 use mucket_iam::{ACCOUNT_PLACEHOLDER, Policy, PolicyKind};
 use mucket_s3::cors::CorsConfig;
 use mucket_s3::website::WebsiteConfig;
-use mucket_store::{Entity, Store, StoreError, StoreOptions, Versioning};
+use mucket_store::{
+    Entity, NewRole, NewSession, SessionOwner, Store, StoreError, StoreOptions, Versioning,
+};
 use s3s::dto::{CORSConfiguration, CORSRule, ErrorDocument, IndexDocument, WebsiteConfiguration};
 use tempfile::TempDir;
 
@@ -86,7 +89,7 @@ fn canonical(text: &str, kind: PolicyKind<'_>) -> String {
 /// Everything the example declares, as the store holds it.
 #[derive(Debug, PartialEq)]
 struct State {
-    users: Vec<(String, String, std::time::SystemTime)>,
+    users: Vec<(String, String, SystemTime)>,
     keys: Vec<String>,
     user_policies: Vec<(String, String)>,
     roles: Vec<(String, String, String, Option<String>, u32)>,
@@ -493,4 +496,112 @@ async fn run_reads_parses_and_applies() {
     .unwrap_err();
     assert!(err.to_string().contains("bad.toml"), "{err}");
     assert!(err.is_invalid_file());
+}
+
+#[tokio::test]
+async fn an_existing_entity_must_match_the_declared_name_exactly() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    store
+        .create_user("ghost", "AIDAGHOST00000000001")
+        .await
+        .unwrap();
+    store
+        .create_role(NewRole {
+            name: "keeper".into(),
+            unique_id: "AROAKEEPER0000000001".into(),
+            trust_policy: canonical(
+                r#"{"Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::000000000000:root"},"Action":"sts:AssumeRole"}]}"#,
+                PolicyKind::Trust,
+            ),
+            description: None,
+            max_session_secs: 3600,
+        })
+        .await
+        .unwrap();
+    for (text, entry, stored) in [
+        ("[[user]]\nname = \"Ghost\"", r#"user "Ghost""#, "ghost"),
+        (
+            "[[role]]\nname = \"Keeper\"\ntrust_policy = '''{\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::000000000000:root\"},\"Action\":\"sts:AssumeRole\"}]}'''",
+            r#"role "Keeper""#,
+            "keeper",
+        ),
+    ] {
+        match boot(&store, &format!("{text}\n[[bucket]]\nname = \"later\"")).await {
+            Err(BootstrapError::Invalid {
+                entry: e, message, ..
+            }) => {
+                assert_eq!(e, entry);
+                assert_eq!(message, format!("exists as \"{stored}\""));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(store.list_buckets().await.unwrap().is_empty());
+    let report = boot(&store, "[[user]]\nname = \"ghost\"").await.unwrap();
+    assert_eq!(report.existing, entries(&[r#"user "ghost""#]));
+}
+
+#[tokio::test]
+async fn a_session_shaped_key_id_is_seeded_and_collisions_are_caught() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let text = r#"[[user]]
+name = "temp"
+access_keys = [{ access_key = "ASIAEXAMPLE000000001", secret_key = "temp-secret-00001" }]
+"#;
+    boot(&store, text).await.unwrap();
+    assert_eq!(
+        store
+            .secret_key("ASIAEXAMPLE000000001")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("temp-secret-00001")
+    );
+
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    store
+        .create_user("bob", "AIDABOB0000000000001")
+        .await
+        .unwrap();
+    store
+        .create_session(NewSession {
+            access_key_id: "ASIAEXAMPLE000000001".into(),
+            secret_key: "session-secret-0001".into(),
+            token_sha256: [7; 32],
+            expires: SystemTime::now() + Duration::from_secs(3600),
+            owner: SessionOwner::User { name: "bob".into() },
+            session_policy: None,
+        })
+        .await
+        .unwrap();
+    match boot(&store, text).await {
+        Err(BootstrapError::Store { entry, source, .. }) => {
+            assert_eq!(entry, r#"user "temp""#);
+            assert!(
+                matches!(source, StoreError::EntityAlreadyExists),
+                "{source:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        store.get_user("temp").await,
+        Err(StoreError::NoSuchEntity)
+    ));
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_utf8_is_a_read_error() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let path = temp_file(&dir, "latin1.toml", b"[[user]]\nname = \"caf\xe9\"\n");
+    let err = bootstrap::run(&store, &path, &settings())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BootstrapError::Read { .. }), "{err:?}");
+    assert!(err.is_invalid_file());
+    assert!(err.to_string().contains("latin1.toml"), "{err}");
 }

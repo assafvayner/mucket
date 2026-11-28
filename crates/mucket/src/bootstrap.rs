@@ -22,8 +22,7 @@ use s3s::dto::{
     CORSConfiguration, CORSRule, ErrorDocument, IndexDocument, Protocol, RedirectAllRequestsTo,
     WebsiteConfiguration,
 };
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
 pub const MAX_BOOTSTRAP_BYTES: u64 = 1024 * 1024;
 
@@ -60,16 +59,7 @@ pub struct UserDecl {
 #[serde(deny_unknown_fields)]
 pub struct KeyDecl {
     pub access_key: String,
-    #[serde(deserialize_with = "secret_string")]
     pub secret_key: String,
-}
-
-/// A `secret_key` of another TOML type is refused without the value serde would quote.
-fn secret_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    match toml::Value::deserialize(deserializer) {
-        Ok(toml::Value::String(secret)) => Ok(secret),
-        _ => Err(D::Error::custom("secret_key must be a string")),
-    }
 }
 
 impl fmt::Debug for KeyDecl {
@@ -213,15 +203,35 @@ pub fn parse(path: &Path, text: &str) -> Result<BootstrapFile, BootstrapError> {
                 let before = &text[..span.start];
                 let line = before.matches('\n').count() + 1;
                 let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-                format!("line {line}, column {column}: {}", error.message())
+                format!(
+                    "line {line}, column {column}: {}",
+                    redacted(error.message())
+                )
             }
-            None => error.message().to_owned(),
+            None => redacted(error.message()),
         };
         BootstrapError::Parse {
             path: path.to_path_buf(),
             message,
         }
     })
+}
+
+/// serde's `invalid type: <value>, expected <what>` and `invalid value: …` quote the value, which
+/// may be a secret key: only what was expected is kept.
+fn redacted(message: &str) -> String {
+    for (prefix, kind) in [
+        ("invalid type: ", "invalid type"),
+        ("invalid value: ", "invalid value"),
+    ] {
+        if message.starts_with(prefix) {
+            return match message.rfind(", expected ") {
+                Some(at) => format!("{kind}{}", &message[at..]),
+                None => kind.to_owned(),
+            };
+        }
+    }
+    message.to_owned()
 }
 
 struct Check<'a> {
@@ -587,6 +597,31 @@ pub async fn apply(store: &Store, path: &Path, seeds: Seeds) -> Result<Report, B
                 entry: entry.clone(),
                 message: format!("principal {name} is not declared and does not exist"),
             });
+        }
+    }
+    let invalid_case = |entry: String, stored: &str| BootstrapError::Invalid {
+        path: path.to_path_buf(),
+        entry,
+        message: format!("exists as \"{stored}\""),
+    };
+    for user in &seeds.users {
+        let entry = format!("user \"{}\"", user.name);
+        match store.get_user(&user.name).await {
+            Ok(stored) if stored.name != user.name => {
+                return Err(invalid_case(entry, &stored.name));
+            }
+            Ok(_) | Err(StoreError::NoSuchEntity) => {}
+            Err(e) => return Err(store_error(entry, e)),
+        }
+    }
+    for role in &seeds.roles {
+        let entry = format!("role \"{}\"", role.role.name);
+        match store.get_role(&role.role.name).await {
+            Ok(stored) if stored.name != role.role.name => {
+                return Err(invalid_case(entry, &stored.name));
+            }
+            Ok(_) | Err(StoreError::NoSuchEntity) => {}
+            Err(e) => return Err(store_error(entry, e)),
         }
     }
     let mut report = Report::default();
@@ -1138,6 +1173,21 @@ error_document = "404.html"                           # optional
             panic!("{err:?}");
         };
         assert!(message.starts_with("line 3, column 3: "), "{message}");
+        for (text, expected) in [
+            (
+                "[[user]]\nname = 'u'\naccess_keys = \"AKIAX:TopSecret\"",
+                "line 3, column 15: invalid type, expected a sequence",
+            ),
+            (
+                "[[user]]\nname = 'u'\naccess_keys = [\"TopSecret\"]",
+                "line 3, column 16: invalid type, expected struct KeyDecl",
+            ),
+        ] {
+            let err = parse(path(), text).unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(shown.contains(expected), "{shown}");
+            assert!(!shown.contains("TopSecret"), "{shown}");
+        }
     }
 
     #[test]
@@ -1292,6 +1342,36 @@ error_document = "404.html"                           # optional
                 "[[user]]\nname = \"u\"\naccess_keys = [{ access_key = \"KEY001\", secret_key = [\"SyntaxSecret-05\"] }]",
                 "SyntaxSecret-05",
             ),
+            (
+                "[[user]]\nname = \"u\"\naccess_keys = \"AKIAX:TopSecret-06\"",
+                "TopSecret-06",
+            ),
+            (
+                "[[user]]\nname = \"u\"\naccess_keys = [\"TopSecret-07\"]",
+                "TopSecret-07",
+            ),
+            (
+                "[[user]]\nname = \"u\"\naccess_keys = [[\"KEY001\", 8]]",
+                "KEY001\", 8",
+            ),
+            (
+                "[[role]]\nname = \"r\"\ntrust_policy = '{}'\nmax_session_duration = \"TopSecret-08\"",
+                "TopSecret-08",
+            ),
+            (
+                "[[user]]\nname = \"u\"\naccess_keys = { access_key = \"KEY001\", secret_key = \"TopSecret-09\" }",
+                "TopSecret-09",
+            ),
+            (
+                "[[user]]\nname = \"u\"\naccess_keys = [{ access_key = 1, secret_key = \"TopSecret-10\" }]",
+                "TopSecret-10",
+            ),
+            (
+                "[[user]]\nname = \"TopSecret-11\"\naccess_keys = [{ access_key = \"KEY001\", secret_key = \"x\" }]\npolicies = \"TopSecret-11\"",
+                "TopSecret-11",
+            ),
+            ("user = \"TopSecret-12\"", "TopSecret-12"),
+            ("user = [\"TopSecret-13\"]", "TopSecret-13"),
         ] {
             let err = parse(path(), text).unwrap_err();
             assert!(matches!(err, BootstrapError::Parse { .. }), "{err:?}");
