@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use http::{Extensions, HeaderMap, Uri};
+use http::{Extensions, HeaderMap, HeaderValue, Uri};
 use mucket_iam::{
     Access as PolicyAccess, Caller, ConditionKey, Context, Decision, Effect, Identities, PeerInfo,
     Policy, PrincipalRef, Principals, ROOT_EXEMPT_ACTIONS, Selector, authorize, is_public,
@@ -25,6 +25,7 @@ use crate::policy_ops::stored_bucket_policy;
 use crate::versions::selector;
 
 const DECODED_CONTENT_LENGTH: &str = "x-amz-decoded-content-length";
+const EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
 /// 1,000 entries of a 1,024-byte key plus their XML; DeleteObjects' real maximum is undocumented.
 const DELETE_OBJECTS_CAP: u64 = 2 * 1024 * 1024;
 const DEFERRED_ACTIONS: [&str; 2] = ["s3:DeleteObject", "s3:DeleteObjectVersion"];
@@ -96,6 +97,12 @@ impl Access {
                 return Err(s3_error!(InternalError));
             }
         };
+        if bucket.is_some() {
+            check_expected_owner(
+                headers.get(EXPECTED_BUCKET_OWNER),
+                self.identities.account_id(),
+            )?;
+        }
         check_body_cap(op, headers)?;
 
         let Some(peer) = extensions.get::<PeerInfo>().copied() else {
@@ -283,6 +290,14 @@ pub(crate) fn authz<T>(req: &S3Request<T>) -> S3Result<&Authz> {
     })
 }
 
+/// The bucket owner a request names must be this account; S3 answers a mismatch as a denial.
+pub(crate) fn check_expected_owner(header: Option<&HeaderValue>, account_id: &str) -> S3Result<()> {
+    match header {
+        Some(value) if value.as_bytes() != account_id.as_bytes() => Err(s3_error!(AccessDenied)),
+        _ => Ok(()),
+    }
+}
+
 /// The largest body an operation accepts, enforced on the declared length before it is read.
 pub(crate) fn body_cap(op: &str) -> Option<u64> {
     match op {
@@ -351,7 +366,7 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
-    use http::{HeaderValue, Method};
+    use http::Method;
     use mucket_iam::credentials::{
         access_key_id, secret_key, session_token, temp_access_key_id, user_id,
     };
@@ -604,6 +619,64 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ext.get::<Authz>().unwrap().caller(), &Caller::Root);
+    }
+
+    #[tokio::test]
+    async fn expected_owner_in_decide() {
+        let f = fixture().await;
+        let r = root();
+        let owner = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(EXPECTED_BUCKET_OWNER, HeaderValue::from_static(value));
+            headers
+        };
+        let run = |op: &'static str, path: S3Path, uri: &'static str, value: &'static str| {
+            let f = &f;
+            let r = &r;
+            async move {
+                f.run(
+                    op,
+                    &path,
+                    Some(r),
+                    uri,
+                    &owner(value),
+                    &mut peer([10, 0, 0, 9], false),
+                )
+                .await
+            }
+        };
+        run("GetObject", path("b", Some("k")), "/b/k", ACCOUNT)
+            .await
+            .unwrap();
+        for value in ["999999999999", "abc"] {
+            assert!(
+                denied(run("GetObject", path("b", Some("k")), "/b/k", value).await),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            code(
+                run(
+                    "GetObject",
+                    path("nope", Some("k")),
+                    "/nope/k",
+                    "999999999999"
+                )
+                .await
+            ),
+            Some(S3ErrorCode::NoSuchBucket)
+        );
+        run(
+            "CreateBucket",
+            path("fresh", None),
+            "/fresh",
+            "999999999999",
+        )
+        .await
+        .unwrap();
+        run("ListBuckets", S3Path::root(), "/", "999999999999")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

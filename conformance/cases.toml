@@ -94,11 +94,6 @@ ops = ["CreateBucket"]
 verified = false
 deviation = "create-bucket-unsupported-inputs: Mucket answers 501 NotImplemented for CreateBucket with a non-private ACL or any grant header, x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them"
 
-[expected_bucket_owner_is_not_supported]
-ops = ["GetBucketLocation"]
-verified = false
-deviation = "expected-bucket-owner: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner; AWS checks the owner"
-
 # unverified: canonical-id shape; AWS's value is not derived from the account id
 [owner_id_is_stable_and_canonical]
 ops = ["ListBuckets", "ListObjects", "ListMultipartUploads", "PutObject"]
@@ -324,7 +319,7 @@ verified = false
 [unsupported_list_inputs_are_501]
 ops = ["ListObjects", "ListObjectsV2"]
 verified = false
-deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them"
+deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them"
 
 [list_v1_response_shape]
 ops = ["ListObjects"]
@@ -459,9 +454,9 @@ ops = ["PutBucketTagging", "GetBucketTagging"]
 verified = false
 
 [tagging_unsupported_inputs_are_501]
-ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "GetBucketTagging", "PutBucketTagging", "DeleteBucketTagging"]
+ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging"]
 verified = false
-deviation = "tagging-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-request-payer on object tagging operations and x-amz-expected-bucket-owner on all tagging operations; AWS applies them"
+deviation = "tagging-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-request-payer on object tagging operations; AWS applies it"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html
 [tagging_addresses_a_version]
@@ -523,7 +518,7 @@ verified = false
 [delete_objects_unsupported_inputs_are_501]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = false
-deviation = "delete-objects-unsupported-inputs: Mucket answers 501 NotImplemented for DeleteObjects entries with ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention, x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them"
+deviation = "delete-objects-unsupported-inputs: Mucket answers 501 NotImplemented for DeleteObjects entries with ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
 [delete_objects_creates_markers_in_versioned_bucket]
@@ -655,7 +650,7 @@ verified = false
 [multipart_unsupported_inputs_are_501]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload", "ListMultipartUploads"]
 verified = false
-deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer and x-amz-expected-bucket-owner; AWS applies them"
+deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant, x-amz-website-redirect-location and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer; AWS applies them"
 
 [complete_and_read_back]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject", "ListObjectsV2", "ListParts"]
@@ -847,7 +842,7 @@ verified = false
 [attributes_unsupported_inputs_are_501]
 ops = ["PutObject", "GetObjectAttributes"]
 verified = false
-deviation = "object-attributes-unsupported-inputs: Mucket answers 501 NotImplemented for SSE-C, x-amz-request-payer and x-amz-expected-bucket-owner on GetObjectAttributes; AWS applies them"
+deviation = "object-attributes-unsupported-inputs: Mucket answers 501 NotImplemented for SSE-C and x-amz-request-payer on GetObjectAttributes; AWS applies them"
 
 # unverified: versionId selects the version whose attributes are returned, as on GetObject
 [attributes_of_a_version]
@@ -947,7 +942,7 @@ verified = false
 [copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
-deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C and copy-source SSE-C, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C, copy-source SSE-C and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 [copy_from_archive_class_is_invalid_object_state]
@@ -994,7 +989,7 @@ verified = false
 [upload_part_copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
 verified = false
-deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C and copy-source SSE-C, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C, copy-source SSE-C and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # unverified: a whole-object copy of a zero-byte source is a zero-byte part (the ETag of empty content) that can be the only part of a Complete; re-copying a part number replaces the part (one part listed with the new ETag) and the replaced blob is removed
 [upload_part_copy_empty_source_and_replacement]
@@ -1026,12 +1021,12 @@ verified = false
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
 
-# the page documents the MfaDelete element and the x-amz-mfa and x-amz-expected-bucket-owner headers; the 501 is Mucket's deviation
+# the page documents the MfaDelete element and the x-amz-mfa header; the 501 is Mucket's deviation
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketVersioning.html
 [versioning_unsupported_inputs_are_501]
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
-deviation = "versioning-unsupported-inputs: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented) and for x-amz-expected-bucket-owner on PutBucketVersioning and GetBucketVersioning; AWS applies them"
+deviation = "versioning-unsupported-inputs: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented); AWS applies them"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
 [list_versions_shape_and_order]
@@ -1094,7 +1089,7 @@ deviation = "list-versions-xml-order: s3s serializes every DeleteMarker element 
 [list_versions_unsupported_inputs_are_501]
 ops = ["ListObjectVersions"]
 verified = false
-deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-expected-bucket-owner, x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them"
+deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them"
 
 # unverified: a listing resumes exactly after next markers that name versions deleted since the previous page
 [delete_everything_page_by_page]
@@ -1386,4 +1381,29 @@ verified = false
 # unverified: x-amz-tagging-count is omitted when the caller may not s3:GetObjectTagging (Decision 13)
 [tagging_count_needs_tag_read]
 ops = ["GetObject", "PutBucketPolicy", "PutObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
+[expected_bucket_owner_matches]
+ops = ["GetBucketLocation", "PutObject", "GetObject", "HeadObject", "ListObjectsV2", "DeleteObject", "PutObjectTagging", "GetBucketVersioning", "CreateMultipartUpload", "AbortMultipartUpload"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
+[expected_bucket_owner_mismatch_is_403]
+ops = ["GetBucketLocation", "PutObject", "GetObject", "HeadObject", "ListObjectsV2", "DeleteObject", "PutObjectTagging", "GetBucketVersioning", "CreateMultipartUpload", "AbortMultipartUpload", "DeleteObjects", "ListObjectVersions", "GetBucketPolicy"]
+verified = false
+
+# unverified: a value that is not a 12-digit account id is 403 AccessDenied like a mismatch, and a missing bucket answers NoSuchBucket before the owner check
+[expected_bucket_owner_edge_values]
+ops = ["GetBucketLocation"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
+[expected_bucket_owner_ignored_where_s3_ignores_it]
+ops = ["CreateBucket", "ListBuckets"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
+[source_expected_bucket_owner]
+ops = ["CopyObject", "UploadPartCopy"]
 verified = false

@@ -523,7 +523,6 @@ async fn unsupported_list_inputs_are_501() {
     let mut results = Vec::new();
     for query in ["list-type=2", "max-keys=10"] {
         for header in [
-            ("x-amz-expected-bucket-owner", "123456789012"),
             ("x-amz-request-payer", "requester"),
             ("x-amz-optional-object-attributes", "RestoreStatus"),
         ] {

@@ -324,24 +324,6 @@ async fn create_bucket_unsupported_inputs_are_501() {
 }
 
 #[tokio::test]
-async fn expected_bucket_owner_is_not_supported() {
-    let t = case("expected_bucket_owner_is_not_supported").await;
-    if t.is_aws {
-        return;
-    }
-    let bucket = t.fresh_bucket().await;
-    let resp = t
-        .raw()
-        .request(Method::GET, &format!("/{bucket}?location"))
-        .header("x-amz-expected-bucket-owner", "123456789012")
-        .send()
-        .await;
-    t.destroy_bucket(&bucket).await;
-    assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(resp.error_code().as_deref(), Some("NotImplemented"));
-}
-
-#[tokio::test]
 async fn get_location_us_east_1_is_empty() {
     let t = case("get_location_us_east_1_is_empty").await;
     if t.region != "us-east-1" {

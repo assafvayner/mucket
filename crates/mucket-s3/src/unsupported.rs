@@ -1,25 +1,14 @@
 use http::HeaderMap;
 use s3s::dto::{
     AbortMultipartUploadInput, AnnotationDirective, CompleteMultipartUploadInput, CopyObjectInput,
-    CopySource, CreateMultipartUploadInput, DeleteBucketTaggingInput, DeleteObjectInput,
-    DeleteObjectTaggingInput, DeleteObjectsInput, GetBucketTaggingInput, GetBucketVersioningInput,
+    CopySource, CreateMultipartUploadInput, DeleteObjectInput, DeleteObjectsInput,
     GetObjectAttributesInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
     ListMultipartUploadsInput, ListObjectVersionsInput, ListObjectsInput, ListObjectsV2Input,
-    ListPartsInput, ObjectCannedACL, PutBucketPolicyInput, PutBucketTaggingInput,
-    PutBucketVersioningInput, PutObjectInput, PutObjectTaggingInput, ServerSideEncryption,
-    UploadPartCopyInput, UploadPartInput,
+    ListPartsInput, ObjectCannedACL, PutBucketPolicyInput, PutBucketVersioningInput,
+    PutObjectInput, PutObjectTaggingInput, ServerSideEncryption, UploadPartCopyInput,
+    UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
-
-pub(crate) fn reject_expected_owner(owner: Option<&String>) -> S3Result<()> {
-    if owner.is_some() {
-        return Err(s3_error!(
-            NotImplemented,
-            "x-amz-expected-bucket-owner is not supported"
-        ));
-    }
-    Ok(())
-}
 
 fn reject(present: bool, header: &str) -> S3Result<()> {
     if present {
@@ -32,7 +21,6 @@ fn reject(present: bool, header: &str) -> S3Result<()> {
 macro_rules! check_object_write_input {
     ($input:expr) => {{
         let input = $input;
-        reject_expected_owner(input.expected_bucket_owner.as_ref())?;
         reject(
             input.acl.as_ref().is_some_and(|a| {
                 a.as_str() != ObjectCannedACL::PRIVATE
@@ -105,10 +93,6 @@ pub fn check_create_multipart_upload(input: &CreateMultipartUploadInput) -> S3Re
 pub fn check_copy_object(input: &CopyObjectInput) -> S3Result<()> {
     check_object_write_input!(input)?;
     reject(
-        input.expected_source_bucket_owner.is_some(),
-        "x-amz-source-expected-bucket-owner",
-    )?;
-    reject(
         input.copy_source_sse_customer_algorithm.is_some()
             || input.copy_source_sse_customer_key.is_some()
             || input.copy_source_sse_customer_key_md5.is_some(),
@@ -152,17 +136,11 @@ macro_rules! reject_sse_c {
 }
 
 pub fn check_upload_part(input: &UploadPartInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject_sse_c!(input)?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 
 pub fn check_upload_part_copy(input: &UploadPartCopyInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
-    reject(
-        input.expected_source_bucket_owner.is_some(),
-        "x-amz-source-expected-bucket-owner",
-    )?;
     reject_sse_c!(input)?;
     reject(
         input.copy_source_sse_customer_algorithm.is_some()
@@ -174,18 +152,15 @@ pub fn check_upload_part_copy(input: &UploadPartCopyInput) -> S3Result<()> {
 }
 
 pub fn check_list_parts(input: &ListPartsInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject_sse_c!(input)?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 
 pub fn check_list_multipart_uploads(input: &ListMultipartUploadsInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 
 pub fn check_abort_multipart_upload(input: &AbortMultipartUploadInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(
         input.if_match_initiated_time.is_some(),
         "x-amz-if-match-initiated-time",
@@ -206,7 +181,6 @@ macro_rules! reject_extra_checksums {
 }
 
 pub fn check_complete_multipart_upload(input: &CompleteMultipartUploadInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject_sse_c!(input)?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")?;
     reject_extra_checksums!(input)?;
@@ -224,7 +198,6 @@ pub fn check_complete_multipart_upload(input: &CompleteMultipartUploadInput) -> 
 macro_rules! check_read_input {
     ($input:expr) => {{
         let input = $input;
-        reject_expected_owner(input.expected_bucket_owner.as_ref())?;
         reject(
             input.sse_customer_algorithm.is_some()
                 || input.sse_customer_key.is_some()
@@ -249,7 +222,6 @@ pub fn check_get_object_attributes(input: &GetObjectAttributesInput) -> S3Result
 }
 
 pub fn check_delete_object(input: &DeleteObjectInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.mfa.is_some(), "x-amz-mfa")?;
     reject(
         input.bypass_governance_retention.is_some(),
@@ -266,7 +238,6 @@ pub fn check_delete_object(input: &DeleteObjectInput) -> S3Result<()> {
 }
 
 pub fn check_delete_objects(input: &DeleteObjectsInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.mfa.is_some(), "x-amz-mfa")?;
     reject(
         input.bypass_governance_retention.is_some(),
@@ -282,7 +253,6 @@ pub fn check_delete_objects(input: &DeleteObjectsInput) -> S3Result<()> {
 }
 
 pub fn check_list_objects(input: &ListObjectsInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")?;
     reject(
         input.optional_object_attributes.is_some(),
@@ -292,7 +262,6 @@ pub fn check_list_objects(input: &ListObjectsInput) -> S3Result<()> {
 }
 
 pub fn check_list_objects_v2(input: &ListObjectsV2Input) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")?;
     reject(
         input.optional_object_attributes.is_some(),
@@ -302,7 +271,6 @@ pub fn check_list_objects_v2(input: &ListObjectsV2Input) -> S3Result<()> {
 }
 
 pub fn check_list_object_versions(input: &ListObjectVersionsInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")?;
     reject(
         input.optional_object_attributes.is_some(),
@@ -312,50 +280,27 @@ pub fn check_list_object_versions(input: &ListObjectVersionsInput) -> S3Result<(
 }
 
 pub fn check_get_object_tagging(input: &GetObjectTaggingInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 
 pub fn check_put_object_tagging(input: &PutObjectTaggingInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.request_payer.is_some(), "x-amz-request-payer")
 }
 
 /// s3s drops `x-amz-request-payer` from the DeleteObjectTagging input, so it is read from the headers.
-pub fn check_delete_object_tagging(
-    input: &DeleteObjectTaggingInput,
-    headers: &HeaderMap,
-) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
+pub fn check_delete_object_tagging(headers: &HeaderMap) -> S3Result<()> {
     reject(
         headers.contains_key("x-amz-request-payer"),
         "x-amz-request-payer",
     )
 }
 
-pub fn check_get_bucket_tagging(input: &GetBucketTaggingInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())
-}
-
-pub fn check_delete_bucket_tagging(input: &DeleteBucketTaggingInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())
-}
-
-pub fn check_put_bucket_tagging(input: &PutBucketTaggingInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())
-}
-
 pub fn check_put_bucket_versioning(input: &PutBucketVersioningInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())?;
     reject(input.mfa.is_some(), "x-amz-mfa")?;
     reject(
         input.versioning_configuration.mfa_delete.is_some(),
         "MfaDelete",
     )
-}
-
-pub fn check_get_bucket_versioning(input: &GetBucketVersioningInput) -> S3Result<()> {
-    reject_expected_owner(input.expected_bucket_owner.as_ref())
 }
 
 pub fn check_put_bucket_policy(input: &PutBucketPolicyInput) -> S3Result<()> {

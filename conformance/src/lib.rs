@@ -240,7 +240,7 @@ pub struct Target {
     pub access_key: String,
     pub secret_key: String,
     pub is_aws: bool,
-    /// The account the target's credentials belong to; empty on AWS until it is read from STS.
+    /// The account the target's credentials belong to.
     pub account_id: String,
     session_token: Option<String>,
 }
@@ -285,6 +285,14 @@ impl Target {
             .provide_credentials()
             .await
             .expect("loading AWS credentials");
+        let account_id = aws_sdk_sts::Client::new(&shared)
+            .get_caller_identity()
+            .send()
+            .await
+            .expect("STS GetCallerIdentity")
+            .account()
+            .expect("GetCallerIdentity without an account")
+            .to_owned();
         Target {
             client: aws_sdk_s3::Client::new(&shared),
             endpoint: format!("https://s3.{region}.amazonaws.com"),
@@ -292,7 +300,7 @@ impl Target {
             access_key: credentials.access_key_id().to_owned(),
             secret_key: credentials.secret_access_key().to_owned(),
             is_aws: true,
-            account_id: "".to_owned(),
+            account_id,
             session_token: credentials.session_token().map(str::to_owned),
         }
     }

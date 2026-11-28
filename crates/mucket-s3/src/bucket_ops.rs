@@ -17,10 +17,7 @@ use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
 use crate::list_ops::bucket_owner;
 use crate::tagging::{TagSource, pairs, tag_set, validate_tags};
-use crate::unsupported::{
-    check_delete_bucket_tagging, check_get_bucket_tagging, check_get_bucket_versioning,
-    check_put_bucket_tagging, check_put_bucket_versioning, reject_expected_owner,
-};
+use crate::unsupported::check_put_bucket_versioning;
 use crate::{MucketS3, StatusOverride};
 
 const DEFAULT_REGION: &str = "us-east-1";
@@ -127,7 +124,6 @@ pub(crate) async fn head_bucket(
     s3: &MucketS3,
     req: S3Request<HeadBucketInput>,
 ) -> S3Result<S3Response<HeadBucketOutput>> {
-    reject_expected_owner(req.input.expected_bucket_owner.as_ref())?;
     s3.store
         .get_bucket(&req.input.bucket)
         .await
@@ -142,7 +138,6 @@ pub(crate) async fn delete_bucket(
     s3: &MucketS3,
     req: S3Request<DeleteBucketInput>,
 ) -> S3Result<S3Response<DeleteBucketOutput>> {
-    reject_expected_owner(req.input.expected_bucket_owner.as_ref())?;
     s3.store
         .delete_bucket(&req.input.bucket)
         .await
@@ -219,7 +214,6 @@ pub(crate) async fn get_bucket_location(
     s3: &MucketS3,
     req: S3Request<GetBucketLocationInput>,
 ) -> S3Result<S3Response<GetBucketLocationOutput>> {
-    reject_expected_owner(req.input.expected_bucket_owner.as_ref())?;
     s3.store
         .get_bucket(&req.input.bucket)
         .await
@@ -234,7 +228,6 @@ pub(crate) async fn get_bucket_tagging(
     s3: &MucketS3,
     req: S3Request<GetBucketTaggingInput>,
 ) -> S3Result<S3Response<GetBucketTaggingOutput>> {
-    check_get_bucket_tagging(&req.input)?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -255,7 +248,6 @@ pub(crate) async fn put_bucket_tagging(
     s3: &MucketS3,
     req: S3Request<PutBucketTaggingInput>,
 ) -> S3Result<S3Response<PutBucketTaggingOutput>> {
-    check_put_bucket_tagging(&req.input)?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -281,7 +273,6 @@ pub(crate) async fn delete_bucket_tagging(
     s3: &MucketS3,
     req: S3Request<DeleteBucketTaggingInput>,
 ) -> S3Result<S3Response<DeleteBucketTaggingOutput>> {
-    check_delete_bucket_tagging(&req.input)?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -327,7 +318,6 @@ pub(crate) async fn get_bucket_versioning(
     s3: &MucketS3,
     req: S3Request<GetBucketVersioningInput>,
 ) -> S3Result<S3Response<GetBucketVersioningOutput>> {
-    check_get_bucket_versioning(&req.input)?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)

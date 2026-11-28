@@ -9,6 +9,7 @@ publish = false
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-credential-types = "1"
 aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-sts = { version = "1", features = ["behavior-version-latest"] }
 aws-sigv4 = "1"
 mucket = { path = "../crates/mucket" }
 bytes = "1"

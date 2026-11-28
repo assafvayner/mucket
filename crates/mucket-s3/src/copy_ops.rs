@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use http::HeaderValue;
 use mucket_store::{
     Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoreError,
     StoredChecksum, WriteCondition, Written,
@@ -12,6 +13,7 @@ use s3s::dto::{
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
+use crate::access::check_expected_owner;
 use crate::checksum::{Algo, requested_algorithm, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::multipart_ops::{upload_algorithm, valid_part_number};
@@ -90,11 +92,17 @@ pub(crate) fn copy_source_location(source: &CopySource) -> S3Result<(&str, &str,
 pub(crate) async fn open_copy_source(
     s3: &MucketS3,
     source: &CopySource,
+    expected_owner: Option<&str>,
     conds: CopySourceConditions<'_>,
 ) -> S3Result<CopySourceObject> {
     let (bucket, key, version_id) = copy_source_location(source)?;
     let sel = selector(&s3.store, version_id)?;
     let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
+    let expected_owner = expected_owner
+        .map(HeaderValue::from_str)
+        .transpose()
+        .map_err(|_| s3_error!(AccessDenied))?;
+    check_expected_owner(expected_owner.as_ref(), &s3.account_id)?;
     let (version, reader) = s3
         .store
         .get_object(&bucket, key, &sel)
@@ -212,6 +220,7 @@ pub(crate) async fn upload_part_copy(
     let source = open_copy_source(
         s3,
         &input.copy_source,
+        input.expected_source_bucket_owner.as_deref(),
         CopySourceConditions {
             if_match: input.copy_source_if_match.as_ref(),
             if_none_match: input.copy_source_if_none_match.as_ref(),
@@ -325,6 +334,7 @@ pub(crate) async fn copy_object(
     let source = open_copy_source(
         s3,
         &input.copy_source,
+        input.expected_source_bucket_owner.as_deref(),
         CopySourceConditions {
             if_match: input.copy_source_if_match.as_ref(),
             if_none_match: input.copy_source_if_none_match.as_ref(),
@@ -611,7 +621,7 @@ mod tests {
             };
             opened.push((
                 key,
-                open_copy_source(&s3, &source, no_conditions())
+                open_copy_source(&s3, &source, None, no_conditions())
                     .await
                     .unwrap(),
             ));

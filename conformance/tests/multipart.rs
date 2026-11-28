@@ -565,10 +565,7 @@ async fn multipart_unsupported_inputs_are_501() {
             .await;
         results.push((format!("abort {name}"), r));
     }
-    for (name, value) in [
-        ("x-amz-request-payer", "requester"),
-        ("x-amz-expected-bucket-owner", "123456789012"),
-    ] {
+    for (name, value) in [("x-amz-request-payer", "requester")] {
         let r = t
             .raw()
             .request(Method::GET, &format!("/{bucket}?uploads"))

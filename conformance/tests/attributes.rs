@@ -382,11 +382,6 @@ async fn attributes_unsupported_inputs_are_501() {
             "",
             Some(("x-amz-request-payer", "requester")),
         ),
-        (
-            "expected owner",
-            "",
-            Some(("x-amz-expected-bucket-owner", "123456789012")),
-        ),
     ] {
         let mut req = t
             .raw()

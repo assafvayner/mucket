@@ -770,16 +770,6 @@ async fn copy_unsupported_inputs_are_501() {
         ("If-Match", None, one("If-Match", "\"0123\"")),
         ("If-None-Match", None, one("If-None-Match", "*")),
         (
-            "expected bucket owner",
-            None,
-            one("x-amz-expected-bucket-owner", "123456789012"),
-        ),
-        (
-            "source expected bucket owner",
-            None,
-            one("x-amz-source-expected-bucket-owner", "123456789012"),
-        ),
-        (
             "request payer",
             None,
             one("x-amz-request-payer", "requester"),
@@ -850,17 +840,6 @@ async fn copy_unsupported_inputs_are_501() {
     for (what, resp) in &results {
         assert_error(resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", what);
     }
-    let (_, source_owner) = results
-        .iter()
-        .find(|(what, _)| what == "source expected bucket owner")
-        .expect("source owner case");
-    assert!(
-        source_owner
-            .error_field("Message")
-            .is_some_and(|m| m.contains("x-amz-source-expected-bucket-owner")),
-        "{:?}",
-        source_owner.error_field("Message")
-    );
     assert_eq!(head.status, StatusCode::NOT_FOUND);
     // No Mucket object can carry annotations (PutObjectAnnotation is 501), so COPY and EXCLUDE
     // both copy none: accepting them ignores nothing.
@@ -1341,16 +1320,6 @@ async fn upload_part_copy_unsupported_inputs_are_501() {
         ),
         ("SSE-C", None, sse_c("x-amz")),
         ("copy-source SSE-C", None, sse_c("x-amz-copy-source")),
-        (
-            "expected bucket owner",
-            None,
-            one("x-amz-expected-bucket-owner", "123456789012"),
-        ),
-        (
-            "source expected bucket owner",
-            None,
-            one("x-amz-source-expected-bucket-owner", "123456789012"),
-        ),
         (
             "request payer",
             None,

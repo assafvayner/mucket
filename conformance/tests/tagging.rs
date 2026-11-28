@@ -364,41 +364,19 @@ async fn tagging_unsupported_inputs_are_501() {
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"data").await;
     let object = format!("/{bucket}/k?tagging");
-    let bucket_path = format!("/{bucket}?tagging");
     let body = tagging_xml(&[("a", "1")]);
     let md5 = content_md5(&body);
     let mut results = Vec::new();
-    for (name, path, extra) in [
-        ("x-amz-request-payer", &object, Some("x-amz-request-payer")),
-        (
-            "x-amz-expected-bucket-owner",
-            &object,
-            Some("x-amz-expected-bucket-owner"),
-        ),
-        (
-            "x-amz-expected-bucket-owner",
-            &bucket_path,
-            Some("x-amz-expected-bucket-owner"),
-        ),
-    ] {
-        for method in [Method::GET, Method::PUT, Method::DELETE] {
-            let mut req = t
-                .raw()
-                .request(method.clone(), path)
-                .header("content-md5", &md5);
-            if let Some(header) = extra {
-                let value = if header == "x-amz-request-payer" {
-                    "requester"
-                } else {
-                    "123456789012"
-                };
-                req = req.header(header, value);
-            }
-            if method == Method::PUT {
-                req = req.body(body.clone());
-            }
-            results.push((format!("{method} {path} {name}"), req.send().await));
+    for method in [Method::GET, Method::PUT, Method::DELETE] {
+        let mut req = t
+            .raw()
+            .request(method.clone(), &object)
+            .header("content-md5", &md5)
+            .header("x-amz-request-payer", "requester");
+        if method == Method::PUT {
+            req = req.body(body.clone());
         }
+        results.push((format!("{method} {object}"), req.send().await));
     }
     let tags = object_tags(&t, &bucket, "k").await;
     t.destroy_bucket(&bucket).await;

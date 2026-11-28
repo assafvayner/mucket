@@ -644,7 +644,7 @@ pub(crate) async fn delete_object_tagging(
     s3: &MucketS3,
     req: S3Request<DeleteObjectTaggingInput>,
 ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
-    check_delete_object_tagging(&req.input, &req.headers)?;
+    check_delete_object_tagging(&req.headers)?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let bucket = s3
         .store

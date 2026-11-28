@@ -14,7 +14,7 @@ use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
-use crate::unsupported::{check_put_bucket_policy, reject_expected_owner};
+use crate::unsupported::check_put_bucket_policy;
 use crate::{MucketS3, StatusOverride};
 
 const INVALID_PRINCIPAL: &str = "Invalid principal in policy";
@@ -24,7 +24,6 @@ pub(crate) async fn put_bucket_policy(
     req: S3Request<PutBucketPolicyInput>,
 ) -> S3Result<S3Response<PutBucketPolicyOutput>> {
     check_put_bucket_policy(&req.input)?;
-    reject_expected_owner(req.input.expected_bucket_owner.as_ref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -67,7 +66,6 @@ pub(crate) async fn get_bucket_policy(
     s3: &MucketS3,
     req: S3Request<GetBucketPolicyInput>,
 ) -> S3Result<S3Response<GetBucketPolicyOutput>> {
-    reject_expected_owner(req.input.expected_bucket_owner.as_ref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -83,7 +81,6 @@ pub(crate) async fn delete_bucket_policy(
     s3: &MucketS3,
     req: S3Request<DeleteBucketPolicyInput>,
 ) -> S3Result<S3Response<DeleteBucketPolicyOutput>> {
-    reject_expected_owner(req.input.expected_bucket_owner.as_ref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -100,7 +97,6 @@ pub(crate) async fn get_bucket_policy_status(
     s3: &MucketS3,
     req: S3Request<GetBucketPolicyStatusInput>,
 ) -> S3Result<S3Response<GetBucketPolicyStatusOutput>> {
-    reject_expected_owner(req.input.expected_bucket_owner.as_ref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -156,7 +152,6 @@ pub(crate) async fn put_public_access_block(
     s3: &MucketS3,
     req: S3Request<PutPublicAccessBlockInput>,
 ) -> S3Result<S3Response<PutPublicAccessBlockOutput>> {
-    reject_expected_owner(req.input.expected_bucket_owner.as_ref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -181,7 +176,6 @@ pub(crate) async fn get_public_access_block(
     s3: &MucketS3,
     req: S3Request<GetPublicAccessBlockInput>,
 ) -> S3Result<S3Response<GetPublicAccessBlockOutput>> {
-    reject_expected_owner(req.input.expected_bucket_owner.as_ref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -209,7 +203,6 @@ pub(crate) async fn delete_public_access_block(
     s3: &MucketS3,
     req: S3Request<DeletePublicAccessBlockInput>,
 ) -> S3Result<S3Response<DeletePublicAccessBlockOutput>> {
-    reject_expected_owner(req.input.expected_bucket_owner.as_ref())?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)

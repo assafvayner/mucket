@@ -508,8 +508,8 @@ async fn xml_body_trailer_is_501() {
     );
 }
 
-// The page documents the MfaDelete element and the x-amz-mfa and x-amz-expected-bucket-owner
-// headers; the 501 is Mucket's deviation.
+// The page documents the MfaDelete element and the x-amz-mfa header; the 501 is Mucket's
+// deviation.
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketVersioning.html
 #[tokio::test]
 async fn versioning_unsupported_inputs_are_501() {
@@ -536,22 +536,9 @@ async fn versioning_unsupported_inputs_are_501() {
             enabled.clone(),
             &[("x-amz-mfa", "123456 654321")][..],
         ),
-        (
-            "x-amz-expected-bucket-owner on PUT",
-            enabled.clone(),
-            &[("x-amz-expected-bucket-owner", "123456789012")][..],
-        ),
     ] {
         results.push((name, put_raw(&t, &bucket, &body, headers).await));
     }
-    results.push((
-        "x-amz-expected-bucket-owner on GET",
-        t.raw()
-            .request(Method::GET, &format!("/{bucket}?versioning"))
-            .header("x-amz-expected-bucket-owner", "123456789012")
-            .send()
-            .await,
-    ));
     let state = get_versioning(&t, &bucket).await;
     t.destroy_bucket(&bucket).await;
 

@@ -806,6 +806,7 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-s3",
+ "aws-sdk-sts",
  "aws-sigv4",
  "aws-smithy-checksums",
  "base64 0.22.1",

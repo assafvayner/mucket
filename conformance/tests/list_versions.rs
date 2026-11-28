@@ -499,7 +499,6 @@ async fn list_versions_unsupported_inputs_are_501() {
     let bucket = t.fresh_bucket().await;
     let mut results = Vec::new();
     for (name, value) in [
-        ("x-amz-expected-bucket-owner", "123456789012"),
         ("x-amz-request-payer", "requester"),
         ("x-amz-optional-object-attributes", "RestoreStatus"),
     ] {
