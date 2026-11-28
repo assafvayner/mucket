@@ -15,6 +15,16 @@ mod object_headers;
 mod object_ops;
 mod op_table;
 mod policy_ops;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by the POST service of Task 8")
+)]
+mod post_form;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by the POST service of Task 8")
+)]
+mod post_policy;
 mod storage_class;
 mod tagging;
 mod unsupported;

@@ -31,7 +31,7 @@ pub enum Algo {
 }
 
 impl Algo {
-    const ALL: [Algo; 5] = [
+    pub(crate) const ALL: [Algo; 5] = [
         Algo::Crc32,
         Algo::Crc32c,
         Algo::Crc64Nvme,

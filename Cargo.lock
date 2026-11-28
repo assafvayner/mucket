@@ -1965,6 +1965,7 @@ dependencies = [
  "roxmltree",
  "rusqlite",
  "s3s",
+ "s3s-multipart",
  "serde",
  "serde_json",
  "serde_urlencoded",
