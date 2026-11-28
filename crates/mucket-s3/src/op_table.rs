@@ -279,4 +279,28 @@ mod tests {
             assert_eq!(support(op), Some(Support::NotImplemented), "{op}");
         }
     }
+
+    #[test]
+    fn plan_five_surface() {
+        for op in [
+            "DeleteBucketCors",
+            "DeleteBucketWebsite",
+            "GetBucketCors",
+            "GetBucketWebsite",
+            "PostObject",
+            "PutBucketCors",
+            "PutBucketWebsite",
+        ] {
+            assert_eq!(support(op), Some(Support::Implemented), "{op}");
+        }
+        for op in [
+            "PutBucketAcl",
+            "PutObjectAcl",
+            "PutBucketLifecycleConfiguration",
+            "PutBucketNotificationConfiguration",
+            "RestoreObject",
+        ] {
+            assert_eq!(support(op), Some(Support::NotImplemented), "{op}");
+        }
+    }
 }

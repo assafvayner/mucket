@@ -87,9 +87,9 @@ The owner picked `s3s` + opaque blobs/SQLite.
 - **Policy:** `PutBucketPolicy`, `GetBucketPolicy`, `DeleteBucketPolicy`, `GetBucketPolicyStatus`.
 - **Block Public Access:** `PutPublicAccessBlock`, `GetPublicAccessBlock`, `DeletePublicAccessBlock`, enforced as S3 does: `BlockPublicPolicy` rejects a public policy on `PutBucketPolicy`; `RestrictPublicBuckets` denies anonymous access under a public policy. The two ACL flags are stored and returned; with ACLs absent they have nothing to act on. New buckets get all four flags **on**, as on AWS, unless `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off` (§11).
 - **Default encryption (label only):** new buckets report SSE-S3 from `GetBucketEncryption`; object responses carry `x-amz-server-side-encryption: AES256`; a request header `x-amz-server-side-encryption: AES256` is accepted. Bytes on disk are plaintext — a listed deviation. `PutBucketEncryption` accepts only the `AES256` rule. `aws:kms`, `aws:kms:dsse` and SSE-C → `NotImplemented`.
-- **CORS:** `PutBucketCors`, `GetBucketCors`, `DeleteBucketCors`, preflight and actual-request headers.
+- **CORS:** `PutBucketCors`, `GetBucketCors`, `DeleteBucketCors`, preflight and actual-request headers, on the API listener and the website endpoint (§9, §10).
 - **Website:** `PutBucketWebsite`, `GetBucketWebsite`, `DeleteBucketWebsite`, plus the website endpoint (§10).
-- **POST Object** (browser form upload) with signed policy document.
+- **POST Object** (browser form upload) with a signed policy document, or anonymous where the bucket policy allows (§9).
 - **Integrity:** `Content-MD5`; CRC32, CRC32C, CRC64NVME, SHA1, SHA256 as headers or trailers; composite vs full-object multipart checksums; S3's ETag format (`md5` for single-part, `md5(md5s)-N` for multipart).
 - **Conditional writes:** `If-None-Match: *` and `If-Match` on `PutObject` and `CompleteMultipartUpload`; copy-source conditionals.
 - **Auth:** SigV4 header, presigned URL, streaming chunked (signed and unsigned, with trailers), `UNSIGNED-PAYLOAD`, anonymous where policy allows.
@@ -119,7 +119,8 @@ One binary, two listeners:
 
 ```
 :9000  API listener
-        ├─ CORS wrapper (preflight answered here; headers added to responses)
+        ├─ CORS in the HTTP layer (preflight answered here, before auth; headers added to responses)
+        ├─ POST multipart/form-data → POST service (own form reader → policy → PutObject path)
         ├─ s3s S3Service
         │    ├─ S3Host    path-style + virtual-host
         │    ├─ S3Auth    access key → secret (long-term + STS)
@@ -127,14 +128,14 @@ One binary, two listeners:
         │    ├─ S3Route   IAM + STS query-protocol handlers
         │    └─ S3        operations → Store
         └─ GET /-/health  (bucket names cannot start with '-')
-:9001  Website listener → website handler → policy evaluation as anonymous → Store
+:9001  Website listener → website handler (CORS preflight and headers) → policy evaluation as anonymous → Store
 ```
 
 Suggested crate split (builder may merge):
 
-- `mucket` — binary: config, listeners, wiring, shutdown.
+- `mucket` — binary: config, listeners and their HTTP layer (CORS, POST routing), wiring, shutdown.
 - `mucket-store` — blob files + SQLite metadata. No HTTP or S3 types beyond plain structs.
-- `mucket-s3` — `s3s` trait impls, CORS wrapper, website handler.
+- `mucket-s3` — `s3s` trait impls, CORS rules and preflight, POST service, website handler.
 - `mucket-iam` — identities, credentials, policy evaluator, IAM/STS handlers.
 - `conformance` — test suite (§12).
 
@@ -164,7 +165,7 @@ IAM and STS requests arrive on the API listener and are told apart from S3 by th
 `rusqlite` (bundled SQLite), one writer connection, a small reader pool, calls made off the async runtime. Tables, in outline:
 
 - `buckets` — name, uuid, created, versioning state, and one column per stored config document (policy, cors, website, tags).
-- `versions` — bucket, key (BLOB; SQLite's default BLOB ordering is byte order = S3's UTF-8 binary order), version id, monotonic sequence, is-latest (a stored copy of 'highest sequence of the key', kept for the current-objects listing index), is-delete-marker, size, ETag, checksums + checksum type, storage class, system headers (`Content-Type`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`, website redirect), user metadata, tags, last-modified, and either one blob id or a part manifest (neither for a delete marker).
+- `versions` — bucket, key (BLOB; SQLite's default BLOB ordering is byte order = S3's UTF-8 binary order), version id, monotonic sequence, is-latest (a stored copy of 'highest sequence of the key', kept for the current-objects listing index), is-delete-marker, size, ETag, checksums + checksum type, storage class, system headers (`Content-Type`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`, website redirect (an entry of the stored header map)), user metadata, tags, last-modified, and either one blob id or a part manifest (neither for a delete marker).
 - `uploads`, `parts` — in-progress multipart state.
 - `users`, `access_keys`, `user_policies`, `roles`, `role_policies`, `sts_sessions`.
 - `secrets` — the per-data-dir key that masks version ids (below).
@@ -244,16 +245,17 @@ Operation → action mapping follows AWS's service authorization reference, incl
 
 ## 9. CORS and POST
 
-- **CORS** is a wrapper around the S3 service, because preflight `OPTIONS` requests are unauthenticated and need answering before auth. Rules come from the bucket's CORS config; matching follows S3 (origin wildcard, method, requested headers, `ExposeHeaders`, `MaxAgeSeconds`). No matching rule → S3's `403` CORS error. Actual requests carrying `Origin` get the matching response headers.
-- **POST Object** uses `s3s`'s form parser and policy-document support. Signature and conditions (`eq`, `starts-with`, `content-length-range`, expiration) are verified; `success_action_status` and `success_action_redirect` honored. Authorized as `s3:PutObject` for the signing principal, or anonymous if bucket policy allows.
+- **CORS** is applied by the HTTP layer around the S3 service (the rules and matching live in `mucket-s3`), because preflight `OPTIONS` requests are unauthenticated and need answering before auth. Rules come from the bucket's CORS config; matching follows S3 (origin wildcard, method, requested headers, `ExposeHeaders`, `MaxAgeSeconds`). No matching rule → S3's `403` CORS error. Preflight for a missing bucket is S3's `403 AccessForbidden` "Bucket not found", for a bucket without configuration "CORS is not enabled for this bucket."; without `Origin` it is `400 BadRequest`. Actual requests carrying `Origin` get the matching response headers, matched on `Access-Control-Request-Method` and `Access-Control-Request-Headers` when present; the headers are added to error responses as well (unverified).
+- **POST Object** reads the form with Mucket's own streaming reader (on `s3s-multipart`) and `s3s`'s policy model, outside `s3s`'s dispatch: `s3s` would buffer a chunked form's file in memory and drop fields it does not know. Signature and conditions (`eq`, `starts-with`, `content-length-range`, expiration) are verified; `success_action_status` and `success_action_redirect` honored. Authorized as `s3:PutObject` for the signing principal, or anonymous if bucket policy allows. Fields before the file are limited to 20,480 bytes and 30 s; then come, in order, `501` for a field Mucket does not implement, the signature and credential (session-token field included), the policy, the field values, and authorization; the file is streamed through PutObject's write path with `content-length-range` enforced. A `multipart/form-data` POST to an object URL is `405`.
 
 ## 10. Website endpoint
 
-- Separate listener. Bucket chosen by `Host`: `<bucket>.<MUCKET_WEBSITE_DOMAIN>` (default `s3-website.localhost`; browsers resolve `*.localhost` to loopback).
-- `GET` and `HEAD` only; always anonymous; every read goes through the policy engine as `s3:GetObject` — so public-read is granted the real way, by bucket policy.
+- Separate listener. Bucket chosen by `Host`: `<bucket>.<MUCKET_WEBSITE_DOMAIN>` (default `s3-website.localhost`; browsers resolve `*.localhost` to loopback). A `Host` outside the website domain is taken as the bucket name (S3's CNAME rule); one that is not a host name is `400 InvalidURI`.
+- `GET` and `HEAD` only (plus CORS `OPTIONS`, unverified); always anonymous; every read goes through the policy engine as `s3:GetObject` — so public-read is granted the real way, by bucket policy, and `RestrictPublicBuckets` closes it.
 - Index document suffix, error document, `RedirectAllRequestsTo`, routing rules (`KeyPrefixEquals`, `HttpErrorCodeReturnedEquals`, all redirect fields), per-object `x-amz-website-redirect-location`.
 - HTML error pages, the `302` for a "directory" requested without trailing slash, and the 403-vs-404 distinction match S3's website endpoint.
 - A bucket without a website config → `NoSuchWebsiteConfiguration`.
+- Error documents apply to `403` and `404` of the object lookup. Same-host redirects use the request's `Host`; a `HostName` is a host name with an optional port; keys over 1,024 bytes are refused. A stored configuration is validated again when read (invalid → `500`). The website listener has the API listener's limits and shares its 1,024-connection budget.
 
 ## 11. Configuration and packaging
 
@@ -263,8 +265,9 @@ Operation → action mapping follows AWS's service authorization reference, incl
 | `MUCKET_DATA_DIR` | `/data` | Data directory |
 | `MUCKET_REGION` | `us-east-1` | Region accepted in SigV4 scope and reported |
 | `MUCKET_DOMAIN` | unset | Base domain for virtual-host addressing; unset = path-style only |
-| `MUCKET_WEBSITE_DOMAIN` | `s3-website.localhost` | Base domain for the website endpoint |
-| `MUCKET_API_ADDR`, `MUCKET_WEBSITE_ADDR` | `0.0.0.0:9000`, `0.0.0.0:9001` | Listeners |
+| `MUCKET_WEBSITE_DOMAIN` | `s3-website.localhost` | Base domain for the website endpoint; no port, stored lowercased |
+| `MUCKET_API_ADDR` | `0.0.0.0:9000` | API listener |
+| `MUCKET_WEBSITE_ADDR` | `0.0.0.0:9001` | Website listener, always on; must differ from `MUCKET_API_ADDR` |
 | `MUCKET_BOOTSTRAP` | unset | Path to a file declaring buckets, users, keys, roles and policies to create at startup if absent |
 | `MUCKET_ACCOUNT_ID` | `000000000000` | Account id in ARNs and owner ids; exactly 12 digits; a data dir keeps its grants under another value |
 | `MUCKET_FSYNC` | `on` | See §7 |
@@ -272,16 +275,16 @@ Operation → action mapping follows AWS's service authorization reference, incl
 | `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK` | `on` | Block Public Access flags applied to new buckets |
 | `MUCKET_LOG_FORMAT` | `text` | `text` or `json` |
 | `MUCKET_LOG_S3S_DEBUG` | `0` | `1` lets the `s3s` log targets go below `info` (otherwise clamped); their debug lines include expected signatures, so the log then needs the data directory's protection |
-| `MUCKET_SOCKET_BUFFER` | `262144` | `SO_RCVBUF`/`SO_SNDBUF` in bytes for API connections, `0` or ≥ 65536, set on the listening socket so accepted sockets inherit it; `0` = kernel autotuning. Bounds unreclaimable socket memory charged to the container; caps one connection's throughput at ≈ buffer / RTT (≈ 5 MiB/s at 50 ms; raise it or use `0` for WAN clients) |
+| `MUCKET_SOCKET_BUFFER` | `262144` | `SO_RCVBUF`/`SO_SNDBUF` in bytes for API and website connections, `0` or ≥ 65536, set on the listening socket so accepted sockets inherit it; `0` = kernel autotuning. Bounds unreclaimable socket memory charged to the container; caps one connection's throughput at ≈ buffer / RTT (≈ 5 MiB/s at 50 ms; raise it or use `0` for WAN clients) |
 | `MUCKET_CONFIG` | `/etc/mucket/mucket.toml` | Path of the TOML config file |
 
 **Config file.** Every setting except `MUCKET_CONFIG` can also be given in a TOML file under its variable name without the `MUCKET_` prefix, lowercased (`root_access_key`, `data_dir`, `log_format`, …; `fsync` also accepts a TOML boolean, `socket_buffer` a TOML integer). Precedence, highest first: environment variable (an empty value counts as unset) → config file → built-in default. The file is the one named by `MUCKET_CONFIG`, which must exist and be readable, or else `/etc/mucket/mucket.toml` if it exists. An unknown key, a wrong type or an invalid value in the file is a startup error (exit 2) naming the file and the key, even when the environment overrides that key. At startup the server logs which file it loaded and, per setting, whether the value came from env, file or default — never credential values.
 
 Defaults above are the binary's and follow S3. **Container relaxations [call]:** the image sets `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off` through its shipped config file, so a public bucket policy works without first calling `DeletePublicAccessBlock`. This is the only relaxation at design time; any added later goes in this paragraph and in `DEVIATIONS.md`.
 
-**No default credentials [call]:** neither the binary nor the image has built-in root credentials. The image's shipped `/etc/mucket/mucket.toml` sets only `data_dir = "/data"`, `api_addr = "0.0.0.0:9000"`, `region = "us-east-1"`, `fsync = "on"`, `log_format = "text"` and `default_public_access_block = "off"`; a container without credentials from env or a mounted config file exits 2 with a message naming `MUCKET_ROOT_ACCESS_KEY`. A well-known default key pair would make every forgotten deployment open.
+**No default credentials [call]:** neither the binary nor the image has built-in root credentials. The image's shipped `/etc/mucket/mucket.toml` sets only `data_dir = "/data"`, `api_addr = "0.0.0.0:9000"`, `website_addr = "0.0.0.0:9001"`, `region = "us-east-1"`, `fsync = "on"`, `log_format = "text"` and `default_public_access_block = "off"`; a container without credentials from env or a mounted config file exits 2 with a message naming `MUCKET_ROOT_ACCESS_KEY`. A well-known default key pair would make every forgotten deployment open.
 
-- Image: static musl binary on `scratch`, uid/gid `10001:10001`, `/data` owned by that user so a fresh named volume inherits it, `VOLUME /data`, `EXPOSE 9000`, `HEALTHCHECK` running `mucket healthcheck` (which loads the same config and probes `/-/health` on loopback with a 3 s timeout), shipped config at `/etc/mucket/mucket.toml`. Drain on SIGTERM takes up to 30 s, so containers need a stop timeout above Docker's default 10 s (`--stop-timeout 35`). `scripts/docker-build.sh`, `docker-export.sh` and `docker-smoke.sh` build, save and smoke-test it.
+- Image: static musl binary on `scratch`, uid/gid `10001:10001`, `/data` owned by that user so a fresh named volume inherits it, `VOLUME /data`, `EXPOSE 9000 9001`, `HEALTHCHECK` running `mucket healthcheck` (which loads the same config and probes `/-/health` on loopback with a 3 s timeout), shipped config at `/etc/mucket/mucket.toml`. Drain on SIGTERM takes up to 30 s, so containers need a stop timeout above Docker's default 10 s (`--stop-timeout 35`). `scripts/docker-build.sh`, `docker-export.sh` and `docker-smoke.sh` build, save and smoke-test it.
 - Logs: `tracing`, text or JSON. Every response carries `x-amz-request-id` and `x-amz-id-2`; the request id appears in logs and error bodies.
 - Graceful shutdown on SIGTERM: stop accepting, drain in-flight requests, checkpoint WAL.
 - Failures: metadata or disk errors → `500 InternalError`, logged with request id; a failed write never leaves a visible partial object.
@@ -310,8 +313,10 @@ Known deviations at design time:
 9. `ListObjectVersions` returns every `DeleteMarker` element before every `Version` element (s3s serialization); S3 interleaves them. SDK clients see no difference.
 10. Policies are returned in a canonical re-serialized form, not the bytes that were put.
 11. An unsigned upload with an aws-chunked body is refused (`501`), not decoded.
-12. XML and JSON request bodies are capped per operation (PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, CreateBucket 4,096; PutObjectTagging 16,384; PutBucketTagging 65,536; DeleteObjects 8 MiB; others 20 MiB) and the capped operations need `Content-Length`.
+12. XML and JSON request bodies are capped per operation (PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, CreateBucket 4,096; PutObjectTagging 16,384; PutBucketTagging and PutBucketCors 65,536; PutBucketWebsite 131,072; DeleteObjects 8 MiB; others 20 MiB) and the capped operations need `Content-Length`.
 13. Access-key secrets and the secrets of temporary credentials are stored unencrypted in the data dir (SigV4 needs them); protect it like a credentials file.
+14. POST forms: a field for a documented feature Mucket does not implement answers `501` (`post-unsupported-fields`); a `multipart/form-data` POST to an object URL answers `405` (`form-data-post-to-object`).
+15. The bare website domain is `NoSuchBucket`, not a redirect (`website-bare-endpoint`); `NoSuchCORSConfiguration` and `NoSuchWebsiteConfiguration` bodies lack `BucketName` (`config-error-bucket-name`).
 
 ## 13. Suggested build order
 
