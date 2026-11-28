@@ -1639,7 +1639,7 @@ async fn copy_requires_read_on_source() {
     assert!(!denied_absent, "a denied copy wrote the destination");
 }
 
-// unverified: copying the source's tags (tagging directive COPY, the default) of a tagged source also needs s3:GetObjectTagging (s3:GetObjectVersionTagging with a versionId) on the source; REPLACE and an untagged source do not; the tag check runs after the source read is authorized, so the 403 tells a caller without tag read that the source has tags
+// unverified: copying the source's tags (tagging directive COPY, the default) of a tagged source also needs s3:GetObjectTagging (s3:GetObjectVersionTagging with a versionId) on the source and s3:PutObjectTagging on the destination; REPLACE without x-amz-tagging and an untagged source need neither; an explicit Deny of s3:PutObjectTagging on the destination blocks both copying tags and REPLACE with x-amz-tagging; the tag checks run after the source read is authorized, so the 403 tells a caller without tag read that the source has tags
 #[tokio::test]
 async fn copy_of_tags_needs_tag_read_on_source() {
     let t = case("copy_of_tags_needs_tag_read_on_source").await;
@@ -1660,14 +1660,15 @@ async fn copy_of_tags_needs_tag_read_on_source() {
         .to_owned();
     put(&t, &src, "plain", b"plain").await;
     let user = t.fresh_user().await;
+    let dst_objects = format!("arn:aws:s3:::{dst}/*");
+    let src_objects = format!("arn:aws:s3:::{src}/*");
     let base = [
-        allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*")),
-        allow(
-            r#"["s3:GetObject","s3:GetObjectVersion"]"#,
-            &format!("arn:aws:s3:::{src}/*"),
-        ),
+        allow(r#""s3:PutObject""#, &dst_objects),
+        allow(r#"["s3:GetObject","s3:GetObjectVersion"]"#, &src_objects),
     ]
     .join(",");
+    let tag_read = allow(r#""s3:GetObjectTagging""#, &src_objects);
+    let tag_write = allow(r#""s3:PutObjectTagging""#, &dst_objects);
     t.put_user_policy(&user.name, &base).await;
     let s3 = t.s3_as(&user.creds);
     let tagged = format!("{src}/tagged");
@@ -1687,13 +1688,26 @@ async fn copy_of_tags_needs_tag_read_on_source() {
         exists(&t, &dst, "default").await,
         exists(&t, &dst, "copy").await,
     );
+    t.put_user_policy(&user.name, &[base.clone(), tag_read.clone()].join(","))
+        .await;
+    let read_only = settled(
+        &t,
+        || copy(&s3, &tagged, &dst, "read-only", None),
+        |r| !sdk_denied(r),
+    )
+    .await;
+    let read_only_left = exists(&t, &dst, "read-only").await;
+    t.put_user_policy(&user.name, &[base.clone(), tag_write.clone()].join(","))
+        .await;
+    let write_only = settled(
+        &t,
+        || copy(&s3, &tagged, &dst, "write-only", None),
+        |r| !sdk_denied(r),
+    )
+    .await;
     t.put_user_policy(
         &user.name,
-        &[
-            base.clone(),
-            allow(r#""s3:GetObjectTagging""#, &format!("arn:aws:s3:::{src}/*")),
-        ]
-        .join(","),
+        &[base.clone(), tag_read.clone(), tag_write.clone()].join(","),
     )
     .await;
     let with_tag_read = settled(
@@ -1721,10 +1735,11 @@ async fn copy_of_tags_needs_tag_read_on_source() {
     t.put_user_policy(
         &user.name,
         &[
-            base,
+            base.clone(),
+            tag_write.clone(),
             allow(
                 r#"["s3:GetObjectTagging","s3:GetObjectVersionTagging"]"#,
-                &format!("arn:aws:s3:::{src}/*"),
+                &src_objects,
             ),
         ]
         .join(","),
@@ -1736,6 +1751,37 @@ async fn copy_of_tags_needs_tag_read_on_source() {
         Result::is_ok,
     )
     .await;
+    t.put_user_policy(
+        &user.name,
+        &[
+            base,
+            tag_read,
+            tag_write,
+            statement("Deny", r#""s3:PutObjectTagging""#, &dst_objects, ""),
+        ]
+        .join(","),
+    )
+    .await;
+    let deny_copy = settled(
+        &t,
+        || copy(&s3, &tagged, &dst, "deny-copy", None),
+        sdk_denied,
+    )
+    .await;
+    let deny_replace = done(s3_outcome(
+        s3.copy_object()
+            .copy_source(&tagged)
+            .bucket(&dst)
+            .key("deny-replace")
+            .tagging_directive(TaggingDirective::Replace)
+            .tagging("b=2")
+            .send()
+            .await,
+    ));
+    let deny_left = (
+        exists(&t, &dst, "deny-copy").await,
+        exists(&t, &dst, "deny-replace").await,
+    );
     t.destroy_bucket(&src).await;
     t.destroy_bucket(&dst).await;
     t.destroy_user(&user.name).await;
@@ -1748,6 +1794,15 @@ async fn copy_of_tags_needs_tag_read_on_source() {
     assert!(sdk_denied(&copy_directive), "COPY: {copy_directive:?}");
     assert_eq!(replace, Ok(()));
     assert_eq!(denied_left, (false, false));
+    assert!(
+        sdk_denied(&read_only),
+        "tag read without tag write: {read_only:?}"
+    );
+    assert!(!read_only_left, "a denied copy wrote the destination");
+    assert!(
+        sdk_denied(&write_only),
+        "tag write without tag read: {write_only:?}"
+    );
     assert_eq!(with_tag_read, Ok(()));
     assert_eq!(copied_tags, Ok(vec![("a".to_owned(), "1".to_owned())]));
     assert!(
@@ -1755,9 +1810,12 @@ async fn copy_of_tags_needs_tag_read_on_source() {
         "versionId without s3:GetObjectVersionTagging: {version_without:?}"
     );
     assert_eq!(version_with, Ok(()));
+    assert!(sdk_denied(&deny_copy), "Deny, COPY: {deny_copy:?}");
+    assert!(sdk_denied(&deny_replace), "Deny, REPLACE: {deny_replace:?}");
+    assert_eq!(deny_left, (false, false));
 }
 
-// unverified: a copy of a tagged source onto itself without tag read on the source answers 403 AccessDenied before the self-copy 400 InvalidRequest; with tag read it answers the 400
+// unverified: a copy of a tagged source onto itself without tag read on the source answers 403 AccessDenied before the self-copy 400 InvalidRequest; with tag read (and tag write) it answers the 400; neither changes the object
 #[tokio::test]
 async fn self_copy_of_tagged_source_without_tag_read() {
     let t = case("self_copy_of_tagged_source_without_tag_read").await;
@@ -1788,7 +1846,11 @@ async fn self_copy_of_tagged_source_without_tag_read() {
     let without_tag_read = copy(&s3, &tagged, &bucket, "tagged", None).await;
     t.put_user_policy(
         &user.name,
-        &[base, allow(r#""s3:GetObjectTagging""#, &objects)].join(","),
+        &[
+            base,
+            allow(r#"["s3:GetObjectTagging","s3:PutObjectTagging"]"#, &objects),
+        ]
+        .join(","),
     )
     .await;
     let with_tag_read = settled(
@@ -1797,9 +1859,26 @@ async fn self_copy_of_tagged_source_without_tag_read() {
         |r| !sdk_denied(r),
     )
     .await;
+    let body = get_body(&t, &bucket, "tagged").await;
+    let tags = s3_outcome(
+        t.client
+            .get_object_tagging()
+            .bucket(&bucket)
+            .key("tagged")
+            .send()
+            .await,
+    )
+    .map(|out| {
+        out.tag_set()
+            .iter()
+            .map(|tag| (tag.key().to_owned(), tag.value().to_owned()))
+            .collect::<Vec<_>>()
+    });
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
 
+    assert_eq!(body, b"tagged");
+    assert_eq!(tags, Ok(vec![("a".to_owned(), "1".to_owned())]));
     assert_eq!(warmup, Ok(()));
     assert!(
         sdk_denied(&without_tag_read),

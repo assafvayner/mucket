@@ -1663,12 +1663,12 @@ verified = false
 ops = ["CopyObject", "PutBucketPolicy", "DeleteBucketPolicy", "GetObject", "HeadObject"]
 verified = false
 
-# unverified: copying the source's tags (tagging directive COPY, the default) of a tagged source also needs s3:GetObjectTagging (s3:GetObjectVersionTagging with a versionId) on the source; REPLACE and an untagged source do not; the tag check runs after the source read is authorized, so the 403 tells a caller without tag read that the source has tags
+# unverified: copying the source's tags (tagging directive COPY, the default) of a tagged source also needs s3:GetObjectTagging (s3:GetObjectVersionTagging with a versionId) on the source and s3:PutObjectTagging on the destination; REPLACE without x-amz-tagging and an untagged source need neither; an explicit Deny of s3:PutObjectTagging on the destination blocks both copying tags and REPLACE with x-amz-tagging; the tag checks run after the source read is authorized, so the 403 tells a caller without tag read that the source has tags
 [copy_of_tags_needs_tag_read_on_source]
 ops = ["CopyObject", "PutObject", "GetObjectTagging", "HeadObject"]
 verified = false
 
-# unverified: a copy of a tagged source onto itself without tag read on the source answers 403 AccessDenied before the self-copy 400 InvalidRequest; with tag read it answers the 400
+# unverified: a copy of a tagged source onto itself without tag read on the source answers 403 AccessDenied before the self-copy 400 InvalidRequest; with tag read (and tag write) it answers the 400; neither changes the object
 [self_copy_of_tagged_source_without_tag_read]
 ops = ["CopyObject", "PutObject"]
 verified = false

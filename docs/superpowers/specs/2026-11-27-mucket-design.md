@@ -240,7 +240,7 @@ Inputs: principal, action, resource ARN, request context. Policies in play: iden
 - Policies are stored in a canonical form with the account id replaced by a placeholder, so a volume attached under another `MUCKET_ACCOUNT_ID` keeps its grants; reads return the canonical form.
 - `aws:SecureTransport` is false unless `MUCKET_TRUST_FORWARDED_PROTO=1` and the proxy says HTTPS **[call]**.
 
-Operation → action mapping follows AWS's service authorization reference, including the non-obvious cases: `HeadObject` → `s3:GetObject`; `ListObjects*` → `s3:ListBucket`; reads with `versionId` → `s3:GetObjectVersion`; multipart writes → `s3:PutObject`; `CopyObject` → read on source and write on destination; `DeleteObjects` is authorized per key with per-key errors in the response body. A missing key or version returns `404` only when the caller holds `s3:ListBucket`, else `403`, as on AWS. A copy that carries a tagged source's tags also needs `s3:GetObjectTagging` on the source.
+Operation → action mapping follows AWS's service authorization reference, including the non-obvious cases: `HeadObject` → `s3:GetObject`; `ListObjects*` → `s3:ListBucket`; reads with `versionId` → `s3:GetObjectVersion`; multipart writes → `s3:PutObject`; `CopyObject` → read on source and write on destination; `DeleteObjects` is authorized per key with per-key errors in the response body. A missing key or version returns `404` only when the caller holds `s3:ListBucket`, else `403`, as on AWS. A copy that carries a tagged source's tags also needs `s3:GetObjectTagging` on the source and `s3:PutObjectTagging` on the destination.
 
 ## 9. CORS and POST
 

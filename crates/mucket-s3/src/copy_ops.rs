@@ -372,6 +372,9 @@ pub(crate) async fn copy_object(
     {
         return Err(s3_error!(AccessDenied));
     }
+    if tagging == Directive::Copy && !source.version.meta.tags.is_empty() {
+        authz.require(&bucket, "s3:PutObjectTagging", Some(&input.key), &[])?;
+    }
     check_copy_source_size(source.version.size)?;
     let unchanged = metadata == Directive::Copy
         && input.storage_class.is_none()
