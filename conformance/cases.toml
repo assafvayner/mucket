@@ -1393,7 +1393,7 @@ verified = false
 ops = ["GetBucketLocation", "PutObject", "GetObject", "HeadObject", "ListObjectsV2", "DeleteObject", "PutObjectTagging", "GetBucketVersioning", "CreateMultipartUpload", "AbortMultipartUpload", "DeleteObjects", "ListObjectVersions", "GetBucketPolicy"]
 verified = false
 
-# unverified: a value that is not a 12-digit account id is 403 AccessDenied like a mismatch, and a missing bucket answers NoSuchBucket before the owner check
+# unverified: a value that is not a 12-digit account id (empty included) is 403 AccessDenied like a mismatch, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
 [expected_bucket_owner_edge_values]
 ops = ["GetBucketLocation"]
 verified = false
@@ -1449,3 +1449,13 @@ deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImple
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
 verified = false
 deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload"
+
+# unverified: an S3 request presigned with a credential scope for another service is refused with 403 AccessDenied
+[presigned_scope_must_name_s3]
+ops = ["GetObject"]
+verified = false
+
+# unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to HEAD of a part, GetObjectAttributes, the three object-tagging operations and a missing version
+[missing_key_hidden_on_every_read]
+ops = ["GetObject", "HeadObject", "GetObjectAttributes", "GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutBucketPolicy", "PutBucketVersioning", "DeleteObject"]
+verified = false

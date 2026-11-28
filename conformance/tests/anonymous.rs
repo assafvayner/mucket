@@ -1,5 +1,8 @@
-use conformance::{RawResponse, Target, case, get_body, put};
-use http::{Method, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use conformance::{RawResponse, Target, case, get_body, put, put_version, versioned_bucket};
+use http::{HeaderMap, Method, StatusCode};
+use mucket_s3::digest_body;
 
 fn policy(statements: &[String]) -> String {
     format!(
@@ -525,5 +528,122 @@ async fn anonymous_streaming_upload_current_behavior() {
         }
         assert_eq!(stored, None, "the refused PutObject stored an object");
         assert!(sizes.is_empty(), "the refused UploadPart stored a part");
+    }
+}
+
+const TAGGING: &str = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";
+
+/// Every read and tag operation on a missing key, and a read of a missing version, made unsigned.
+async fn missing_reads(
+    t: &Target,
+    bucket: &str,
+    gone_version: &str,
+) -> Vec<(&'static str, RawResponse)> {
+    let nope = format!("/{bucket}/nope");
+    let md5 = BASE64.encode(digest_body(&HeaderMap::new(), TAGGING.as_bytes()).md5);
+    let raw = t.raw();
+    vec![
+        (
+            "GetObject",
+            raw.request(Method::GET, &nope).unsigned().send().await,
+        ),
+        (
+            "HeadObject partNumber",
+            raw.request(Method::HEAD, &format!("{nope}?partNumber=1"))
+                .unsigned()
+                .send()
+                .await,
+        ),
+        (
+            "GetObjectAttributes",
+            raw.request(Method::GET, &format!("{nope}?attributes"))
+                .header("x-amz-object-attributes", "ETag")
+                .unsigned()
+                .send()
+                .await,
+        ),
+        (
+            "GetObjectTagging",
+            raw.request(Method::GET, &format!("{nope}?tagging"))
+                .unsigned()
+                .send()
+                .await,
+        ),
+        (
+            "PutObjectTagging",
+            raw.request(Method::PUT, &format!("{nope}?tagging"))
+                .header("content-md5", &md5)
+                .body(TAGGING)
+                .unsigned()
+                .send()
+                .await,
+        ),
+        (
+            "DeleteObjectTagging",
+            raw.request(Method::DELETE, &format!("{nope}?tagging"))
+                .unsigned()
+                .send()
+                .await,
+        ),
+        (
+            "GetObject versionId",
+            raw.request(
+                Method::GET,
+                &format!("/{bucket}/k?versionId={gone_version}"),
+            )
+            .unsigned()
+            .send()
+            .await,
+        ),
+    ]
+}
+
+// unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to HEAD of a part, GetObjectAttributes, the three object-tagging operations and a missing version
+#[tokio::test]
+async fn missing_key_hidden_on_every_read() {
+    let t = case("missing_key_hidden_on_every_read").await;
+    let bucket = versioned_bucket(&t).await;
+    t.allow_public_policies(&bucket).await;
+    let gone = put_version(&t, &bucket, "k", b"one").await;
+    put_version(&t, &bucket, "k", b"two").await;
+    t.client
+        .delete_object()
+        .bucket(&bucket)
+        .key("k")
+        .version_id(&gone)
+        .send()
+        .await
+        .unwrap();
+    let objects = statement(
+        "Allow",
+        r#"["s3:GetObject","s3:GetObjectVersion","s3:GetObjectAttributes","s3:GetObjectTagging","s3:PutObjectTagging","s3:DeleteObjectTagging"]"#,
+        &format!("arn:aws:s3:::{bucket}/*"),
+        "",
+    );
+    put_policy(&t, &bucket, &policy(std::slice::from_ref(&objects))).await;
+    let hidden = missing_reads(&t, &bucket, &gone).await;
+    let list = statement(
+        "Allow",
+        r#""s3:ListBucket""#,
+        &format!("arn:aws:s3:::{bucket}"),
+        "",
+    );
+    put_policy(&t, &bucket, &policy(&[objects, list])).await;
+    let shown = missing_reads(&t, &bucket, &gone).await;
+    t.destroy_bucket(&bucket).await;
+
+    for (name, resp) in &hidden {
+        assert_denied(resp, name);
+    }
+    for (name, resp) in &shown {
+        assert_status(resp, StatusCode::NOT_FOUND, name);
+        if !resp.body.is_empty() {
+            let expected = if name.ends_with("versionId") {
+                "NoSuchVersion"
+            } else {
+                "NoSuchKey"
+            };
+            assert_eq!(resp.error_code().as_deref(), Some(expected), "{name}");
+        }
     }
 }

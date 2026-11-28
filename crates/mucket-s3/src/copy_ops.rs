@@ -1,6 +1,5 @@
 use std::ops::Range;
 
-use http::HeaderValue;
 use mucket_store::{
     Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoreError,
     StoredChecksum, WriteCondition, Written,
@@ -13,7 +12,7 @@ use s3s::dto::{
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
-use crate::access::check_expected_owner;
+use crate::access::check_owner;
 use crate::checksum::{Algo, requested_algorithm, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::multipart_ops::{upload_algorithm, valid_part_number};
@@ -98,11 +97,9 @@ pub(crate) async fn open_copy_source(
     let (bucket, key, version_id) = copy_source_location(source)?;
     let sel = selector(&s3.store, version_id)?;
     let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
-    let expected_owner = expected_owner
-        .map(HeaderValue::from_str)
-        .transpose()
-        .map_err(|_| s3_error!(AccessDenied))?;
-    check_expected_owner(expected_owner.as_ref(), &s3.account_id)?;
+    if let Some(expected_owner) = expected_owner {
+        check_owner(expected_owner, &s3.account_id)?;
+    }
     let (version, reader) = s3
         .store
         .get_object(&bucket, key, &sel)

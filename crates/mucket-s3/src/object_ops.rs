@@ -379,12 +379,14 @@ pub(crate) async fn get_object(
             req.input.checksum_mode.as_ref(),
         )?;
     }
-    if !may_read_tags(
-        &authz,
-        &bucket,
-        &req.input.key,
-        req.input.version_id.as_deref(),
-    ) {
+    if !version.meta.tags.is_empty()
+        && !may_read_tags(
+            &authz,
+            &bucket,
+            &req.input.key,
+            req.input.version_id.as_deref(),
+        )
+    {
         headers = headers.without_tag_count();
     }
     let headers = headers.with_version_id(version_id);
@@ -620,6 +622,7 @@ pub(crate) async fn put_object_tagging(
 ) -> S3Result<S3Response<PutObjectTaggingOutput>> {
     check_put_object_tagging(&req.input)?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
+    let authz = authz(&req)?.clone();
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -634,7 +637,7 @@ pub(crate) async fn put_object_tagging(
         .store
         .set_object_tags(&bucket, &req.input.key, &sel, tags)
         .await
-        .map_err(to_s3_error)?;
+        .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
     Ok(S3Response::new(PutObjectTaggingOutput {
         version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
     }))
@@ -646,6 +649,7 @@ pub(crate) async fn delete_object_tagging(
 ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
     check_delete_object_tagging(&req.headers)?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
+    let authz = authz(&req)?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -655,7 +659,7 @@ pub(crate) async fn delete_object_tagging(
         .store
         .set_object_tags(&bucket, &req.input.key, &sel, BTreeMap::new())
         .await
-        .map_err(to_s3_error)?;
+        .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
     Ok(S3Response::new(DeleteObjectTaggingOutput {
         version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
     }))

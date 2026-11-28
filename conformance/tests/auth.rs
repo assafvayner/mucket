@@ -1,6 +1,11 @@
 use std::time::{Duration, SystemTime};
 
-use conformance::{case, random_bucket_name};
+use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{
+    SignableBody, SignableRequest, SignatureLocation, SigningSettings, sign,
+};
+use aws_sigv4::sign::v4;
+use conformance::{Target, case, put, random_bucket_name};
 use http::{Method, StatusCode};
 
 #[tokio::test]
@@ -149,4 +154,73 @@ async fn request_ids_are_present_and_consistent() {
     assert!(!id_2.is_empty(), "x-amz-id-2 missing");
     assert_eq!(resp.error_field("RequestId").as_deref(), Some(request_id));
     assert_eq!(resp.error_field("HostId").as_deref(), Some(id_2));
+}
+
+/// A presigned GET URL for `path` whose credential scope names `service`.
+fn presigned_url(t: &Target, path: &str, service: &str) -> String {
+    let url = format!("{}{path}", t.endpoint);
+    let identity = Credentials::new(&t.access_key, &t.secret_key, None, None, "conformance").into();
+    let mut settings = SigningSettings::default();
+    settings.signature_location = SignatureLocation::QueryParams;
+    settings.expires_in = Some(Duration::from_secs(300));
+    let params = v4::SigningParams::builder()
+        .identity(&identity)
+        .region(&t.region)
+        .name(service)
+        .time(SystemTime::now())
+        .settings(settings)
+        .build()
+        .unwrap()
+        .into();
+    let host = url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap()
+        .to_owned();
+    let signable = SignableRequest::new(
+        "GET",
+        &url,
+        [("host", host.as_str())].into_iter(),
+        SignableBody::UnsignedPayload,
+    )
+    .unwrap();
+    let (instructions, _) = sign(signable, &params).unwrap().into_parts();
+    let mut req = http::Request::builder().uri(&url).body(()).unwrap();
+    instructions.apply_to_request_http1x(&mut req);
+    req.uri().to_string()
+}
+
+// unverified: an S3 request presigned with a credential scope for another service is refused; Mucket answers 403 AccessDenied (AWS's code for it is not documented, so the AWS run returns early)
+#[tokio::test]
+async fn presigned_scope_must_name_s3() {
+    let t = case("presigned_scope_must_name_s3").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"data").await;
+    let http = reqwest::Client::new();
+    let mut results = Vec::new();
+    for service in ["s3", "iam", "sts"] {
+        let url = presigned_url(&t, &format!("/{bucket}/k"), service);
+        let resp = http.get(&url).send().await.unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        results.push((service, status, body));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (service, status, body) in &results {
+        if *service == "s3" {
+            assert_eq!(*status, StatusCode::OK, "{service}: {body}");
+            assert_eq!(body, "data");
+        } else {
+            assert_eq!(*status, StatusCode::FORBIDDEN, "{service}: {body}");
+            assert!(
+                body.contains("<Code>AccessDenied</Code>"),
+                "{service}: {body}"
+            );
+        }
+    }
 }

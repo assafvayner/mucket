@@ -2,6 +2,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use http::header::GetAll;
 use http::{Extensions, HeaderMap, HeaderValue, Uri};
 use mucket_iam::{
     Access as PolicyAccess, Caller, ConditionKey, Context, Decision, Effect, Identities, PeerInfo,
@@ -26,6 +27,8 @@ use crate::unsupported::check_unsigned_streaming;
 use crate::versions::selector;
 
 const EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
+/// The ListBuckets resource: matched by `*` and `arn:aws:s3:::*`, never by a bucket's ARN.
+const ALL_BUCKETS: &str = "arn:aws:s3:::*";
 /// 1,000 entries of a 1,024-byte key plus their XML; DeleteObjects' real maximum is undocumented.
 const DELETE_OBJECTS_CAP: u64 = 2 * 1024 * 1024;
 const DEFERRED_ACTIONS: [&str; 2] = ["s3:DeleteObject", "s3:DeleteObjectVersion"];
@@ -67,6 +70,9 @@ impl Access {
             .identities
             .caller(credentials, headers, uri, SystemTime::now())
             .await?;
+        if credentials.is_some() && signed_service(headers, uri).is_some_and(|svc| svc != "s3") {
+            return Err(s3_error!(AccessDenied));
+        }
         if support == Support::NotImplemented {
             return Err(match caller {
                 Caller::Anonymous => s3_error!(AccessDenied),
@@ -79,7 +85,7 @@ impl Access {
         };
         let bucket_name = path.get_bucket_name();
         let resource = match (rule.scope, bucket_name, path.get_object_key()) {
-            (Scope::Service, _, _) => "*".to_owned(),
+            (Scope::Service, _, _) => ALL_BUCKETS.to_owned(),
             (Scope::Bucket, Some(bucket), _) => bucket_arn(bucket),
             (Scope::Object, Some(bucket), Some(key)) => object_arn(bucket, key),
             _ => {
@@ -99,7 +105,7 @@ impl Access {
         };
         if bucket.is_some() {
             check_expected_owner(
-                headers.get(EXPECTED_BUCKET_OWNER),
+                headers.get_all(EXPECTED_BUCKET_OWNER),
                 self.identities.account_id(),
             )?;
         }
@@ -115,7 +121,8 @@ impl Access {
             secure_transport: peer.secure,
             account_id: Arc::from(self.identities.account_id()),
         };
-        let actions = request_actions(rule, has_version_id(uri), has_tagging(headers));
+        let tagging = has_tagging(headers) && (rule.op != "CopyObject" || replaces_tags(headers));
+        let actions = request_actions(rule, has_version_id(uri), tagging);
         let (policy, restrict_public) = match &bucket {
             None => (None, false),
             Some(bucket) => match stored_bucket_policy(bucket) {
@@ -265,10 +272,12 @@ impl Authz {
         }
     }
 
-    /// A missing key is reported only to a caller allowed to list the bucket.
+    /// A missing key or version is reported only to a caller allowed to list the bucket.
     pub(crate) fn hide_missing_key(&self, bucket: &Bucket, err: S3Error) -> S3Error {
-        if *err.code() == S3ErrorCode::NoSuchKey
-            && self.decide(bucket, "s3:ListBucket", None, &[]) != Decision::Allow
+        if matches!(
+            err.code(),
+            S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchVersion
+        ) && self.decide(bucket, "s3:ListBucket", None, &[]) != Decision::Allow
         {
             return s3_error!(AccessDenied);
         }
@@ -294,12 +303,52 @@ pub(crate) fn authz<T>(req: &S3Request<T>) -> S3Result<&Authz> {
     })
 }
 
-/// The bucket owner a request names must be this account; S3 answers a mismatch as a denial.
-pub(crate) fn check_expected_owner(header: Option<&HeaderValue>, account_id: &str) -> S3Result<()> {
-    match header {
-        Some(value) if value.as_bytes() != account_id.as_bytes() => Err(s3_error!(AccessDenied)),
-        _ => Ok(()),
+/// Every value of an expected-owner header must be this account; S3 answers a mismatch as a
+/// denial.
+pub(crate) fn check_expected_owner(
+    values: GetAll<'_, HeaderValue>,
+    account_id: &str,
+) -> S3Result<()> {
+    for value in values {
+        check_owner(value.to_str().unwrap_or_default(), account_id)?;
     }
+    Ok(())
+}
+
+pub(crate) fn check_owner(value: &str, account_id: &str) -> S3Result<()> {
+    if value != account_id {
+        return Err(s3_error!(AccessDenied));
+    }
+    Ok(())
+}
+
+/// The service in the SigV4 credential scope (`Authorization` header or `X-Amz-Credential`).
+fn signed_service(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let header_credential = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once("Credential="))
+        .and_then(|(_, rest)| rest.split([',', ' ']).next())
+        .map(str::to_owned);
+    let credential = header_credential.or_else(|| {
+        uri.query()
+            .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())?
+            .into_iter()
+            .find(|(name, _)| name == "X-Amz-Credential")
+            .map(|(_, value)| value)
+    })?;
+    let mut scope = credential.rsplitn(5, '/');
+    let (Some(_terminator), Some(service)) = (scope.next(), scope.next()) else {
+        return None;
+    };
+    Some(service.to_owned())
+}
+
+/// CopyObject applies `x-amz-tagging` only under `x-amz-tagging-directive: REPLACE`.
+fn replaces_tags(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-amz-tagging-directive")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"REPLACE"))
 }
 
 /// The largest body an operation accepts, enforced on the declared length before it is read.
@@ -383,10 +432,12 @@ mod tests {
 
     use http::Method;
     use mucket_iam::credentials::{
-        access_key_id, secret_key, session_token, temp_access_key_id, user_id,
+        access_key_id, role_id, secret_key, session_token, temp_access_key_id, user_id,
     };
     use mucket_iam::{ACCOUNT_PLACEHOLDER, PolicyKind};
-    use mucket_store::{Entity, NewSession, PublicAccessBlock, SessionOwner, StoreOptions};
+    use mucket_store::{
+        Entity, NewRole, NewSession, PublicAccessBlock, SessionOwner, StoreOptions,
+    };
     use s3s::auth::SecretKey;
     use tempfile::TempDir;
 
@@ -1260,6 +1311,12 @@ mod tests {
         );
         assert_eq!(
             authz(Caller::Anonymous)
+                .hide_missing_key(&bucket, s3_error!(NoSuchVersion))
+                .code(),
+            &S3ErrorCode::AccessDenied
+        );
+        assert_eq!(
+            authz(Caller::Anonymous)
                 .hide_missing_key(&bucket, s3_error!(NoSuchBucket))
                 .code(),
             &S3ErrorCode::NoSuchBucket
@@ -1286,5 +1343,375 @@ mod tests {
                 .require(&bucket, "s3:GetObject", Some("k"), &[])
                 .is_err()
         );
+    }
+
+    fn with(headers: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = empty_body();
+        for (name, value) in headers {
+            map.append(*name, HeaderValue::from_static(value));
+        }
+        map
+    }
+
+    impl Fixture {
+        async fn headed(
+            &self,
+            op: &str,
+            path: &S3Path,
+            credentials: Option<&Credentials>,
+            uri: &str,
+            headers: &[(&'static str, &'static str)],
+        ) -> S3Result<()> {
+            self.run(
+                op,
+                path,
+                credentials,
+                uri,
+                &with(headers),
+                &mut peer([10, 0, 0, 9], false),
+            )
+            .await
+        }
+
+        /// A session of `alice` (or of role `r` when `role` is set) with a token, returned as
+        /// (credentials, token).
+        async fn session(&self, role: bool, session_policy: Option<&str>) -> (Credentials, String) {
+            let (key, secret, token) = (
+                temp_access_key_id().unwrap(),
+                secret_key().unwrap(),
+                session_token().unwrap(),
+            );
+            let owner = if role {
+                SessionOwner::Role {
+                    name: "r".to_owned(),
+                    session_name: "ss".to_owned(),
+                }
+            } else {
+                SessionOwner::User {
+                    name: "alice".to_owned(),
+                }
+            };
+            self.store
+                .create_session(NewSession {
+                    access_key_id: key.clone(),
+                    secret_key: secret.clone(),
+                    token_sha256: token.sha256,
+                    expires: SystemTime::now() + Duration::from_secs(3600),
+                    owner,
+                    session_policy: session_policy.map(str::to_owned),
+                })
+                .await
+                .unwrap();
+            (creds(&key, &secret), token.token)
+        }
+    }
+
+    #[tokio::test]
+    async fn list_buckets_and_create_bucket_for_a_user() {
+        let f = fixture().await;
+        let alice = Some(&f.alice);
+        let root_path = S3Path::root();
+        assert!(denied(f.at("ListBuckets", &root_path, alice, "/").await));
+        for resource in [r#""*""#, r#""arn:aws:s3:::*""#] {
+            f.alice_policy(&identity(r#""s3:ListAllMyBuckets""#, resource, ""))
+                .await;
+            f.at("ListBuckets", &root_path, alice, "/")
+                .await
+                .unwrap_or_else(|e| panic!("{resource}: {e:?}"));
+        }
+        f.alice_policy(&identity(
+            r#""s3:ListAllMyBuckets""#,
+            r#""arn:aws:s3:::b""#,
+            "",
+        ))
+        .await;
+        assert!(denied(f.at("ListBuckets", &root_path, alice, "/").await));
+
+        let fresh = path("fresh", None);
+        assert!(denied(f.at("CreateBucket", &fresh, alice, "/fresh").await));
+        f.alice_policy(&identity(
+            r#""s3:CreateBucket""#,
+            r#""arn:aws:s3:::fresh""#,
+            "",
+        ))
+        .await;
+        f.at("CreateBucket", &fresh, alice, "/fresh").await.unwrap();
+        assert!(denied(
+            f.at("CreateBucket", &path("other", None), alice, "/other")
+                .await
+        ));
+    }
+
+    #[tokio::test]
+    async fn credential_scope_must_name_s3() {
+        let f = fixture().await;
+        let r = root();
+        let object = path("b", Some("k"));
+        for service in ["iam", "sts", "ec2"] {
+            let uri = format!(
+                "/b/k?X-Amz-Credential=rootkey%2F20260101%2Fus-east-1%2F{service}%2Faws4_request"
+            );
+            assert!(
+                denied(f.at("GetObject", &object, Some(&r), &uri).await),
+                "{service}"
+            );
+        }
+        f.at(
+            "GetObject",
+            &object,
+            Some(&r),
+            "/b/k?X-Amz-Credential=rootkey%2F20260101%2Fus-east-1%2Fs3%2Faws4_request",
+        )
+        .await
+        .unwrap();
+        let header = |service: &'static str| -> [(&'static str, &'static str); 1] {
+            [(
+                "authorization",
+                match service {
+                    "iam" => {
+                        "AWS4-HMAC-SHA256 Credential=rootkey/20260101/us-east-1/iam/aws4_request, SignedHeaders=host, Signature=00"
+                    }
+                    _ => {
+                        "AWS4-HMAC-SHA256 Credential=rootkey/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"
+                    }
+                },
+            )]
+        };
+        assert!(denied(
+            f.headed("GetObject", &object, Some(&r), "/b/k", &header("iam"))
+                .await
+        ));
+        f.headed("GetObject", &object, Some(&r), "/b/k", &header("s3"))
+            .await
+            .unwrap();
+        let unsigned = "/b/k?X-Amz-Credential=x%2F20260101%2Fus-east-1%2Fiam%2Faws4_request";
+        assert!(denied(f.at("GetObject", &object, None, unsigned).await));
+    }
+
+    #[tokio::test]
+    async fn copy_needs_tag_permission_only_when_replacing_tags() {
+        let f = fixture().await;
+        let alice = Some(&f.alice);
+        f.alice_policy(&identity(r#""s3:PutObject""#, r#""*""#, ""))
+            .await;
+        let dst = path("b", Some("dst"));
+        let copy = |headers: &'static [(&'static str, &'static str)]| {
+            let (f, dst) = (&f, &dst);
+            async move { f.headed("CopyObject", dst, alice, "/b/dst", headers).await }
+        };
+        copy(&[("x-amz-copy-source", "b/src")]).await.unwrap();
+        copy(&[("x-amz-copy-source", "b/src"), ("x-amz-tagging", "a=1")])
+            .await
+            .unwrap();
+        copy(&[
+            ("x-amz-copy-source", "b/src"),
+            ("x-amz-tagging", "a=1"),
+            ("x-amz-tagging-directive", "COPY"),
+        ])
+        .await
+        .unwrap();
+        assert!(denied(
+            copy(&[
+                ("x-amz-copy-source", "b/src"),
+                ("x-amz-tagging", "a=1"),
+                ("x-amz-tagging-directive", "REPLACE"),
+            ])
+            .await
+        ));
+        f.alice_policy(&identity(
+            r#"["s3:PutObject","s3:PutObjectTagging"]"#,
+            r#""*""#,
+            "",
+        ))
+        .await;
+        copy(&[
+            ("x-amz-copy-source", "b/src"),
+            ("x-amz-tagging", "a=1"),
+            ("x-amz-tagging-directive", "REPLACE"),
+        ])
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn header_token_sessions_through_decide() {
+        let f = fixture().await;
+        f.alice_policy(&identity(r#""s3:GetObject""#, r#""*""#, ""))
+            .await;
+        let (temp, token) = f.session(false, None).await;
+        let object = path("b", Some("k"));
+        let get = |token: String| {
+            let (f, object, temp) = (&f, &object, &temp);
+            async move {
+                let mut headers = empty_body();
+                headers.insert(
+                    "x-amz-security-token",
+                    HeaderValue::from_str(&token).unwrap(),
+                );
+                f.run(
+                    "GetObject",
+                    object,
+                    Some(temp),
+                    "/b/k",
+                    &headers,
+                    &mut peer([10, 0, 0, 9], false),
+                )
+                .await
+            }
+        };
+        get(token.clone()).await.unwrap();
+        assert_eq!(
+            code(get(format!("{token}x")).await),
+            Some(S3ErrorCode::InvalidToken)
+        );
+        assert_eq!(
+            code(f.at("GetObject", &object, Some(&temp), "/b/k").await),
+            Some(S3ErrorCode::InvalidToken)
+        );
+        f.store
+            .set_session_expiry(&temp.access_key, SystemTime::now() - Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(code(get(token).await), Some(S3ErrorCode::ExpiredToken));
+    }
+
+    #[tokio::test]
+    async fn role_session_policy_narrows_through_decide() {
+        let f = fixture().await;
+        f.store
+            .create_role(NewRole {
+                name: "r".to_owned(),
+                unique_id: role_id().unwrap(),
+                trust_policy: r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::{account}:root"},"Action":"sts:AssumeRole"}}"#.to_owned(),
+                description: None,
+                max_session_secs: 3600,
+            })
+            .await
+            .unwrap();
+        f.store
+            .put_policy(Entity::Role("r"), "p", &identity(r#""s3:*""#, r#""*""#, ""))
+            .await
+            .unwrap();
+        let session_policy = identity(r#""s3:GetObject""#, r#""*""#, "");
+        let (temp, token) = f.session(true, Some(&session_policy)).await;
+        let call = |op: &'static str| {
+            let (f, temp, token) = (&f, &temp, &token);
+            async move {
+                let mut headers = empty_body();
+                headers.insert(
+                    "x-amz-security-token",
+                    HeaderValue::from_str(token).unwrap(),
+                );
+                f.run(
+                    op,
+                    &path("b", Some("k")),
+                    Some(temp),
+                    "/b/k",
+                    &headers,
+                    &mut peer([10, 0, 0, 9], false),
+                )
+                .await
+            }
+        };
+        call("GetObject").await.unwrap();
+        assert!(denied(call("PutObject").await));
+        f.set_policy(&policy(&[allow(
+            &format!(r#"{{"AWS":"arn:aws:sts::{ACCOUNT}:assumed-role/r/ss"}}"#),
+            r#""s3:PutObject""#,
+            r#""arn:aws:s3:::b/*""#,
+            "",
+        )]))
+        .await;
+        call("PutObject").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_object_attributes_needs_both_actions() {
+        let f = fixture().await;
+        f.alice_policy(&identity(r#""s3:GetObject""#, r#""*""#, ""))
+            .await;
+        assert!(denied(
+            f.object("GetObjectAttributes", "k", Some(&f.alice)).await
+        ));
+        f.alice_policy(&identity(r#""s3:GetObjectAttributes""#, r#""*""#, ""))
+            .await;
+        assert!(denied(
+            f.object("GetObjectAttributes", "k", Some(&f.alice)).await
+        ));
+        f.alice_policy(&identity(
+            r#"["s3:GetObject","s3:GetObjectAttributes"]"#,
+            r#""*""#,
+            "",
+        ))
+        .await;
+        f.object("GetObjectAttributes", "k", Some(&f.alice))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn authz_decide_on_a_corrupt_policy() {
+        let f = fixture().await;
+        let bucket = f.store.get_bucket("b").await.unwrap();
+        f.store
+            .set_bucket_policy(&bucket, Some("{broken".to_owned()))
+            .await
+            .unwrap();
+        let bucket = f.store.get_bucket("b").await.unwrap();
+        for caller in [Caller::Root, Caller::Anonymous] {
+            let authz = Authz {
+                caller: Arc::new(caller.clone()),
+                source_ip: IpAddr::from(Ipv4Addr::LOCALHOST),
+                secure_transport: false,
+                account_id: Arc::from(ACCOUNT),
+            };
+            for (action, key) in [
+                ("s3:GetObject", Some("k")),
+                ("s3:ListBucket", None),
+                ("s3:DeleteBucketPolicy", None),
+            ] {
+                assert_eq!(
+                    authz.decide(&bucket, action, key, &[]),
+                    Decision::ImplicitDeny,
+                    "{caller:?} {action}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn expected_owner_needs_every_value_to_match() {
+        let f = fixture().await;
+        let r = Some(root());
+        let object = path("b", Some("k"));
+        let get = |values: &'static [(&'static str, &'static str)]| {
+            let (f, r, object) = (&f, &r, &object);
+            async move {
+                f.headed("GetObject", object, r.as_ref(), "/b/k", values)
+                    .await
+            }
+        };
+        get(&[(EXPECTED_BUCKET_OWNER, ACCOUNT)]).await.unwrap();
+        get(&[
+            (EXPECTED_BUCKET_OWNER, ACCOUNT),
+            (EXPECTED_BUCKET_OWNER, ACCOUNT),
+        ])
+        .await
+        .unwrap();
+        for values in [
+            &[
+                (EXPECTED_BUCKET_OWNER, ACCOUNT),
+                (EXPECTED_BUCKET_OWNER, "999999999999"),
+            ][..],
+            &[
+                (EXPECTED_BUCKET_OWNER, "999999999999"),
+                (EXPECTED_BUCKET_OWNER, ACCOUNT),
+            ],
+            &[(EXPECTED_BUCKET_OWNER, "")],
+        ] {
+            assert!(denied(get(values).await), "{values:?}");
+        }
+        assert!(check_owner(ACCOUNT, ACCOUNT).is_ok());
+        assert!(check_owner(" 123456789012", ACCOUNT).is_err());
     }
 }

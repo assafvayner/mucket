@@ -287,6 +287,14 @@ async fn expected_bucket_owner_mismatch_is_403() {
     }
     let created = exists(&t, &bucket, "new").await;
     let kept = exists(&t, &bucket, "k").await;
+    let tags = t
+        .client
+        .get_object_tagging()
+        .bucket(&bucket)
+        .key("k")
+        .send()
+        .await
+        .map(|out| out.tag_set().len());
     let uploads = t
         .client
         .list_multipart_uploads()
@@ -302,21 +310,40 @@ async fn expected_bucket_owner_mismatch_is_403() {
     }
     assert!(!created, "the PUT created an object");
     assert!(kept, "a DELETE removed the object");
+    assert_eq!(tags.ok(), Some(0), "the PutObjectTagging wrote tags");
     let keys: Vec<&str> = uploads.uploads().iter().filter_map(|u| u.key()).collect();
     assert_eq!(keys, ["mp"], "uploads after the mismatched requests");
 }
 
-// unverified: a value that is not a 12-digit account id is 403 AccessDenied like a mismatch, and a missing bucket answers NoSuchBucket before the owner check
+// unverified: a value that is not a 12-digit account id (empty included) is 403 AccessDenied like a mismatch, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
 #[tokio::test]
 async fn expected_bucket_owner_edge_values() {
     let t = case("expected_bucket_owner_edge_values").await;
     let bucket = t.fresh_bucket().await;
+    let location = format!("/{bucket}?location");
     let malformed = t
         .raw()
-        .request(Method::GET, &format!("/{bucket}?location"))
+        .request(Method::GET, &location)
         .header(EXPECTED_OWNER, "abc")
         .send()
         .await;
+    let empty = t
+        .raw()
+        .request(Method::GET, &location)
+        .header(EXPECTED_OWNER, "")
+        .send()
+        .await;
+    let mut repeated = Vec::new();
+    for values in [
+        [t.account_id.as_str(), WRONG_OWNER],
+        [WRONG_OWNER, t.account_id.as_str()],
+    ] {
+        let mut req = t.raw().request(Method::GET, &location);
+        for value in values {
+            req = req.header(EXPECTED_OWNER, value);
+        }
+        repeated.push((values.join(","), req.send().await));
+    }
     t.destroy_bucket(&bucket).await;
     let missing = t
         .raw()
@@ -327,6 +354,10 @@ async fn expected_bucket_owner_edge_values() {
 
     assert_denied(&malformed, "abc");
     assert!(!malformed.body.is_empty());
+    assert_denied(&empty, "empty value");
+    for (values, resp) in &repeated {
+        assert_denied(resp, values);
+    }
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
     assert_eq!(missing.error_code().as_deref(), Some("NoSuchBucket"));
 }
