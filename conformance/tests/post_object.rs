@@ -1,11 +1,13 @@
 use std::time::{Duration, SystemTime};
 
+use aws_sdk_s3::types::BucketVersioningStatus;
 use aws_sdk_s3::types::{CorsConfiguration, CorsRule, PublicAccessBlockConfiguration};
+use aws_sigv4::sign::v4;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{
     Creds, PostFormBuilder, RawResponse, Target, all_versions, case, random_bucket_name,
-    versioned_bucket,
+    set_versioning, versioned_bucket,
 };
 use http::{Method, StatusCode};
 use md5::{Digest as _, Md5};
@@ -1578,4 +1580,176 @@ async fn user_metadata_is_limited_to_2_kb() {
     );
     assert_eq!(status_and_code(&post_over), bad("MetadataTooLarge"));
     assert_eq!(stored, (false, false));
+}
+
+/// A form whose parts before the file carry 9,000 bytes of field names and values but 30,000
+/// bytes of part headers: over the bytes read before the file, not over the field bytes.
+fn header_padded_form(key: &str) -> String {
+    let mut body =
+        format!("--b0und4ry\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{key}\r\n");
+    for i in 0..5 {
+        body.push_str(&format!(
+            "--b0und4ry\r\nContent-Disposition: form-data; name=\"x-ignore-{i}\"\r\n\
+             X-Pad: {}\r\n\r\n{}\r\n",
+            "p".repeat(6_000),
+            "v".repeat(1_800)
+        ));
+    }
+    body.push_str(&raw_form(None, true));
+    body
+}
+
+#[tokio::test]
+async fn post_pre_file_framing_is_capped() {
+    let t = case("post_pre_file_framing_is_capped").await;
+    let bucket = t.fresh_bucket().await;
+    let padded = raw_post(&t, &format!("/{bucket}"), header_padded_form("pad/a")).await;
+    let stored = exists(&t, &bucket, "pad/a").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(padded.status, StatusCode::BAD_REQUEST, "{:?}", padded.body);
+    let code = padded.error_code().unwrap_or_default();
+    assert!(code.starts_with("MaxPostPreDataLengthExceeded"), "{code}");
+    assert!(!stored);
+}
+
+#[tokio::test]
+async fn post_malformed_signing_values() {
+    let t = case("post_malformed_signing_values").await;
+    let bucket = t.fresh_bucket().await;
+    let signed = || {
+        base(&t, &bucket, "m/a")
+            .signed(conds(json!([{"bucket": bucket}, {"key": "m/a"}])), soon())
+            .file("f", None, &b"hello"[..])
+    };
+    let bad_date = signed().set("x-amz-date", "yesterday").send().await;
+    let bad_policy = {
+        let policy = BASE64.encode("not json");
+        let key = v4::generate_signing_key(&t.secret_key, SystemTime::now(), &t.region, "s3");
+        let signature = v4::calculate_signature(key, policy.as_bytes());
+        signed()
+            .set("policy", &policy)
+            .set("x-amz-signature", &signature)
+            .send()
+            .await
+    };
+    let stored = exists(&t, &bucket, "m/a").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(status_and_code(&bad_date), bad("InvalidArgument"));
+    assert_eq!(status_and_code(&bad_policy), bad("InvalidPolicyDocument"));
+    assert!(!stored);
+}
+
+#[tokio::test]
+async fn post_storage_class_condition_denies() {
+    let t = case("post_storage_class_condition_denies").await;
+    let bucket = t.fresh_bucket().await;
+    put_bucket_policy(
+        &t,
+        &bucket,
+        &format!(
+            r#"{{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::{bucket}/*","Condition":{{"StringEquals":{{"s3:x-amz-storage-class":"STANDARD_IA"}}}}}}"#
+        ),
+    )
+    .await;
+    let denied_post = settle_post(
+        &t,
+        || {
+            covered(
+                &t,
+                &bucket,
+                "sc/ia",
+                &[("x-amz-storage-class", "STANDARD_IA")],
+            )
+        },
+        is(StatusCode::FORBIDDEN),
+    )
+    .await;
+    let standard = covered(
+        &t,
+        &bucket,
+        "sc/std",
+        &[("x-amz-storage-class", "STANDARD")],
+    )
+    .send()
+    .await;
+    let stored = exists(&t, &bucket, "sc/ia").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(status_and_code(&denied_post), denied("AccessDenied"));
+    assert_eq!(
+        standard.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        standard.body
+    );
+    assert!(!stored);
+}
+
+#[tokio::test]
+async fn post_into_suspended_bucket() {
+    let t = case("post_into_suspended_bucket").await;
+    let bucket = versioned_bucket(&t).await;
+    let versioned = covered(&t, &bucket, "s", &[]).send().await;
+    set_versioning(&t, &bucket, BucketVersioningStatus::Suspended).await;
+    let one = covered(&t, &bucket, "s", &[]).send().await;
+    let two = covered(&t, &bucket, "s", &[("Content-Type", "text/plain")])
+        .send()
+        .await;
+    let versions = all_versions(&t, &bucket).await;
+    let latest = head(&t, &bucket, "s").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        versioned.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        versioned.body
+    );
+    let kept = versioned.header("x-amz-version-id").unwrap_or_default();
+    for resp in [&one, &two] {
+        assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
+        assert_eq!(resp.header("x-amz-version-id"), Some("null"));
+    }
+    let mut ids: Vec<&str> = versions.iter().map(|v| v.version_id.as_str()).collect();
+    ids.sort_unstable();
+    let mut expected = vec![kept, "null"];
+    expected.sort_unstable();
+    assert_eq!(ids, expected, "{versions:?}");
+    assert!(
+        versions
+            .iter()
+            .any(|v| v.version_id == "null" && v.is_latest)
+    );
+    assert_eq!(latest.header("content-type"), Some("text/plain"));
+}
+
+#[tokio::test]
+async fn post_zero_length_file() {
+    let t = case("post_zero_length_file").await;
+    let bucket = t.fresh_bucket().await;
+    let resp = base(&t, &bucket, "z/empty")
+        .signed(
+            conds(json!([{"bucket": bucket}, {"key": "z/empty"}])),
+            soon(),
+        )
+        .file("empty", None, Vec::new())
+        .send()
+        .await;
+    let get = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/z/empty"))
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
+    assert_eq!(
+        resp.header("etag"),
+        Some("\"d41d8cd98f00b204e9800998ecf8427e\"")
+    );
+    assert_eq!(get.status, StatusCode::OK);
+    assert_eq!(get.header("content-length"), Some("0"));
+    assert!(get.body.is_empty());
 }

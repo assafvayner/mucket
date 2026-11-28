@@ -622,6 +622,48 @@ async fn website_conditionals_and_range() {
     assert_eq!(&range.body[..], b"ell");
 }
 
+// unverified: HEAD with a matching If-None-Match answers the 304 GET does, with the same headers
+#[tokio::test]
+async fn website_head_not_modified() {
+    let t = case("website_head_not_modified").await;
+    let bucket = site(&t).await;
+    let w = t.website(&bucket);
+    let full = until(&t, || w.get("/a.txt"), status(StatusCode::OK)).await;
+    let etag = full.header("etag").unwrap_or_default().to_owned();
+    let mut answers = Vec::new();
+    for method in [Method::GET, Method::HEAD] {
+        answers.push(
+            w.request(method, "/a.txt")
+                .header("if-none-match", &etag)
+                .send()
+                .await,
+        );
+    }
+    t.destroy_bucket(&bucket).await;
+
+    let comparable = |resp: &RawResponse| {
+        let mut headers: Vec<(String, Vec<u8>)> = resp
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(name.as_str(), "date" | "x-amz-request-id" | "x-amz-id-2")
+            })
+            .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+            .collect();
+        headers.sort();
+        headers
+    };
+    let [get, head] = &answers[..] else {
+        unreachable!()
+    };
+    assert!(!etag.is_empty());
+    assert_eq!(get.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(head.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(head.header("etag"), Some(etag.as_str()));
+    assert_eq!(comparable(head), comparable(get));
+    assert!(head.body.is_empty());
+}
+
 // unverified: a signed request to the website endpoint is served as an anonymous one
 #[tokio::test]
 async fn website_ignores_credentials() {

@@ -2104,6 +2104,32 @@ verified = false
 ops = ["PostObject", "HeadObject"]
 verified = false
 
+# unverified: a form whose part headers and framing before the file exceed 28,672 bytes is refused like one whose fields exceed 20,480 bytes (MaxPostPreDataLengthExceeded…), although its field bytes are within the limit
+[post_pre_file_framing_is_capped]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# unverified: an unparseable x-amz-date field answers 400 InvalidArgument; a policy field that is not a base64 JSON policy answers 400 InvalidPolicyDocument
+[post_malformed_signing_values]
+ops = ["PostObject", "HeadObject"]
+verified = false
+deviation = "invalid-argument-detail: Mucket's InvalidArgument error bodies carry Code and Message only; AWS adds ArgumentName and ArgumentValue elements"
+
+# unverified: a bucket-policy Deny conditioned on s3:x-amz-storage-class applies to the storage class of a POST form
+[post_storage_class_condition_denies]
+ops = ["PostObject", "PutBucketPolicy", "HeadObject"]
+verified = false
+
+# unverified: POST into a versioning-suspended bucket replaces the null version (x-amz-version-id: null) and keeps earlier versions, as PutObject does
+[post_into_suspended_bucket]
+ops = ["PostObject", "PutBucketVersioning", "ListObjectVersions", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectPOST.html
+[post_zero_length_file]
+ops = ["PostObject", "GetObject"]
+verified = false
+
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html
 # unverified: the documented 2 KB limit is the sum of the UTF-8 bytes of every user-defined metadata key and value; Mucket counts each key without its x-amz-meta- prefix, so 2,048 bytes are accepted and 2,049 answer 400 MetadataTooLarge on PutObject, CreateMultipartUpload, CopyObject (REPLACE) and POST
 [user_metadata_is_limited_to_2_kb]
@@ -2172,6 +2198,11 @@ verified = false
 
 # unverified: the website endpoint honours If-None-Match (304 with ETag) and Range (206)
 [website_conditionals_and_range]
+ops = ["PutBucketWebsite"]
+verified = false
+
+# unverified: HEAD with a matching If-None-Match answers the 304 GET does, with the same headers
+[website_head_not_modified]
 ops = ["PutBucketWebsite"]
 verified = false
 
