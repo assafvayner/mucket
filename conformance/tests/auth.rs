@@ -191,7 +191,7 @@ fn presigned_url(t: &Target, path: &str, service: &str) -> String {
     req.uri().to_string()
 }
 
-// unverified: an S3 request presigned with a credential scope for another service is refused; Mucket answers 403 AccessDenied (AWS's code for it is not documented, so the AWS run returns early)
+// unverified: an S3 request presigned with a credential scope for another service is refused, also when an Authorization header naming s3 rides along; Mucket answers 403 AccessDenied (AWS's code for it is not documented, so the AWS run returns early)
 #[tokio::test]
 async fn presigned_scope_must_name_s3() {
     let t = case("presigned_scope_must_name_s3").await;
@@ -205,6 +205,22 @@ async fn presigned_scope_must_name_s3() {
     for service in ["s3", "iam", "sts"] {
         let url = presigned_url(&t, &format!("/{bucket}/k"), service);
         let resp = http.get(&url).send().await.unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        results.push((service, status, body));
+    }
+    let decoy = format!(
+        "AWS4-HMAC-SHA256 Credential={}/20261128/{}/s3/aws4_request, SignedHeaders=host, Signature=00",
+        t.access_key, t.region
+    );
+    for service in ["iam", "sts"] {
+        let url = presigned_url(&t, &format!("/{bucket}/k"), service);
+        let resp = http
+            .get(&url)
+            .header("authorization", &decoy)
+            .send()
+            .await
+            .unwrap();
         let status = resp.status();
         let body = resp.text().await.unwrap();
         results.push((service, status, body));

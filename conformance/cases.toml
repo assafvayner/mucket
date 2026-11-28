@@ -1450,7 +1450,7 @@ ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "L
 verified = false
 deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload"
 
-# unverified: an S3 request presigned with a credential scope for another service is refused with 403 AccessDenied
+# unverified: an S3 request presigned with a credential scope for another service is refused with 403 AccessDenied, also when an Authorization header naming s3 rides along
 [presigned_scope_must_name_s3]
 ops = ["GetObject"]
 verified = false

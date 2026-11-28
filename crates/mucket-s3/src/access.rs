@@ -70,7 +70,7 @@ impl Access {
             .identities
             .caller(credentials, headers, uri, SystemTime::now())
             .await?;
-        if credentials.is_some() && signed_service(headers, uri).is_some_and(|svc| svc != "s3") {
+        if credentials.is_some() && !scopes_name_only_s3(headers, uri) {
             return Err(s3_error!(AccessDenied));
         }
         if support == Support::NotImplemented {
@@ -322,26 +322,39 @@ pub(crate) fn check_owner(value: &str, account_id: &str) -> S3Result<()> {
     Ok(())
 }
 
-/// The service in the SigV4 credential scope (`Authorization` header or `X-Amz-Credential`).
-fn signed_service(headers: &HeaderMap, uri: &Uri) -> Option<String> {
-    let header_credential = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once("Credential="))
-        .and_then(|(_, rest)| rest.split([',', ' ']).next())
-        .map(str::to_owned);
-    let credential = header_credential.or_else(|| {
-        uri.query()
-            .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())?
-            .into_iter()
-            .find(|(name, _)| name == "X-Amz-Credential")
-            .map(|(_, value)| value)
-    })?;
-    let mut scope = credential.rsplitn(5, '/');
-    let (Some(_terminator), Some(service)) = (scope.next(), scope.next()) else {
-        return None;
+/// Whether every SigV4 credential scope the request carries, in the `Authorization` header and in
+/// `X-Amz-Credential`, names service `s3`. s3s verifies the query signature whenever one is
+/// present and the header otherwise, so a scope in the carrier it ignored must not decide either;
+/// an unreadable scope counts as foreign.
+fn scopes_name_only_s3(headers: &HeaderMap, uri: &Uri) -> bool {
+    let header_scopes_ok = headers
+        .get_all(http::header::AUTHORIZATION)
+        .iter()
+        .all(|value| match value.to_str() {
+            Ok(value) if value.starts_with("AWS4-") => value
+                .split_once("Credential=")
+                .and_then(|(_, rest)| rest.split([',', ' ']).next())
+                .is_some_and(scope_is_s3),
+            Ok(_) => true,
+            Err(_) => false,
+        });
+    let query_scopes_ok = match uri.query() {
+        None => true,
+        Some(query) => match serde_urlencoded::from_str::<Vec<(String, String)>>(query) {
+            Ok(pairs) => pairs
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("X-Amz-Credential"))
+                .all(|(_, value)| scope_is_s3(value)),
+            Err(_) => !query.to_ascii_lowercase().contains("x-amz-credential"),
+        },
     };
-    Some(service.to_owned())
+    header_scopes_ok && query_scopes_ok
+}
+
+/// `<key>/<date>/<region>/s3/aws4_request`.
+fn scope_is_s3(credential: &str) -> bool {
+    let parts: Vec<&str> = credential.split('/').collect();
+    matches!(parts.as_slice(), [_, _, _, "s3", "aws4_request"])
 }
 
 /// CopyObject applies `x-amz-tagging` only under `x-amz-tagging-directive: REPLACE`.
@@ -1484,6 +1497,62 @@ mod tests {
         f.headed("GetObject", &object, Some(&r), "/b/k", &header("s3"))
             .await
             .unwrap();
+        let both = |query_service: &str, header_service: &'static str| {
+            let (f, object, r) = (&f, &object, &r);
+            let uri = format!(
+                "/b/k?X-Amz-Credential=rootkey%2F20260101%2Fus-east-1%2F{query_service}%2Faws4_request&X-Amz-Signature=00"
+            );
+            async move {
+                f.headed("GetObject", object, Some(r), &uri, &header(header_service))
+                    .await
+            }
+        };
+        assert!(denied(both("iam", "s3").await), "query iam, header s3");
+        assert!(denied(both("sts", "s3").await), "query sts, header s3");
+        assert!(denied(both("s3", "iam").await), "query s3, header iam");
+        both("s3", "s3").await.unwrap();
+        for credential in [
+            "rootkey",
+            "rootkey%2Fs3",
+            "rootkey%2F20260101%2Fus-east-1%2Fs3",
+            "rootkey%2F20260101%2Fus-east-1%2Fs3%2Fwrong",
+            "rootkey%2Fx%2F20260101%2Fus-east-1%2Fs3%2Faws4_request",
+            "",
+        ] {
+            let uri = format!("/b/k?X-Amz-Credential={credential}");
+            assert!(
+                denied(f.at("GetObject", &object, Some(&r), &uri).await),
+                "{credential}"
+            );
+        }
+        for authorization in [
+            "AWS4-HMAC-SHA256 SignedHeaders=host, Signature=00",
+            "AWS4-HMAC-SHA256 Credential=rootkey/20260101/us-east-1, Signature=00",
+            "AWS4-HMAC-SHA256 Credential=, Signature=00",
+        ] {
+            assert!(
+                denied(
+                    f.headed(
+                        "GetObject",
+                        &object,
+                        Some(&r),
+                        "/b/k",
+                        &[("authorization", authorization)]
+                    )
+                    .await
+                ),
+                "{authorization}"
+            );
+        }
+        f.headed(
+            "GetObject",
+            &object,
+            Some(&r),
+            "/b/k",
+            &[("authorization", "AWS rootkey:signature")],
+        )
+        .await
+        .unwrap();
         let unsigned = "/b/k?X-Amz-Credential=x%2F20260101%2Fus-east-1%2Fiam%2Faws4_request";
         assert!(denied(f.at("GetObject", &object, None, unsigned).await));
     }
