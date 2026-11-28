@@ -72,6 +72,7 @@ jobs:
       - name: Check each package on its own, without dev-dependencies
         run: |
           cargo check -p mucket-store --locked
+          cargo check -p mucket-iam --locked
           cargo check -p mucket-s3 --locked
           cargo check -p mucket --locked
           cargo check -p conformance --locked

@@ -8,7 +8,8 @@ status=0
 for selection in "-p mucket" "default members"; do
     args=()
     [[ "$selection" == "-p mucket" ]] && args=(-p mucket)
-    if cargo tree --locked "${args[@]}" -e features,no-dev -i mucket-store | grep -q test-hooks; then
+    tree="$(cargo tree --locked "${args[@]}" -e features,no-dev -i mucket-store)"
+    if grep -q test-hooks <<<"$tree"; then
         echo "mucket-store/test-hooks is enabled for ${selection}" >&2
         status=1
     fi
