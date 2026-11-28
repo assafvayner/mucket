@@ -598,3 +598,68 @@ async fn malformed_action_names_are_refused_unechoed() {
         assert!(!got.body.contains("List-Users"), "{}", got.body);
     }
 }
+
+// unverified: user and role names are looked up ignoring case, as their uniqueness is decided;
+// a policy principal must use the stored spelling, which is what requests are matched by.
+#[tokio::test]
+async fn names_are_looked_up_ignoring_case() {
+    let (_dir, route, store) = fixture();
+    store
+        .create_user("alice", &user_id().unwrap())
+        .await
+        .unwrap();
+    let got = answer(
+        &route,
+        request("iam", ROOT_KEY, "Action=GetUser&UserName=ALICE", None),
+    )
+    .await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+    assert!(
+        got.body.contains("<UserName>alice</UserName>"),
+        "{}",
+        got.body
+    );
+
+    let trust = |user: &str| {
+        format!(
+            r#"{{"Version":"2012-10-17","Statement":{{"Effect":"Allow","Principal":{{"AWS":"arn:aws:iam::123456789012:user/{user}"}},"Action":"sts:AssumeRole"}}}}"#
+        )
+    };
+    let respelled = answer(
+        &route,
+        request(
+            "iam",
+            ROOT_KEY,
+            &create_role_form("r1", &trust("Alice")),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        (respelled.status, respelled.code()),
+        (StatusCode::BAD_REQUEST, Some("MalformedPolicyDocument")),
+        "{}",
+        respelled.body
+    );
+    let exact = answer(
+        &route,
+        request(
+            "iam",
+            ROOT_KEY,
+            &create_role_form("r2", &trust("alice")),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(exact.status, StatusCode::OK, "{}", exact.body);
+    let by_other_case = answer(
+        &route,
+        request("iam", ROOT_KEY, "Action=GetRole&RoleName=R2", None),
+    )
+    .await;
+    assert!(
+        by_other_case.body.contains("<RoleName>r2</RoleName>"),
+        "{}",
+        by_other_case.body
+    );
+}

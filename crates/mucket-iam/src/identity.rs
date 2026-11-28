@@ -211,7 +211,8 @@ fn parse_all(docs: &[String], kind: PolicyKind<'_>, owner: &str) -> S3Result<Vec
     docs.iter().map(|doc| parse_one(doc, kind, owner)).collect()
 }
 
-/// The first user or role `policy` names that does not exist, as its name; `None` when all exist.
+/// The first user or role `policy` names that does not exist under that exact spelling (requests
+/// are matched by the stored name), as its name; `None` when all exist.
 pub async fn missing_principal(
     store: &Store,
     policy: &Policy,
@@ -219,14 +220,14 @@ pub async fn missing_principal(
     for principal in policy.named_principals() {
         let (found, name) = match principal {
             PrincipalRef::Anyone | PrincipalRef::Account => continue,
-            PrincipalRef::User(name) => (store.get_user(name).await.map(drop), name),
+            PrincipalRef::User(name) => (store.get_user(name).await.map(|u| u.name), name),
             PrincipalRef::Role(role) | PrincipalRef::Session { role, .. } => {
-                (store.get_role(role).await.map(drop), role)
+                (store.get_role(role).await.map(|r| r.name), role)
             }
         };
         match found {
-            Ok(()) => {}
-            Err(StoreError::NoSuchEntity) => return Ok(Some(name.clone())),
+            Ok(stored) if stored == *name => {}
+            Ok(_) | Err(StoreError::NoSuchEntity) => return Ok(Some(name.clone())),
             Err(e) => return Err(e),
         }
     }

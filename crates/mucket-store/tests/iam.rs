@@ -81,9 +81,17 @@ async fn user_lifecycle() {
         let r = s.create_user(dup, "AIDAOTHER").await;
         assert!(matches!(r, Err(StoreError::EntityAlreadyExists)), "{dup}");
     }
-    let r = s.get_user("ALICE").await;
-    assert!(matches!(r, Err(StoreError::NoSuchEntity)), "{r:?}");
-    s.delete_user("alice").await.unwrap();
+    // unverified: names are unique and looked up ignoring case, keeping the stored spelling.
+    assert_eq!(s.get_user("ALICE").await.unwrap(), alice);
+    s.create_access_key("Alice", "AKIAALICE", "secret")
+        .await
+        .unwrap();
+    s.put_policy(Entity::User("aLICE"), "p", "{}")
+        .await
+        .unwrap();
+    s.delete_policy(Entity::User("alice"), "p").await.unwrap();
+    s.delete_access_key("ALICE", "AKIAALICE").await.unwrap();
+    s.delete_user("Alice").await.unwrap();
     let r = s.get_user("alice").await;
     assert!(matches!(r, Err(StoreError::NoSuchEntity)), "{r:?}");
     let r = s.delete_user("alice").await;
@@ -182,11 +190,7 @@ async fn inline_policies_for_users_and_roles() {
             ["p2"]
         );
     }
-    for owner in [
-        Entity::User("missing"),
-        Entity::Role("missing"),
-        Entity::User("SAME"),
-    ] {
+    for owner in [Entity::User("missing"), Entity::Role("missing")] {
         let r = s.put_policy(owner, "p", "{}").await;
         assert!(matches!(r, Err(StoreError::NoSuchEntity)), "{owner:?}");
         let r = s.get_policy(owner, "p").await;
@@ -244,8 +248,7 @@ async fn role_lifecycle() {
     assert_eq!(r2.description, None);
     assert_eq!(s.get_role("r1").await.unwrap(), r1);
     assert_eq!(s.get_role("r2").await.unwrap(), r2);
-    let r = s.get_role("R1").await;
-    assert!(matches!(r, Err(StoreError::NoSuchEntity)), "{r:?}");
+    assert_eq!(s.get_role("R1").await.unwrap(), r1);
     let r = s.create_role(new_role("R1", None)).await;
     assert!(matches!(r, Err(StoreError::EntityAlreadyExists)), "{r:?}");
     s.put_policy(Entity::Role("r1"), "p", "{}").await.unwrap();

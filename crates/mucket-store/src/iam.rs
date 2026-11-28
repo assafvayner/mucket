@@ -261,25 +261,26 @@ fn role_from_row(r: &Row<'_>) -> rusqlite::Result<IamRole> {
     })
 }
 
-/// Name lookups match case exactly; the `NOCASE` comparison lets the unique index serve them.
+/// Name lookups ignore ASCII case, like the uniqueness rule (`COLLATE NOCASE` on the column);
+/// the stored spelling is what every answer, ARN and policy match uses.
 fn user_id(conn: &Connection, name: &str) -> Result<i64, StoreError> {
-    conn.prepare_cached("SELECT id FROM users WHERE name = ?1 AND name = ?1 COLLATE BINARY")?
+    conn.prepare_cached("SELECT id FROM users WHERE name = ?1")?
         .query_row([name], |r| r.get(0))
         .optional()?
         .ok_or(StoreError::NoSuchEntity)
 }
 
 fn role_id(conn: &Connection, name: &str) -> Result<i64, StoreError> {
-    conn.prepare_cached("SELECT id FROM roles WHERE name = ?1 AND name = ?1 COLLATE BINARY")?
+    conn.prepare_cached("SELECT id FROM roles WHERE name = ?1")?
         .query_row([name], |r| r.get(0))
         .optional()?
         .ok_or(StoreError::NoSuchEntity)
 }
 
-/// Row id and unique id of the user or role (`table`) named exactly `name`.
+/// Row id and unique id of the user or role (`table`) named `name`, ignoring case.
 fn entity_ids(conn: &Connection, table: &str, name: &str) -> Result<(i64, String), StoreError> {
     conn.prepare_cached(&format!(
-        "SELECT id, unique_id FROM {table} WHERE name = ?1 AND name = ?1 COLLATE BINARY"
+        "SELECT id, unique_id FROM {table} WHERE name = ?1"
     ))?
     .query_row([name], |r| Ok((r.get(0)?, r.get(1)?)))
     .optional()?
@@ -413,7 +414,7 @@ impl Store {
             .read(move |conn| {
                 conn.prepare_cached(
                     "SELECT name, unique_id, created_ms FROM users \
-                     WHERE name = ?1 AND name = ?1 COLLATE BINARY",
+                     WHERE name = ?1",
                 )?
                 .query_row([&name], |r| user_from_row(r, 0))
                 .optional()?
@@ -618,12 +619,10 @@ impl Store {
         self.inner
             .db
             .read(move |conn| {
-                conn.prepare_cached(&format!(
-                    "SELECT {ROLE_COLUMNS} FROM roles WHERE name = ?1 AND name = ?1 COLLATE BINARY"
-                ))?
-                .query_row([&name], role_from_row)
-                .optional()?
-                .ok_or(StoreError::NoSuchEntity)
+                conn.prepare_cached(&format!("SELECT {ROLE_COLUMNS} FROM roles WHERE name = ?1"))?
+                    .query_row([&name], role_from_row)
+                    .optional()?
+                    .ok_or(StoreError::NoSuchEntity)
             })
             .await
     }
