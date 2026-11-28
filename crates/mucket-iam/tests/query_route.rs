@@ -10,7 +10,7 @@ use mucket_iam::route::QueryRoute;
 use mucket_iam::{
     ACCOUNT_PLACEHOLDER, Context, Decision, Identities, PeerInfo, Policy, PolicyKind, may_assume,
 };
-use mucket_store::{Entity, NewSession, SessionOwner, Store, StoreOptions};
+use mucket_store::{Entity, NewRole, NewSession, SessionOwner, Store, StoreOptions};
 use s3s::auth::{Credentials, SecretKey};
 use s3s::crypto::{Checksum as _, Sha256};
 use s3s::route::S3Route as _;
@@ -484,4 +484,56 @@ async fn role_actions_are_root_only() {
         );
     }
     assert!(store.get_role("sneaky").await.is_err());
+}
+
+#[tokio::test]
+async fn unparseable_trust_policy_denies_like_a_missing_role() {
+    let (_dir, route, store) = fixture();
+    store.create_user("alice", "AIDAALICE").await.unwrap();
+    store
+        .create_access_key("alice", "AKIAALICE0000000", "alicesecret")
+        .await
+        .unwrap();
+    store
+        .create_role(NewRole {
+            name: "broken".to_owned(),
+            unique_id: "AROABROKEN".to_owned(),
+            trust_policy: "not a policy".to_owned(),
+            description: None,
+            max_session_secs: 3600,
+        })
+        .await
+        .unwrap();
+    let assume = |role: &str| {
+        serde_urlencoded::to_string([
+            ("Action", "AssumeRole"),
+            ("Version", "2011-06-15"),
+            ("RoleArn", &format!("arn:aws:iam::123456789012:role/{role}")),
+            ("RoleSessionName", "sess"),
+        ])
+        .unwrap()
+    };
+    let broken = answer(
+        &route,
+        request("sts", "AKIAALICE0000000", &assume("broken"), None),
+    )
+    .await;
+    let missing = answer(
+        &route,
+        request("sts", "AKIAALICE0000000", &assume("missing"), None),
+    )
+    .await;
+
+    for got in [&broken, &missing] {
+        assert_eq!(got.status, StatusCode::FORBIDDEN, "{}", got.body);
+        assert_eq!(got.code(), Some("AccessDenied"), "{}", got.body);
+    }
+    assert!(
+        broken.body.contains(
+            "User: arn:aws:iam::123456789012:user/alice is not authorized to perform: \
+             sts:AssumeRole on resource: arn:aws:iam::123456789012:role/broken"
+        ),
+        "{}",
+        broken.body
+    );
 }
