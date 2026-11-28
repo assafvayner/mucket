@@ -17,6 +17,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use mucket_iam::query::{
     QUERY_BODY_LIMIT, QueryError, QueryService, RequestId, failure, is_form_post, query_service,
+    reject_presigned,
 };
 use mucket_iam::route::QueryRoute;
 use mucket_iam::{Auth, Identities, PeerInfo};
@@ -597,8 +598,9 @@ fn virtual_host_bucket(host: Option<&SingleDomain>, headers: &HeaderMap) -> Opti
 /// body read here, before authentication (at most `QUERY_BODY_LIMIT` bytes within `timeout`), and
 /// the header set to the body's SHA-256, replacing any value the client sent: a client that signed
 /// another payload hash fails the signature check. A GET that declares no body gets the hash of
-/// the empty body. Every other request is refused here, before s3s could read or pass on a body
-/// the signature does not cover.
+/// the empty body. Every other request, and any request with presigned (query-string)
+/// authentication parameters, is refused here, before s3s could read or pass on a body the
+/// signature does not cover.
 #[expect(
     clippy::result_large_err,
     reason = "built once per request and moved straight into the response"
@@ -620,6 +622,9 @@ async fn buffer_query_body(
         let error = QueryError::new(status, code, message);
         query_error_response(service, &error, &request_id)
     };
+    if let Err(error) = reject_presigned(parts.uri.query()) {
+        return Err(query_error_response(service, &error, &request_id));
+    }
     if !is_form_post(&parts.method, &parts.headers) {
         if parts.method == Method::GET && declares_no_body(&parts.headers) {
             set_payload_hash(&mut parts.headers, &[]);

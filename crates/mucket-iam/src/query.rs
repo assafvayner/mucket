@@ -10,7 +10,7 @@ use quick_xml::events::Event;
 
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 const FORM_URLENCODED: &str = "application/x-www-form-urlencoded";
-const SIGV4_SCHEME: &str = "AWS4-HMAC-SHA256 ";
+const SIGV4_SCHEME: &str = "AWS4-HMAC-SHA256";
 const CREDENTIAL: &str = "Credential=";
 const SCOPE_TERMINATOR: &str = "aws4_request";
 const INVALID_CLIENT_TOKEN_ID: &str = "The security token included in the request is invalid.";
@@ -40,14 +40,55 @@ impl QueryService {
 
 /// The query-protocol service named by the credential scope of the request's only `Authorization`
 /// header, when that header is a SigV4 header signature.
+///
+/// A superset of what s3s-sigv4 parses: the scheme is split off at any ASCII whitespace (s3s
+/// takes a token and then one or more spaces or tabs), compared ignoring case and leading
+/// whitespace, and the service is read both the way s3s reads it (the fourth `/`-separated field
+/// after `Credential=`) and from the right of the credential. Every header s3s would verify under
+/// an `iam` or `sts` scope is therefore found here and goes through the bounded body read of the
+/// HTTP layer, never through s3s's own unbounded read for `sts`.
 pub fn query_service(headers: &HeaderMap) -> Option<QueryService> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return None;
     };
-    let rest = value.to_str().ok()?.strip_prefix(SIGV4_SCHEME)?;
-    let start = rest.find(CREDENTIAL)? + CREDENTIAL.len();
-    let credential = rest[start..].split([',', ' ']).next().unwrap_or_default();
+    let (scheme, rest) = value
+        .to_str()
+        .ok()?
+        .trim_start()
+        .split_once(|c: char| c.is_ascii_whitespace())?;
+    if !scheme.eq_ignore_ascii_case(SIGV4_SCHEME) {
+        return None;
+    }
+    let credential = &rest[rest.find(CREDENTIAL)? + CREDENTIAL.len()..];
+    [
+        scope_service_from_left(credential),
+        scope_service_from_right(credential),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|service| match service {
+        "iam" => Some(QueryService::Iam),
+        "sts" => Some(QueryService::Sts),
+        _ => None,
+    })
+}
+
+/// s3s's reading: key, date, region and service each end at a `/`, then `aws4_request`.
+fn scope_service_from_left(credential: &str) -> Option<&str> {
+    let mut fields = credential.splitn(5, '/');
+    let service = fields.nth(3)?;
+    fields
+        .next()?
+        .starts_with(SCOPE_TERMINATOR)
+        .then_some(service)
+}
+
+fn scope_service_from_right(credential: &str) -> Option<&str> {
+    let credential = credential
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .next()
+        .unwrap_or_default();
     let mut scope = credential.rsplitn(5, '/');
     let (Some(SCOPE_TERMINATOR), Some(service), Some(_region), Some(_date), Some(_key)) = (
         scope.next(),
@@ -58,11 +99,37 @@ pub fn query_service(headers: &HeaderMap) -> Option<QueryService> {
     ) else {
         return None;
     };
-    match service {
-        "iam" => Some(QueryService::Iam),
-        "sts" => Some(QueryService::Sts),
-        _ => None,
+    Some(service)
+}
+
+/// Refuses query-string (presigned) authentication parameters on an IAM or STS request: s3s
+/// verifies a query signature in preference to the `Authorization` header, so such a request would
+/// be authenticated by a signature that does not cover the form body. A query that is not
+/// URL-encoded is refused too.
+pub fn reject_presigned(query: Option<&str>) -> Result<(), QueryError> {
+    let Some(query) = query else {
+        return Ok(());
+    };
+    let pairs: Vec<(String, String)> = serde_urlencoded::from_str(query)
+        .map_err(|_| QueryError::validation("The request parameters are not URL-encoded"))?;
+    if pairs.iter().any(|(name, _)| {
+        PRESIGNED_PARAMETERS
+            .iter()
+            .any(|p| name.eq_ignore_ascii_case(p))
+    }) {
+        return Err(QueryError::validation(
+            "IAM and STS requests must be signed with an Authorization header, not in the query \
+             string",
+        ));
     }
+    Ok(())
+}
+
+const PRESIGNED_PARAMETERS: [&str; 3] = ["X-Amz-Signature", "X-Amz-Credential", "X-Amz-Algorithm"];
+
+/// An IAM or STS action name as AWS spells them: 1 to 64 ASCII letters and digits.
+pub fn valid_action_name(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// A POST whose only `Content-Type` is `application/x-www-form-urlencoded` (parameters ignored).
@@ -435,6 +502,79 @@ mod tests {
         );
         assert_eq!(service("AKIDEXAMPLE/20261127/us-east-1/iam/other"), None);
         assert_eq!(service("iam/aws4_request"), None);
+    }
+
+    #[test]
+    fn scheme_separator_is_any_whitespace() {
+        let sts = "Credential=AKIDEXAMPLE/20261127/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=ab";
+        for value in [
+            format!("AWS4-HMAC-SHA256 {sts}"),
+            format!("AWS4-HMAC-SHA256\t{sts}"),
+            format!("AWS4-HMAC-SHA256   {sts}"),
+            format!("AWS4-HMAC-SHA256\t \t{sts}"),
+            format!(" AWS4-HMAC-SHA256 {sts}"),
+            format!("\tAWS4-HMAC-SHA256\t{sts}"),
+            format!("aws4-hmac-sha256 {sts}"),
+            format!("Aws4-Hmac-Sha256\t{sts}"),
+            "AWS4-HMAC-SHA256\tCredential=AK ID/20261127/us-east-1/sts/aws4_request,SignedHeaders=host,Signature=ab".to_owned(),
+            "AWS4-HMAC-SHA256 Credential=AKID/20261127/us east-1/sts/aws4_request,SignedHeaders=host,Signature=ab".to_owned(),
+        ] {
+            assert_eq!(
+                query_service(&with_auth(&[&value])),
+                Some(QueryService::Sts),
+                "{value:?}"
+            );
+        }
+        for value in [
+            format!("AWS4-HMAC-SHA256{sts}"),
+            format!("AWS4-HMAC-SHA256X {sts}"),
+            format!("AWS4-ECDSA-P256-SHA256 {sts}"),
+        ] {
+            assert_eq!(query_service(&with_auth(&[&value])), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn presigned_parameters_are_refused() {
+        for query in [
+            "X-Amz-Signature=00",
+            "Action=GetCallerIdentity&X-Amz-Credential=a",
+            "x-amz-algorithm=AWS4-HMAC-SHA256",
+            "X%2DAmz%2DSignature=00",
+            "%58-amz-SIGNATURE=00",
+        ] {
+            let e = reject_presigned(Some(query)).unwrap_err();
+            assert_eq!(
+                (e.status, e.code),
+                (StatusCode::BAD_REQUEST, "ValidationError"),
+                "{query}"
+            );
+        }
+        for query in [
+            None,
+            Some(""),
+            Some("Action=GetCallerIdentity&Version=2011-06-15"),
+            Some("X-Amz-Date=20261127T000000Z&X-Amz-Security-Token=t"),
+        ] {
+            assert!(reject_presigned(query).is_ok(), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn action_names_are_alphanumeric() {
+        for name in ["GetUser", "A", &"A".repeat(64)] {
+            assert!(valid_action_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "Get User",
+            "Foo\n2026-01-01T00:00:00Z INFO forged",
+            "Get-User",
+            &"A".repeat(65),
+            "GetÜser",
+        ] {
+            assert!(!valid_action_name(name), "{name:?}");
+        }
     }
 
     #[test]

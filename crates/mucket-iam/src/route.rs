@@ -10,7 +10,7 @@ use crate::eval::{Caller, Context};
 use crate::identity::{Identities, PeerInfo};
 use crate::query::{
     Params, QUERY_BODY_LIMIT, QueryError, QueryService, RequestId, failure, is_form_post,
-    query_service, success,
+    query_service, reject_presigned, success, valid_action_name,
 };
 use crate::{iam_api, sts_api};
 
@@ -18,7 +18,9 @@ const X_AMZN_REQUESTID: &str = "x-amzn-requestid";
 const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
 
 /// The IAM and STS query-protocol endpoint, matched on the credential scope of a SigV4 header
-/// signature; s3s has verified the signature over the form body before `call` runs.
+/// signature. s3s verifies a query-string signature in preference to that header, so a request
+/// that also carries presigned parameters is refused here (and in the HTTP layer); otherwise s3s
+/// has verified the header signature over the form body before `call` runs.
 pub struct QueryRoute {
     identities: Arc<Identities>,
 }
@@ -60,6 +62,11 @@ impl S3Route for QueryRoute {
             .map(|id| id.0.clone())
             .unwrap_or_default();
         let (action, result) = self.answer(service, req).await;
+        let logged = if valid_action_name(&action) {
+            action.as_str()
+        } else {
+            "<invalid>"
+        };
         let (status, body) = match &result {
             Ok(inner) => (
                 StatusCode::OK,
@@ -69,7 +76,7 @@ impl S3Route for QueryRoute {
         };
         tracing::info!(
             service = ?service,
-            action = %action,
+            action = logged,
             status = status.as_u16(),
             "query-protocol request"
         );
@@ -126,6 +133,16 @@ impl QueryRoute {
             Err(e) => return (String::new(), Err(e)),
         };
         let action = params.get("Action").unwrap_or_default().to_owned();
+        if !action.is_empty() && !valid_action_name(&action) {
+            return (
+                action,
+                Err(QueryError::new(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidAction",
+                    "The action name is not valid",
+                )),
+            );
+        }
         let result = self.authorized(service, &req, peer, params, &action).await;
         (action, result)
     }
@@ -188,9 +205,11 @@ impl QueryRoute {
     }
 }
 
-/// Only a form POST or a GET whose signature covers the SHA-256 of the body: never
-/// `UNSIGNED-PAYLOAD` or a streaming payload, whose body the signature does not bind.
+/// Only a form POST or a GET whose header signature covers the SHA-256 of the body: never
+/// presigned parameters, `UNSIGNED-PAYLOAD` or a streaming payload, whose body the signature does
+/// not bind.
 fn check_framing(req: &S3Request<Body>) -> Result<(), QueryError> {
+    reject_presigned(req.uri.query())?;
     if req.method != Method::GET && !is_form_post(&req.method, &req.headers) {
         return Err(unsupported_request());
     }

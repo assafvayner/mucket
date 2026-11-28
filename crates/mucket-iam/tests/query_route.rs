@@ -537,3 +537,61 @@ async fn unparseable_trust_policy_denies_like_a_missing_role() {
         broken.body
     );
 }
+
+#[tokio::test]
+async fn presigned_style_authentication_is_refused() {
+    let (_dir, route, store) = fixture();
+    let form = "Action=CreateUser&Version=2010-05-08&UserName=mallory";
+    for decoy in ["iam", "sts"] {
+        for scope in ["s3", "iam", "sts"] {
+            let mut req = request(decoy, ROOT_KEY, form, None);
+            req.uri = format!(
+                "/b/k?uploads&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={ROOT_KEY}%2F20261127%2Fus-east-1%2F{scope}%2Faws4_request&X-Amz-Date=20261127T000000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=00"
+            )
+            .parse()
+            .unwrap();
+            let got = answer(&route, req).await;
+            assert_eq!(
+                (got.status, got.code()),
+                (StatusCode::BAD_REQUEST, Some("ValidationError")),
+                "{decoy}/{scope}: {}",
+                got.body
+            );
+        }
+    }
+    for query in [
+        "/?x-amz-signature=00",
+        "/?X-AMZ-CREDENTIAL=a",
+        "/?x-Amz-Algorithm=b",
+    ] {
+        let mut req = request("iam", ROOT_KEY, form, None);
+        req.uri = Uri::try_from(query).unwrap();
+        let got = answer(&route, req).await;
+        assert_eq!(got.code(), Some("ValidationError"), "{query}: {}", got.body);
+    }
+    store.get_user("mallory").await.unwrap_err();
+}
+
+#[tokio::test]
+async fn malformed_action_names_are_refused_unechoed() {
+    let (_dir, route, _store) = fixture();
+    for action in [
+        "Foo%0A2026-01-01T00:00:00Z+INFO+forged",
+        "List-Users",
+        &"A".repeat(65),
+    ] {
+        let got = answer(
+            &route,
+            request("iam", ROOT_KEY, &format!("Action={action}"), None),
+        )
+        .await;
+        assert_eq!(
+            (got.status, got.code()),
+            (StatusCode::BAD_REQUEST, Some("InvalidAction")),
+            "{action}: {}",
+            got.body
+        );
+        assert!(!got.body.contains("forged"), "{}", got.body);
+        assert!(!got.body.contains("List-Users"), "{}", got.body);
+    }
+}

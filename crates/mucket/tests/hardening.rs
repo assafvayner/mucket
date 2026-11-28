@@ -464,3 +464,74 @@ async fn iam_head_is_refused() {
     assert!(head.contains("\r\nx-amzn-requestid: "), "{head}");
     assert_closed_by_server(stream, Duration::from_secs(2)).await;
 }
+
+/// A head s3s would verify under an `sts` scope with the current date, so that without the shim
+/// s3s would wait for the withheld body before comparing the signature.
+fn tab_scoped_head(method: &str, path: &str, content_type: &str) -> Vec<u8> {
+    let amz_date = mucket_iam::query::iso8601(SystemTime::now()).replace(['-', ':'], "");
+    let date = &amz_date[..8];
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: AWS4-HMAC-SHA256\tCredential={ACCESS_KEY}/{date}/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature={}\r\n\
+         X-Amz-Date: {amz_date}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: 100\r\n\r\n",
+        "0".repeat(64)
+    )
+    .into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tab_separated_sts_scope_is_not_held_open() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_query_body_timeout(Duration::from_millis(200))).await;
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&tab_scoped_head("PUT", "/bkt1/k", "text/plain"))
+        .await
+        .unwrap();
+    assert_query_error(&mut stream, "HTTP/1.1 400 Bad Request", "ValidationError").await;
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&tab_scoped_head(
+            "POST",
+            "/",
+            "application/x-www-form-urlencoded",
+        ))
+        .await
+        .unwrap();
+    assert_query_error(
+        &mut stream,
+        "HTTP/1.1 408 Request Timeout",
+        "RequestTimeout",
+    )
+    .await;
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn presigned_parameters_on_a_query_request_are_refused_before_the_body() {
+    let (addr, _data_dir) = start_with(|s| s.set_query_body_timeout(Duration::from_secs(30))).await;
+    for decoy in ["iam", "sts"] {
+        for scope in ["s3", "iam", "sts"] {
+            let path = format!(
+                "/b/k?uploads&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={ACCESS_KEY}%2F20261127%2Fus-east-1%2F{scope}%2Faws4_request&X-Amz-Date=20261127T120000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature={}",
+                "0".repeat(64)
+            );
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/20261127/us-east-1/{decoy}/aws4_request, SignedHeaders=host;x-amz-date, Signature=00\r\n\
+                 X-Amz-Date: 20261127T120000Z\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\n\
+                 Content-Length: 100\r\n\r\n"
+            );
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(head.as_bytes()).await.unwrap();
+            assert_query_error(&mut stream, "HTTP/1.1 400 Bad Request", "ValidationError").await;
+            assert_closed_by_server(stream, Duration::from_secs(2)).await;
+        }
+    }
+}
