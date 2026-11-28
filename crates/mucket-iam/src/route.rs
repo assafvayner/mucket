@@ -10,10 +10,12 @@ use crate::eval::{Caller, Context};
 use crate::iam_api;
 use crate::identity::{Identities, PeerInfo};
 use crate::query::{
-    Params, QUERY_BODY_LIMIT, QueryError, QueryService, RequestId, failure, query_service, success,
+    Params, QUERY_BODY_LIMIT, QueryError, QueryService, RequestId, failure, is_form_post,
+    query_service, success,
 };
 
 const X_AMZN_REQUESTID: &str = "x-amzn-requestid";
+const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
 
 /// The IAM and STS query-protocol endpoint, matched on the credential scope of a SigV4 header
 /// signature; s3s has verified the signature over the form body before `call` runs.
@@ -106,7 +108,13 @@ impl QueryRoute {
                 )),
             );
         };
+        if let Err(e) = check_framing(&req) {
+            return (String::new(), Err(e));
+        }
         let body = match req.input.store_all_limited(QUERY_BODY_LIMIT).await {
+            Ok(body) if req.method == Method::GET && !body.is_empty() => {
+                return (String::new(), Err(unsupported_request()));
+            }
             Ok(body) => body,
             Err(e) => {
                 tracing::debug!(error = %e, "reading a query-protocol body");
@@ -133,6 +141,13 @@ impl QueryRoute {
         params: Params,
         action: &str,
     ) -> Result<Option<String>, QueryError> {
+        if action.is_empty() {
+            return Err(QueryError::new(
+                StatusCode::BAD_REQUEST,
+                "MissingAction",
+                "Missing Action",
+            ));
+        }
         if let Some(version) = params.get("Version")
             && version != service.version()
         {
@@ -140,13 +155,6 @@ impl QueryRoute {
                 StatusCode::BAD_REQUEST,
                 "InvalidAction",
                 format!("Could not find operation {action} for version {version}"),
-            ));
-        }
-        if action.is_empty() {
-            return Err(QueryError::new(
-                StatusCode::BAD_REQUEST,
-                "MissingAction",
-                "Missing Action",
             ));
         }
         let now = SystemTime::now();
@@ -181,6 +189,32 @@ impl QueryRoute {
             QueryService::Sts => Err(QueryError::not_implemented(&format!("STS action {action}"))),
         }
     }
+}
+
+/// Only a form POST or a GET whose signature covers the SHA-256 of the body: never
+/// `UNSIGNED-PAYLOAD` or a streaming payload, whose body the signature does not bind.
+fn check_framing(req: &S3Request<Body>) -> Result<(), QueryError> {
+    if req.method != Method::GET && !is_form_post(&req.method, &req.headers) {
+        return Err(unsupported_request());
+    }
+    let mut hashes = req.headers.get_all(X_AMZ_CONTENT_SHA256).iter();
+    match (hashes.next(), hashes.next()) {
+        (Some(hash), None)
+            if hash.len() == 64 && hash.as_bytes().iter().all(u8::is_ascii_hexdigit) =>
+        {
+            Ok(())
+        }
+        _ => Err(QueryError::validation(
+            "x-amz-content-sha256 must be the SHA-256 of the request body",
+        )),
+    }
+}
+
+fn unsupported_request() -> QueryError {
+    QueryError::validation(
+        "IAM and STS requests must be a POST with an application/x-www-form-urlencoded body or a \
+         GET without a body",
+    )
 }
 
 /// An error of `Identities::caller` under the code map of `rewrap_s3_error`; the only other code

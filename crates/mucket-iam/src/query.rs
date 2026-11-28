@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use http::header::AUTHORIZATION;
-use http::{HeaderMap, StatusCode};
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
+use http::{HeaderMap, Method, StatusCode};
 use mucket_store::StoreError;
 use quick_xml::Reader;
 use quick_xml::escape::{escape, unescape};
 use quick_xml::events::Event;
 
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+const FORM_URLENCODED: &str = "application/x-www-form-urlencoded";
 const SIGV4_SCHEME: &str = "AWS4-HMAC-SHA256 ";
 const CREDENTIAL: &str = "Credential=";
 const SCOPE_TERMINATOR: &str = "aws4_request";
@@ -64,6 +65,20 @@ pub fn query_service(headers: &HeaderMap) -> Option<QueryService> {
     }
 }
 
+/// A POST whose only `Content-Type` is `application/x-www-form-urlencoded` (parameters ignored).
+pub fn is_form_post(method: &Method, headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    method == Method::POST
+        && value
+            .to_str()
+            .ok()
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case(FORM_URLENCODED))
+}
+
 pub const QUERY_BODY_LIMIT: usize = 40 * 1024;
 
 /// The request id of the HTTP exchange, inserted into the request extensions by the HTTP layer.
@@ -111,6 +126,11 @@ impl QueryError {
                 "ExpiredToken",
                 EXPIRED_TOKEN,
             )),
+            "RequestTimeTooSkewed" => Some(Self::new(
+                StatusCode::FORBIDDEN,
+                "SignatureDoesNotMatch",
+                "Signature expired: the request time is too far from the server time",
+            )),
             _ => None,
         }
     }
@@ -155,23 +175,31 @@ impl From<StoreError> for QueryError {
     }
 }
 
-/// The request parameters: the query string and the form body, the body winning on a name both
-/// carry.
+/// The request parameters: the query string and the form body, each name at most once.
 pub struct Params {
     values: BTreeMap<String, String>,
 }
 
 impl Params {
+    /// Refuses a parameter named twice, within one source or across both.
     pub fn parse(query: Option<&str>, body: &[u8]) -> Result<Params, QueryError> {
         let malformed = |_| QueryError::validation("The request parameters are not URL-encoded");
+        let mut pairs: Vec<(String, String)> = match query {
+            Some(query) => serde_urlencoded::from_str(query).map_err(malformed)?,
+            None => Vec::new(),
+        };
+        pairs.extend(
+            serde_urlencoded::from_bytes::<Vec<(String, String)>>(body).map_err(malformed)?,
+        );
         let mut values = BTreeMap::new();
-        if let Some(query) = query {
-            let pairs: Vec<(String, String)> =
-                serde_urlencoded::from_str(query).map_err(malformed)?;
-            values.extend(pairs);
+        for (name, value) in pairs {
+            if values.contains_key(&name) {
+                return Err(QueryError::validation(format!(
+                    "Parameter {name} is given more than once"
+                )));
+            }
+            values.insert(name, value);
         }
-        let pairs: Vec<(String, String)> = serde_urlencoded::from_bytes(body).map_err(malformed)?;
-        values.extend(pairs);
         Ok(Params { values })
     }
 
@@ -411,7 +439,7 @@ mod tests {
 
     #[test]
     fn params_merge() {
-        let params = Params::parse(Some("Action=A&X=1"), b"X=2&Y=%7B%22a%22%3A1%7D").unwrap();
+        let params = Params::parse(Some("Action=A&X=2"), b"Y=%7B%22a%22%3A1%7D").unwrap();
         assert_eq!(params.get("Action"), Some("A"));
         assert_eq!(params.get("X"), Some("2"));
         assert_eq!(params.get("Y"), Some(r#"{"a":1}"#));
@@ -424,6 +452,45 @@ mod tests {
         assert_eq!(extra.code, "NotImplemented");
         assert!(extra.message.contains('Y'), "{}", extra.message);
         assert_eq!(params.only(&["X", "Y"]), Ok(()));
+        for (query, body) in [
+            (Some("Action=A&X=1"), &b"X=2"[..]),
+            (Some("X=1&X=1"), b""),
+            (None, b"X=1&Action=A&X=2"),
+        ] {
+            let e = Params::parse(query, body).err().expect("duplicate refused");
+            assert_eq!(
+                (e.status, e.code),
+                (StatusCode::BAD_REQUEST, "ValidationError"),
+                "{query:?} {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn form_post_detection() {
+        let headers = |values: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(CONTENT_TYPE, HeaderValue::from_str(value).unwrap());
+            }
+            headers
+        };
+        let form = headers(&["application/x-www-form-urlencoded; charset=utf-8"]);
+        assert!(is_form_post(&Method::POST, &form));
+        assert!(is_form_post(
+            &Method::POST,
+            &headers(&["Application/X-WWW-Form-Urlencoded"])
+        ));
+        assert!(!is_form_post(&Method::PUT, &form));
+        assert!(!is_form_post(&Method::POST, &headers(&["text/plain"])));
+        assert!(!is_form_post(&Method::POST, &headers(&[])));
+        assert!(!is_form_post(
+            &Method::POST,
+            &headers(&[
+                "application/x-www-form-urlencoded",
+                "application/x-www-form-urlencoded"
+            ])
+        ));
     }
 
     #[test]
@@ -498,6 +565,13 @@ mod tests {
             "{body}"
         );
         assert!(body.contains("<Message>m &amp; n</Message>"), "{body}");
+
+        let (status, body) = rewrap(StatusCode::FORBIDDEN, &s3("RequestTimeTooSkewed")).unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body.contains("<Code>SignatureDoesNotMatch</Code>"),
+            "{body}"
+        );
 
         let (status, body) = rewrap(StatusCode::BAD_REQUEST, &s3("ExpiredToken")).unwrap();
         assert_eq!(status, StatusCode::FORBIDDEN);

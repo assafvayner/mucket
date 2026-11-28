@@ -16,7 +16,7 @@ use hyper::server::conn::http1::Builder as ConnBuilder;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use mucket_iam::query::{
-    QUERY_BODY_LIMIT, QueryError, QueryService, RequestId, failure, query_service,
+    QUERY_BODY_LIMIT, QueryError, QueryService, RequestId, failure, is_form_post, query_service,
 };
 use mucket_iam::route::QueryRoute;
 use mucket_iam::{Auth, Identities, PeerInfo};
@@ -53,7 +53,8 @@ const MAX_CONNECTIONS: usize = 1024;
 const QUERY_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
 const X_AMZN_REQUESTID: &str = "x-amzn-requestid";
-const FORM_URLENCODED: &str = "application/x-www-form-urlencoded";
+const UNSUPPORTED_QUERY_REQUEST: &str = "IAM and STS requests must be a POST with an \
+     application/x-www-form-urlencoded body or a GET without a body";
 const LISTEN_BACKLOG: u32 = 1024;
 /// hyper's per-connection read buffer target, ~400 KiB by default (see "Memory per in-flight
 /// upload" in `docs/notes.md`); hyper may overshoot it by one allocation, so the request head is
@@ -595,8 +596,9 @@ fn virtual_host_bucket(host: Option<&SingleDomain>, headers: &HeaderMap) -> Opti
 /// `x-amz-content-sha256` header that stock IAM and STS clients do not send. A form POST has its
 /// body read here, before authentication (at most `QUERY_BODY_LIMIT` bytes within `timeout`), and
 /// the header set to the body's SHA-256, replacing any value the client sent: a client that signed
-/// another payload hash fails the signature check. A request that declares no body gets the hash
-/// of the empty body. Any other request is passed on unchanged.
+/// another payload hash fails the signature check. A GET that declares no body gets the hash of
+/// the empty body. Every other request is refused here, before s3s could read or pass on a body
+/// the signature does not cover.
 #[expect(
     clippy::result_large_err,
     reason = "built once per request and moved straight into the response"
@@ -614,16 +616,21 @@ async fn buffer_query_body(
         .get::<RequestId>()
         .map(|id| id.0.clone())
         .unwrap_or_default();
-    if !is_form_post(&parts.method, &parts.headers) {
-        if declares_no_body(&parts.headers) {
-            set_payload_hash(&mut parts.headers, &[]);
-        }
-        return Ok(Request::from_parts(parts, Body::from(body)));
-    }
     let refuse = |status: StatusCode, code: &'static str, message: &str| {
         let error = QueryError::new(status, code, message);
         query_error_response(service, &error, &request_id)
     };
+    if !is_form_post(&parts.method, &parts.headers) {
+        if parts.method == Method::GET && declares_no_body(&parts.headers) {
+            set_payload_hash(&mut parts.headers, &[]);
+            return Ok(Request::from_parts(parts, Body::from(body)));
+        }
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "ValidationError",
+            UNSUPPORTED_QUERY_REQUEST,
+        ));
+    }
     let too_large = || {
         refuse(
             StatusCode::BAD_REQUEST,
@@ -634,7 +641,9 @@ async fn buffer_query_body(
     if declared_length(&parts.headers).is_some_and(|len| len > QUERY_BODY_LIMIT as u64) {
         return Err(too_large());
     }
-    let bytes = match tokio::time::timeout(timeout, read_limited(body, QUERY_BODY_LIMIT)).await {
+    let declared = declared_length(&parts.headers).map_or(0, |len| len as usize);
+    let read = read_limited(body, declared, QUERY_BODY_LIMIT);
+    let bytes = match tokio::time::timeout(timeout, read).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(ReadError::TooLarge)) => return Err(too_large()),
         Ok(Err(ReadError::Body(error))) => {
@@ -662,8 +671,12 @@ enum ReadError {
     Body(hyper::Error),
 }
 
-async fn read_limited(mut body: Incoming, limit: usize) -> Result<bytes::Bytes, ReadError> {
-    let mut buf = Vec::new();
+async fn read_limited(
+    mut body: Incoming,
+    declared: usize,
+    limit: usize,
+) -> Result<bytes::Bytes, ReadError> {
+    let mut buf = Vec::with_capacity(declared.min(limit));
     while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
         let frame = frame.map_err(ReadError::Body)?;
         if let Ok(data) = frame.into_data() {
@@ -674,19 +687,6 @@ async fn read_limited(mut body: Incoming, limit: usize) -> Result<bytes::Bytes, 
         }
     }
     Ok(buf.into())
-}
-
-fn is_form_post(method: &Method, headers: &HeaderMap) -> bool {
-    let mut values = headers.get_all(CONTENT_TYPE).iter();
-    let (Some(value), None) = (values.next(), values.next()) else {
-        return false;
-    };
-    method == Method::POST
-        && value
-            .to_str()
-            .ok()
-            .and_then(|v| v.split(';').next())
-            .is_some_and(|media| media.trim().eq_ignore_ascii_case(FORM_URLENCODED))
 }
 
 /// HTTP/1.1 framing without a body: no `Transfer-Encoding` and no or a zero `Content-Length`.

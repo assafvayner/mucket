@@ -10,6 +10,7 @@ use mucket_iam::route::QueryRoute;
 use mucket_iam::{Identities, PeerInfo};
 use mucket_store::{NewSession, SessionOwner, Store, StoreOptions};
 use s3s::auth::{Credentials, SecretKey};
+use s3s::crypto::{Checksum as _, Sha256};
 use s3s::route::S3Route as _;
 use s3s::{Body, S3Request};
 
@@ -54,6 +55,14 @@ fn request(service: &str, key: &str, form: &str, token: Option<&str>) -> S3Reque
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    let hash: String = Sha256::checksum(form.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    headers.insert(
+        "x-amz-content-sha256",
+        HeaderValue::from_str(&hash).unwrap(),
     );
     if let Some(token) = token {
         headers.insert(
@@ -243,4 +252,54 @@ async fn protocol_errors() {
     let got = answer(&route, bare).await;
     assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(got.code(), Some("InternalError"));
+}
+
+#[tokio::test]
+async fn unbound_bodies_and_other_methods_are_refused() {
+    let (_dir, route, store) = fixture();
+    store
+        .create_user("carol", &user_id().unwrap())
+        .await
+        .unwrap();
+    let form = "Action=CreateUser&Version=2010-05-08&UserName=mallory";
+    for hash in [
+        "UNSIGNED-PAYLOAD",
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+    ] {
+        let mut req = request("iam", ROOT_KEY, form, None);
+        req.headers
+            .insert("x-amz-content-sha256", HeaderValue::from_static(hash));
+        let got = answer(&route, req).await;
+        assert_eq!(got.status, StatusCode::BAD_REQUEST, "{hash}: {}", got.body);
+        assert_eq!(got.code(), Some("ValidationError"), "{hash}");
+    }
+
+    let mut req = request("iam", ROOT_KEY, form, None);
+    req.headers
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    let got = answer(&route, req).await;
+    assert_eq!(got.code(), Some("ValidationError"), "{}", got.body);
+
+    let mut delete = request("iam", ROOT_KEY, "", None);
+    delete.method = Method::DELETE;
+    delete.uri = Uri::from_static("/?Action=DeleteUser&Version=2010-05-08&UserName=carol");
+    let got = answer(&route, delete).await;
+    assert_eq!(got.status, StatusCode::BAD_REQUEST, "{}", got.body);
+    assert_eq!(got.code(), Some("ValidationError"));
+
+    let mut get_with_body = request("iam", ROOT_KEY, "UserName=carol", None);
+    get_with_body.method = Method::GET;
+    get_with_body.uri = Uri::from_static("/?Action=DeleteUser&Version=2010-05-08");
+    let got = answer(&route, get_with_body).await;
+    assert_eq!(got.code(), Some("ValidationError"), "{}", got.body);
+
+    store.get_user("carol").await.unwrap();
+    store.get_user("mallory").await.unwrap_err();
+
+    let mut get = request("iam", ROOT_KEY, "", None);
+    get.method = Method::GET;
+    get.uri = Uri::from_static("/?Action=GetUser&Version=2010-05-08&UserName=carol");
+    let got = answer(&route, get).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.body);
 }

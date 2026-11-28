@@ -338,3 +338,21 @@ async fn s3_scoped_form_post_is_not_buffered() {
     assert!(!body.contains("ErrorResponse"), "{body}");
     assert!(resp.header("x-amzn-requestid").is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_form_query_request_is_refused_before_its_body() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_query_body_timeout(Duration::from_millis(200))).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "PUT / HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/20261127/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=00\r\n\
+         X-Amz-Date: 20261127T120000Z\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: 8000\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(b"partial").await.unwrap();
+    assert_query_error(&mut stream, "HTTP/1.1 400 Bad Request", "ValidationError").await;
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+}
