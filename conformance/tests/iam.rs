@@ -910,6 +910,18 @@ async fn put_user_policy_rejects_unsupported() {
     }
 }
 
+/// A compact policy of exactly `len` characters (at least its length with an empty `Sid`), its
+/// statement an object, not an array.
+fn exact_policy(len: usize) -> String {
+    let with = |sid: &str| {
+        format!(
+            r#"{{"Version":"2012-10-17","Statement":{{"Sid":"{sid}","Effect":"Allow","Action":"s3:GetObject","Resource":"*"}}}}"#
+        )
+    };
+    let base = with("").len();
+    with(&"A".repeat(len.saturating_sub(base)))
+}
+
 /// A policy whose `Resource` lists `n` distinct ARNs of 23 characters.
 fn sized_policy(n: usize) -> String {
     let resources: Vec<String> = (0..n)
@@ -934,32 +946,38 @@ async fn user_policy_size_limit() {
             .policy_document(document)
             .send()
     };
-    let too_big = put("big", sized_policy(90)).await;
-    let pretty = put("pretty", sized_policy(40).replace(',', ",\n        ")).await;
-    let second = put("second", sized_policy(40)).await;
-    let shrunk = put("pretty", sized_policy(10)).await;
-    let second_again = put("second", sized_policy(40)).await;
+    let small = exact_policy(0).len();
+    let pretty = exact_policy(2048).replace(",\"", ",\n    \"");
+    assert!(pretty.len() > 2048);
+    let too_big = put("big", exact_policy(2049)).await;
+    let full = put("a", pretty).await;
+    let beyond = put("b", exact_policy(small)).await;
+    let shrunk = put("a", exact_policy(2048 - small)).await;
+    let fits = put("b", exact_policy(small)).await;
+    let regrown = put("a", exact_policy(2048 - small + 1)).await;
     let listed = t.iam.list_user_policies().user_name(&name).send().await;
     t.destroy_user(&name).await;
 
-    assert_eq!(
-        error_of(too_big, "a 2,200-character policy"),
-        (Some("LimitExceeded".to_owned()), Some(409))
-    );
-    pretty.expect("a 1,000-character policy with whitespace");
-    assert_eq!(
-        error_of(
-            second,
-            "a second 1,000-character policy beyond 2,048 in all"
+    for (what, r) in [
+        (
+            "one policy of 2,049",
+            error_of(too_big, "one policy of 2,049"),
         ),
-        (Some("LimitExceeded".to_owned()), Some(409))
-    );
+        (
+            "a second policy beyond 2,048 in all",
+            error_of(beyond, "beyond"),
+        ),
+        (
+            "a replacement beyond 2,048 in all",
+            error_of(regrown, "regrown"),
+        ),
+    ] {
+        assert_eq!(r, (Some("LimitExceeded".to_owned()), Some(409)), "{what}");
+    }
+    full.expect("2,048 characters without whitespace, more with it");
     shrunk.expect("replacing the first policy by a smaller one");
-    second_again.expect("the second policy once the first shrank");
-    assert_eq!(
-        listed.expect("ListUserPolicies").policy_names(),
-        ["pretty", "second"]
-    );
+    fits.expect("the second policy once the first shrank");
+    assert_eq!(listed.expect("ListUserPolicies").policy_names(), ["a", "b"]);
 }
 
 // source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_DeleteUser.html

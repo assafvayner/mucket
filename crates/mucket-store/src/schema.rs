@@ -104,6 +104,7 @@ CREATE TABLE user_policies (
   user_id INTEGER NOT NULL REFERENCES users(id),
   name TEXT NOT NULL,
   document TEXT NOT NULL,
+  counted_chars INTEGER NOT NULL,
   PRIMARY KEY (user_id, name)
 ) WITHOUT ROWID;
 CREATE TABLE roles (
@@ -120,6 +121,7 @@ CREATE TABLE role_policies (
   role_id INTEGER NOT NULL REFERENCES roles(id),
   name TEXT NOT NULL,
   document TEXT NOT NULL,
+  counted_chars INTEGER NOT NULL,
   PRIMARY KEY (role_id, name)
 ) WITHOUT ROWID;
 CREATE TABLE sts_sessions (

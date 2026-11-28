@@ -234,17 +234,15 @@ async fn put_user_policy(call: &Call<'_>) -> Result<(), QueryError> {
         .only(&["UserName", "PolicyName", "PolicyDocument"])?;
     let name = user_name(&call.params)?;
     let policy_name = policy_name(&call.params)?;
-    let policy = parse_document(
-        call.params.require("PolicyDocument")?,
-        PolicyKind::Identity,
-        call.identities.account_id(),
-    )?;
+    let document = call.params.require("PolicyDocument")?;
+    let policy = parse_document(document, PolicyKind::Identity, call.identities.account_id())?;
     call.identities
         .store()
         .put_policy_within(
             Entity::User(name),
             policy_name,
             &policy.to_json(ACCOUNT_PLACEHOLDER),
+            counted_chars(document),
             MAX_USER_POLICY_CHARS,
         )
         .await
@@ -425,17 +423,15 @@ async fn put_role_policy(call: &Call<'_>) -> Result<(), QueryError> {
         .only(&["RoleName", "PolicyName", "PolicyDocument"])?;
     let name = role_name(&call.params)?;
     let policy_name = policy_name(&call.params)?;
-    let policy = parse_document(
-        call.params.require("PolicyDocument")?,
-        PolicyKind::Identity,
-        call.identities.account_id(),
-    )?;
+    let document = call.params.require("PolicyDocument")?;
+    let policy = parse_document(document, PolicyKind::Identity, call.identities.account_id())?;
     call.identities
         .store()
         .put_policy_within(
             Entity::Role(name),
             policy_name,
             &policy.to_json(ACCOUNT_PLACEHOLDER),
+            counted_chars(document),
             MAX_ROLE_POLICY_CHARS,
         )
         .await
@@ -632,6 +628,28 @@ pub(crate) fn parse_document(
     Policy::parse(text, kind, account_id).map_err(|PolicyError(message)| {
         QueryError::new(StatusCode::BAD_REQUEST, "MalformedPolicyDocument", message)
     })
+}
+
+/// The characters of a JSON text that count toward IAM's inline policy quotas: all of it but the
+/// whitespace between tokens.
+pub(crate) fn counted_chars(text: &str) -> usize {
+    let (mut count, mut in_string, mut escaped) = (0, false, false);
+    for c in text.chars() {
+        if in_string {
+            count += 1;
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+            count += 1;
+            in_string = c == '"';
+        }
+    }
+    count
 }
 
 /// The document as `Get*Policy` returns it: canonical JSON, percent-encoded per RFC 3986.
@@ -851,6 +869,17 @@ mod tests {
                 "The user with name carol cannot be found."
             )
         );
+    }
+
+    #[test]
+    fn counted_chars_skip_whitespace_between_tokens() {
+        assert_eq!(counted_chars(""), 0);
+        assert_eq!(
+            counted_chars(" {\n\t\"a b\" :\r [ 1 , \"\\\" c \" ] } "),
+            19
+        );
+        assert_eq!(counted_chars(r#"{"a b":[1,"\" c "]}"#), 19);
+        assert_eq!(counted_chars(r#"{"é":"\\ "}"#), 11);
     }
 
     #[test]

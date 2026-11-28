@@ -674,20 +674,24 @@ impl Store {
         name: &str,
         document: &str,
     ) -> Result<(), StoreError> {
-        self.put_policy_within(owner, name, document, usize::MAX)
+        let counted = document.chars().count();
+        self.put_policy_within(owner, name, document, counted, usize::MAX)
             .await
     }
 
-    /// `put_policy`, failing with `LimitExceeded` when the owner's inline policies would hold more
-    /// than `max_total_chars` characters in all.
+    /// `put_policy`, recording that the document counts `counted_chars` toward the owner's
+    /// quota, and failing with `LimitExceeded` when the owner's inline policies would count more
+    /// than `max_total_chars` in all.
     pub async fn put_policy_within(
         &self,
         owner: Entity<'_>,
         name: &str,
         document: &str,
+        counted_chars: usize,
         max_total_chars: usize,
     ) -> Result<(), StoreError> {
-        let chars = document.chars().count();
+        let chars = counted_chars;
+        let counted = i64::try_from(counted_chars).unwrap_or(i64::MAX);
         let owner_name = match owner {
             Entity::User(n) | Entity::Role(n) => n,
         };
@@ -702,7 +706,7 @@ impl Store {
                 let (id, table, column) = policy_owner(&tx, entity.as_entity())?;
                 let others: i64 = tx.query_row(
                     &format!(
-                        "SELECT coalesce(sum(length(document)), 0) FROM {table} \
+                        "SELECT coalesce(sum(counted_chars), 0) FROM {table} \
                          WHERE {column} = ?1 AND name <> ?2"
                     ),
                     params![id, policy],
@@ -715,10 +719,11 @@ impl Store {
                 }
                 tx.execute(
                     &format!(
-                        "INSERT INTO {table} ({column}, name, document) VALUES (?1, ?2, ?3) \
-                         ON CONFLICT ({column}, name) DO UPDATE SET document = excluded.document"
+                        "INSERT INTO {table} ({column}, name, document, counted_chars) \
+                         VALUES (?1, ?2, ?3, ?4) ON CONFLICT ({column}, name) DO UPDATE \
+                         SET document = excluded.document, counted_chars = excluded.counted_chars"
                     ),
-                    params![id, policy, document],
+                    params![id, policy, document, counted],
                 )?;
                 tx.commit()?;
                 Ok(())

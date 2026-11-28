@@ -1464,7 +1464,7 @@ ops = []
 verified = false
 deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, or NotPrincipal with Allow; it matches principals by name and does not check action names against the S3 action list; AWS accepts and evaluates all of these"
 
-# unverified: 2,048 characters for all of a user's inline policies together, whitespace not counted (research 33, mem); 409 LimitExceeded
+# unverified: 2,048 characters for all of a user's inline policies together, counted on the submitted text without whitespace between tokens (research 33, mem); 409 LimitExceeded
 [user_policy_size_limit]
 ops = []
 verified = false

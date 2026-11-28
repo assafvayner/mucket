@@ -201,22 +201,27 @@ async fn inline_policy_total_is_capped() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path());
     s.create_user("alice", "AIDAALICE").await.unwrap();
-    let owner = Entity::User("alice");
-    s.put_policy_within(owner, "a", &"é".repeat(6), 10)
-        .await
-        .unwrap();
-    s.put_policy_within(owner, "b", "1234", 10).await.unwrap();
-    let r = s.put_policy_within(owner, "c", "x", 10).await;
-    assert!(matches!(r, Err(StoreError::LimitExceeded)), "{r:?}");
-    s.put_policy_within(owner, "a", "123456", 10).await.unwrap();
-    let r = s.put_policy_within(owner, "a", "1234567", 10).await;
-    assert!(matches!(r, Err(StoreError::LimitExceeded)), "{r:?}");
-    assert_eq!(s.get_policy(owner, "a").await.unwrap(), "123456");
-    assert_eq!(
-        s.list_policies(owner, None, 10).await.unwrap().items,
-        ["a", "b"]
-    );
-    let r = s.put_policy_within(Entity::User("bob"), "a", "1", 10).await;
+    s.create_role(new_role("r", None)).await.unwrap();
+    for owner in [Entity::User("alice"), Entity::Role("r")] {
+        s.put_policy_within(owner, "a", "a-long-stored-document", 6, 10)
+            .await
+            .unwrap();
+        s.put_policy_within(owner, "b", "b", 4, 10).await.unwrap();
+        let r = s.put_policy_within(owner, "c", "c", 1, 10).await;
+        assert!(matches!(r, Err(StoreError::LimitExceeded)), "{r:?}");
+        s.put_policy_within(owner, "a", "a2", 5, 10).await.unwrap();
+        s.put_policy_within(owner, "c", "c", 1, 10).await.unwrap();
+        let r = s.put_policy_within(owner, "a", "a3", 6, 10).await;
+        assert!(matches!(r, Err(StoreError::LimitExceeded)), "{r:?}");
+        assert_eq!(s.get_policy(owner, "a").await.unwrap(), "a2");
+        assert_eq!(
+            s.list_policies(owner, None, 10).await.unwrap().items,
+            ["a", "b", "c"]
+        );
+    }
+    let r = s
+        .put_policy_within(Entity::User("bob"), "a", "1", 1, 10)
+        .await;
     assert!(matches!(r, Err(StoreError::NoSuchEntity)), "{r:?}");
 }
 
