@@ -224,6 +224,12 @@ async fn protocol_errors() {
         ),
         (
             "iam",
+            "Version=2011-06-15",
+            StatusCode::BAD_REQUEST,
+            "MissingAction",
+        ),
+        (
+            "iam",
             "Action=CreateGroup&GroupName=g",
             StatusCode::NOT_IMPLEMENTED,
             "NotImplemented",

@@ -1,8 +1,13 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{
+    PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings, sign,
+};
+use aws_sigv4::sign::v4;
 use mucket::Server;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -355,4 +360,95 @@ async fn non_form_query_request_is_refused_before_its_body() {
     stream.write_all(b"partial").await.unwrap();
     assert_query_error(&mut stream, "HTTP/1.1 400 Bad Request", "ValidationError").await;
     assert_closed_by_server(stream, Duration::from_secs(2)).await;
+}
+
+/// The head of an `iam`-scoped request to `/?Action=ListUsers`, signed with the root key as IAM
+/// clients sign (no `x-amz-content-sha256`), plus the unsigned `framing` header lines.
+fn signed_iam_head(addr: SocketAddr, method: &str, framing: &[&str]) -> Vec<u8> {
+    let path = "/?Action=ListUsers&Version=2010-05-08";
+    let mut req = http::Request::builder()
+        .method(method)
+        .uri(format!("http://{addr}{path}"))
+        .header("host", addr.to_string())
+        .body(())
+        .unwrap();
+    let identity = Credentials::new(ACCESS_KEY, SECRET_KEY, None, None, "test").into();
+    let mut settings = SigningSettings::default();
+    settings.payload_checksum_kind = PayloadChecksumKind::NoHeader;
+    let params = v4::SigningParams::builder()
+        .identity(&identity)
+        .region("us-east-1")
+        .name("iam")
+        .time(SystemTime::now())
+        .settings(settings)
+        .build()
+        .unwrap()
+        .into();
+    let signable = SignableRequest::new(
+        method,
+        req.uri().to_string(),
+        req.headers()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_str().unwrap())),
+        SignableBody::Bytes(b""),
+    )
+    .unwrap();
+    let (instructions, _) = sign(signable, &params).unwrap().into_parts();
+    instructions.apply_to_request_http1x(&mut req);
+    let mut head = format!("{method} {path} HTTP/1.1\r\n");
+    for (name, value) in req.headers() {
+        head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
+    }
+    for line in framing {
+        head.push_str(&format!("{line}\r\n"));
+    }
+    head.push_str("\r\n");
+    head.into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn iam_get_with_a_body_is_refused_before_it() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_query_body_timeout(Duration::from_millis(200))).await;
+    for (framing, partial) in [
+        ("Transfer-Encoding: chunked", &b"5\r\nhel"[..]),
+        ("Content-Length: 5", &b"hel"[..]),
+    ] {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(&signed_iam_head(addr, "GET", &[framing]))
+            .await
+            .unwrap();
+        stream.write_all(partial).await.unwrap();
+        assert_query_error(&mut stream, "HTTP/1.1 400 Bad Request", "ValidationError").await;
+        assert_closed_by_server(stream, Duration::from_secs(2)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn iam_get_with_an_empty_body_reaches_the_route() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&signed_iam_head(addr, "GET", &["Content-Length: 0"]))
+        .await
+        .unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    let body = String::from_utf8_lossy(&resp.body);
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK", "{body}");
+    assert!(body.contains("<ListUsersResponse"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn iam_head_is_refused() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&signed_iam_head(addr, "HEAD", &[]))
+        .await
+        .unwrap();
+    assert_eq!(
+        common::read_status_line(&mut stream).await,
+        "HTTP/1.1 400 Bad Request"
+    );
 }
