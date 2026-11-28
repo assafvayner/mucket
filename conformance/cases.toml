@@ -1872,6 +1872,11 @@ verified = false
 ops = ["PutBucketCors"]
 verified = false
 
+# unverified: a preflight with an empty Origin is the "Origin request header needed" 400
+[preflight_empty_origin]
+ops = []
+verified = false
+
 # unverified: a preflight without Access-Control-Request-Method is the "not allowed" 403
 [preflight_without_request_method]
 ops = ["PutBucketCors"]

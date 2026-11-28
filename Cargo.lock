@@ -1963,6 +1963,7 @@ dependencies = [
  "mucket-store",
  "percent-encoding",
  "roxmltree",
+ "rusqlite",
  "s3s",
  "serde",
  "serde_json",

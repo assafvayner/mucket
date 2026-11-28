@@ -24,6 +24,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 roxmltree = "0.20"
+rusqlite.workspace = true
 mucket-store = { path = "../mucket-store", features = ["test-hooks"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["time"] }

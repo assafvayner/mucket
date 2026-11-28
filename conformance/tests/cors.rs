@@ -625,12 +625,6 @@ async fn preflight_failures() {
     )
     .await;
     let no_origin = options(&t, &key, &[("access-control-request-method", "GET")]).await;
-    let empty_origin = options(
-        &t,
-        &key,
-        &[("origin", ""), ("access-control-request-method", "GET")],
-    )
-    .await;
     let missing = options(&t, &format!("/{}/k", random_bucket_name()), &put).await;
     let missing_no_origin = options(
         &t,
@@ -662,7 +656,6 @@ async fn preflight_failures() {
     );
     for (what, resp) in [
         ("no Origin", &no_origin),
-        ("empty Origin", &empty_origin),
         ("no Origin, missing bucket", &missing_no_origin),
     ] {
         assert_error(resp, StatusCode::BAD_REQUEST, "BadRequest", what);
@@ -680,6 +673,27 @@ async fn preflight_failures() {
         "BUCKET",
         "missing bucket",
     );
+}
+
+// unverified: a preflight with an empty Origin is the "Origin request header needed" 400
+#[tokio::test]
+async fn preflight_empty_origin() {
+    let t = case("preflight_empty_origin").await;
+    let bucket = t.fresh_bucket().await;
+    let resp = options(
+        &t,
+        &format!("/{bucket}/k"),
+        &[("origin", ""), ("access-control-request-method", "GET")],
+    )
+    .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_error(&resp, StatusCode::BAD_REQUEST, "BadRequest", "empty Origin");
+    assert_eq!(
+        resp.error_field("Message").as_deref(),
+        Some("Insufficient information. Origin request header needed.")
+    );
+    assert_ids(&resp, "empty Origin");
 }
 
 // unverified: a preflight without Access-Control-Request-Method is the "not allowed" 403

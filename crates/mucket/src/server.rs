@@ -528,11 +528,16 @@ async fn answer_preflight(
     let target = request_target(vh_bucket, parts.uri.path());
     let answer = preflight(store, target.as_ref(), &parts.headers).await;
     let mut resp = preflight_response(&answer);
-    if !declares_no_body(&parts.headers) {
+    if close_after_preflight(&parts.headers) {
         resp.headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }
     resp
+}
+
+/// A preflight's body is never read, so a request that may carry one ends its connection.
+fn close_after_preflight(headers: &HeaderMap) -> bool {
+    !declares_no_body(headers)
 }
 
 /// s3s serializes HeadObject as 200 even with a `Content-Range`; S3 answers a ranged HEAD with 206.
@@ -839,6 +844,38 @@ fn header_value(value: String) -> HeaderValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_body_closes_the_connection() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.append(*name, HeaderValue::from_static(value));
+            }
+            map
+        };
+        for (pairs, close) in [
+            (&[][..], false),
+            (&[("content-length", "0")][..], false),
+            (
+                &[("content-length", "0"), ("content-length", "0")][..],
+                false,
+            ),
+            (&[("content-length", "5")][..], true),
+            (
+                &[("content-length", "0"), ("content-length", "5")][..],
+                true,
+            ),
+            (&[("content-length", "00")][..], true),
+            (&[("transfer-encoding", "chunked")][..], true),
+            (
+                &[("content-length", "0"), ("transfer-encoding", "chunked")][..],
+                true,
+            ),
+        ] {
+            assert_eq!(close_after_preflight(&headers(pairs)), close, "{pairs:?}");
+        }
+    }
 
     #[cfg(target_os = "linux")]
     fn proc_u32(path: &str) -> u32 {

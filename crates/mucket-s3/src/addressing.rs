@@ -1,6 +1,8 @@
 //! Which bucket and key a request names, for the requests the HTTP layer answers itself (CORS
 //! preflight). The virtual-host bucket comes from s3s's own host parser, so this agrees with routing.
 
+use percent_encoding::percent_decode_str;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestTarget {
     pub bucket: String,
@@ -9,8 +11,9 @@ pub struct RequestTarget {
 }
 
 /// `vh_bucket` is the bucket s3s takes from the `Host` header (`None`: path-style). The path is
-/// percent-decoded strictly: a malformed escape or a non-UTF-8 result names no target, as does a
-/// path-style request for the service root. An empty key is the bucket URL.
+/// percent-decoded as s3s decodes it: a malformed escape stays literal, a non-UTF-8 result names no
+/// target. A path-style bucket segment holding a `%` (a malformed escape or `%25`) names no target,
+/// as does a path-style request for the service root. An empty key is the bucket URL.
 pub fn request_target(vh_bucket: Option<&str>, path: &str) -> Option<RequestTarget> {
     let path = decode(path)?;
     let path = path.strip_prefix('/')?;
@@ -23,7 +26,7 @@ pub fn request_target(vh_bucket: Option<&str>, path: &str) -> Option<RequestTarg
         }),
         None => {
             let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
-            (!bucket.is_empty()).then(|| RequestTarget {
+            (!bucket.is_empty() && !bucket.contains('%')).then(|| RequestTarget {
                 bucket: bucket.to_owned(),
                 key: non_empty(key),
                 virtual_host: false,
@@ -33,21 +36,10 @@ pub fn request_target(vh_bucket: Option<&str>, path: &str) -> Option<RequestTarg
 }
 
 fn decode(path: &str) -> Option<String> {
-    let bytes = path.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = bytes.get(i + 1..i + 3)?;
-            let hex = std::str::from_utf8(hex).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
+    percent_decode_str(path)
+        .decode_utf8()
+        .ok()
+        .map(|decoded| decoded.into_owned())
 }
 
 #[cfg(test)]
@@ -94,7 +86,28 @@ mod tests {
 
         assert_eq!(request_target(None, "/b/%ff"), None);
         assert_eq!(request_target(None, "/%zz"), None);
-        assert_eq!(request_target(None, "/b/%2"), None);
+        assert_eq!(request_target(None, "/%zz/k"), None);
+        assert_eq!(request_target(None, "/%+1/k"), None);
+        assert_eq!(
+            request_target(None, "/b/%2"),
+            target("b", Some("%2"), false)
+        );
+        assert_eq!(
+            request_target(None, "/b/%zz"),
+            target("b", Some("%zz"), false)
+        );
+        assert_eq!(
+            request_target(None, "/b/%+1"),
+            target("b", Some("%+1"), false)
+        );
+        assert_eq!(
+            request_target(None, "/b/a%+fb%20"),
+            target("b", Some("a%+fb "), false)
+        );
+        assert_eq!(
+            request_target(Some("b"), "/%zz%41"),
+            target("b", Some("%zzA"), true)
+        );
         assert_eq!(request_target(Some("b"), "/%e9"), None);
         assert_eq!(
             request_target(None, "/b/%C3%A9"),

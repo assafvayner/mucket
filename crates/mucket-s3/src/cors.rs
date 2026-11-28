@@ -274,7 +274,7 @@ pub async fn preflight(
     };
     let request_method =
         visible(headers.get(ACCESS_CONTROL_REQUEST_METHOD)).filter(|m| !m.is_empty());
-    let shown_method = request_method.unwrap_or("OPTIONS").to_owned();
+    let shown_method = shown_method(request_method).to_owned();
     let forbidden = |message, method: String, resource_type| Preflight::Denied {
         status: StatusCode::FORBIDDEN,
         code: "AccessForbidden",
@@ -425,6 +425,19 @@ pub fn preflight_response(answer: &Preflight) -> http::Response<Body> {
             error_response(*status, code, message, &extra)
         }
     }
+}
+
+const MAX_SHOWN_METHOD_LEN: usize = 32;
+
+/// The method echoed in a denied preflight's `<Method>`: the requested method when it is an HTTP
+/// token of at most 32 characters, else `OPTIONS`, so the error body stays small.
+fn shown_method(request_method: Option<&str>) -> &str {
+    let token = |m: &str| {
+        m.len() <= MAX_SHOWN_METHOD_LEN
+            && m.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    request_method.filter(|m| token(m)).unwrap_or("OPTIONS")
 }
 
 /// The value when every byte is visible ASCII or a space.
@@ -1211,6 +1224,102 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn preflight_store_error_is_not_enabled() {
+        let (store, dir) = cors_store().await;
+        rusqlite::Connection::open(dir.path().join("meta.sqlite"))
+            .unwrap()
+            .execute("UPDATE buckets SET cors = X'00' WHERE name = 'b'", [])
+            .unwrap();
+        assert!(store.bucket_cors("b").await.is_err());
+        let ask = hdr(&[
+            ("origin", "https://a.example"),
+            ("access-control-request-method", "PUT"),
+        ]);
+        assert_eq!(
+            denied(&preflight(&store, Some(&object("b", "k")), &ask).await),
+            (
+                StatusCode::FORBIDDEN,
+                "AccessForbidden",
+                "CORSResponse: CORS is not enabled for this bucket.",
+                Some("PUT"),
+                Some(ResourceType::Bucket),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_method_echo_is_capped() {
+        let (store, _dir) = cors_store().await;
+        let k = object("b", "k");
+        let longest = "M".repeat(MAX_SHOWN_METHOD_LEN);
+        let too_long = "M".repeat(MAX_SHOWN_METHOD_LEN + 1);
+        for (method, shown) in [
+            ("DELETE", "DELETE"),
+            (longest.as_str(), longest.as_str()),
+            (too_long.as_str(), "OPTIONS"),
+            ("GE T", "OPTIONS"),
+            ("<GET>", "OPTIONS"),
+        ] {
+            let ask = hdr(&[
+                ("origin", "https://a.example"),
+                ("access-control-request-method", method),
+            ]);
+            let answer = preflight(&store, Some(&k), &ask).await;
+            let (status, _, _, m, _) = denied(&answer);
+            assert_eq!(
+                (status, m),
+                (StatusCode::FORBIDDEN, Some(shown)),
+                "{method}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_origin_pins() {
+        let (store, _dir) = cors_store().await;
+        let k = object("b", "k");
+        let put = ("access-control-request-method", "PUT");
+        let first_allowed = hdr(&[
+            ("origin", "https://a.example"),
+            ("origin", "https://evil.example"),
+            put,
+        ]);
+        assert!(matches!(
+            preflight(&store, Some(&k), &first_allowed).await,
+            Preflight::Allowed(grant) if grant.allow_origin == "https://a.example"
+        ));
+        let first_denied = hdr(&[
+            ("origin", "https://evil.example"),
+            ("origin", "https://a.example"),
+            put,
+        ]);
+        let inner_space = hdr(&[("origin", "https://a .example"), put]);
+        for ask in [first_denied, inner_space] {
+            let (status, _, message, _, _) = denied(&preflight(&store, Some(&k), &ask).await);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{ask:?}");
+            assert!(message.starts_with(NOT_ALLOWED_PREFIX), "{ask:?}");
+        }
+        assert_eq!(
+            probe(
+                Some(&k),
+                &Method::GET,
+                &hdr(&[("origin", "https://x"), ("origin", "https://y")])
+            )
+            .map(|p| p.origin),
+            Some("https://x".to_owned())
+        );
+        assert_eq!(
+            probe(
+                Some(&k),
+                &Method::GET,
+                &hdr(&[("origin", "https://a .example")])
+            )
+            .map(|p| p.origin),
+            Some("https://a .example".to_owned())
+        );
     }
 
     #[tokio::test]
