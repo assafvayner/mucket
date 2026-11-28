@@ -175,9 +175,15 @@ fn statement_principal(
         (_, Some(Principals::Is(list) | Principals::IsNot(list))) if list.is_empty() => {
             Err(Invalid)
         }
-        (_, Some(Principals::Is(list))) => {
-            Ok(list.iter().filter_map(|p| principal_grant(p, caller)).max())
-        }
+        (_, Some(Principals::Is(list))) => Ok(list
+            .iter()
+            .filter_map(|p| match (kind, p) {
+                (Kind::Trust, PrincipalRef::Anyone) => {
+                    principal_grant(&PrincipalRef::Account, caller)
+                }
+                _ => principal_grant(p, caller),
+            })
+            .max()),
         (_, Some(Principals::IsNot(_))) if statement.effect == Effect::Allow => Err(Invalid),
         (_, Some(Principals::IsNot(list))) => Ok(list
             .iter()
@@ -2117,7 +2123,24 @@ mod tests {
         );
 
         let anyone = tp(&[allow("*", "sts:AssumeRole", "")]);
-        assert_eq!(may_assume(&user("bob", &[]), &anyone, R, &c, ACCT), Allow);
+        assert_eq!(
+            may_assume(&user("bob", &[]), &anyone, R, &c, ACCT),
+            ImplicitDeny
+        );
+        let bob_granted = user("bob", &[idp(&[iallow("sts:AssumeRole", R)])]);
+        assert_eq!(may_assume(&bob_granted, &anyone, R, &c, ACCT), Allow);
+        assert_eq!(
+            may_assume(&role("r1", "s1", &[], None), &anyone, R, &c, ACCT),
+            ImplicitDeny
+        );
+        let anyone_and_alice = tp(&[
+            allow("*", "sts:AssumeRole", ""),
+            allow("user/alice", "sts:AssumeRole", ""),
+        ]);
+        assert_eq!(
+            may_assume(&user("alice", &[]), &anyone_and_alice, R, &c, ACCT),
+            Allow
+        );
 
         let from_ten = tp(&[st(
             "Allow",

@@ -487,6 +487,16 @@ async fn iam_subset_current_behavior() {
         "arn:aws:iam::aws:policy/ReadOnlyAccess",
     ))
     .await;
+    let roles_under_path = call(
+        &raw,
+        &[
+            ("Action", "ListRoles"),
+            ("Version", VERSION),
+            ("PathPrefix", "/dept/"),
+        ],
+    )
+    .send()
+    .await;
     let made_role = t.iam.get_role().role_name(&role).send().await;
     let user = t.iam.get_user().user_name(&name).send().await;
     t.destroy_user(&name).await;
@@ -500,6 +510,7 @@ async fn iam_subset_current_behavior() {
         (&role_with_path, "CreateRole Path"),
         (&role_with_tags, "CreateRole Tags"),
         (&role_with_boundary, "CreateRole PermissionsBoundary"),
+        (&roles_under_path, "ListRoles PathPrefix"),
     ] {
         assert_eq!(
             resp.status,
@@ -1193,6 +1204,9 @@ async fn all_roles(iam: &aws_sdk_iam::Client) -> Result<Vec<Role>, String> {
     }
 }
 
+/// A role description that needs XML escaping.
+const DESCRIPTION: &str = r#"a<b>&"c""#;
+
 // source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
 #[tokio::test]
 async fn role_lifecycle() {
@@ -1204,7 +1218,7 @@ async fn role_lifecycle() {
         .create_role()
         .role_name(&name)
         .assume_role_policy_document(&document)
-        .description("d")
+        .description(DESCRIPTION)
         .max_session_duration(7200)
         .send()
         .await;
@@ -1261,7 +1275,7 @@ async fn role_lifecycle() {
     assert_eq!(made.arn(), t.role_arn(&name));
     assert!(made.role_id().starts_with("AROA"), "{made:?}");
     assert_eq!(made.max_session_duration(), Some(7200));
-    assert_eq!(made.description(), Some("d"));
+    assert_eq!(made.description(), Some(DESCRIPTION));
     let trust = decoded_document(made.assume_role_policy_document().expect("trust policy"));
     assert_eq!(single(statement_field(&trust, "Action")), "sts:AssumeRole");
     assert_eq!(
@@ -1306,7 +1320,9 @@ async fn role_lifecycle() {
     assert!(encoded.starts_with("%7B"), "{encoded}");
     assert!(!encoded.contains(['{', '"', ' ', ':']), "{encoded}");
     assert_eq!(child(wire, "MaxSessionDuration").text(), Some("7200"));
-    assert_eq!(child(wire, "Description").text(), Some("d"));
+    assert_eq!(child(wire, "Description").text(), Some(DESCRIPTION));
+    assert!(text.contains("<Description>a&lt;b&gt;&amp;"), "{text}");
+    assert!(!text.contains("a<b>"), "{text}");
 
     let listed = listed.expect("ListRoles lists the role");
     assert_eq!(listed.role_id(), made.role_id());
@@ -1488,7 +1504,7 @@ async fn role_policy_lifecycle() {
     }
 }
 
-// unverified: a trust policy that is not JSON, lacks Principal, has Resource, names a non-STS action or a missing user answers 400 MalformedPolicyDocument and creates nothing
+// unverified: a trust policy that is not JSON, lacks Principal, has Resource, names a non-STS action or a missing user answers 400 MalformedPolicyDocument and creates nothing; Mucket's message for a missing principal is "Invalid principal in policy" without the ARN suffix AWS appends; trust policies are capped by the plan's 10,240-byte per-document cap, not AWS's 2,048-character trust quota
 #[tokio::test]
 async fn create_role_rejects_bad_trust_policy() {
     let t = case("create_role_rejects_bad_trust_policy").await;
@@ -1530,7 +1546,16 @@ async fn create_role_rejects_bad_trust_policy() {
     }
     let mut created = Vec::new();
     for (_, name, _) in &results {
-        created.push(t.iam.get_role().role_name(name).send().await.is_ok());
+        let (iam, role) = (&t.iam, name.as_str());
+        let absent = t
+            .settle(|| async move {
+                match iam.get_role().role_name(role).send().await {
+                    Ok(found) => Err(found),
+                    Err(e) => Ok(sdk_error(&e)),
+                }
+            })
+            .await;
+        created.push(absent.is_err());
         t.destroy_role(name).await;
     }
 
@@ -1722,4 +1747,81 @@ async fn role_policy_size_limit() {
         listed.expect("ListRolePolicies").policy_names(),
         ["first", "second"]
     );
+}
+
+/// Role names and page sizes of a raw ListRoles walk with `MaxItems=1`.
+async fn list_roles_one_by_one(raw: &RawClient) -> Result<(Vec<String>, Vec<usize>), String> {
+    let mut seen = Vec::new();
+    let mut pages = Vec::new();
+    let mut marker: Option<String> = None;
+    loop {
+        let mut params = vec![
+            ("Action", "ListRoles"),
+            ("Version", VERSION),
+            ("MaxItems", "1"),
+        ];
+        if let Some(marker) = &marker {
+            params.push(("Marker", marker));
+        }
+        let resp = call(raw, &params).send().await;
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        if resp.status != StatusCode::OK {
+            return Err(format!("{}: {text}", resp.status));
+        }
+        let doc = roxmltree::Document::parse(&text).map_err(|e| format!("{e}: {text}"))?;
+        let result = child(doc.root_element(), "ListRolesResult");
+        let members: Vec<String> = child(result, "Roles")
+            .children()
+            .filter(|n| n.tag_name().name() == "member")
+            .filter_map(|m| child(m, "RoleName").text().map(str::to_owned))
+            .collect();
+        pages.push(members.len());
+        seen.extend(members);
+        if child(result, "IsTruncated").text() != Some("true") {
+            return Ok((seen, pages));
+        }
+        marker = Some(
+            child(result, "Marker")
+                .text()
+                .ok_or_else(|| format!("truncated page without a Marker: {text}"))?
+                .to_owned(),
+        );
+    }
+}
+
+// unverified: ListRoles Marker protocol as ListUsers (MaxItems=1, Marker passed back, no role skipped or repeated); PathPrefix other than / answers 501 on Mucket (iam-sts-subset, pinned in iam_subset_current_behavior)
+#[tokio::test]
+async fn list_roles_pagination() {
+    let t = case("list_roles_pagination").await;
+    let trust = trust_root(&t);
+    let names = [
+        t.fresh_role(&trust).await,
+        t.fresh_role(&trust).await,
+        t.fresh_role(&trust).await,
+    ];
+    let raw = t.raw_iam();
+    let (raw, wanted) = (&raw, &names);
+    let walked = t
+        .settle(|| async move {
+            let (seen, pages) = list_roles_one_by_one(raw).await?;
+            if wanted.iter().all(|n| seen.contains(n)) {
+                Ok((seen, pages))
+            } else {
+                Err(format!("not all of {wanted:?} listed yet"))
+            }
+        })
+        .await;
+    for name in &names {
+        t.destroy_role(name).await;
+    }
+
+    let (seen, pages) = walked.expect("ListRoles walk");
+    assert!(pages.iter().all(|&n| n <= 1), "{pages:?}");
+    for name in &names {
+        assert_eq!(seen.iter().filter(|n| *n == name).count(), 1, "{name}");
+    }
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), seen.len(), "a role repeated: {seen:?}");
 }

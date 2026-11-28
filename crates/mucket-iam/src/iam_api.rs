@@ -251,7 +251,7 @@ async fn put_user_policy(call: &Call<'_>) -> Result<(), QueryError> {
                 StatusCode::CONFLICT,
                 "LimitExceeded",
                 format!(
-                    "Maximum policy size of {MAX_USER_POLICY_CHARS} bytes exceeded for user {name}"
+                    "Maximum policy size of {MAX_USER_POLICY_CHARS} characters exceeded for user {name}"
                 ),
             ),
             e => no_such_user(e, name),
@@ -440,7 +440,7 @@ async fn put_role_policy(call: &Call<'_>) -> Result<(), QueryError> {
                 StatusCode::CONFLICT,
                 "LimitExceeded",
                 format!(
-                    "Maximum policy size of {MAX_ROLE_POLICY_CHARS} bytes exceeded for role {name}"
+                    "Maximum policy size of {MAX_ROLE_POLICY_CHARS} characters exceeded for role {name}"
                 ),
             ),
             e => no_such_role(e, name),

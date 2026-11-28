@@ -7,8 +7,10 @@ use http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use mucket_iam::credentials::{session_token, temp_access_key_id, user_id};
 use mucket_iam::query::RequestId;
 use mucket_iam::route::QueryRoute;
-use mucket_iam::{Identities, PeerInfo};
-use mucket_store::{NewSession, SessionOwner, Store, StoreOptions};
+use mucket_iam::{
+    ACCOUNT_PLACEHOLDER, Context, Decision, Identities, PeerInfo, Policy, PolicyKind, may_assume,
+};
+use mucket_store::{Entity, NewSession, SessionOwner, Store, StoreOptions};
 use s3s::auth::{Credentials, SecretKey};
 use s3s::crypto::{Checksum as _, Sha256};
 use s3s::route::S3Route as _;
@@ -366,4 +368,120 @@ async fn deleted_role_takes_its_sessions() {
     assert_eq!(after.status, StatusCode::FORBIDDEN, "{}", after.body);
     assert_eq!(after.code(), Some("InvalidClientTokenId"));
     assert_eq!(store.credential(&temp_key).await.unwrap(), None);
+}
+
+fn create_role_form(name: &str, trust: &str) -> String {
+    serde_urlencoded::to_string([
+        ("Action", "CreateRole"),
+        ("Version", "2010-05-08"),
+        ("RoleName", name),
+        ("AssumeRolePolicyDocument", trust),
+    ])
+    .unwrap()
+}
+
+// unverified: a trust policy naming * is accepted, and grants AssumeRole to a user of the
+// account only together with an identity-policy allow (deviation policy-reduced-language)
+#[tokio::test]
+async fn wildcard_trust_principal_delegates() {
+    let (_dir, route, store) = fixture();
+    let identities = Identities::new(
+        store.clone(),
+        ROOT_KEY.to_owned(),
+        ROOT_SECRET.to_owned(),
+        "123456789012".to_owned(),
+    );
+    for (name, principal) in [("open", r#""*""#), ("open-aws", r#"{"AWS":"*"}"#)] {
+        let trust = format!(
+            r#"{{"Version":"2012-10-17","Statement":{{"Effect":"Allow","Principal":{principal},"Action":"sts:AssumeRole"}}}}"#
+        );
+        let created = answer(
+            &route,
+            request("iam", ROOT_KEY, &create_role_form(name, &trust), None),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::OK, "{name}: {}", created.body);
+    }
+    store
+        .create_user("dana", &user_id().unwrap())
+        .await
+        .unwrap();
+    store
+        .create_access_key("dana", "AKIADANAKEY", "danasecret")
+        .await
+        .unwrap();
+    let context = Context {
+        source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        secure_transport: false,
+        extra: Vec::new(),
+    };
+    let decide = || async {
+        let caller = identities
+            .caller(
+                Some(&Credentials {
+                    access_key: "AKIADANAKEY".to_owned(),
+                    secret_key: SecretKey::from("danasecret"),
+                }),
+                &HeaderMap::new(),
+                &Uri::from_static("/"),
+                SystemTime::now(),
+            )
+            .await
+            .unwrap();
+        let mut decisions = Vec::new();
+        for name in ["open", "open-aws"] {
+            let stored = store.get_role(name).await.unwrap().trust_policy;
+            let trust = Policy::parse(&stored, PolicyKind::Trust, ACCOUNT_PLACEHOLDER).unwrap();
+            let arn = format!("arn:aws:iam::123456789012:role/{name}");
+            decisions.push(may_assume(&caller, &trust, &arn, &context, "123456789012"));
+        }
+        decisions
+    };
+    assert_eq!(decide().await, [Decision::ImplicitDeny; 2]);
+    store
+        .put_policy(
+            Entity::User("dana"),
+            "assume",
+            r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"arn:aws:iam::{account}:role/open*"}}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decide().await, [Decision::Allow; 2]);
+}
+
+#[tokio::test]
+async fn role_actions_are_root_only() {
+    let (_dir, route, store) = fixture();
+    store
+        .create_user("erin", &user_id().unwrap())
+        .await
+        .unwrap();
+    store
+        .create_access_key("erin", "AKIAERINKEY", "erinsecret")
+        .await
+        .unwrap();
+    let trust = r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::123456789012:root"},"Action":"sts:AssumeRole"}}"#;
+    let forms = [
+        create_role_form("sneaky", trust),
+        "Action=ListRoles&Version=2010-05-08".to_owned(),
+        "Action=GetRole&Version=2010-05-08&RoleName=sneaky".to_owned(),
+    ];
+    for form in &forms {
+        let denied = answer(&route, request("iam", "AKIAERINKEY", form, None)).await;
+        assert_eq!(
+            denied.status,
+            StatusCode::FORBIDDEN,
+            "{form}: {}",
+            denied.body
+        );
+        assert_eq!(denied.code(), Some("AccessDenied"), "{form}");
+        assert!(
+            denied
+                .body
+                .contains("User: arn:aws:iam::123456789012:user/erin is not authorized"),
+            "{}",
+            denied.body
+        );
+    }
+    assert!(store.get_role("sneaky").await.is_err());
 }

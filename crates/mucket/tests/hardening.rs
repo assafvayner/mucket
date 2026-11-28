@@ -447,8 +447,20 @@ async fn iam_head_is_refused() {
         .write_all(&signed_iam_head(addr, "HEAD", &[]))
         .await
         .unwrap();
-    assert_eq!(
-        common::read_status_line(&mut stream).await,
-        "HTTP/1.1 400 Bad Request"
-    );
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte))
+            .await
+            .expect("no response head in time")
+            .unwrap();
+        assert_eq!(n, 1, "connection closed before a response head");
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 400 bad request\r\n"), "{head}");
+    assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+    assert!(head.contains("\r\ncontent-type: text/xml\r\n"), "{head}");
+    assert!(head.contains("\r\nx-amzn-requestid: "), "{head}");
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
 }
