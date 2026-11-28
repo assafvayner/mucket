@@ -77,6 +77,16 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **Revisit if:** slot exhaustion shows up with clients that do make progress, or a deployment needs per-client fairness.
 
+## Write-stall progress accepts any send-queue shrink
+
+**Seen:** final review of Plan 6. A GET reader that ACKs a few bytes every <30 s counts as "progress" in `crates/mucket/src/write_stall.rs`, holding its connection slot indefinitely; enough such clients exhaust the memory-derived connection budget (`budget.rs` queues, never refuses), and queued health checks then time out, so an orchestrator can kill a live container.
+
+**Idea:** require a minimum drain per window (≥1 KiB or ≥10% of the send queue) or cap total stall lifetime per response.
+
+**Status:** documented bound, not fixed; the target deployment is single-node and not internet-facing.
+
+**Revisit if:** slow-reader clients appear in practice, before raising `MUCKET_MAX_CONNECTIONS`, or before exposing the server to untrusted networks.
+
 ## Anonymous aws-chunked uploads are refused
 
 **Seen:** Task 9 review (Plan 4). `aws --no-sign-request s3 cp` sends PutObject (and UploadPart) with `x-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER` and an aws-chunked body. s3s 0.17 decodes aws-chunked only inside signature verification, so for an unsigned request the chunk framing and the trailer reached the store as object bytes.
@@ -86,6 +96,10 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 **Idea:** decode in the HTTP layer with `s3s::stream::aws_chunked_stream::AwsChunkedStream` in unsigned mode. It needs a signing context it does not use, and its trailing-headers handle cannot be handed to the handler (`S3Request::trailing_headers` is filled by s3s only), so trailer checksums would be unverified unless the decoder is reimplemented or s3s decodes unsigned streams itself.
 
 **Revisit if:** anonymous uploads through a public-write bucket policy matter to a user (CLI uploads to a drop bucket), or an s3s release decodes unsigned aws-chunked bodies.
+
+## s3-tests list is a one-shot gate
+
+**Seen:** final review of Plan 6. A listed test that starts failing for a new reason still counts "failed as expected" in the s3-tests triage, and `not-implemented` tags aren't cross-checked against `OP_TABLE`; only unexpected passes flip red. Plan 7 should re-dispatch the s3-tests workflow after each feature flip and re-triage.
 
 ## An early refusal can reach the client as a connection reset
 

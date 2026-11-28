@@ -100,7 +100,7 @@ A run cut by the box says `INCOMPLETE`. A second run continues with `-- --exact 
 
 An estimate, with its arithmetic:
 
-- Requests: 484 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 14,520 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.07 USD.
+- Requests: 485 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 14,520 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.07 USD.
 - Storage: the largest case writes tens of MiB for minutes: < 0.01 USD.
 - Transfer out: < 1 GiB: < 0.10 USD.
 - IAM and STS: free.
@@ -126,3 +126,4 @@ The sweeper lists buckets in `AWS_REGION` only: an owner who ran the suite in tw
 - A failing case is a wrong expectation or a wrong server: fix both, in that order — first the expectation from what AWS answered, then the server behind it.
 - `DEVIATIONS.md` is regenerated (`cargo run -p conformance --example deviations`) and its counts move.
 - `no_case_is_marked_verified_yet` is replaced by a test tied to a committed record of the run.
+- The op-table probe (`conformance/tests/op_table.rs`) runs signed as root, so the AWS pass will not re-check that each `OP_TABLE`/ACTIONS row names the right IAM action; the authorization cases cover it partially.

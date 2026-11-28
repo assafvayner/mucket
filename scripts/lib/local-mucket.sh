@@ -85,7 +85,7 @@ make_work() {
 start_mucket() {
     local i api="" web=""
     STEP="cargo build --release -p mucket"
-    cargo build --quiet --release --manifest-path "${ROOT}/Cargo.toml" -p mucket
+    boxed cargo build --quiet --release --manifest-path "${ROOT}/Cargo.toml" -p mucket
     STEP="start mucket"
     : >"${WORK}/mucket.toml"
     MUCKET_CONFIG="${WORK}/mucket.toml" \
