@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# boto3 smoke run: starts a release-build Mucket on free loopback ports with a temporary data
+# boto3 smoke run. OWNER-RUN: agents never execute this script (it needs a local boto3, which is
+# installed and run by hand). Verified by agents with `bash -n` only.
+#
+# It starts a release-build Mucket on free loopback ports with a temporary data
 # directory and throwaway root credentials (no Docker), runs scripts/smoke/boto3_smoke.py against
 # it, then stops the server and removes the directory.
 #

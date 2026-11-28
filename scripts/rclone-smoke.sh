@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# rclone smoke run: starts a release-build Mucket on free loopback ports with a temporary data
+# rclone smoke run. OWNER-RUN: agents never execute this script (it needs a local rclone, which is
+# installed and run by hand). Verified by agents with `bash -n` only.
+#
+# It starts a release-build Mucket on free loopback ports with a temporary data
 # directory and throwaway root credentials (no Docker) and drives it with a local `rclone`
 # (pinned version 1.76.0) configured through the environment only (no rclone.conf is read or
 # written). The sequence runs once with ListObjects V2 and once with V1:
@@ -71,19 +74,19 @@ sequence() {
     run "list v${lv}: copy" "${RC[@]}" copy "${DATA}" "m:${b}" --s3-upload-cutoff 5Mi --s3-chunk-size 5Mi
     ok "list v${lv}: copy"
     STEP="list v${lv}: multipart ETag"
-    [[ "$(curl -fsS -I --aws-sigv4 aws:amz:us-east-1:s3 --user "${ACCESS_KEY}:${SECRET_KEY}" \
+    [[ "$(boxed curl -fsS -I --aws-sigv4 aws:amz:us-east-1:s3 --user "${ACCESS_KEY}:${SECRET_KEY}" \
         "${ENDPOINT}/${b}/big.bin" | tr -d '\r' | awk 'tolower($1) == "etag:" { print $2 }')" == *'-3"' ]]
     ok "list v${lv}: multipart ETag -3"
     run "list v${lv}: check" "${RC[@]}" check "${DATA}" "m:${b}"
     ok "list v${lv}: check"
     STEP="list v${lv}: lsf"
-    timeout "$(step_timeout)" "${RC[@]}" lsf -R --files-only "m:${b}" | LC_ALL=C sort >"${WORK}/remote.lst"
+    boxed "${RC[@]}" lsf -R --files-only "m:${b}" | LC_ALL=C sort >"${WORK}/remote.lst"
     diff "${WORK}/local.lst" "${WORK}/remote.lst"
     ok "list v${lv}: lsf -R equals local listing"
     mv "${DATA}/f17.bin" "${WORK}/f17.bin"
     run "list v${lv}: sync" "${RC[@]}" sync "${DATA}" "m:${b}"
     STEP="list v${lv}: lsf after sync"
-    [[ "$("${RC[@]}" lsf -R --files-only "m:${b}" | wc -l)" == $(($(wc -l <"${WORK}/local.lst") - 1)) ]]
+    [[ "$(boxed "${RC[@]}" lsf -R --files-only "m:${b}" | wc -l)" == $(($(wc -l <"${WORK}/local.lst") - 1)) ]]
     mv "${WORK}/f17.bin" "${DATA}/f17.bin"
     ok "list v${lv}: sync removed one"
     run "list v${lv}: cat" "${RC[@]}" cat "m:${b}/a b.txt" >"${WORK}/cat.out"
@@ -91,7 +94,7 @@ sequence() {
     ok "list v${lv}: cat equals local bytes"
     run "list v${lv}: purge" "${RC[@]}" purge "m:${b}"
     STEP="list v${lv}: lsd"
-    if "${RC[@]}" lsd m: | grep -q " ${b}\$"; then exit 1; fi
+    if boxed "${RC[@]}" lsd m: | grep -q " ${b}\$"; then exit 1; fi
     ok "list v${lv}: purge, lsd no longer lists ${b}"
 }
 
@@ -100,13 +103,13 @@ sequence 1
 
 export RCLONE_CONFIG_M_LIST_VERSION=2
 B="rcx-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-sig() { curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user "${ACCESS_KEY}:${SECRET_KEY}" "$@"; }
+sig() { boxed curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user "${ACCESS_KEY}:${SECRET_KEY}" "$@"; }
 
 run "extras: mkdir" "${RC[@]}" mkdir "m:${B}"
 run "extras: copyto" "${RC[@]}" copyto "${DATA}/a b.txt" "m:${B}/a b.txt"
 run "link" "${RC[@]}" link --expire 10m "m:${B}/a b.txt" >"${WORK}/link.url"
 STEP="fetch presigned link"
-curl -fsS -o "${WORK}/link.out" "$(cat "${WORK}/link.url")"
+boxed curl -fsS -o "${WORK}/link.out" "$(cat "${WORK}/link.url")"
 cmp "${DATA}/a b.txt" "${WORK}/link.out"
 ok "presigned link fetched"
 
@@ -114,10 +117,10 @@ V="rcv-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 run "versioning: mkdir" "${RC[@]}" mkdir "m:${V}"
 run "backend versioning Enabled" "${RC[@]}" backend versioning "m:${V}" Enabled
 STEP="versioning status"
-[[ "$("${RC[@]}" backend versioning "m:${V}")" == Enabled ]]
+[[ "$(boxed "${RC[@]}" backend versioning "m:${V}")" == Enabled ]]
 run "backend versioning Suspended" "${RC[@]}" backend versioning "m:${V}" Suspended
 STEP="versioning status"
-[[ "$("${RC[@]}" backend versioning "m:${V}")" == Suspended ]]
+[[ "$(boxed "${RC[@]}" backend versioning "m:${V}")" == Suspended ]]
 run "versioning: rmdir" "${RC[@]}" rmdir "m:${V}"
 ok "versioning toggled Enabled -> Suspended"
 
@@ -135,14 +138,14 @@ cors='<CORSConfiguration><CORSRule><AllowedOrigin>http://smoke.test</AllowedOrig
 sig -o /dev/null -X PUT -H "Content-MD5: $(printf '%s' "${cors}" | openssl dgst -md5 -binary | base64)" \
     --data-binary "${cors}" "${ENDPOINT}/${B}?cors"
 STEP="website: GET /"
-curl -fsS -H "Host: ${B}.s3-website.localhost" -H 'Origin: http://smoke.test' \
+boxed curl -fsS -H "Host: ${B}.s3-website.localhost" -H 'Origin: http://smoke.test' \
     -D "${WORK}/web.hdr" -o "${WORK}/web.out" "${WEBSITE_ENDPOINT}/"
 cmp "${WORK}/index.html" "${WORK}/web.out"
 STEP="website: Access-Control-Allow-Origin"
 tr -d '\r' <"${WORK}/web.hdr" | grep -qix 'access-control-allow-origin: http://smoke.test'
 ok "website index served with CORS header"
 STEP="cors: preflight"
-curl -fsS -X OPTIONS -H 'Origin: http://smoke.test' -H 'Access-Control-Request-Method: GET' \
+boxed curl -fsS -X OPTIONS -H 'Origin: http://smoke.test' -H 'Access-Control-Request-Method: GET' \
     -D "${WORK}/pre.hdr" -o /dev/null "${ENDPOINT}/${B}/index.html"
 tr -d '\r' <"${WORK}/pre.hdr" | grep -qix 'access-control-allow-origin: http://smoke.test'
 ok "cors preflight allowed"

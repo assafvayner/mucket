@@ -37,6 +37,12 @@ deviation = "unsupported-operations: Mucket answers 501 NotImplemented for opera
 ops = ["ListBucketInventoryConfigurations"]
 verified = false
 
+# unverified: one request per operation, derived from s3s's router; 501 for every NotImplemented operation, 403 for every unsigned request
+[operation_table_matches_the_server]
+ops = []
+verified = false
+deviation = "unsupported-operations: Mucket answers 501 NotImplemented for operations it does not implement"
+
 [request_ids_are_present_and_consistent]
 ops = ["GetBucketLocation"]
 verified = false

@@ -86,7 +86,7 @@ The owner picked `s3s` + opaque blobs/SQLite.
 - **Tagging:** object tagging (Get/Put/Delete, `x-amz-tagging`, `x-amz-tagging-count`); bucket tagging **[call]**.
 - **Policy:** `PutBucketPolicy`, `GetBucketPolicy`, `DeleteBucketPolicy`, `GetBucketPolicyStatus`.
 - **Block Public Access:** `PutPublicAccessBlock`, `GetPublicAccessBlock`, `DeletePublicAccessBlock`, enforced as S3 does: `BlockPublicPolicy` rejects a public policy on `PutBucketPolicy`; `RestrictPublicBuckets` denies anonymous access under a public policy. The two ACL flags are stored and returned; with ACLs absent they have nothing to act on. New buckets get all four flags **on**, as on AWS, unless `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off` (§11).
-- **Default encryption (label only):** new buckets report SSE-S3 from `GetBucketEncryption`; object responses carry `x-amz-server-side-encryption: AES256`; a request header `x-amz-server-side-encryption: AES256` is accepted. Bytes on disk are plaintext — a listed deviation. `PutBucketEncryption` accepts only the `AES256` rule. `aws:kms`, `aws:kms:dsse` and SSE-C → `NotImplemented`.
+- **Default encryption (label only):** new buckets report SSE-S3 from `GetBucketEncryption`; object responses carry `x-amz-server-side-encryption: AES256`; a request header `x-amz-server-side-encryption: AES256` is accepted. Bytes on disk are plaintext — a listed deviation. `PutBucketEncryption` accepts only the `AES256` rule (with `BucketKeyEnabled`, which is stored and returned, and the SSE-C block, which is always on); `DeleteBucketEncryption` resets it. `aws:kms`, `aws:kms:dsse` and SSE-C → `NotImplemented`.
 - **CORS:** `PutBucketCors`, `GetBucketCors`, `DeleteBucketCors`, preflight and actual-request headers, on the API listener and the website endpoint (§9, §10).
 - **Website:** `PutBucketWebsite`, `GetBucketWebsite`, `DeleteBucketWebsite`, plus the website endpoint (§10).
 - **POST Object** (browser form upload) with a signed policy document, or anonymous where the bucket policy allows (§9).
@@ -107,7 +107,7 @@ Clients probe these. They return what a fresh AWS bucket returns:
 
 - `GetBucketAcl`, `GetObjectAcl` → owner `FULL_CONTROL`.
 - `GetBucketOwnershipControls` → `BucketOwnerEnforced` **[call]** (AWS's default, and true of this server).
-- `GetBucketLifecycleConfiguration`, `GetBucketReplication`, `GetObjectLockConfiguration`, `GetBucketNotificationConfiguration`, `GetBucketLogging`, `GetBucketAccelerateConfiguration`, `GetBucketRequestPayment` → what a fresh AWS bucket returns for each. Exact answers are confirmed against real S3 by the conformance suite (§12), not taken from memory.
+- `GetBucketLifecycleConfiguration`, `GetBucketReplication`, `GetObjectLockConfiguration`, `GetBucketNotificationConfiguration`, `GetBucketLogging`, `GetBucketAccelerateConfiguration`, `GetBucketRequestPayment` → what a fresh AWS bucket returns for each. The answers are in `DEVIATIONS.md`'s source, plan 6: three are `404` with the error code S3 uses (`NoSuchLifecycleConfiguration`, `ReplicationConfigurationNotFoundError`, `ObjectLockConfigurationNotFoundError`), four are an empty document or the default value. Each stub is authorized by its own IAM action.
 
 ### Everything else
 
@@ -175,7 +175,7 @@ IAM and STS requests arrive on the API listener and are told apart from S3 by th
 - All state lives under the data dir: objects, versions, in-progress multipart uploads, bucket config, users, access keys, roles, policies, unexpired STS sessions. Nothing is kept only in memory or elsewhere in the container.
 - Nothing in the data dir depends on the container: no absolute paths, hostnames, or addresses are stored; blob paths are derived relative to the data dir.
 - Region, account id and domains come from the environment at each start; a volume attached under different values keeps working (ARNs and locations are rendered from current config, not stored).
-- Root credentials come from the environment and are not stored, so they can change between attachments. Bootstrap is create-if-absent and never overwrites existing state.
+- Root credentials come from the environment and are not stored, so they can change between attachments. Bootstrap is create-if-absent and never overwrites existing state. It is decided per user, role and bucket: one that exists is never looked into, one that is missing is created with everything declared for it in one transaction, before the listeners serve.
 - A lock file in the data dir stops two processes using one volume at once.
 - Startup after an unclean stop: SQLite WAL recovery, then the GC sweep above. Kill-during-write and restart are tested (§12).
 - At startup the server checks the data dir is writable by its user and fails with a clear message otherwise (the usual cause when a volume moves between images).
@@ -268,7 +268,7 @@ Operation → action mapping follows AWS's service authorization reference, incl
 | `MUCKET_WEBSITE_DOMAIN` | `s3-website.localhost` | Base domain for the website endpoint; no port, stored lowercased |
 | `MUCKET_API_ADDR` | `0.0.0.0:9000` | API listener |
 | `MUCKET_WEBSITE_ADDR` | `0.0.0.0:9001` | Website listener, always on; must differ from `MUCKET_API_ADDR` |
-| `MUCKET_BOOTSTRAP` | unset | Path to a TOML file declaring buckets, users, keys, roles and policies to create at startup if absent, applied after the store opens and before the listeners serve; must exist and be readable when set; an invalid file exits 2 naming the entry (README *Bootstrap file*) |
+| `MUCKET_BOOTSTRAP` | unset | Path of a TOML file declaring users, access keys, roles, policies and buckets (with versioning, policy, public access block, CORS, website) created at startup if absent; an invalid file is a startup error (exit 2) and nothing is written |
 | `MUCKET_ACCOUNT_ID` | `000000000000` | Account id in ARNs and owner ids; exactly 12 digits; a data dir keeps its grants under another value |
 | `MUCKET_FSYNC` | `on` | See §7 |
 | `MUCKET_TRUST_FORWARDED_PROTO` | `0` | See §8 |
@@ -276,6 +276,7 @@ Operation → action mapping follows AWS's service authorization reference, incl
 | `MUCKET_LOG_FORMAT` | `text` | `text` or `json` |
 | `MUCKET_LOG_S3S_DEBUG` | `0` | `1` lets the `s3s` log targets go below `info` (otherwise clamped); their debug lines include expected signatures, so the log then needs the data directory's protection |
 | `MUCKET_SOCKET_BUFFER` | `262144` | `SO_RCVBUF`/`SO_SNDBUF` in bytes for API and website connections, `0` or ≥ 65536, set on the listening socket so accepted sockets inherit it; `0` = kernel autotuning. Bounds unreclaimable socket memory charged to the container; caps one connection's throughput at ≈ buffer / RTT (≈ 5 MiB/s at 50 ms; raise it or use `0` for WAN clients) |
+| `MUCKET_MAX_CONNECTIONS` | `auto` | Connections served at once; `auto` = 1024, or half the container memory limit divided by the applied receive buffer (minimum 32) |
 | `MUCKET_CONFIG` | `/etc/mucket/mucket.toml` | Path of the TOML config file |
 
 **Config file.** Every setting except `MUCKET_CONFIG` can also be given in a TOML file under its variable name without the `MUCKET_` prefix, lowercased (`root_access_key`, `data_dir`, `log_format`, …; `fsync` also accepts a TOML boolean, `socket_buffer` a TOML integer). Precedence, highest first: environment variable (an empty value counts as unset) → config file → built-in default. The file is the one named by `MUCKET_CONFIG`, which must exist and be readable, or else `/etc/mucket/mucket.toml` if it exists. An unknown key, a wrong type or an invalid value in the file is a startup error (exit 2) naming the file and the key, even when the environment overrides that key. At startup the server logs which file it loaded and, per setting, whether the value came from env, file or default — never credential values.
@@ -284,10 +285,10 @@ Defaults above are the binary's and follow S3. **Container relaxations [call]:**
 
 **No default credentials [call]:** neither the binary nor the image has built-in root credentials. The image's shipped `/etc/mucket/mucket.toml` sets only `data_dir = "/data"`, `api_addr = "0.0.0.0:9000"`, `website_addr = "0.0.0.0:9001"`, `region = "us-east-1"`, `fsync = "on"`, `log_format = "text"` and `default_public_access_block = "off"`; a container without credentials from env or a mounted config file exits 2 with a message naming `MUCKET_ROOT_ACCESS_KEY`. A well-known default key pair would make every forgotten deployment open.
 
-- Image: static musl binary on `scratch`, uid/gid `10001:10001`, `/data` owned by that user so a fresh named volume inherits it, `VOLUME /data`, `EXPOSE 9000 9001`, `HEALTHCHECK` running `mucket healthcheck` (which loads the same config and probes `/-/health` on loopback with a 3 s timeout), shipped config at `/etc/mucket/mucket.toml`. Drain on SIGTERM takes up to 30 s, so containers need a stop timeout above Docker's default 10 s (`--stop-timeout 35`). `scripts/docker-build.sh`, `docker-export.sh` and `docker-smoke.sh` build, save and smoke-test it.
+- Image: static musl binary on `scratch`, built with the Rust version pinned in `rust-toolchain.toml`, base image by digest, uid/gid `10001:10001`, `/data` owned by that user so a fresh named volume inherits it, `VOLUME /data`, `EXPOSE 9000 9001`, `HEALTHCHECK` running `mucket healthcheck` (which loads the same config and probes `/-/health` on loopback with a 3 s timeout), shipped config at `/etc/mucket/mucket.toml`. Drain on SIGTERM takes up to 30 s, so containers need a stop timeout above Docker's default 10 s (`--stop-timeout 35`). `scripts/docker-build.sh`, `docker-export.sh` and `docker-smoke.sh` build, save and smoke-test it.
 - Logs: `tracing`, text or JSON. Every response carries `x-amz-request-id` and `x-amz-id-2`; the request id appears in logs and error bodies.
 - Graceful shutdown on SIGTERM: stop accepting, drain in-flight requests, checkpoint WAL.
-- Failures: metadata or disk errors → `500 InternalError`, logged with request id; a failed write never leaves a visible partial object.
+- Failures: metadata or disk errors → `500 InternalError`, logged with request id; a failed write never leaves a visible partial object. A request body that stops arriving for 30 s is answered `400 RequestTimeout`.
 
 ## 12. Fidelity and the deviations document
 
@@ -295,9 +296,9 @@ Defaults above are the binary's and follow S3. **Container relaxations [call]:**
 - **AWS credentials arrive later (owner).** Until then every test carries an `unverified` mark: its expectations come from AWS documentation and prior knowledge. Build steps gate on tests passing against `mucket`. When credentials arrive, one verification pass runs the whole suite against AWS, fixes wrong expectations and the server behavior behind them, and clears the marks. `DEVIATIONS.md` states how many tests are still unverified. The suite is written for both targets from day one (unique resource names, cleanup, tolerance for IAM propagation delay, endpoint and website-host abstraction) so that pass needs no rewrite.
 - Credentials needed for full verification: S3, IAM user/role creation, STS, and permission to turn off Block Public Access on test buckets. S3-only credentials leave the IAM, website and anonymous tests unverified.
 - Raw-HTTP tests alongside SDK tests, for what SDKs hide: malformed signatures, header edge cases, exact error bodies, chunked-encoding edge cases.
-- **Operation table:** one source-of-truth table listing every S3 operation as `implemented` / `stubbed` / `not-implemented`. A test asserts it matches what the server actually does for every operation.
-- **Deviations:** a test where `mucket` intentionally differs from AWS is annotated with a deviation id and a sentence of explanation. `DEVIATIONS.md` is generated from the operation table plus those annotations, and CI fails if the committed file is stale.
-- **Secondary signals:** Ceph `s3-tests` with a tracked expected-failures list; smoke runs with `aws` CLI, `boto3`, and `rclone`.
+- **Operation table:** one source-of-truth table listing every S3 operation as `implemented` / `stubbed` / `not-implemented`. A test asserts it matches what the server actually does for every operation (`conformance/tests/op_table.rs` sends one request per operation).
+- **Deviations:** a test where `mucket` intentionally differs from AWS is annotated with a deviation id and a sentence of explanation. `DEVIATIONS.md` is generated from the operation table plus those annotations, and CI fails if the committed file is stale. Differences no test can show (single account, no throttling) and the image's relaxations come from `conformance/design-deviations.toml`.
+- **Secondary signals:** Ceph `s3-tests` (pinned commit, AWS-compatible markers) against `conformance/s3-tests-expected-failures.txt`, run on request; `boto3`, `rclone` and `aws` CLI smoke scripts run by hand.
 - Unit tests where logic is dense: policy evaluator, list/delimiter/pagination, version state machine, crash recovery of the store.
 
 Known deviations at design time:
@@ -317,6 +318,8 @@ Known deviations at design time:
 13. Access-key secrets and the secrets of temporary credentials are stored unencrypted in the data dir (SigV4 needs them); protect it like a credentials file.
 14. POST forms: a field for a documented feature Mucket does not implement answers `501` (`post-unsupported-fields`); a `multipart/form-data` POST to an object URL answers `405` (`form-data-post-to-object`).
 15. The bare website domain is `NoSuchBucket`, not a redirect (`website-bare-endpoint`); `NoSuchCORSConfiguration`, `NoSuchWebsiteConfiguration`, `NoSuchLifecycleConfiguration`, `ReplicationConfigurationNotFoundError` and `ObjectLockConfigurationNotFoundError` bodies lack `BucketName` (`config-error-bucket-name`).
+16. PutBucketEncryption accepts only SSE-S3.
+17. Connections beyond a memory-derived budget wait.
 
 ## 13. Suggested build order
 
@@ -327,13 +330,13 @@ Each step ends with conformance tests green against `mucket` for its surface. AW
 3. Versioning.
 4. IAM, STS, policy engine, bucket policy, Block Public Access, presigned URLs with temporary credentials.
 5. CORS, POST Object, website endpoint.
-6. Docker image, bootstrap file, generated `DEVIATIONS.md`, Ceph `s3-tests`.
+6. Docker image, bootstrap file, generated `DEVIATIONS.md`, Ceph `s3-tests`, default encryption and stubs, client smokes, AWS runbook.
 7. When AWS credentials arrive: verification pass.
 
 ## 14. Left to the builder
 
 - Final crate boundaries and exact SQL schema.
 - GC interval and grace period; reader pool size.
-- Bootstrap file format (YAML or JSON) and its schema.
+- Bootstrap file format: TOML (decided in plan 6).
 - Whether to run `s3s` from crates.io or a pinned git revision; when to fork.
 - Shape of the deviation annotation (attribute macro vs registry call).

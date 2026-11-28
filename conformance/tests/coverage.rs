@@ -50,7 +50,7 @@ fn deviations_md_is_current() {
     let generated = deviations::current();
     let path = deviations::path();
     if std::env::var_os("REGEN_DEVIATIONS").is_some_and(|v| v == "1") {
-        std::fs::write(&path, &generated).expect("write DEVIATIONS.md");
+        deviations::write_current().expect("write DEVIATIONS.md");
         return;
     }
     let committed = std::fs::read_to_string(&path).unwrap_or_default();

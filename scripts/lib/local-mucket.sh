@@ -4,11 +4,13 @@
 #   ROOT     repository root
 #   PREFIX   name of the script, used for the temporary directory
 # It defines WORK, ACCESS_KEY, SECRET_KEY, ENDPOINT, WEBSITE_ENDPOINT (after start_mucket), STEP,
-# and installs an EXIT trap that stops the server and removes WORK.
+# and installs an EXIT trap that stops the server and removes WORK. A script may set CLEANUP_HOOK to
+# a function the trap calls first, best effort, when the run fails.
 
 WORK=""
 MUCKET_PID=""
 STEP="setup"
+CLEANUP_HOOK=""
 ACCESS_KEY="smoke-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 SECRET_KEY="$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')"
 
@@ -33,6 +35,7 @@ cleanup() {
             echo "--- last server log lines ---" >&2
             tail -n 20 "${WORK}/mucket.log" >&2
         fi
+        [[ -z "${CLEANUP_HOOK}" ]] || "${CLEANUP_HOOK}" || true
     fi
     stop_mucket
     [[ -z "${WORK}" ]] || rm -rf "${WORK}"
@@ -59,11 +62,19 @@ step_timeout() {
     echo "${r}"
 }
 
+# boxed CMD... : runs CMD, killed at the deadline; a step cut off by the deadline says so.
+boxed() {
+    local rc=0
+    timeout "$(step_timeout)" "$@" || rc=$?
+    ((rc != 124)) || echo "time box of ${MAX_MINUTES} minutes reached during: ${STEP}" >&2
+    return "${rc}"
+}
+
 # run STEP CMD... : runs CMD under the time box; a failure names STEP.
 run() {
     STEP="$1"
     shift
-    timeout "$(step_timeout)" "$@"
+    boxed "$@"
 }
 
 make_work() {

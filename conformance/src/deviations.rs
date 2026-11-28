@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use mucket_s3::{OP_TABLE, Support};
@@ -284,6 +285,15 @@ pub fn path() -> PathBuf {
         .parent()
         .expect("conformance lives inside the workspace")
         .join("DEVIATIONS.md")
+}
+
+/// Writes `current()` to `path()` through a temporary file and a rename, so a reader never sees
+/// a partial file.
+pub fn write_current() -> io::Result<()> {
+    let path = path();
+    let tmp = path.with_extension("md.tmp");
+    std::fs::write(&tmp, current())?;
+    std::fs::rename(&tmp, &path)
 }
 
 #[cfg(test)]

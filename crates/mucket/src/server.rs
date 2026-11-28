@@ -675,7 +675,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             let duration_ms = started.elapsed().as_millis() as u64;
             match &result {
                 Ok(resp) => tracing::info!(
-                    request_id,
+                    request_id = %request_id,
                     method = %method,
                     path,
                     status = resp.status().as_u16(),
@@ -683,7 +683,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
                     "request"
                 ),
                 Err(error) => tracing::warn!(
-                    request_id,
+                    request_id = %request_id,
                     method = %method,
                     path,
                     duration_ms,

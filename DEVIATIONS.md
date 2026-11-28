@@ -4,11 +4,11 @@
 
 ## Verification status
 
-- Conformance cases: 484
+- Conformance cases: 485
 - Verified against AWS S3: 0
-- Not yet verified: 484
+- Not yet verified: 485
 - Expectation from a cited source (`# source:`): 192
-- Expectation chosen while planning (`# unverified:`): 165
+- Expectation chosen while planning (`# unverified:`): 166
 - No annotation: 127
 
 ## Behaviour that differs from AWS S3
@@ -46,7 +46,7 @@
 - `stub-request-payer`: Mucket answers 501 NotImplemented for x-amz-request-payer on GetObjectAcl and GetBucketAccelerateConfiguration; AWS applies it (1 case)
 - `tagging-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-request-payer on object tagging operations; AWS applies it (1 case)
 - `unsupported-object-headers`: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them (2 cases)
-- `unsupported-operations`: Mucket answers 501 NotImplemented for operations it does not implement (2 cases)
+- `unsupported-operations`: Mucket answers 501 NotImplemented for operations it does not implement (3 cases)
 - `versioning-unsupported-inputs`: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented); AWS applies them (1 case)
 - `website-bare-endpoint`: Mucket answers 404 NoSuchBucket for a website request whose Host is the bare website domain; AWS redirects it to its product page (2 cases)
 - `xml-body-trailer-unsupported`: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption (trailing checksums on XML request bodies are not implemented); S3 behavior unverified (1 case)

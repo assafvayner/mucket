@@ -34,6 +34,7 @@ use serde::Deserialize;
 use tempfile::TempDir;
 
 pub mod deviations;
+pub mod op_requests;
 pub mod sweep;
 
 pub const CASES_TOML: &str = include_str!("../cases.toml");

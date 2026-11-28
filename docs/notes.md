@@ -2,6 +2,14 @@
 
 Ideas and known issues that are deliberately not being worked on yet. Each entry says what would make it worth picking up.
 
+**Parked before the AWS verification.** Five performance items stay out of Plan 6, because each changes a path that restart safety or the measured numbers rest on and none can be judged inside one 30-minute benchmark run; the AWS verification comes first.
+
+- *Dirty-page cap for large uploads* (entry below): bites at 64 MiB and below only, while the floor is 256 MiB. Revisit if an OOM kill shows up at 128 MiB or above, or a target below 96 MiB becomes a goal.
+- *Group commit for small PUTs* (entry below): 235 req/s is the EBS fsync ceiling, and the fix rewrites the commit path that durability rests on. Revisit if a deployment needs more small-object PUT throughput than one fsync per request gives.
+- *5 MB mixed-workload latency collapse at 128 in flight* (`docs/benchmarks.md`, "Defects and risks found", 1): no errors and no kill, and its cause (dirty throttling suspected) is not established; it needs measurement, not a fix. Revisit if it produces errors or a kill, or a deployment runs mixed multi-MB traffic at that concurrency.
+- *Large transfers starving small ones* (`docs/benchmarks.md`, "Defects and risks found", 3): a property of one disk without I/O priorities, documented rather than fixed. Revisit if a deployment mixes gigabyte transfers with latency-sensitive small requests on one volume.
+- *Parsed-policy cache* (Plan 4): performance only, and a cache is new state to get wrong. Revisit if profiling shows policy parsing as a significant share of request CPU.
+
 ## Large uploads can OOM-kill a very small container (dirty page cache)
 
 **Seen:** `docs/sizing.md`, finding 1. A single 1 GiB PUT gets the container OOM-killed (exit 137) at memory limits of 64 MiB and below. All workloads pass at 96 MiB and above.

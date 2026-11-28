@@ -31,3 +31,5 @@ sentence = "the image creates buckets without Block Public Access, so a public b
 13 = ["secrets-unencrypted"]
 14 = ["post-unsupported-fields", "form-data-post-to-object"]
 15 = ["website-bare-endpoint", "config-error-bucket-name"]
+16 = ["bucket-encryption-sse-s3-only"]
+17 = ["connection-budget"]

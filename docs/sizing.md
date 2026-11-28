@@ -32,7 +32,7 @@ Reasoning from where memory goes (all numbers are from the runs below):
 | Tokio blocking-pool threads (file I/O, SQLite) | 63–117 threads at peak under 32–256 concurrent requests (kernel stack 16 KiB each + touched user stack); tokio's default cap is 512 | concurrent requests doing I/O |
 | IAM/STS request body, buffered before authentication | ≤ 40 KiB per connection (read within 10 s); 40 MiB at 1,024 connections; derived, not measured | concurrent IAM/STS requests |
 | POST Object form fields before the file, held before authentication | ≤ ~30 KiB per connection (20 KiB of fields plus one 8 KiB part header, read within 30 s); 30 MiB at 1,024 connections; derived, not measured | concurrent form uploads |
-| Website listener | nothing of its own: its connections count against the same 1,024-connection budget as the API's, and a website GET costs what an API GET costs (64 KiB read buffer); derived, not measured | in-flight website GETs, within the shared 1,024 |
+| Website listener | nothing of its own: its connections count against the same connection budget as the API's (`max_connections`: 256 by default at 256 MiB, at most 1,024), and a website GET costs what an API GET costs (64 KiB read buffer); derived, not measured | in-flight website GETs, within the shared budget |
 | Kernel dentry/inode slab for blob files | ~1.3–1.5 KiB per blob file: +30 MiB after 20k objects, up to +128 MiB after 100k objects when the limit allows; reclaimable, it shrinks to fit smaller limits | number of blob files touched |
 | Page cache (dirty and clean) | fills whatever the limit leaves; dirty pages during large uploads are not reclaimable until written back | upload rate vs. disk write-back rate |
 

@@ -239,13 +239,17 @@ At 256 MiB / 1 CPU with fsync on, on an AWS EBS volume (network-attached: every 
 cargo test --workspace
 ```
 
-The conformance suite in `conformance/` runs against an in-process Mucket by default. Running it against real AWS S3, IAM and STS (`CONFORMANCE_TARGET=aws`) needs a sandbox account, an IAM user with a scoped policy and a time box; the account requirements, the policy, the command (`scripts/aws-verify.sh`, owner-run), the cost and the cleanup tool for leaked test resources are in [docs/aws-verification.md](docs/aws-verification.md).
+The conformance suite in `conformance/` runs against an in-process Mucket by default. `conformance/tests/op_table.rs` sends one request per S3 operation and checks the answer against the operation table.
 
-Three client smoke scripts start a release build on free loopback ports with a temporary data directory and throwaway root credentials (no Docker), and remove both on exit: `scripts/boto3-smoke.sh` (boto3 1.44.13: CRC32-trailer uploads, multipart, list V1/V2, copy, presigned GET, versioning, stubbed reads, IAM and STS), `scripts/rclone-smoke.sh` (rclone 1.76.0 with ListObjects V2 and V1, plus a presigned link, a versioning toggle and a website + CORS check) and `scripts/aws-cli-smoke.sh [ENDPOINT]` (`aws` CLI v2; expected output in its header). All three are run by hand (owner-run); none is in CI. `scripts/s3-tests.sh` runs Ceph s3-tests (`test_s3.py`, `test_headers.py`) against the image and compares the result with a tracked expected-failures list, every entry tagged with its reason ([docs/client-smoke.md](docs/client-smoke.md)); it runs in CI only on `workflow_dispatch`.
+Each case in `conformance/cases.toml` lists the operations it covers, whether it has been verified against AWS, and, where Mucket intentionally differs from AWS, a deviation id and explanation; `conformance/design-deviations.toml` holds the differences that no test can show. Both feed the generated [DEVIATIONS.md](DEVIATIONS.md) (see *Status*).
+
+Three client smoke scripts start a release build on free loopback ports with a temporary data directory and throwaway root credentials (no Docker), and remove both on exit: `scripts/boto3-smoke.sh` (boto3 1.44.13: CRC32-trailer uploads, multipart, list V1/V2, copy, presigned GET, versioning, stubbed reads, IAM and STS), `scripts/rclone-smoke.sh` (rclone 1.76.0 with ListObjects V2 and V1, plus a presigned link, a versioning toggle and a website + CORS check) and `scripts/aws-cli-smoke.sh [ENDPOINT]` (`aws` CLI v2; expected output in its header). All three are run by hand (owner-run); none is in CI.
+
+`scripts/s3-tests.sh` runs Ceph s3-tests (`test_s3.py`, `test_headers.py`) against the image and compares the result with a tracked expected-failures list, every entry tagged with its reason ([docs/client-smoke.md](docs/client-smoke.md)); it runs in CI only on `workflow_dispatch`.
+
+Running the suite against real AWS S3, IAM and STS (`CONFORMANCE_TARGET=aws`) needs a sandbox account, an IAM user with a scoped policy and a time box; the account requirements, the policy, the command (`scripts/aws-verify.sh`, owner-run), the cost and the cleanup tool for leaked test resources are in [docs/aws-verification.md](docs/aws-verification.md).
 
 CI (GitHub Actions, Ubuntu) runs the nightly format check and, with the toolchain pinned in `rust-toolchain.toml`, clippy with `-D warnings`, the workspace build and tests, per-package isolated `cargo check`s plus a release build, and the Docker image build, smoke test and export (uploaded as a workflow artifact).
-
-Each case in `conformance/cases.toml` lists the operations it covers, whether it has been verified against AWS, and, where Mucket intentionally differs from AWS, a deviation id and explanation; `conformance/design-deviations.toml` holds the differences that no test can show.
 
 ## Design
 

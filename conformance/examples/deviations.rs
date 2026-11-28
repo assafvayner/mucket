@@ -7,7 +7,7 @@
 
 use std::process::ExitCode;
 
-use conformance::deviations::{current, path};
+use conformance::deviations::{current, path, write_current};
 
 const STALE: &str = "DEVIATIONS.md is stale: run cargo run -p conformance --example deviations";
 const USAGE: &str = "usage: cargo run -p conformance --example deviations [-- --check]";
@@ -16,7 +16,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let path = path();
     match args.as_slice() {
-        [] => match std::fs::write(&path, current()) {
+        [] => match write_current() {
             Ok(()) => {
                 println!("wrote DEVIATIONS.md");
                 ExitCode::SUCCESS

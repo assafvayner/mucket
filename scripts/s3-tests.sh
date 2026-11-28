@@ -18,7 +18,7 @@
 # dependencies from PyPI inside a python:3.12-slim-bookworm container. Every container, network and
 # volume is named s3-tests-<8 hex>-* and removed on exit; nothing else is touched.
 # Output: dist/s3-tests/<UTC>/ with junit.xml, pytest.log, pip-freeze.txt, server.log,
-# s3tests.conf, summary.txt. The last line is `PASS: …` (exit 0), `FAIL: …` (exit 1) or
+# s3tests.conf, summary.txt. The last line is `PASS: …` (`UPDATED: …` with UPDATE=1; exit 0), `FAIL: …` (exit 1) or
 # `INCOMPLETE: …` (exit 2, also when the deadline cuts the fetch or the runner container).
 set -euo pipefail
 
@@ -254,7 +254,9 @@ listed() { sed -n "s/^$1: \([0-9]*\)$/\1/p" "${OUT}/compare.txt" | tail -n 1; }
 if [[ "${pytest_exit}" == 124 ]]; then
     incomplete
 fi
+verdict=PASS
+[[ "${UPDATE}" == 1 ]] && verdict=UPDATED
 case "${compare_exit}" in
-    0) finish "PASS: s3-tests ${S3TESTS_REF:0:7}: $(count passed) passed, $(count expected_failed) failed as expected, $(count skipped) skipped" 0 ;;
+    0) finish "${verdict}: s3-tests ${S3TESTS_REF:0:7}: $(count passed) passed, $(count expected_failed) failed as expected, $(count skipped) skipped" 0 ;;
     *) fail "$(listed 'unexpected failures') unexpected failures, $(listed 'unexpected passes') unexpected passes, $(listed 'not run') not run" ;;
 esac

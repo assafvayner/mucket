@@ -296,6 +296,50 @@ mod tests {
     }
 
     #[test]
+    fn plan_six_surface() {
+        for op in [
+            "DeleteBucketEncryption",
+            "GetBucketEncryption",
+            "PutBucketAcl",
+            "PutBucketEncryption",
+            "PutObjectAcl",
+        ] {
+            assert_eq!(support(op), Some(Support::Implemented), "{op}");
+        }
+        for op in [
+            "GetBucketAccelerateConfiguration",
+            "GetBucketAcl",
+            "GetBucketLifecycleConfiguration",
+            "GetBucketLogging",
+            "GetBucketNotificationConfiguration",
+            "GetBucketOwnershipControls",
+            "GetBucketReplication",
+            "GetBucketRequestPayment",
+            "GetObjectAcl",
+            "GetObjectLockConfiguration",
+        ] {
+            assert_eq!(support(op), Some(Support::Stubbed), "{op}");
+        }
+        for op in [
+            "PutBucketOwnershipControls",
+            "DeleteBucketOwnershipControls",
+            "PutBucketLifecycleConfiguration",
+            "DeleteBucketLifecycle",
+            "PutBucketReplication",
+            "PutObjectLockConfiguration",
+            "PutBucketNotificationConfiguration",
+            "PutBucketLogging",
+            "PutBucketAccelerateConfiguration",
+            "PutBucketRequestPayment",
+            "RestoreObject",
+            "SelectObjectContent",
+            "ListBucketInventoryConfigurations",
+        ] {
+            assert_eq!(support(op), Some(Support::NotImplemented), "{op}");
+        }
+    }
+
+    #[test]
     fn stubbed_operations_are_exactly_the_spec_list() {
         let stubbed: BTreeSet<&str> = OP_TABLE
             .iter()
