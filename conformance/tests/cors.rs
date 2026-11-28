@@ -399,3 +399,320 @@ async fn cors_error_has_bucket_name_current_behavior() {
     assert_no_config(&resp, "fresh bucket");
     assert_eq!(resp.error_field("BucketName"), None);
 }
+
+const NOT_ALLOWED_PREFIX: &str = "CORSResponse: This CORS request is not allowed.";
+
+async fn options(t: &Target, path: &str, headers: &[(&str, &str)]) -> RawResponse {
+    let mut req = t.raw().request(Method::OPTIONS, path).unsigned();
+    for (name, value) in headers {
+        req = req.header(name, value);
+    }
+    req.send().await
+}
+
+fn has_cors_headers(resp: &RawResponse) -> bool {
+    resp.headers
+        .keys()
+        .any(|name| name.as_str().starts_with("access-control-"))
+}
+
+#[track_caller]
+fn assert_ids(resp: &RawResponse, what: &str) {
+    assert!(resp.header("x-amz-request-id").is_some(), "{what}");
+    assert!(resp.header("x-amz-id-2").is_some(), "{what}");
+}
+
+#[track_caller]
+fn assert_forbidden(resp: &RawResponse, message: &str, method: &str, resource: &str, what: &str) {
+    assert_error(resp, StatusCode::FORBIDDEN, "AccessForbidden", what);
+    let got = resp.error_field("Message").unwrap_or_default();
+    assert!(got.starts_with(message), "{what}: {got}");
+    assert_eq!(
+        resp.error_field("Method").as_deref(),
+        Some(method),
+        "{what}"
+    );
+    assert_eq!(
+        resp.error_field("ResourceType").as_deref(),
+        Some(resource),
+        "{what}"
+    );
+    assert!(!has_cors_headers(resp), "{what}: {:?}", resp.headers);
+    assert_ids(resp, what);
+}
+
+// source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+#[tokio::test]
+async fn preflight_allowed() {
+    let t = case("preflight_allowed").await;
+    let bucket = t.fresh_bucket().await;
+    let rule = CorsRule::builder()
+        .allowed_origins("https://a.example")
+        .allowed_origins("http://*.b.example")
+        .allowed_methods("GET")
+        .allowed_methods("PUT")
+        .allowed_headers("content-type")
+        .allowed_headers("x-amz-*")
+        .expose_headers("ETag")
+        .expose_headers("x-amz-request-id")
+        .max_age_seconds(600)
+        .build()
+        .unwrap();
+    put_cors(&t, &bucket, vec![rule]).await;
+    let key = format!("/{bucket}/k");
+    let full = || {
+        options(
+            &t,
+            &key,
+            &[
+                ("origin", "https://a.example"),
+                ("access-control-request-method", "PUT"),
+                ("access-control-request-headers", "Content-Type, X-AMZ-Date"),
+            ],
+        )
+    };
+    let allowed = t
+        .settle(|| async {
+            let resp = full().await;
+            if resp.status == StatusCode::OK {
+                Ok(resp)
+            } else {
+                Err(resp)
+            }
+        })
+        .await
+        .unwrap_or_else(|resp| resp);
+    let pattern = options(
+        &t,
+        &key,
+        &[
+            ("origin", "http://x.b.example"),
+            ("access-control-request-method", "GET"),
+        ],
+    )
+    .await;
+    let bucket_url = options(
+        &t,
+        &format!("/{bucket}"),
+        &[
+            ("origin", "https://a.example"),
+            ("access-control-request-method", "GET"),
+        ],
+    )
+    .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(allowed.status, StatusCode::OK, "{:?}", allowed.body);
+    assert!(allowed.body.is_empty(), "{:?}", allowed.body);
+    for (name, value) in [
+        ("access-control-allow-origin", "https://a.example"),
+        ("access-control-allow-methods", "GET, PUT"),
+        ("access-control-allow-headers", "content-type, x-amz-date"),
+        ("access-control-expose-headers", "ETag, x-amz-request-id"),
+        ("access-control-max-age", "600"),
+        ("access-control-allow-credentials", "true"),
+    ] {
+        assert_eq!(allowed.header(name), Some(value), "{name}");
+    }
+    let vary = allowed.header("vary").unwrap_or_default();
+    assert!(
+        vary.contains("Origin, Access-Control-Request-Headers, Access-Control-Request-Method"),
+        "{vary}"
+    );
+    assert_ids(&allowed, "allowed");
+
+    assert_eq!(pattern.status, StatusCode::OK, "{:?}", pattern.body);
+    assert_eq!(
+        pattern.header("access-control-allow-origin"),
+        Some("http://x.b.example")
+    );
+    assert!(pattern.header("access-control-allow-headers").is_none());
+    assert_eq!(bucket_url.status, StatusCode::OK, "{:?}", bucket_url.body);
+}
+
+// source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+#[tokio::test]
+async fn preflight_wildcard_origin() {
+    let t = case("preflight_wildcard_origin").await;
+    let bucket = t.fresh_bucket().await;
+    put_cors(&t, &bucket, vec![cors_rule(&["*"], &["GET"], &[])]).await;
+    let key = format!("/{bucket}/k");
+    let ask = [
+        ("origin", "https://any.example"),
+        ("access-control-request-method", "GET"),
+    ];
+    let allowed = t
+        .settle(|| async {
+            let resp = options(&t, &key, &ask).await;
+            if resp.status == StatusCode::OK {
+                Ok(resp)
+            } else {
+                Err(resp)
+            }
+        })
+        .await
+        .unwrap_or_else(|resp| resp);
+    let custom = options(
+        &t,
+        &key,
+        &[
+            ("origin", "https://any.example"),
+            ("access-control-request-method", "GET"),
+            ("access-control-request-headers", "x-custom"),
+        ],
+    )
+    .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(allowed.status, StatusCode::OK, "{:?}", allowed.body);
+    assert_eq!(allowed.header("access-control-allow-origin"), Some("*"));
+    assert_eq!(allowed.header("access-control-allow-methods"), Some("GET"));
+    for absent in [
+        "access-control-allow-credentials",
+        "access-control-max-age",
+        "access-control-expose-headers",
+        "access-control-allow-headers",
+    ] {
+        assert!(allowed.header(absent).is_none(), "{absent}");
+    }
+    assert_forbidden(&custom, NOT_ALLOWED_PREFIX, "GET", "OBJECT", "x-custom");
+}
+
+// source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+#[tokio::test]
+async fn preflight_failures() {
+    let t = case("preflight_failures").await;
+    let bucket = t.fresh_bucket().await;
+    let key = format!("/{bucket}/k");
+    let put = [
+        ("origin", "https://a.example"),
+        ("access-control-request-method", "PUT"),
+    ];
+    let not_enabled = options(&t, &key, &put).await;
+    put_cors(
+        &t,
+        &bucket,
+        vec![cors_rule(&["https://a.example"], &["GET"], &[])],
+    )
+    .await;
+    let evil = t
+        .settle(|| async {
+            let resp = options(
+                &t,
+                &key,
+                &[
+                    ("origin", "https://evil.example"),
+                    ("access-control-request-method", "GET"),
+                ],
+            )
+            .await;
+            let message = resp.error_field("Message").unwrap_or_default();
+            if message.starts_with(NOT_ALLOWED_PREFIX) {
+                Ok(resp)
+            } else {
+                Err(resp)
+            }
+        })
+        .await
+        .unwrap_or_else(|resp| resp);
+    let delete = options(
+        &t,
+        &key,
+        &[
+            ("origin", "https://a.example"),
+            ("access-control-request-method", "DELETE"),
+        ],
+    )
+    .await;
+    let no_origin = options(&t, &key, &[("access-control-request-method", "GET")]).await;
+    let empty_origin = options(
+        &t,
+        &key,
+        &[("origin", ""), ("access-control-request-method", "GET")],
+    )
+    .await;
+    let missing = options(&t, &format!("/{}/k", random_bucket_name()), &put).await;
+    let missing_no_origin = options(
+        &t,
+        &format!("/{}/k", random_bucket_name()),
+        &[("access-control-request-method", "GET")],
+    )
+    .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_forbidden(
+        &not_enabled,
+        "CORSResponse: CORS is not enabled for this bucket.",
+        "PUT",
+        "BUCKET",
+        "no configuration",
+    );
+    assert_forbidden(&evil, NOT_ALLOWED_PREFIX, "GET", "OBJECT", "other origin");
+    assert!(
+        evil.error_field("Message")
+            .unwrap_or_default()
+            .contains("evalution")
+    );
+    assert_forbidden(
+        &delete,
+        NOT_ALLOWED_PREFIX,
+        "DELETE",
+        "OBJECT",
+        "other method",
+    );
+    for (what, resp) in [
+        ("no Origin", &no_origin),
+        ("empty Origin", &empty_origin),
+        ("no Origin, missing bucket", &missing_no_origin),
+    ] {
+        assert_error(resp, StatusCode::BAD_REQUEST, "BadRequest", what);
+        assert_eq!(
+            resp.error_field("Message").as_deref(),
+            Some("Insufficient information. Origin request header needed."),
+            "{what}"
+        );
+        assert_ids(resp, what);
+    }
+    assert_forbidden(
+        &missing,
+        "CORSResponse: Bucket not found",
+        "OPTIONS",
+        "BUCKET",
+        "missing bucket",
+    );
+}
+
+// unverified: a preflight without Access-Control-Request-Method is the "not allowed" 403
+#[tokio::test]
+async fn preflight_without_request_method() {
+    let t = case("preflight_without_request_method").await;
+    let bucket = t.fresh_bucket().await;
+    put_cors(
+        &t,
+        &bucket,
+        vec![cors_rule(&["https://a.example"], &["GET"], &[])],
+    )
+    .await;
+    let key = format!("/{bucket}/k");
+    let resp = t
+        .settle(|| async {
+            let resp = options(&t, &key, &[("origin", "https://a.example")]).await;
+            let message = resp.error_field("Message").unwrap_or_default();
+            if message.starts_with(NOT_ALLOWED_PREFIX) {
+                Ok(resp)
+            } else {
+                Err(resp)
+            }
+        })
+        .await
+        .unwrap_or_else(|resp| resp);
+    t.destroy_bucket(&bucket).await;
+
+    assert_forbidden(
+        &resp,
+        NOT_ALLOWED_PREFIX,
+        "OPTIONS",
+        "OBJECT",
+        "no request method",
+    );
+}

@@ -1856,3 +1856,23 @@ deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration error bo
 ops = ["GetBucketCors"]
 verified = false
 deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration error body carries no BucketName element; AWS includes the bucket name"
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+[preflight_allowed]
+ops = ["PutBucketCors"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+[preflight_wildcard_origin]
+ops = ["PutBucketCors"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+[preflight_failures]
+ops = ["PutBucketCors"]
+verified = false
+
+# unverified: a preflight without Access-Control-Request-Method is the "not allowed" 403
+[preflight_without_request_method]
+ops = ["PutBucketCors"]
+verified = false

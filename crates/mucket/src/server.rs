@@ -21,6 +21,8 @@ use mucket_iam::query::{
 };
 use mucket_iam::route::QueryRoute;
 use mucket_iam::{Auth, Identities, PeerInfo};
+use mucket_s3::addressing::request_target;
+use mucket_s3::cors::{preflight, preflight_response};
 use mucket_s3::{Access, BodyDigestSlot, BodyHasher, MucketS3, S3Settings, StatusOverride};
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
@@ -155,6 +157,7 @@ impl Server {
         let service = HttpService {
             s3: builder.build(),
             host,
+            store: store.clone(),
             peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             trust_forwarded_proto: config.trust_forwarded_proto,
             query_body_timeout: QUERY_BODY_TIMEOUT,
@@ -384,6 +387,7 @@ struct HttpService {
     s3: S3Service,
     /// The same host parser s3s routes with, so the XML-body gate agrees with routing.
     host: Option<Arc<SingleDomain>>,
+    store: Store,
     /// The connection's TCP peer; the template in `Server` holds a placeholder.
     peer: IpAddr,
     trust_forwarded_proto: bool,
@@ -416,17 +420,23 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         );
         let peer = peer_info(self.peer, req.headers(), self.trust_forwarded_proto);
         req.extensions_mut().insert(peer);
-        let query = query_service(req.headers());
+        let is_preflight = req.method() == Method::OPTIONS;
+        let query = (!is_preflight)
+            .then(|| query_service(req.headers()))
+            .flatten();
         if query.is_some() {
             req.extensions_mut().insert(RequestId(request_id.clone()));
         }
         let query_body_timeout = self.query_body_timeout;
         let s3 = self.s3.clone();
+        let store = self.store.clone();
         let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers());
         Box::pin(async move {
             let started = Instant::now();
             let result = async {
-                let mut resp = if is_post_object(req.method(), req.headers()) {
+                let mut resp = if is_preflight {
+                    answer_preflight(&store, vh_bucket.as_deref(), req).await
+                } else if is_post_object(req.method(), req.headers()) {
                     post_object_not_implemented()
                 } else if query.is_some() {
                     match buffer_query_body(req, query_body_timeout).await {
@@ -490,6 +500,26 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             result
         })
     }
+}
+
+/// CORS preflight, answered before authentication and without reading the body: one
+/// configuration read. A request that declares a body gets `Connection: close`, so the unread
+/// bytes are never parsed as a next request.
+async fn answer_preflight(
+    store: &Store,
+    vh_bucket: Option<&str>,
+    req: Request<Incoming>,
+) -> HttpResponse {
+    let (parts, body) = req.into_parts();
+    drop(body);
+    let target = request_target(vh_bucket, parts.uri.path());
+    let answer = preflight(store, target.as_ref(), &parts.headers).await;
+    let mut resp = preflight_response(&answer);
+    if !declares_no_body(&parts.headers) {
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
 }
 
 /// s3s serializes HeadObject as 200 even with a `Content-Range`; S3 answers a ranged HEAD with 206.
@@ -982,6 +1012,20 @@ mod tests {
         assert_eq!(bucket(Some(&domain), "s3.example.com:9000"), None);
         assert_eq!(bucket(Some(&domain), "127.0.0.1:9000"), None);
         assert_eq!(bucket(None, "b.s3.example.com"), None);
+        assert_eq!(
+            bucket(Some(&domain), "b.s3.example.com:9000").as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            bucket(Some(&domain), "other.example").as_deref(),
+            Some("other.example")
+        );
+        assert_eq!(
+            bucket(Some(&domain), "B.S3.Example.Com:9000").as_deref(),
+            Some("b.s3.example.com:9000")
+        );
+        assert_eq!(bucket(Some(&domain), "[::1]:9000"), None);
+        assert_eq!(bucket(Some(&domain), "10.0.0.1"), None);
     }
 
     #[test]

@@ -1,15 +1,20 @@
-//! Bucket CORS: the stored model, PutBucketCors validation and the rule matcher shared by preflight
-//! and actual requests. Pure: no I/O.
+//! Bucket CORS: the stored model, PutBucketCors validation, the rule matcher shared by preflight
+//! and actual requests, and the preflight answer (one configuration read).
 
 use http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, HeaderName,
-    VARY,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
+    ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD, CONTENT_LENGTH, HeaderName,
+    ORIGIN, VARY,
 };
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use mucket_store::{Store, StoreError};
 use s3s::dto::{CORSConfiguration, CORSRule};
-use s3s::{S3Result, s3_error};
+use s3s::{Body, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
+
+use crate::addressing::RequestTarget;
+use crate::http_error::error_response;
 
 pub const MAX_CORS_RULES: usize = 100;
 pub const MAX_CORS_ID_LEN: usize = 255;
@@ -19,6 +24,13 @@ pub const CORS_VARY: &str = "Origin, Access-Control-Request-Headers, Access-Cont
 pub const MAX_REQUEST_HEADERS_LEN: usize = 8_192;
 /// More non-empty names than this in `Access-Control-Request-Headers` match no rule.
 pub const MAX_REQUEST_HEADER_NAMES: usize = 64;
+
+const ORIGIN_NEEDED: &str = "Insufficient information. Origin request header needed.";
+const BUCKET_NOT_FOUND: &str = "CORSResponse: Bucket not found";
+const CORS_NOT_ENABLED: &str = "CORSResponse: CORS is not enabled for this bucket.";
+const NOT_ALLOWED: &str = "CORSResponse: This CORS request is not allowed. This is usually because \
+     the evalution of Origin, request method / Access-Control-Request-Method or \
+     Access-Control-Request-Headers are not whitelisted by the resource's CORS spec.";
 
 const MALFORMED_XML: &str =
     "The XML you provided was not well-formed or did not validate against our published schema";
@@ -214,6 +226,154 @@ impl CorsGrant {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceType {
+    Bucket,
+    Object,
+}
+
+impl ResourceType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResourceType::Bucket => "BUCKET",
+            ResourceType::Object => "OBJECT",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Preflight {
+    Allowed(CorsGrant),
+    Denied {
+        status: StatusCode,
+        code: &'static str,
+        message: &'static str,
+        method: Option<String>,
+        resource_type: Option<ResourceType>,
+    },
+}
+
+/// Answers an `OPTIONS` request with at most one `Store::bucket_cors` read. A missing or empty
+/// `Origin` is S3's `400`; a missing bucket is S3's "Bucket not found"; no configuration, a stored
+/// document that does not parse and a store error are all "CORS is not enabled" (the last two
+/// logged), so they cannot be told apart. A header value that is not visible ASCII matches nothing.
+pub async fn preflight(
+    store: &Store,
+    target: Option<&RequestTarget>,
+    headers: &HeaderMap,
+) -> Preflight {
+    let Some(origin) = headers.get(ORIGIN).filter(|v| !v.is_empty()) else {
+        return Preflight::Denied {
+            status: StatusCode::BAD_REQUEST,
+            code: "BadRequest",
+            message: ORIGIN_NEEDED,
+            method: None,
+            resource_type: None,
+        };
+    };
+    let request_method =
+        visible(headers.get(ACCESS_CONTROL_REQUEST_METHOD)).filter(|m| !m.is_empty());
+    let shown_method = request_method.unwrap_or("OPTIONS").to_owned();
+    let forbidden = |message, method: String, resource_type| Preflight::Denied {
+        status: StatusCode::FORBIDDEN,
+        code: "AccessForbidden",
+        message,
+        method: Some(method),
+        resource_type: Some(resource_type),
+    };
+    let Some(target) = target else {
+        return forbidden(BUCKET_NOT_FOUND, "OPTIONS".to_owned(), ResourceType::Bucket);
+    };
+    let stored = match store.bucket_cors(&target.bucket).await {
+        Ok(stored) => stored,
+        Err(StoreError::NoSuchBucket) => {
+            return forbidden(BUCKET_NOT_FOUND, "OPTIONS".to_owned(), ResourceType::Bucket);
+        }
+        Err(error) => {
+            tracing::error!(bucket = %target.bucket, %error, "reading bucket cors for a preflight");
+            None
+        }
+    };
+    let config = stored.and_then(|text| {
+        CorsConfig::from_json(&text)
+            .inspect_err(|error| {
+                tracing::error!(bucket = %target.bucket, %error, "stored bucket cors does not parse");
+            })
+            .ok()
+    });
+    let Some(config) = config else {
+        return forbidden(CORS_NOT_ENABLED, shown_method, ResourceType::Bucket);
+    };
+    let resource_type = if target.key.is_some() {
+        ResourceType::Object
+    } else {
+        ResourceType::Bucket
+    };
+    let request_headers = headers.get(ACCESS_CONTROL_REQUEST_HEADERS);
+    let grant = match (
+        visible(Some(origin)),
+        request_method,
+        visible(request_headers),
+    ) {
+        (Some(origin), Some(method), headers_value)
+            if request_headers.is_none() || headers_value.is_some() =>
+        {
+            evaluate(
+                &config,
+                &CorsRequest {
+                    origin,
+                    method,
+                    request_headers: headers_value,
+                },
+            )
+        }
+        _ => None,
+    };
+    match grant {
+        Some(grant) => Preflight::Allowed(grant),
+        None => forbidden(NOT_ALLOWED, shown_method, resource_type),
+    }
+}
+
+pub fn preflight_response(answer: &Preflight) -> http::Response<Body> {
+    match answer {
+        Preflight::Allowed(grant) => {
+            let mut resp = http::Response::new(Body::empty());
+            let headers = resp.headers_mut();
+            headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+            grant.write(headers, true);
+            resp
+        }
+        Preflight::Denied {
+            status,
+            code,
+            message,
+            method,
+            resource_type,
+        } => {
+            let mut extra = Vec::with_capacity(2);
+            if let Some(method) = method {
+                extra.push(("Method", method.as_str()));
+            }
+            if let Some(resource_type) = resource_type {
+                extra.push(("ResourceType", resource_type.as_str()));
+            }
+            error_response(*status, code, message, &extra)
+        }
+    }
+}
+
+/// The value when every byte is visible ASCII or a space.
+fn visible(value: Option<&HeaderValue>) -> Option<&str> {
+    let value = value?;
+    value
+        .as_bytes()
+        .iter()
+        .all(|&b| b.is_ascii_graphic() || b == b' ')
+        .then(|| value.to_str().ok())
+        .flatten()
+}
+
 fn wildcards(s: &str) -> usize {
     s.bytes().filter(|&b| b == b'*').count()
 }
@@ -260,6 +420,9 @@ fn wildcard_match(pattern: &str, value: &str, fold: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use http::header::CONTENT_LENGTH;
+    use mucket_store::StoreOptions;
+
     use super::*;
 
     fn rule(origins: &[&str], methods: &[&str], headers: &[&str]) -> CorsRule {
@@ -316,6 +479,8 @@ mod tests {
     const MALFORMED: &str =
         "The XML you provided was not well-formed or did not validate against our published schema";
 
+    // unverified: every rule's schema failures (MalformedXML) are reported before any value failure
+    // (InvalidRequest); AWS's order across rules is not recorded.
     #[test]
     fn validation_rows() {
         let ok = || dto_rule(&["*"], &["GET"]);
@@ -484,6 +649,21 @@ mod tests {
         assert!(matches("http://a*", "http://a"));
         assert!(!matches("ab*ba", "aba"));
         assert!(!matches("http://a?", "http://ab"));
+        assert!(matches(
+            "https://*.example.com",
+            "https://evil.com/.example.com"
+        ));
+        assert!(!matches(
+            "https://*.example.com",
+            "https://a.example.com.evil.com"
+        ));
+        assert!(matches("*://example.com", "https://example.com"));
+    }
+
+    #[test]
+    fn later_wildcards_are_literal() {
+        assert!(wildcard_match("a*b*", "axb*", false));
+        assert!(!wildcard_match("a*b*", "axbz", false));
     }
 
     #[test]
@@ -712,6 +892,312 @@ mod tests {
         assert_eq!(
             values(&headers, "access-control-allow-methods"),
             ["GET, PUT"]
+        );
+    }
+
+    const NOT_ALLOWED_PREFIX: &str = "CORSResponse: This CORS request is not allowed.";
+
+    fn hdr(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn object(bucket: &str, key: &str) -> RequestTarget {
+        RequestTarget {
+            bucket: bucket.to_owned(),
+            key: Some(key.to_owned()),
+            virtual_host: false,
+        }
+    }
+
+    fn bucket_url(bucket: &str) -> RequestTarget {
+        RequestTarget {
+            bucket: bucket.to_owned(),
+            key: None,
+            virtual_host: false,
+        }
+    }
+
+    async fn cors_store() -> (Store, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let b = store.create_bucket("b").await.unwrap();
+        let config = cfg(vec![rule(
+            &["https://a.example"],
+            &["GET", "PUT"],
+            &["x-amz-*"],
+        )]);
+        store
+            .set_bucket_cors(&b, Some(config.to_json()))
+            .await
+            .unwrap();
+        store.create_bucket("plain").await.unwrap();
+        let broken = store.create_bucket("broken").await.unwrap();
+        store
+            .set_bucket_cors(&broken, Some("{broken".to_owned()))
+            .await
+            .unwrap();
+        (store, dir)
+    }
+
+    #[track_caller]
+    fn denied(
+        answer: &Preflight,
+    ) -> (
+        StatusCode,
+        &'static str,
+        &'static str,
+        Option<&str>,
+        Option<ResourceType>,
+    ) {
+        match answer {
+            Preflight::Denied {
+                status,
+                code,
+                message,
+                method,
+                resource_type,
+            } => (*status, *code, *message, method.as_deref(), *resource_type),
+            Preflight::Allowed(grant) => panic!("allowed: {grant:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_answers() {
+        let (store, _dir) = cors_store().await;
+        let ask = hdr(&[
+            ("origin", "https://a.example"),
+            ("access-control-request-method", "PUT"),
+            ("access-control-request-headers", "X-Amz-Date"),
+        ]);
+        let expected = Preflight::Allowed(CorsGrant {
+            allow_origin: "https://a.example".to_owned(),
+            allow_credentials: true,
+            allow_methods: "GET, PUT".to_owned(),
+            allow_headers: Some("x-amz-date".to_owned()),
+            expose_headers: None,
+            max_age: None,
+        });
+        assert_eq!(
+            preflight(&store, Some(&object("b", "k")), &ask).await,
+            expected
+        );
+        assert_eq!(
+            preflight(&store, Some(&bucket_url("b")), &ask).await,
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_denials() {
+        let (store, _dir) = cors_store().await;
+        let origin = ("origin", "https://a.example");
+        let put = ("access-control-request-method", "PUT");
+        let forbidden = StatusCode::FORBIDDEN;
+
+        for target in [Some(object("b", "k")), Some(object("nope", "k")), None] {
+            for headers in [hdr(&[put]), hdr(&[("origin", ""), put])] {
+                assert_eq!(
+                    denied(&preflight(&store, target.as_ref(), &headers).await),
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "BadRequest",
+                        "Insufficient information. Origin request header needed.",
+                        None,
+                        None
+                    ),
+                    "{target:?} {headers:?}"
+                );
+            }
+        }
+
+        let not_found = (
+            forbidden,
+            "AccessForbidden",
+            "CORSResponse: Bucket not found",
+            Some("OPTIONS"),
+            Some(ResourceType::Bucket),
+        );
+        assert_eq!(
+            denied(&preflight(&store, None, &hdr(&[origin, put])).await),
+            not_found
+        );
+        assert_eq!(
+            denied(&preflight(&store, Some(&object("nope", "k")), &hdr(&[origin, put])).await),
+            not_found
+        );
+
+        let not_enabled = |method| {
+            (
+                forbidden,
+                "AccessForbidden",
+                "CORSResponse: CORS is not enabled for this bucket.",
+                Some(method),
+                Some(ResourceType::Bucket),
+            )
+        };
+        for bucket in ["plain", "broken"] {
+            assert_eq!(
+                denied(&preflight(&store, Some(&object(bucket, "k")), &hdr(&[origin, put])).await),
+                not_enabled("PUT"),
+                "{bucket}"
+            );
+            assert_eq!(
+                denied(&preflight(&store, Some(&object(bucket, "k")), &hdr(&[origin])).await),
+                not_enabled("OPTIONS"),
+                "{bucket}"
+            );
+        }
+
+        let not_allowed = |answer: &Preflight, method: &str, resource: ResourceType| {
+            let (status, code, message, m, r) = denied(answer);
+            assert_eq!((status, code), (forbidden, "AccessForbidden"));
+            assert!(message.starts_with(NOT_ALLOWED_PREFIX), "{message}");
+            assert!(message.contains("evalution"), "{message}");
+            assert_eq!((m, r), (Some(method), Some(resource)));
+        };
+        let k = object("b", "k");
+        let evil = hdr(&[
+            ("origin", "https://evil.example"),
+            ("access-control-request-method", "GET"),
+        ]);
+        not_allowed(
+            &preflight(&store, Some(&k), &evil).await,
+            "GET",
+            ResourceType::Object,
+        );
+        not_allowed(
+            &preflight(&store, Some(&bucket_url("b")), &evil).await,
+            "GET",
+            ResourceType::Bucket,
+        );
+        not_allowed(
+            &preflight(
+                &store,
+                Some(&k),
+                &hdr(&[origin, ("access-control-request-method", "DELETE")]),
+            )
+            .await,
+            "DELETE",
+            ResourceType::Object,
+        );
+        not_allowed(
+            &preflight(
+                &store,
+                Some(&k),
+                &hdr(&[
+                    origin,
+                    put,
+                    ("access-control-request-headers", "authorization"),
+                ]),
+            )
+            .await,
+            "PUT",
+            ResourceType::Object,
+        );
+        not_allowed(
+            &preflight(&store, Some(&k), &hdr(&[origin])).await,
+            "OPTIONS",
+            ResourceType::Object,
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_opaque_header_values_match_nothing() {
+        let (store, _dir) = cors_store().await;
+        let k = object("b", "k");
+        let opaque = HeaderValue::from_bytes(b"https://a.example\xff").unwrap();
+        let mut origin = hdr(&[("access-control-request-method", "PUT")]);
+        origin.insert("origin", opaque.clone());
+        let mut method = hdr(&[("origin", "https://a.example")]);
+        method.insert(
+            "access-control-request-method",
+            HeaderValue::from_bytes(b"PUT\xff").unwrap(),
+        );
+        let mut headers = hdr(&[
+            ("origin", "https://a.example"),
+            ("access-control-request-method", "PUT"),
+        ]);
+        headers.insert(
+            "access-control-request-headers",
+            HeaderValue::from_bytes(b"x-amz-date\xff").unwrap(),
+        );
+        for (what, ask, method_field) in [
+            ("origin", origin, "PUT"),
+            ("method", method, "OPTIONS"),
+            ("headers", headers, "PUT"),
+        ] {
+            let answer = preflight(&store, Some(&k), &ask).await;
+            let (status, code, message, m, r) = denied(&answer);
+            assert_eq!(
+                (status, code),
+                (StatusCode::FORBIDDEN, "AccessForbidden"),
+                "{what}"
+            );
+            assert!(message.starts_with(NOT_ALLOWED_PREFIX), "{what}: {message}");
+            assert_eq!(
+                (m, r),
+                (Some(method_field), Some(ResourceType::Object)),
+                "{what}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_responses() {
+        let grant = CorsGrant {
+            allow_origin: "https://a.example".to_owned(),
+            allow_credentials: true,
+            allow_methods: "GET".to_owned(),
+            allow_headers: None,
+            expose_headers: None,
+            max_age: None,
+        };
+        let mut ok = preflight_response(&Preflight::Allowed(grant));
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers()[CONTENT_LENGTH], "0");
+        assert_eq!(
+            ok.headers()[ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://a.example"
+        );
+        assert_eq!(ok.headers()[VARY], CORS_VARY);
+        assert!(ok.body_mut().bytes().unwrap().is_empty());
+
+        let mut no = preflight_response(&Preflight::Denied {
+            status: StatusCode::FORBIDDEN,
+            code: "AccessForbidden",
+            message: "m",
+            method: Some("PUT".to_owned()),
+            resource_type: Some(ResourceType::Object),
+        });
+        assert_eq!(no.status(), StatusCode::FORBIDDEN);
+        assert!(no.headers().get(VARY).is_none());
+        assert_eq!(
+            no.body_mut().bytes().unwrap(),
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessForbidden</Code>"#,
+                "<Message>m</Message><Method>PUT</Method><ResourceType>OBJECT</ResourceType></Error>"
+            )
+        );
+        let mut bad = preflight_response(&Preflight::Denied {
+            status: StatusCode::BAD_REQUEST,
+            code: "BadRequest",
+            message: "m",
+            method: None,
+            resource_type: None,
+        });
+        assert_eq!(
+            bad.body_mut().bytes().unwrap(),
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>BadRequest</Code>"#,
+                "<Message>m</Message></Error>"
+            )
         );
     }
 

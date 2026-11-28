@@ -1,5 +1,6 @@
 mod access;
 mod actions;
+pub mod addressing;
 mod attributes;
 mod bucket_ops;
 mod checksum;
@@ -7,6 +8,7 @@ mod copy_ops;
 pub mod cors;
 mod cors_ops;
 mod error;
+pub mod http_error;
 mod list_ops;
 mod multipart_ops;
 mod object_headers;
