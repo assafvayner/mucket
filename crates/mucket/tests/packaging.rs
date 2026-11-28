@@ -89,7 +89,14 @@ fn ci_installs_the_pinned_toolchain() {
     let names: Vec<&str> = parsed.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(
         names,
-        ["fmt", "clippy", "test", "build-isolated", "docker"],
+        [
+            "fmt",
+            "clippy",
+            "test",
+            "build-isolated",
+            "docker",
+            "s3-tests"
+        ],
         "jobs"
     );
     let reads_pin = "rustup toolchain install \"$(sed -n 's/^channel = \"\\(.*\\)\"/\\1/p' rust-toolchain.toml)\"";

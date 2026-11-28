@@ -230,13 +230,53 @@ pub fn render(
     text
 }
 
+const S3_TESTS_EXPECTED: &str = include_str!("../s3-tests-expected-failures.txt");
+const S3_TESTS_FAMILIES: [&str; 7] = [
+    "acl",
+    "bug",
+    "deviation",
+    "multi-account",
+    "not-implemented",
+    "rgw-specific",
+    "sigv2",
+];
+
+/// The `## Secondary signal: Ceph s3-tests` section from the expected-failures list: its pinned
+/// ref (line 1), the number of listed tests and their count per tag family.
+pub fn s3_tests_section(expected_failures: &str) -> String {
+    let mut lines = expected_failures.lines();
+    let reference = lines
+        .next()
+        .and_then(|l| l.strip_prefix("# s3-tests "))
+        .unwrap_or_default();
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut total = 0;
+    for line in lines.filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        total += 1;
+        let tag = line.split_once("  # ").map_or("", |(_, t)| t);
+        let family = tag.split_once(':').map_or(tag, |(f, _)| f);
+        *counts.entry(family).or_default() += 1;
+    }
+    let by_reason: Vec<String> = S3_TESTS_FAMILIES
+        .iter()
+        .filter_map(|f| counts.get(f).map(|n| format!("{f} {n}")))
+        .collect();
+    format!(
+        "\n## Secondary signal: Ceph s3-tests\n\n- Suite: ceph/s3-tests at `{}`, `test_s3.py` and `test_headers.py`, AWS-compatible markers\n- Expected failures: {total}\n- By reason: {}\n",
+        reference.get(..7).unwrap_or(reference),
+        by_reason.join(", "),
+    )
+}
+
 pub fn current() -> String {
-    render(
+    let mut text = render(
         OP_TABLE,
         &cases(),
         &provenance(CASES_TOML),
         &design_deviations(),
-    )
+    );
+    text.push_str(&s3_tests_section(S3_TESTS_EXPECTED));
+    text
 }
 
 pub fn path() -> PathBuf {
@@ -299,6 +339,23 @@ mod tests {
                     cases: vec!["aa".to_owned(), "zz".to_owned()],
                 }
             )])
+        );
+    }
+
+    #[test]
+    fn s3_tests_section_counts_by_reason() {
+        let list = "\
+# s3-tests 5b3987116eca0b4b8fa57d6b10f3db57bab196b6
+# markers: not fails_on_aws
+s3tests/functional/test_headers.py::test_a  # sigv2
+s3tests/functional/test_s3.py::test_b  # acl
+s3tests/functional/test_s3.py::test_c  # not-implemented:lifecycle
+s3tests/functional/test_s3.py::test_d  # acl
+s3tests/functional/test_s3.py::test_e  # deviation:range-unparseable
+";
+        assert_eq!(
+            s3_tests_section(list),
+            "\n## Secondary signal: Ceph s3-tests\n\n- Suite: ceph/s3-tests at `5b39871`, `test_s3.py` and `test_headers.py`, AWS-compatible markers\n- Expected failures: 5\n- By reason: acl 2, deviation 1, not-implemented 1, sigv2 1\n"
         );
     }
 

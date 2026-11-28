@@ -170,3 +170,103 @@ fn readme_points_to_deviations_md() {
         }
     }
 }
+
+fn s3_tests_tag_ok(tag: &str) -> bool {
+    let word = |s: &str, digits: bool| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c == '-' || (digits && c.is_ascii_digit()))
+    };
+    match tag.split_once(':') {
+        None => ["acl", "multi-account", "sigv2", "rgw-specific"].contains(&tag),
+        Some(("not-implemented", f)) => word(f, false),
+        Some(("deviation" | "bug", id)) => word(id, true),
+        Some(_) => false,
+    }
+}
+
+fn s3_tests_node_ok(node: &str) -> bool {
+    let Some(rest) = ["test_s3", "test_headers"]
+        .iter()
+        .find_map(|f| node.strip_prefix(&format!("s3tests/functional/{f}.py::")))
+    else {
+        return false;
+    };
+    let (name, param) = match rest.split_once('[') {
+        Some((name, p)) => (name, Some(p)),
+        None => (rest, None),
+    };
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && param.is_none_or(|p| p.len() > 1 && p.ends_with(']'))
+}
+
+#[test]
+fn s3_tests_expected_failures_file_is_well_formed() {
+    let list = include_str!("../s3-tests-expected-failures.txt");
+    let script = include_str!("../../scripts/s3-tests.sh");
+    let notes = include_str!("../../docs/notes.md");
+    let mut lines = list.lines();
+
+    let reference = lines
+        .next()
+        .and_then(|l| l.strip_prefix("# s3-tests "))
+        .expect("line 1 is \"# s3-tests <ref>\"");
+    assert!(
+        reference.len() == 40
+            && reference
+                .chars()
+                .all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+        "line 1 ref {reference:?} is not 40 hex"
+    );
+    assert!(
+        script
+            .lines()
+            .any(|l| l == format!("S3TESTS_REF=\"${{S3TESTS_REF:-{reference}}}\"")),
+        "scripts/s3-tests.sh does not default S3TESTS_REF to {reference}"
+    );
+
+    let markers = lines
+        .next()
+        .and_then(|l| l.strip_prefix("# markers: "))
+        .expect("line 2 starts \"# markers: \"");
+    let assigned = script
+        .lines()
+        .find_map(|l| l.strip_prefix("MARKERS='")?.strip_suffix('\''))
+        .expect("scripts/s3-tests.sh assigns MARKERS='…'");
+    assert_eq!(
+        markers, assigned,
+        "line 2 differs from the script's MARKERS"
+    );
+
+    let design = deviations::design_deviations();
+    let index = deviations::deviation_index(&conformance::cases()).expect("consistent sentences");
+    let entries: Vec<&str> = lines
+        .skip_while(|l| l.starts_with("# deselected for time: "))
+        .collect();
+    let mut sorted = entries.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(entries, sorted, "entries are not sorted and unique");
+    for line in entries {
+        let (node, tag) = line
+            .split_once("  # ")
+            .unwrap_or_else(|| panic!("{line:?} is not \"<nodeid>  # <tag>\""));
+        assert!(s3_tests_node_ok(node), "{line:?}: bad node id");
+        assert!(s3_tests_tag_ok(tag), "{line:?}: bad tag");
+        if let Some(id) = tag.strip_prefix("deviation:") {
+            assert!(
+                index.contains_key(id)
+                    || design.design.contains_key(id)
+                    || design.relaxation.contains_key(id),
+                "{line:?}: unknown deviation {id}"
+            );
+        }
+        if let Some(anchor) = tag.strip_prefix("bug:") {
+            assert!(
+                notes.lines().any(|l| l == format!("## s3-tests: {anchor}")),
+                "{line:?}: docs/notes.md has no \"## s3-tests: {anchor}\""
+            );
+        }
+    }
+}

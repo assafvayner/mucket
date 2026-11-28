@@ -90,3 +90,63 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 **Status:** not fixed. Clients that read the response while still sending (or that send `Expect: 100-continue`) see the answer; others may see a reset and, if they retry, the same refusal.
 
 **Revisit with:** a client report of resets on rejected uploads.
+
+## s3-tests: content-encoding-list-spacing
+
+**Seen:** Ceph s3-tests (`scripts/s3-tests.sh`), `s3tests/functional/test_s3.py::test_object_content_encoding_aws_chunked`. Suspected defect, recorded, not fixed.
+
+**Request:** `PutObject` with `Content-Encoding: deflate, gzip`, then `HeadObject`.
+
+**Mucket answered:** `Content-Encoding: deflate,gzip` (the list re-joined without the space).
+
+**Test expected:** `deflate, gzip`, the header as sent. The same test's `aws-chunked` cases (`gzip, aws-chunked` → `gzip`, `aws-chunked` → no header) pass.
+
+**AWS documents:** `Content-Encoding` is stored and returned as object metadata; the test is not marked `fails_on_aws`, so AWS returns the value byte for byte.
+
+## s3-tests: empty-content-md5
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_headers.py::test_object_create_bad_md5_empty`. Suspected defect, recorded, not fixed.
+
+**Request:** `PutObject` (SigV4) with an empty `Content-MD5:` header and body `bar` (reproduced with `curl -H 'Content-MD5;'`).
+
+**Mucket answered:** `200`, object stored.
+
+**Test expected:** `400 InvalidDigest`.
+
+**AWS documents:** "InvalidDigest: The Content-MD5 or checksum value that you specified is not valid" (S3 error code list); an empty value is not a base64 MD5, and the test is not marked `fails_on_aws`.
+
+## s3-tests: list-v1-prefix-url-encoded
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_bucket_list_prefix_unreadable`. Suspected defect, recorded, not fixed.
+
+**Request:** `ListObjects` (V1) with `prefix=%0A&encoding-type=url` (boto3 adds `encoding-type=url` and decodes the fields it knows to be encoded).
+
+**Mucket answered:** `<Prefix>%0A</Prefix>` with `<EncodingType>url</EncodingType>`; boto3 hands `%0A` to the caller.
+
+**Test expected:** `Prefix == '\n'`. The V2 twin `test_bucket_listv2_prefix_unreadable` passes.
+
+**AWS documents:** the ListObjects page says encoding applies to `Delimiter`, `Marker`, `Prefix`, `NextMarker` and `Key`, but botocore (whose V1 decoding follows observed S3) decodes the top-level `Prefix` only for V2, and the test passes on AWS (not `fails_on_aws`): S3 does not encode the echoed V1 `Prefix`. To check against AWS in Plan 7 before changing anything.
+
+## s3-tests: listv2-empty-continuation-token
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_bucket_listv2_continuationtoken_empty`. Suspected defect, recorded, not fixed.
+
+**Request:** `ListObjectsV2` with `continuation-token=` (present, empty).
+
+**Mucket answered:** `400 InvalidArgument` "The continuation token provided is incorrect".
+
+**Test expected:** `200`, `ContinuationToken` echoed as `""`, the whole listing, `IsTruncated` false.
+
+**AWS documents:** nothing about an empty token; the test is not marked `fails_on_aws`, so S3 treats an empty token as the start of the listing.
+
+## s3-tests: sigv4-date-header
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_headers.py::test_object_create_date_and_amz_date` and `::test_object_create_amz_date_and_no_date`. Suspected defect, recorded, not fixed (the check is in s3s's SigV4 code).
+
+**Request:** a SigV4 `PutObject` whose signing time comes from the `Date` header and that carries no `X-Amz-Date` (botocore, given both headers by the test, sends `Date: <RFC 1123 date>` and signs `date;host;…`).
+
+**Mucket answered:** `400 InvalidRequest` "missing header: x-amz-date"; a `curl` request with a `Date` header and `--aws-sigv4` gets `400 InvalidRequest` "invalid header: authorization".
+
+**Test expected:** `200`.
+
+**AWS documents:** "The date can be specified using either the HTTP `Date` or the `x-amz-date` header. If both headers are present, `x-amz-date` takes precedence" (Signature Version 4, *Authenticating Requests: Using the Authorization Header*).
