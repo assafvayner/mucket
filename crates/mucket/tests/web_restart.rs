@@ -108,8 +108,10 @@ async fn stop(mut server: Mucket, signal: Signal) {
     }
 }
 
+/// Stops `old`, checks the stopped data dir has no row without its blob, and starts again.
 async fn restart(site: &Site, old: Mucket, signal: Signal, logs: &Path, name: &str) -> Mucket {
     stop(old, signal).await;
+    assert_eq!(violations(&site.data_dir).await, 0);
     site.start(logs, name).await
 }
 
@@ -770,7 +772,7 @@ async fn replaced_configuration_is_old_or_new_after_sigkill() {
             unreachable!()
         }
     });
-    common::wait_until("puts acknowledged", Duration::from_secs(20), || {
+    common::wait_until("20 puts acknowledged", Duration::from_secs(20), || {
         acked.load(Ordering::SeqCst) >= 20
     })
     .await;
@@ -779,6 +781,7 @@ async fn replaced_configuration_is_old_or_new_after_sigkill() {
         .await
         .expect("writer still running")
         .unwrap();
+    assert_eq!(violations(&site.data_dir).await, 0);
     let second = site.start(tmp.path(), "second").await;
 
     let stored = client
@@ -897,13 +900,17 @@ async fn post_killed_mid_file_leaves_no_object() {
     for chunk in pattern(8 * MIB, 9).chunks(256 * 1024) {
         stream.write_all(chunk).await.unwrap();
     }
-    common::wait_until("no tmp data", Duration::from_secs(10), || {
+    common::wait_until("tmp data present", Duration::from_secs(10), || {
         common::has_tmp_data(&site.data_dir)
     })
     .await;
 
-    let second = restart(&site, first, Signal::SIGKILL, tmp.path(), "second").await;
+    stop(first, Signal::SIGKILL).await;
     drop(stream);
+    assert!(common::has_tmp_data(&site.data_dir));
+    assert_eq!(blob_count(&site.data_dir), blobs);
+    assert_eq!(violations(&site.data_dir).await, 0);
+    let second = site.start(tmp.path(), "second").await;
     assert_eq!(tmp_entries(&site.data_dir), Vec::<PathBuf>::new());
     assert_eq!(blob_count(&site.data_dir), blobs);
     let head = client
@@ -946,12 +953,12 @@ async fn post_aborted_by_the_client_leaves_no_object() {
     for chunk in pattern(8 * MIB, 9).chunks(256 * 1024) {
         stream.write_all(chunk).await.unwrap();
     }
-    common::wait_until("no tmp data", Duration::from_secs(10), || {
+    common::wait_until("tmp data present", Duration::from_secs(10), || {
         common::has_tmp_data(&site.data_dir)
     })
     .await;
     drop(stream);
-    common::wait_until("tmp file left behind", Duration::from_secs(2), || {
+    common::wait_until("tmp emptied", Duration::from_secs(2), || {
         tmp_entries(&site.data_dir).is_empty()
     })
     .await;
