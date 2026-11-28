@@ -3,7 +3,7 @@ use std::future::Future;
 use aws_sdk_s3::types::{CorsConfiguration, CorsRule};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use conformance::{RawClient, RawResponse, Target, case, random_bucket_name};
+use conformance::{RawClient, RawResponse, Target, case, put, random_bucket_name};
 use http::{HeaderMap, Method, StatusCode};
 use mucket_s3::digest_body;
 
@@ -715,4 +715,284 @@ async fn preflight_without_request_method() {
         "OBJECT",
         "no request method",
     );
+}
+
+const ORIGIN_A: &str = "https://a.example";
+
+fn rule_a(methods: &[&str]) -> CorsRule {
+    let mut rule = CorsRule::builder()
+        .allowed_origins(ORIGIN_A)
+        .expose_headers("ETag")
+        .max_age_seconds(60);
+    for method in methods {
+        rule = rule.allowed_methods(*method);
+    }
+    rule.build().expect("cors rule")
+}
+
+async fn with_origin(
+    t: &Target,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &'static [u8],
+) -> RawResponse {
+    let mut req = t.raw().request(method, path).body(body);
+    for (name, value) in headers {
+        req = req.header(name, value);
+    }
+    req.send().await
+}
+
+/// Retries `send` until the response carries `Access-Control-Allow-Origin` (AWS propagates a new
+/// configuration with a delay); the last response otherwise.
+async fn until_granted<F, Fut>(t: &Target, mut send: F) -> RawResponse
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = RawResponse>,
+{
+    t.settle(|| {
+        let resp = send();
+        async move {
+            let resp = resp.await;
+            if resp.header("access-control-allow-origin").is_some() {
+                Ok(resp)
+            } else {
+                Err(resp)
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|resp| resp)
+}
+
+#[track_caller]
+fn assert_actual_grant(resp: &RawResponse, status: StatusCode, what: &str) {
+    assert_eq!(resp.status, status, "{what}: {:?}", resp.body);
+    for (name, value) in [
+        ("access-control-allow-origin", ORIGIN_A),
+        ("access-control-allow-methods", "GET, HEAD, PUT"),
+        ("access-control-expose-headers", "ETag"),
+        ("access-control-max-age", "60"),
+        ("access-control-allow-credentials", "true"),
+    ] {
+        assert_eq!(resp.header(name), Some(value), "{what}: {name}");
+    }
+    assert!(
+        resp.header("access-control-allow-headers").is_none(),
+        "{what}"
+    );
+    let vary = resp
+        .headers
+        .get_all("vary")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(vary.contains("Origin"), "{what}: {vary}");
+}
+
+#[track_caller]
+fn assert_no_grant(resp: &RawResponse, status: StatusCode, what: &str) {
+    assert_eq!(resp.status, status, "{what}: {:?}", resp.body);
+    assert!(!has_cors_headers(resp), "{what}: {:?}", resp.headers);
+    assert!(resp.header("vary").is_none(), "{what}: {:?}", resp.headers);
+}
+
+// source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+#[tokio::test]
+async fn actual_request_gets_cors_headers() {
+    let t = case("actual_request_gets_cors_headers").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"hello").await;
+    put_cors(&t, &bucket, vec![rule_a(&["GET", "HEAD", "PUT"])]).await;
+    let key = format!("/{bucket}/k");
+    let origin = [("origin", ORIGIN_A)];
+    let get = until_granted(&t, || with_origin(&t, Method::GET, &key, &origin, b"")).await;
+    let head = with_origin(&t, Method::HEAD, &key, &origin, b"").await;
+    let put_resp = with_origin(&t, Method::PUT, &format!("/{bucket}/k2"), &origin, b"x").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_actual_grant(&get, StatusCode::OK, "GET");
+    assert_eq!(&get.body[..], b"hello");
+    assert_actual_grant(&head, StatusCode::OK, "HEAD");
+    assert_actual_grant(&put_resp, StatusCode::OK, "PUT");
+    assert_ids(&get, "GET");
+}
+
+// source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+#[tokio::test]
+async fn no_cors_headers_without_a_match() {
+    let t = case("no_cors_headers_without_a_match").await;
+    let bucket = t.fresh_bucket().await;
+    let plain = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"hello").await;
+    put(&t, &bucket, "gone", b"x").await;
+    put(&t, &plain, "k", b"plain").await;
+    put_cors(&t, &bucket, vec![rule_a(&["GET", "HEAD", "PUT"])]).await;
+    let key = format!("/{bucket}/k");
+    until_granted(&t, || {
+        with_origin(&t, Method::GET, &key, &[("origin", ORIGIN_A)], b"")
+    })
+    .await;
+    let evil = with_origin(
+        &t,
+        Method::GET,
+        &key,
+        &[("origin", "https://evil.example")],
+        b"",
+    )
+    .await;
+    let delete = with_origin(
+        &t,
+        Method::DELETE,
+        &format!("/{bucket}/gone"),
+        &[("origin", ORIGIN_A)],
+        b"",
+    )
+    .await;
+    let no_origin = with_origin(&t, Method::GET, &key, &[], b"").await;
+    let no_config = with_origin(
+        &t,
+        Method::GET,
+        &format!("/{plain}/k"),
+        &[("origin", ORIGIN_A)],
+        b"",
+    )
+    .await;
+    t.destroy_bucket(&bucket).await;
+    t.destroy_bucket(&plain).await;
+
+    assert_no_grant(&evil, StatusCode::OK, "other origin");
+    assert_eq!(&evil.body[..], b"hello");
+    assert_no_grant(&delete, StatusCode::NO_CONTENT, "method not in the rule");
+    assert_no_grant(&no_origin, StatusCode::OK, "no Origin");
+    assert_no_grant(&no_config, StatusCode::OK, "no configuration");
+    assert_eq!(&no_config.body[..], b"plain");
+}
+
+// unverified: CORS headers accompany 403, 404 and 304 responses
+#[tokio::test]
+async fn cors_headers_on_errors_and_304() {
+    let t = case("cors_headers_on_errors_and_304").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"hello").await;
+    put_cors(&t, &bucket, vec![rule_a(&["GET", "HEAD", "PUT"])]).await;
+    let origin = [("origin", ORIGIN_A)];
+    let missing_key = format!("/{bucket}/missing");
+    let missing = until_granted(&t, || {
+        with_origin(&t, Method::GET, &missing_key, &origin, b"")
+    })
+    .await;
+    let mut anonymous = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k"))
+        .unsigned();
+    for (name, value) in origin {
+        anonymous = anonymous.header(name, value);
+    }
+    let anonymous = anonymous.send().await;
+    let key = format!("/{bucket}/k");
+    let etag = with_origin(&t, Method::HEAD, &key, &[], b"")
+        .await
+        .header("etag")
+        .expect("etag")
+        .to_owned();
+    let not_modified = with_origin(
+        &t,
+        Method::GET,
+        &key,
+        &[("origin", ORIGIN_A), ("if-none-match", &etag)],
+        b"",
+    )
+    .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_actual_grant(&missing, StatusCode::NOT_FOUND, "missing key");
+    assert_eq!(missing.error_code().as_deref(), Some("NoSuchKey"));
+    assert_actual_grant(&anonymous, StatusCode::FORBIDDEN, "unsigned");
+    assert_eq!(anonymous.error_code().as_deref(), Some("AccessDenied"));
+    assert_actual_grant(&not_modified, StatusCode::NOT_MODIFIED, "If-None-Match");
+}
+
+// source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+#[tokio::test]
+async fn actual_request_with_request_method_header() {
+    let t = case("actual_request_with_request_method_header").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"hello").await;
+    put_cors(&t, &bucket, vec![cors_rule(&[ORIGIN_A], &["GET"], &[])]).await;
+    let key = format!("/{bucket}/k");
+    until_granted(&t, || {
+        with_origin(&t, Method::GET, &key, &[("origin", ORIGIN_A)], b"")
+    })
+    .await;
+    let other_method = with_origin(
+        &t,
+        Method::GET,
+        &key,
+        &[
+            ("origin", ORIGIN_A),
+            ("access-control-request-method", "PUT"),
+        ],
+        b"",
+    )
+    .await;
+    let headers = with_origin(
+        &t,
+        Method::GET,
+        &key,
+        &[
+            ("origin", ORIGIN_A),
+            ("access-control-request-headers", "x-not-allowed"),
+        ],
+        b"",
+    )
+    .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_no_grant(
+        &other_method,
+        StatusCode::OK,
+        "Access-Control-Request-Method PUT",
+    );
+    assert_eq!(&other_method.body[..], b"hello");
+    assert_no_grant(&headers, StatusCode::OK, "Access-Control-Request-Headers");
+}
+
+// source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+#[tokio::test]
+async fn anonymous_public_read_gets_cors_headers() {
+    let t = case("anonymous_public_read_gets_cors_headers").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    let document = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::{bucket}/*"}}]}}"#
+    );
+    let policy = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}?policy"))
+        .body(document)
+        .send()
+        .await;
+    assert_eq!(policy.status, StatusCode::NO_CONTENT, "{:?}", policy.body);
+    put(&t, &bucket, "k", b"public").await;
+    put_cors(&t, &bucket, vec![rule_a(&["GET", "HEAD", "PUT"])]).await;
+    let key = format!("/{bucket}/k");
+    let send = |method: Method, origin: Option<&'static str>| {
+        let mut req = t.raw().request(method, &key).unsigned();
+        if let Some(origin) = origin {
+            req = req.header("origin", origin);
+        }
+        req.send()
+    };
+    let get = until_granted(&t, || send(Method::GET, Some(ORIGIN_A))).await;
+    let head = send(Method::HEAD, Some(ORIGIN_A)).await;
+    let no_origin = send(Method::GET, None).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_actual_grant(&get, StatusCode::OK, "anonymous GET");
+    assert_eq!(&get.body[..], b"public");
+    assert_actual_grant(&head, StatusCode::OK, "anonymous HEAD");
+    assert_no_grant(&no_origin, StatusCode::OK, "anonymous GET without Origin");
 }

@@ -1,5 +1,6 @@
 //! Bucket CORS: the stored model, PutBucketCors validation, the rule matcher shared by preflight
-//! and actual requests, and the preflight answer (one configuration read).
+//! and actual requests, the preflight answer and the grant of an actual request (one
+//! configuration read each).
 
 use http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
@@ -7,7 +8,7 @@ use http::header::{
     ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD, CONTENT_LENGTH, HeaderName,
     ORIGIN, VARY,
 };
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use mucket_store::{Store, StoreError};
 use s3s::dto::{CORSConfiguration, CORSRule};
 use s3s::{Body, S3Result, s3_error};
@@ -333,6 +334,69 @@ pub async fn preflight(
         Some(grant) => Preflight::Allowed(grant),
         None => forbidden(NOT_ALLOWED, shown_method, resource_type),
     }
+}
+
+/// A cross-origin request that names a bucket, remembered so its response can carry the grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorsProbe {
+    pub bucket: String,
+    pub origin: String,
+    pub method: String,
+    pub request_headers: Option<String>,
+}
+
+/// `None` without a target or without a non-empty visible-ASCII `Origin`, so a request without
+/// `Origin` costs no store read. The method is `Access-Control-Request-Method` when present, else
+/// the request's; an opaque `Access-Control-Request-Method` or `-Headers` matches nothing.
+pub fn probe(
+    target: Option<&RequestTarget>,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Option<CorsProbe> {
+    let origin = visible(headers.get(ORIGIN)).filter(|o| !o.is_empty())?;
+    let target = target?;
+    let request_method = headers.get(ACCESS_CONTROL_REQUEST_METHOD);
+    let method = match request_method.filter(|m| !m.is_empty()) {
+        None => method.as_str(),
+        Some(_) => visible(request_method)?,
+    };
+    let request_headers = headers.get(ACCESS_CONTROL_REQUEST_HEADERS);
+    let request_headers = match request_headers {
+        None => None,
+        Some(_) => Some(visible(request_headers)?.to_owned()),
+    };
+    Some(CorsProbe {
+        bucket: target.bucket.clone(),
+        origin: origin.to_owned(),
+        method: method.to_owned(),
+        request_headers,
+    })
+}
+
+/// One `Store::bucket_cors` read. A missing bucket, no configuration, an unparseable document
+/// (logged at debug) and a store error (logged) give no grant.
+pub async fn grant_for(store: &Store, probe: &CorsProbe) -> Option<CorsGrant> {
+    let stored = match store.bucket_cors(&probe.bucket).await {
+        Ok(stored) => stored?,
+        Err(StoreError::NoSuchBucket) => return None,
+        Err(error) => {
+            tracing::error!(bucket = %probe.bucket, %error, "reading bucket cors for a response");
+            return None;
+        }
+    };
+    let config = CorsConfig::from_json(&stored)
+        .inspect_err(|error| {
+            tracing::debug!(bucket = %probe.bucket, %error, "stored bucket cors does not parse");
+        })
+        .ok()?;
+    evaluate(
+        &config,
+        &CorsRequest {
+            origin: &probe.origin,
+            method: &probe.method,
+            request_headers: probe.request_headers.as_deref(),
+        },
+    )
 }
 
 pub fn preflight_response(answer: &Preflight) -> http::Response<Body> {
@@ -1198,6 +1262,87 @@ mod tests {
                 r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>BadRequest</Code>"#,
                 "<Message>m</Message></Error>"
             )
+        );
+    }
+
+    #[test]
+    fn probe_rules() {
+        let target = object("b", "k");
+        let origin = ("origin", "https://a.example");
+        assert_eq!(probe(Some(&target), &Method::GET, &hdr(&[])), None);
+        assert_eq!(probe(None, &Method::GET, &hdr(&[origin])), None);
+        assert_eq!(
+            probe(Some(&target), &Method::GET, &hdr(&[("origin", "")])),
+            None
+        );
+        let mut opaque = HeaderMap::new();
+        opaque.insert(ORIGIN, HeaderValue::from_bytes(b"https://\xff").unwrap());
+        assert_eq!(probe(Some(&target), &Method::GET, &opaque), None);
+        assert_eq!(
+            probe(Some(&target), &Method::GET, &hdr(&[origin])),
+            Some(CorsProbe {
+                bucket: "b".to_owned(),
+                origin: "https://a.example".to_owned(),
+                method: "GET".to_owned(),
+                request_headers: None,
+            })
+        );
+        assert_eq!(
+            probe(
+                Some(&bucket_url("b")),
+                &Method::HEAD,
+                &hdr(&[origin, ("access-control-request-method", "PUT")])
+            )
+            .map(|p| p.method),
+            Some("PUT".to_owned())
+        );
+        assert_eq!(
+            probe(
+                Some(&target),
+                &Method::GET,
+                &hdr(&[origin, ("access-control-request-method", "")])
+            )
+            .map(|p| p.method),
+            Some("GET".to_owned())
+        );
+        assert_eq!(
+            probe(
+                Some(&target),
+                &Method::GET,
+                &hdr(&[origin, ("access-control-request-headers", "X-Amz-Date")])
+            )
+            .and_then(|p| p.request_headers),
+            Some("X-Amz-Date".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_for_is_silent_on_errors() {
+        let (store, _dir) = cors_store().await;
+        let ask = |bucket: &str, method: &str, request_headers: Option<&str>| CorsProbe {
+            bucket: bucket.to_owned(),
+            origin: "https://a.example".to_owned(),
+            method: method.to_owned(),
+            request_headers: request_headers.map(str::to_owned),
+        };
+        assert_eq!(grant_for(&store, &ask("nope", "GET", None)).await, None);
+        assert_eq!(grant_for(&store, &ask("plain", "GET", None)).await, None);
+        assert_eq!(grant_for(&store, &ask("broken", "GET", None)).await, None);
+        assert_eq!(grant_for(&store, &ask("b", "DELETE", None)).await, None);
+        assert_eq!(
+            grant_for(&store, &ask("b", "GET", Some("x-other"))).await,
+            None
+        );
+        assert_eq!(
+            grant_for(&store, &ask("b", "GET", None)).await,
+            Some(CorsGrant {
+                allow_origin: "https://a.example".to_owned(),
+                allow_credentials: true,
+                allow_methods: "GET, PUT".to_owned(),
+                allow_headers: None,
+                expose_headers: None,
+                max_age: None,
+            })
         );
     }
 

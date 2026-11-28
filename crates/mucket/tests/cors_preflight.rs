@@ -171,3 +171,68 @@ async fn preflight_leaves_the_health_endpoint_alone() {
     assert_eq!(resp.status_line, "HTTP/1.1 400 Bad Request");
     assert_ids(&resp);
 }
+
+async fn send_raw(addr: SocketAddr, head: &[u8]) -> common::Response {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(head).await.unwrap();
+    stream.write_all(b"\r\n\r\n").await.unwrap();
+    common::read_response(&mut stream, Duration::from_secs(2)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actual_request_headers_follow_the_target() {
+    let (addr, _data_dir) = start().await;
+    let port = addr.port();
+    let host = format!("127.0.0.1:{port}");
+
+    let vhost = send_raw(
+        addr,
+        format!("GET /k HTTP/1.1\r\nHost: {BUCKET}.{DOMAIN}:{port}\r\nOrigin: https://a.example")
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        vhost.status_line, "HTTP/1.1 403 Forbidden",
+        "{}",
+        vhost.head
+    );
+    assert_eq!(
+        vhost.header("access-control-allow-origin"),
+        Some("https://a.example")
+    );
+    assert_ids(&vhost);
+
+    let iam = send_raw(
+        addr,
+        format!(
+            "GET /cors-bucket HTTP/1.1\r\nHost: {host}\r\nOrigin: https://a.example\r\n\
+             Authorization: AWS4-HMAC-SHA256 Credential=UNKNOWNKEY/20260101/us-east-1/iam/aws4_request, \
+             SignedHeaders=host, Signature=0000000000000000000000000000000000000000000000000000000000000000"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(iam.header("x-amzn-requestid").is_some(), "{}", iam.head);
+    assert!(
+        iam.header("access-control-allow-origin").is_none(),
+        "{}",
+        iam.head
+    );
+
+    let mut opaque =
+        format!("GET /cors-bucket/k HTTP/1.1\r\nHost: {host}\r\nOrigin: https://a.example")
+            .into_bytes();
+    opaque.push(0xff);
+    let opaque = send_raw(addr, &opaque).await;
+    assert_eq!(
+        opaque.status_line, "HTTP/1.1 403 Forbidden",
+        "{}",
+        opaque.head
+    );
+    assert!(
+        opaque.header("access-control-allow-origin").is_none(),
+        "{}",
+        opaque.head
+    );
+    assert!(opaque.header("vary").is_none(), "{}", opaque.head);
+}

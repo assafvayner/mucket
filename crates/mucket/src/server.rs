@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, TRANSFER_ENCODING};
+use http::header::{
+    CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ORIGIN, TRANSFER_ENCODING,
+};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body::Body as _;
 use hyper::body::Incoming;
@@ -22,7 +24,7 @@ use mucket_iam::query::{
 use mucket_iam::route::QueryRoute;
 use mucket_iam::{Auth, Identities, PeerInfo};
 use mucket_s3::addressing::request_target;
-use mucket_s3::cors::{preflight, preflight_response};
+use mucket_s3::cors::{grant_for, preflight, preflight_response, probe};
 use mucket_s3::{Access, BodyDigestSlot, BodyHasher, MucketS3, S3Settings, StatusOverride};
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
@@ -431,6 +433,12 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         let s3 = self.s3.clone();
         let store = self.store.clone();
         let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers());
+        let cors_probe = (!is_preflight && query.is_none() && req.headers().contains_key(ORIGIN))
+            .then(|| {
+                let target = request_target(vh_bucket.as_deref(), req.uri().path());
+                probe(target.as_ref(), req.method(), req.headers())
+            })
+            .flatten();
         Box::pin(async move {
             let started = Instant::now();
             let result = async {
@@ -468,6 +476,11 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
                     None => stamp_error_body(&method, resp, &request_id, &id_2).await?,
                 };
                 mark_partial_head(&method, &mut resp);
+                if let Some(cors_probe) = &cors_probe
+                    && let Some(grant) = grant_for(&store, cors_probe).await
+                {
+                    grant.write(resp.headers_mut(), false);
+                }
                 let headers = resp.headers_mut();
                 headers.insert("x-amz-request-id", header_value(request_id.clone()));
                 headers.insert("x-amz-id-2", header_value(id_2));
