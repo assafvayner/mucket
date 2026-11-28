@@ -17,7 +17,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt as _};
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, StatusCode};
-use s3s::dto::{ObjectCannedACL, ServerSideEncryption};
+use s3s::dto::ServerSideEncryption;
 use s3s::{S3Error, S3ErrorCode};
 use s3s_multipart::{
     Boundary, Error as MultipartError, Multipart, Part, parse_content_disposition,
@@ -361,9 +361,11 @@ pub(crate) enum FieldClass {
     Undocumented,
 }
 
-/// Fields of the "Fields" table besides `x-amz-meta-*`, the supported checksum values and the
-/// value-checked `acl`, `x-amz-server-side-encryption` and `x-amz-checksum-algorithm`.
-const HANDLED_FIELDS: [&str; 21] = [
+/// Fields of the "Fields" table besides `x-amz-meta-*`, `x-amz-grant-*`, the supported checksum
+/// values and the value-checked `x-amz-server-side-encryption` and `x-amz-checksum-algorithm`.
+/// `acl` and the grants are decided by the object-write ACL rule after authorization.
+const HANDLED_FIELDS: [&str; 22] = [
+    "acl",
     "key",
     "policy",
     "x-amz-algorithm",
@@ -390,18 +392,16 @@ const HANDLED_FIELDS: [&str; 21] = [
 /// Documented by S3, not implemented by Mucket (`501`): the SigV2 fields and conditional writes.
 pub(crate) const UNSUPPORTED_FIELDS: [&str; 4] =
     ["awsaccesskeyid", "signature", "if-match", "if-none-match"];
-/// SSE-KMS / SSE-C, grants, object lock, and every checksum field other than the supported ones.
-pub(crate) const UNSUPPORTED_FIELD_PREFIXES: [&str; 4] = [
+/// SSE-KMS / SSE-C, object lock, and every checksum field other than the supported ones.
+pub(crate) const UNSUPPORTED_FIELD_PREFIXES: [&str; 3] = [
     "x-amz-server-side-encryption-",
-    "x-amz-grant-",
     "x-amz-object-lock-",
     "x-amz-checksum-",
 ];
 
-/// `name` is lowercase. Value-dependent: `x-amz-server-side-encryption` other than `AES256`, `acl`
-/// other than `private` / `bucket-owner-full-control`, and `x-amz-checksum-algorithm` naming an
-/// algorithm Mucket lacks are `Unsupported`; an unknown algorithm name is left to put_object's
-/// own `400`.
+/// `name` is lowercase. Value-dependent: `x-amz-server-side-encryption` other than `AES256` and
+/// `x-amz-checksum-algorithm` naming an algorithm Mucket lacks are `Unsupported`; an unknown
+/// algorithm name is left to put_object's own `400`.
 pub(crate) fn classify_field(name: &str, value: &str) -> FieldClass {
     let supported = |yes: bool| {
         if yes {
@@ -412,10 +412,6 @@ pub(crate) fn classify_field(name: &str, value: &str) -> FieldClass {
     };
     match name {
         "x-amz-server-side-encryption" => supported(value == ServerSideEncryption::AES256),
-        "acl" => supported(
-            value == ObjectCannedACL::PRIVATE
-                || value == ObjectCannedACL::BUCKET_OWNER_FULL_CONTROL,
-        ),
         "x-amz-checksum-algorithm" => supported(!matches!(
             checksum::requested_algorithm(value),
             Err(e) if *e.code() == S3ErrorCode::NotImplemented
@@ -423,6 +419,7 @@ pub(crate) fn classify_field(name: &str, value: &str) -> FieldClass {
         _ if name.starts_with("x-ignore-") => FieldClass::Ignored,
         _ if HANDLED_FIELDS.contains(&name)
             || name.starts_with("x-amz-meta-")
+            || name.starts_with("x-amz-grant-")
             || checksum::Algo::ALL.iter().any(|a| a.header_name() == name) =>
         {
             FieldClass::Handled
@@ -1201,7 +1198,7 @@ mod tests {
             ("x-amz-server-side-encryption", "aws:kms:dsse", Unsupported),
             ("acl", "private", Handled),
             ("acl", "bucket-owner-full-control", Handled),
-            ("acl", "public-read", Unsupported),
+            ("acl", "public-read", Handled),
             ("tagging", "<Tagging/>", Handled),
             ("x-amz-checksum-algorithm", "CRC32", Handled),
             ("x-amz-checksum-algorithm", "crc64nvme", Handled),
@@ -1242,7 +1239,7 @@ mod tests {
                 "m",
                 Unsupported,
             ),
-            ("x-amz-grant-read", "id=x", Unsupported),
+            ("x-amz-grant-read", "id=x", Handled),
             ("x-amz-object-lock-mode", "GOVERNANCE", Unsupported),
             ("if-match", "\"e\"", Unsupported),
             ("if-none-match", "*", Unsupported),
@@ -1251,7 +1248,6 @@ mod tests {
             ("x-ignore-note", "n", Ignored),
             ("x-ignore-", "n", Ignored),
             // unverified: a repeated field is classified by its joined value.
-            ("acl", "private,private", Unsupported),
             ("x-amz-server-side-encryption", "AES256,AES256", Unsupported),
             ("submit", "Upload", Undocumented),
             ("frobnicate", "1", Undocumented),

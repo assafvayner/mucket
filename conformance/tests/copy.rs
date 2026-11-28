@@ -761,7 +761,6 @@ async fn copy_unsupported_inputs_are_501() {
             None,
             one("x-amz-object-lock-legal-hold", "ON"),
         ),
-        ("x-amz-acl", None, one("x-amz-acl", "public-read")),
         ("If-Match", None, one("If-Match", "\"0123\"")),
         ("If-None-Match", None, one("If-None-Match", "*")),
         (
@@ -784,18 +783,6 @@ async fn copy_unsupported_inputs_are_501() {
         None,
         one("x-amz-server-side-encryption", "aws:kms:dsse"),
     ));
-    for grant in [
-        "x-amz-grant-full-control",
-        "x-amz-grant-read",
-        "x-amz-grant-read-acp",
-        "x-amz-grant-write-acp",
-    ] {
-        cases.push((
-            grant.to_owned(),
-            None,
-            one(grant, "id=\"0123456789abcdef\""),
-        ));
-    }
     for algorithm in ["MD5", "SHA512", "XXHASH64", "XXHASH3", "XXHASH128"] {
         cases.push((
             format!("checksum algorithm {algorithm}"),

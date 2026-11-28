@@ -106,6 +106,12 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         Scope::Bucket,
         &["s3:PutBucketPublicAccessBlock"],
     ),
+    row(
+        "GetBucketAccelerateConfiguration",
+        Scope::Bucket,
+        &["s3:GetAccelerateConfiguration"],
+    ),
+    row("GetBucketAcl", Scope::Bucket, &["s3:GetBucketAcl"]),
     row("GetBucketCors", Scope::Bucket, &["s3:GetBucketCORS"]),
     row(
         "GetBucketEncryption",
@@ -113,15 +119,41 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         &["s3:GetEncryptionConfiguration"],
     ),
     row(
+        "GetBucketLifecycleConfiguration",
+        Scope::Bucket,
+        &["s3:GetLifecycleConfiguration"],
+    ),
+    row(
         "GetBucketLocation",
         Scope::Bucket,
         &["s3:GetBucketLocation"],
+    ),
+    row("GetBucketLogging", Scope::Bucket, &["s3:GetBucketLogging"]),
+    row(
+        "GetBucketNotificationConfiguration",
+        Scope::Bucket,
+        &["s3:GetBucketNotification"],
+    ),
+    row(
+        "GetBucketOwnershipControls",
+        Scope::Bucket,
+        &["s3:GetBucketOwnershipControls"],
     ),
     row("GetBucketPolicy", Scope::Bucket, &["s3:GetBucketPolicy"]),
     row(
         "GetBucketPolicyStatus",
         Scope::Bucket,
         &["s3:GetBucketPolicyStatus"],
+    ),
+    row(
+        "GetBucketReplication",
+        Scope::Bucket,
+        &["s3:GetReplicationConfiguration"],
+    ),
+    row(
+        "GetBucketRequestPayment",
+        Scope::Bucket,
+        &["s3:GetBucketRequestPayment"],
     ),
     row("GetBucketTagging", Scope::Bucket, &["s3:GetBucketTagging"]),
     row(
@@ -132,9 +164,19 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     row("GetBucketWebsite", Scope::Bucket, &["s3:GetBucketWebsite"]),
     versioned("GetObject", &["s3:GetObject"], &["s3:GetObjectVersion"]),
     versioned(
+        "GetObjectAcl",
+        &["s3:GetObjectAcl"],
+        &["s3:GetObjectVersionAcl"],
+    ),
+    versioned(
         "GetObjectAttributes",
         &["s3:GetObject", "s3:GetObjectAttributes"],
         &["s3:GetObjectVersion", "s3:GetObjectVersionAttributes"],
+    ),
+    row(
+        "GetObjectLockConfiguration",
+        Scope::Bucket,
+        &["s3:GetBucketObjectLockConfiguration"],
     ),
     versioned(
         "GetObjectTagging",
@@ -166,6 +208,7 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     row("ListObjectsV2", Scope::Bucket, &["s3:ListBucket"]),
     row("ListParts", Scope::Object, &["s3:ListMultipartUploadParts"]),
     tagged("PostObject"),
+    row("PutBucketAcl", Scope::Bucket, &["s3:PutBucketAcl"]),
     row("PutBucketCors", Scope::Bucket, &["s3:PutBucketCORS"]),
     row(
         "PutBucketEncryption",
@@ -181,6 +224,11 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     ),
     row("PutBucketWebsite", Scope::Bucket, &["s3:PutBucketWebsite"]),
     tagged("PutObject"),
+    versioned(
+        "PutObjectAcl",
+        &["s3:PutObjectAcl"],
+        &["s3:PutObjectVersionAcl"],
+    ),
     versioned(
         "PutObjectTagging",
         &["s3:PutObjectTagging"],
@@ -470,6 +518,13 @@ mod tests {
                 &["s3:PutBucketPublicAccessBlock"],
                 &[],
             ),
+            (
+                "GetBucketAccelerateConfiguration",
+                Bucket,
+                &["s3:GetAccelerateConfiguration"],
+                &[],
+            ),
+            ("GetBucketAcl", Bucket, &["s3:GetBucketAcl"], &[]),
             ("GetBucketCors", Bucket, &["s3:GetBucketCORS"], &[]),
             (
                 "GetBucketEncryption",
@@ -477,12 +532,43 @@ mod tests {
                 &["s3:GetEncryptionConfiguration"],
                 &[],
             ),
+            (
+                "GetBucketLifecycleConfiguration",
+                Bucket,
+                &["s3:GetLifecycleConfiguration"],
+                &[],
+            ),
             ("GetBucketLocation", Bucket, &["s3:GetBucketLocation"], &[]),
+            ("GetBucketLogging", Bucket, &["s3:GetBucketLogging"], &[]),
+            (
+                "GetBucketNotificationConfiguration",
+                Bucket,
+                &["s3:GetBucketNotification"],
+                &[],
+            ),
+            (
+                "GetBucketOwnershipControls",
+                Bucket,
+                &["s3:GetBucketOwnershipControls"],
+                &[],
+            ),
             ("GetBucketPolicy", Bucket, &["s3:GetBucketPolicy"], &[]),
             (
                 "GetBucketPolicyStatus",
                 Bucket,
                 &["s3:GetBucketPolicyStatus"],
+                &[],
+            ),
+            (
+                "GetBucketReplication",
+                Bucket,
+                &["s3:GetReplicationConfiguration"],
+                &[],
+            ),
+            (
+                "GetBucketRequestPayment",
+                Bucket,
+                &["s3:GetBucketRequestPayment"],
                 &[],
             ),
             ("GetBucketTagging", Bucket, &["s3:GetBucketTagging"], &[]),
@@ -495,10 +581,22 @@ mod tests {
             ("GetBucketWebsite", Bucket, &["s3:GetBucketWebsite"], &[]),
             ("GetObject", Object, OBJ_GET, OBJ_GET_V),
             (
+                "GetObjectAcl",
+                Object,
+                &["s3:GetObjectAcl"],
+                &["s3:GetObjectVersionAcl"],
+            ),
+            (
                 "GetObjectAttributes",
                 Object,
                 &["s3:GetObject", "s3:GetObjectAttributes"],
                 &["s3:GetObjectVersion", "s3:GetObjectVersionAttributes"],
+            ),
+            (
+                "GetObjectLockConfiguration",
+                Bucket,
+                &["s3:GetBucketObjectLockConfiguration"],
+                &[],
             ),
             (
                 "GetObjectTagging",
@@ -531,6 +629,7 @@ mod tests {
             ("ListObjectsV2", Bucket, &["s3:ListBucket"], &[]),
             ("ListParts", Object, &["s3:ListMultipartUploadParts"], &[]),
             ("PostObject", Object, PUT, &[]),
+            ("PutBucketAcl", Bucket, &["s3:PutBucketAcl"], &[]),
             ("PutBucketCors", Bucket, &["s3:PutBucketCORS"], &[]),
             (
                 "PutBucketEncryption",
@@ -548,6 +647,12 @@ mod tests {
             ),
             ("PutBucketWebsite", Bucket, &["s3:PutBucketWebsite"], &[]),
             ("PutObject", Object, PUT, &[]),
+            (
+                "PutObjectAcl",
+                Object,
+                &["s3:PutObjectAcl"],
+                &["s3:PutObjectVersionAcl"],
+            ),
             (
                 "PutObjectTagging",
                 Object,
@@ -603,6 +708,12 @@ mod tests {
             ["s3:PutBucketTagging"]
         );
         assert!(request_actions(rule("DeleteObjects").unwrap(), true, true).is_empty());
+        let acl = rule("GetObjectAcl").unwrap();
+        assert_eq!(request_actions(acl, false, false), ["s3:GetObjectAcl"]);
+        assert_eq!(
+            request_actions(acl, true, false),
+            ["s3:GetObjectVersionAcl"]
+        );
     }
 
     #[test]

@@ -446,9 +446,12 @@ fn replaces_tags(headers: &HeaderMap) -> bool {
 pub(crate) fn body_cap(op: &str) -> Option<u64> {
     match op {
         "PutBucketPolicy" => Some(20_480),
-        "PutPublicAccessBlock" | "PutBucketVersioning" | "PutBucketEncryption" | "CreateBucket" => {
-            Some(4_096)
-        }
+        "PutPublicAccessBlock"
+        | "PutBucketVersioning"
+        | "PutBucketEncryption"
+        | "PutBucketAcl"
+        | "PutObjectAcl"
+        | "CreateBucket" => Some(4_096),
         "PutObjectTagging" => Some(16_384),
         "PutBucketTagging" | "PutBucketCors" => Some(65_536),
         "PutBucketWebsite" => Some(131_072),
@@ -722,23 +725,23 @@ mod tests {
             code(f.at("NoSuchOp", &path("b", None), None, "/b").await),
             Some(S3ErrorCode::InternalError)
         );
-        let lifecycle = path("b", None);
+        let inventory = path("b", None);
         assert!(denied(
             f.at(
-                "GetBucketLifecycleConfiguration",
-                &lifecycle,
+                "ListBucketInventoryConfigurations",
+                &inventory,
                 None,
-                "/b?lifecycle"
+                "/b?inventory"
             )
             .await
         ));
         assert_eq!(
             code(
                 f.at(
-                    "GetBucketLifecycleConfiguration",
-                    &lifecycle,
+                    "ListBucketInventoryConfigurations",
+                    &inventory,
                     Some(&r),
-                    "/b?lifecycle"
+                    "/b?inventory"
                 )
                 .await
             ),
@@ -1462,6 +1465,8 @@ mod tests {
         assert_eq!(body_cap("PutBucketWebsite"), Some(131_072));
         assert_eq!(body_cap("PutPublicAccessBlock"), Some(4_096));
         assert_eq!(body_cap("PutBucketEncryption"), Some(4_096));
+        assert_eq!(body_cap("PutBucketAcl"), Some(4_096));
+        assert_eq!(body_cap("PutObjectAcl"), Some(4_096));
         assert_eq!(body_cap("PutObjectTagging"), Some(16_384));
         assert_eq!(body_cap("DeleteObjects"), Some(8 * 1024 * 1024));
         assert_eq!(body_cap("PutObject"), None);

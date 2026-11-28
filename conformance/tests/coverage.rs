@@ -4,13 +4,13 @@ use conformance::deviations;
 use mucket_s3::{OP_TABLE, Support};
 
 #[test]
-fn every_implemented_operation_has_a_case() {
+fn every_supported_operation_has_a_case() {
     let covered: BTreeSet<String> = conformance::cases()
         .values()
         .flat_map(|c| c.ops.clone())
         .collect();
     for (op, s) in OP_TABLE {
-        if *s == Support::Implemented {
+        if matches!(s, Support::Implemented | Support::Stubbed) {
             assert!(covered.contains(*op), "{op} has no conformance case");
         }
     }

@@ -2,13 +2,15 @@ use http::HeaderMap;
 use s3s::dto::{
     AbortMultipartUploadInput, AnnotationDirective, CompleteMultipartUploadInput, CopyObjectInput,
     CopySource, CreateMultipartUploadInput, DeleteObjectInput, DeleteObjectsInput,
-    GetObjectAttributesInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
-    ListMultipartUploadsInput, ListObjectVersionsInput, ListObjectsInput, ListObjectsV2Input,
-    ListPartsInput, ObjectCannedACL, PutBucketPolicyInput, PutBucketVersioningInput,
-    PutObjectInput, PutObjectTaggingInput, ServerSideEncryption, UploadPartCopyInput,
-    UploadPartInput,
+    GetBucketAccelerateConfigurationInput, GetObjectAclInput, GetObjectAttributesInput,
+    GetObjectInput, GetObjectTaggingInput, HeadObjectInput, ListMultipartUploadsInput,
+    ListObjectVersionsInput, ListObjectsInput, ListObjectsV2Input, ListPartsInput,
+    PutBucketPolicyInput, PutBucketVersioningInput, PutObjectAclInput, PutObjectInput,
+    PutObjectTaggingInput, ServerSideEncryption, UploadPartCopyInput, UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
+
+use crate::acl::check_object_write_acl;
 
 fn reject(present: bool, header: &str) -> S3Result<()> {
     if present {
@@ -42,20 +44,13 @@ pub fn check_unsigned_streaming(headers: &HeaderMap) -> S3Result<()> {
 macro_rules! check_object_write_input {
     ($input:expr) => {{
         let input = $input;
-        reject(
-            input.acl.as_ref().is_some_and(|a| {
-                a.as_str() != ObjectCannedACL::PRIVATE
-                    && a.as_str() != ObjectCannedACL::BUCKET_OWNER_FULL_CONTROL
-            }),
-            "x-amz-acl",
+        check_object_write_acl(
+            input.acl.as_ref(),
+            input.grant_full_control.is_some()
+                || input.grant_read.is_some()
+                || input.grant_read_acp.is_some()
+                || input.grant_write_acp.is_some(),
         )?;
-        reject(
-            input.grant_full_control.is_some(),
-            "x-amz-grant-full-control",
-        )?;
-        reject(input.grant_read.is_some(), "x-amz-grant-read")?;
-        reject(input.grant_read_acp.is_some(), "x-amz-grant-read-acp")?;
-        reject(input.grant_write_acp.is_some(), "x-amz-grant-write-acp")?;
         reject(
             input
                 .server_side_encryption
@@ -325,4 +320,18 @@ pub fn check_put_bucket_policy(input: &PutBucketPolicyInput) -> S3Result<()> {
         input.confirm_remove_self_bucket_access.is_some(),
         "x-amz-confirm-remove-self-bucket-access",
     )
+}
+
+pub fn check_get_object_acl(input: &GetObjectAclInput) -> S3Result<()> {
+    reject(input.request_payer.is_some(), "x-amz-request-payer")
+}
+
+pub fn check_get_bucket_accelerate_configuration(
+    input: &GetBucketAccelerateConfigurationInput,
+) -> S3Result<()> {
+    reject(input.request_payer.is_some(), "x-amz-request-payer")
+}
+
+pub fn check_put_object_acl(input: &PutObjectAclInput) -> S3Result<()> {
+    reject(input.request_payer.is_some(), "x-amz-request-payer")
 }

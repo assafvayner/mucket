@@ -29,12 +29,12 @@ ops = ["ListBuckets"]
 verified = false
 
 [unsupported_operation_is_501]
-ops = ["GetBucketLifecycleConfiguration"]
+ops = ["ListBucketInventoryConfigurations"]
 verified = false
 deviation = "unsupported-operations: Mucket answers 501 NotImplemented for operations it does not implement"
 
 [unsigned_unsupported_operation_is_denied]
-ops = ["GetBucketLifecycleConfiguration"]
+ops = ["ListBucketInventoryConfigurations"]
 verified = false
 
 [request_ids_are_present_and_consistent]
@@ -92,7 +92,7 @@ verified = false
 [create_bucket_unsupported_inputs_are_501]
 ops = ["CreateBucket"]
 verified = false
-deviation = "create-bucket-unsupported-inputs: Mucket answers 501 NotImplemented for CreateBucket with a non-private ACL or any grant header, x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them"
+deviation = "create-bucket-unsupported-inputs: Mucket answers 501 NotImplemented for CreateBucket with x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them"
 
 # unverified: canonical-id shape; AWS's value is not derived from the account id
 [owner_id_is_stable_and_canonical]
@@ -150,7 +150,7 @@ verified = false
 [unsupported_headers_are_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
 [sse_s3_is_reported]
 ops = ["PutObject", "GetObject", "HeadObject"]
@@ -645,7 +645,7 @@ verified = false
 [multipart_unsupported_inputs_are_501]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload", "ListMultipartUploads"]
 verified = false
-deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock, non-private ACL and grant and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer; AWS applies them"
+deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer; AWS applies them"
 
 [complete_and_read_back]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject", "ListObjectsV2", "ListParts"]
@@ -804,7 +804,7 @@ verified = false
 [get_and_head_unsupported_inputs_are_501]
 ops = ["GetObject", "HeadObject"]
 verified = false
-deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
+deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
 [attributes_of_single_part_object]
 ops = ["PutObject", "GetObjectAttributes"]
@@ -937,7 +937,7 @@ verified = false
 [copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
-deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C, copy-source SSE-C and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C, copy-source SSE-C and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 [copy_from_archive_class_is_invalid_object_state]
@@ -984,7 +984,7 @@ verified = false
 [upload_part_copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
 verified = false
-deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C, copy-source SSE-C and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
+deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C, copy-source SSE-C and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # unverified: a whole-object copy of a zero-byte source is a zero-byte part (the ETag of empty content) that can be the only part of a Complete; re-copying a part number replaces the part (one part listed with the new ETag) and the replaced blob is removed
 [upload_part_copy_empty_source_and_replacement]
@@ -1559,7 +1559,7 @@ verified = false
 
 # unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps; DeleteObjects 8 MiB by controller ruling)
 [oversized_xml_bodies_are_refused]
-ops = ["PutBucketTagging", "PutObjectTagging", "PutPublicAccessBlock", "PutBucketVersioning", "DeleteObjects", "CreateBucket", "HeadBucket"]
+ops = ["PutBucketTagging", "PutObjectTagging", "PutPublicAccessBlock", "PutBucketVersioning", "PutBucketAcl", "PutObjectAcl", "DeleteObjects", "CreateBucket", "HeadBucket", "ListBuckets"]
 verified = false
 
 # unverified: an IAM user without policies is denied every S3 operation, ListBuckets included
@@ -1850,12 +1850,12 @@ verified = false
 [cors_error_has_bucket_name]
 ops = ["GetBucketCors", "GetBucketWebsite"]
 verified = false
-deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration and NoSuchWebsiteConfiguration error bodies carry no BucketName element; AWS includes the bucket name"
+deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
 
 [cors_error_has_bucket_name_current_behavior]
 ops = ["GetBucketCors", "GetBucketWebsite"]
 verified = false
-deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration and NoSuchWebsiteConfiguration error bodies carry no BucketName element; AWS includes the bucket name"
+deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
 [preflight_allowed]
@@ -2029,7 +2029,7 @@ verified = false
 [post_unsupported_fields_are_501]
 ops = ["PostObject", "HeadObject"]
 verified = false
-deviation = "post-unsupported-fields: Mucket answers 501 NotImplemented for a POST form that carries an SSE-KMS or SSE-C field, an x-amz-server-side-encryption other than AES256, an acl other than private or bucket-owner-full-control, an x-amz-grant-* or x-amz-object-lock-* field, an x-amz-checksum-* field other than those of CRC32, CRC32C, CRC64NVME, SHA1 and SHA256 or an x-amz-checksum-algorithm naming another algorithm S3 supports, If-Match or If-None-Match, or the Signature Version 2 fields AWSAccessKeyId and signature; AWS applies them"
+deviation = "post-unsupported-fields: Mucket answers 501 NotImplemented for a POST form that carries an SSE-KMS or SSE-C field, an x-amz-server-side-encryption other than AES256, an x-amz-object-lock-* field, an x-amz-checksum-* field other than those of CRC32, CRC32C, CRC64NVME, SHA1 and SHA256 or an x-amz-checksum-algorithm naming another algorithm S3 supports, If-Match or If-None-Match, or the Signature Version 2 fields AWSAccessKeyId and signature; AWS applies them"
 
 # unverified: a POST Object response, success or error, gets the CORS headers of a matching rule
 [post_response_gets_cors_headers]
@@ -2278,4 +2278,116 @@ verified = false
 # unverified: a PutBucketEncryption body over 4,096 bytes is refused before it is read and stores nothing (plan cap)
 [oversized_encryption_body_stores_nothing]
 ops = ["PutBucketEncryption", "GetBucketEncryption"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketAcl.html
+[fresh_bucket_acl_is_owner_full_control]
+ops = ["GetBucketAcl", "ListBuckets"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketAcl.html
+# unverified: GetObjectAcl reads the object as HeadObject does (404 NoSuchKey, version ids; another key's version id is 404 NoSuchVersion)
+[object_acl_is_owner_full_control]
+ops = ["GetObjectAcl", "PutObject", "PutBucketVersioning"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketOwnershipControls.html
+[fresh_bucket_ownership_controls_are_bucket_owner_enforced]
+ops = ["GetBucketOwnershipControls"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketLifecycleConfiguration.html
+[fresh_bucket_has_no_lifecycle]
+ops = ["GetBucketLifecycleConfiguration"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+[fresh_bucket_has_no_replication]
+ops = ["GetBucketReplication"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_api.snapshot.json
+[fresh_bucket_has_no_object_lock]
+ops = ["GetObjectLockConfiguration"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketNotificationConfiguration.html
+[fresh_bucket_notification_is_empty]
+ops = ["GetBucketNotificationConfiguration"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketLogging.html
+# unverified: the root element's namespace (the documentation sample uses http://doc.s3.amazonaws.com/2006-03-01)
+[fresh_bucket_logging_is_disabled]
+ops = ["GetBucketLogging"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketAccelerateConfiguration.html
+[fresh_bucket_accelerate_is_unset]
+ops = ["GetBucketAccelerateConfiguration"]
+verified = false
+
+# unverified: Payer defaults to BucketOwner
+[fresh_bucket_request_payment_is_bucket_owner]
+ops = ["GetBucketRequestPayment"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+[stub_config_errors_name_the_bucket]
+ops = ["GetBucketLifecycleConfiguration", "GetBucketReplication", "GetObjectLockConfiguration"]
+verified = false
+deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
+
+[stub_config_errors_current_behavior]
+ops = ["GetBucketLifecycleConfiguration", "GetBucketReplication", "GetObjectLockConfiguration"]
+verified = false
+deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
+
+# unverified: each stub read needs the IAM action the service authorization reference names
+[stubs_need_permission]
+ops = ["GetBucketAcl", "GetObjectAcl", "GetBucketOwnershipControls", "GetBucketLifecycleConfiguration", "GetBucketReplication", "GetObjectLockConfiguration", "GetBucketNotificationConfiguration", "GetBucketLogging", "GetBucketAccelerateConfiguration", "GetBucketRequestPayment"]
+verified = false
+
+[stub_writes_are_501]
+ops = ["PutBucketOwnershipControls", "DeleteBucketOwnershipControls", "PutBucketLifecycleConfiguration", "DeleteBucketLifecycle", "PutBucketReplication", "DeleteBucketReplication", "PutObjectLockConfiguration", "PutBucketNotificationConfiguration", "PutBucketLogging", "PutBucketAccelerateConfiguration", "PutBucketRequestPayment", "GetBucketAcl", "GetObjectAcl", "GetBucketOwnershipControls", "GetBucketLifecycleConfiguration", "GetBucketReplication", "GetObjectLockConfiguration", "GetBucketNotificationConfiguration", "GetBucketLogging", "GetBucketAccelerateConfiguration", "GetBucketRequestPayment"]
+verified = false
+deviation = "unsupported-operations: Mucket answers 501 NotImplemented for operations it does not implement"
+
+[stub_request_payer_is_501]
+ops = ["GetObjectAcl", "GetBucketAccelerateConfiguration"]
+verified = false
+deviation = "stub-request-payer: Mucket answers 501 NotImplemented for x-amz-request-payer on GetObjectAcl and GetBucketAccelerateConfiguration; AWS applies it"
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html
+# unverified: x-amz-acl private is accepted like bucket-owner-full-control (owner-only; not named by the documentation)
+[object_writes_accept_owner_only_acls]
+ops = ["PutObject", "CopyObject", "CreateMultipartUpload", "PostObject", "GetObjectAcl"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
+[object_writes_refuse_other_acls]
+ops = ["PutObject", "CopyObject", "CreateMultipartUpload", "PostObject", "HeadObject", "ListMultipartUploads"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
+# unverified: CreateBucket with a canned ACL other than private or a grant header answers 400 AccessControlListNotSupported
+[create_bucket_refuses_acls]
+ops = ["CreateBucket", "GetBucketAcl", "HeadBucket"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
+# unverified: x-amz-acl private and an AccessControlPolicy granting only the owner FULL_CONTROL answer 200 and change nothing; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported
+[put_bucket_acl_accepts_only_owner_full_control]
+ops = ["PutBucketAcl", "GetBucketAcl"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
+# unverified: PutObjectAcl with private, bucket-owner-full-control or an owner-only AccessControlPolicy answers 200 and changes nothing; it reads the object as HeadObject does (404 NoSuchKey, versionId)
+[put_object_acl_accepts_only_owner_full_control]
+ops = ["PutObjectAcl", "GetObjectAcl", "GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html
+[acl_writes_need_permission]
+ops = ["PutBucketAcl", "PutObjectAcl"]
 verified = false

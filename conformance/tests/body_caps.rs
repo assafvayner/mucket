@@ -56,14 +56,43 @@ async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> Raw
     panic!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}");
 }
 
-// unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps: PutBucketTagging 65,536, PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB)
+// unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps: PutBucketTagging 65,536, PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning, PutBucketAcl, PutObjectAcl and CreateBucket 4,096, DeleteObjects 8 MiB)
 #[tokio::test]
 async fn oversized_xml_bodies_are_refused() {
     let t = case("oversized_xml_bodies_are_refused").await;
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"data").await;
     let new_bucket = random_bucket_name();
+    let owner = t
+        .client
+        .list_buckets()
+        .send()
+        .await
+        .expect("ListBuckets")
+        .owner()
+        .and_then(|o| o.id())
+        .expect("owner id")
+        .to_owned();
+    let acl = format!(
+        r#"<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>{owner}</ID></Owner><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>{owner}</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant></AccessControlList></AccessControlPolicy>"#
+    );
     let rows: Vec<(&str, Method, String, &str, usize, StatusCode)> = vec![
+        (
+            "PutBucketAcl",
+            Method::PUT,
+            format!("/{bucket}?acl"),
+            &acl,
+            4_096,
+            StatusCode::OK,
+        ),
+        (
+            "PutObjectAcl",
+            Method::PUT,
+            format!("/{bucket}/k?acl"),
+            &acl,
+            4_096,
+            StatusCode::OK,
+        ),
         (
             "PutBucketTagging",
             Method::PUT,

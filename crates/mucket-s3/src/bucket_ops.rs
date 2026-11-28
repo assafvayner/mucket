@@ -3,16 +3,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::StatusCode;
 use mucket_store::{PublicAccessBlock, StoreError, Versioning};
 use s3s::dto::{
-    Bucket, BucketCannedACL, BucketVersioningStatus, Buckets, CreateBucketInput,
-    CreateBucketOutput, DeleteBucketInput, DeleteBucketOutput, DeleteBucketTaggingInput,
-    DeleteBucketTaggingOutput, GetBucketLocationInput, GetBucketLocationOutput,
-    GetBucketTaggingInput, GetBucketTaggingOutput, GetBucketVersioningInput,
-    GetBucketVersioningOutput, HeadBucketInput, HeadBucketOutput, ListBucketsInput,
-    ListBucketsOutput, ObjectOwnership, PutBucketTaggingInput, PutBucketTaggingOutput,
-    PutBucketVersioningInput, PutBucketVersioningOutput, Timestamp,
+    Bucket, BucketVersioningStatus, Buckets, CreateBucketInput, CreateBucketOutput,
+    DeleteBucketInput, DeleteBucketOutput, DeleteBucketTaggingInput, DeleteBucketTaggingOutput,
+    GetBucketLocationInput, GetBucketLocationOutput, GetBucketTaggingInput, GetBucketTaggingOutput,
+    GetBucketVersioningInput, GetBucketVersioningOutput, HeadBucketInput, HeadBucketOutput,
+    ListBucketsInput, ListBucketsOutput, ObjectOwnership, PutBucketTaggingInput,
+    PutBucketTaggingOutput, PutBucketVersioningInput, PutBucketVersioningOutput, Timestamp,
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
+use crate::acl::check_create_bucket_acl;
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
 use crate::list_ops::bucket_owner;
@@ -23,24 +23,14 @@ use crate::{MucketS3, StatusOverride};
 const DEFAULT_REGION: &str = "us-east-1";
 
 fn reject_unsupported(input: &CreateBucketInput) -> S3Result<()> {
-    if input
-        .acl
-        .as_ref()
-        .is_some_and(|a| a.as_str() != BucketCannedACL::PRIVATE)
-    {
-        return Err(s3_error!(
-            NotImplemented,
-            "ACLs other than private are not supported"
-        ));
-    }
-    if input.grant_full_control.is_some()
-        || input.grant_read.is_some()
-        || input.grant_read_acp.is_some()
-        || input.grant_write.is_some()
-        || input.grant_write_acp.is_some()
-    {
-        return Err(s3_error!(NotImplemented, "ACL grants are not supported"));
-    }
+    check_create_bucket_acl(
+        input.acl.as_ref(),
+        input.grant_full_control.is_some()
+            || input.grant_read.is_some()
+            || input.grant_read_acp.is_some()
+            || input.grant_write.is_some()
+            || input.grant_write_acp.is_some(),
+    )?;
     if input.object_lock_enabled_for_bucket == Some(true) {
         return Err(s3_error!(NotImplemented, "Object Lock is not supported"));
     }

@@ -430,6 +430,33 @@ pub(crate) fn may_read_tags(
     authz.decide(bucket, action, Some(key), &extra) == Decision::Allow
 }
 
+/// The version HeadObject reads: `versionId`, delete markers and the 404-versus-403 rule of a
+/// missing key.
+pub(crate) async fn lookup_for_head(
+    s3: &MucketS3,
+    authz: &Authz,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+) -> S3Result<ObjectVersion> {
+    let sel = selector(&s3.store, version_id)?;
+    let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
+    head_version(s3, authz, &bucket, key, &sel).await
+}
+
+async fn head_version(
+    s3: &MucketS3,
+    authz: &Authz,
+    bucket: &Bucket,
+    key: &str,
+    sel: &VersionSelector,
+) -> S3Result<ObjectVersion> {
+    s3.store
+        .head_object(bucket, key, sel)
+        .await
+        .map_err(|e| authz.hide_missing_key(bucket, to_s3_error(e)))
+}
+
 pub(crate) async fn head_object(
     s3: &MucketS3,
     mut req: S3Request<HeadObjectInput>,
@@ -445,21 +472,17 @@ pub(crate) async fn head_object(
         .get_bucket(&req.input.bucket)
         .await
         .map_err(to_s3_error)?;
-    let hide = |e| authz.hide_missing_key(&bucket, to_s3_error(e));
     let (version, location) = match part {
         Some(number) => {
             let (version, location) = s3
                 .store
                 .head_part(&bucket, &req.input.key, &sel, number)
                 .await
-                .map_err(hide)?;
+                .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
             (version, Some(location.ok_or_else(invalid_part_number)?))
         }
         None => (
-            s3.store
-                .head_object(&bucket, &req.input.key, &sel)
-                .await
-                .map_err(hide)?,
+            head_version(s3, &authz, &bucket, &req.input.key, &sel).await?,
             None,
         ),
     };

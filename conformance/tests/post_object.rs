@@ -1042,7 +1042,6 @@ async fn post_unsupported_fields_are_501() {
         ("x-amz-server-side-encryption", "aws:kms"),
         ("x-amz-server-side-encryption-aws-kms-key-id", "k"),
         ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
-        ("acl", "public-read"),
         ("x-amz-checksum-md5", "XUFAKrxLKna5cZ2REBfFkg=="),
         ("if-none-match", "*"),
         ("AWSAccessKeyId", "AKIAX"),

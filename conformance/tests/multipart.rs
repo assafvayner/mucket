@@ -478,7 +478,6 @@ async fn multipart_unsupported_inputs_are_501() {
     for (name, value) in [
         ("x-amz-server-side-encryption", "aws:kms"),
         ("x-amz-object-lock-mode", "GOVERNANCE"),
-        ("x-amz-acl", "public-read"),
         ("x-amz-request-payer", "requester"),
     ] {
         let r = t

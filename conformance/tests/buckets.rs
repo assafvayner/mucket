@@ -273,12 +273,6 @@ async fn create_bucket_unsupported_inputs_are_501() {
     };
     let mut requests = Vec::new();
     for (header, value) in [
-        ("x-amz-acl", "public-read"),
-        ("x-amz-grant-full-control", "id=abc"),
-        ("x-amz-grant-read", "id=abc"),
-        ("x-amz-grant-read-acp", "id=abc"),
-        ("x-amz-grant-write", "id=abc"),
-        ("x-amz-grant-write-acp", "id=abc"),
         ("x-amz-bucket-object-lock-enabled", "true"),
         ("x-amz-object-ownership", "ObjectWriter"),
         ("x-amz-bucket-namespace", "account-regional"),

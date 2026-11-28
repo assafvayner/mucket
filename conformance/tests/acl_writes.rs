@@ -1,0 +1,576 @@
+use std::time::{Duration, SystemTime};
+
+use aws_sdk_s3::types::{Permission, Type};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use conformance::{
+    RawClient, RawResponse, Target, case, put, put_version, random_bucket_name, versioned_bucket,
+};
+use http::{HeaderMap, Method, StatusCode};
+use mucket_s3::digest_body;
+use serde_json::{Value, json};
+
+const NOT_ALLOWED: &str = "The bucket does not allow ACLs";
+const REJECTED_CANNED: [&str; 5] = [
+    "public-read",
+    "public-read-write",
+    "authenticated-read",
+    "aws-exec-read",
+    "bucket-owner-read",
+];
+const GRANT_HEADERS: [&str; 4] = [
+    "x-amz-grant-full-control",
+    "x-amz-grant-read",
+    "x-amz-grant-read-acp",
+    "x-amz-grant-write-acp",
+];
+const GRANT_VALUE: &str = "id=\"0123456789abcdef\"";
+
+fn content_md5(body: &str) -> String {
+    BASE64.encode(digest_body(&HeaderMap::new(), body.as_bytes()).md5)
+}
+
+fn grantee(xsi_type: &str, inner: &str) -> String {
+    format!(
+        r#"<Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="{xsi_type}">{inner}</Grantee>"#
+    )
+}
+
+fn acl_xml(owner: &str, grants: &[(String, &str)]) -> String {
+    let grants: String = grants
+        .iter()
+        .map(|(grantee, permission)| {
+            format!("<Grant>{grantee}<Permission>{permission}</Permission></Grant>")
+        })
+        .collect();
+    format!(
+        r#"<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>{owner}</ID></Owner><AccessControlList>{grants}</AccessControlList></AccessControlPolicy>"#
+    )
+}
+
+fn owner_only_xml(owner: &str) -> String {
+    acl_xml(
+        owner,
+        &[(
+            grantee("CanonicalUser", &format!("<ID>{owner}</ID>")),
+            "FULL_CONTROL",
+        )],
+    )
+}
+
+/// XML bodies that grant more than the owner's full control.
+fn wider_xml(owner: &str) -> Vec<(&'static str, String)> {
+    let me = grantee("CanonicalUser", &format!("<ID>{owner}</ID>"));
+    let all_users = grantee(
+        "Group",
+        "<URI>http://acs.amazonaws.com/groups/global/AllUsers</URI>",
+    );
+    let other = grantee(
+        "CanonicalUser",
+        "<ID>0000000000000000000000000000000000000000000000000000000000000000</ID>",
+    );
+    vec![
+        (
+            "owner and AllUsers READ",
+            acl_xml(owner, &[(me.clone(), "FULL_CONTROL"), (all_users, "READ")]),
+        ),
+        ("another user", acl_xml(owner, &[(other, "FULL_CONTROL")])),
+        ("owner READ only", acl_xml(owner, &[(me, "READ")])),
+    ]
+}
+
+async fn put_acl(
+    raw: &RawClient,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> RawResponse {
+    let mut req = raw.request(Method::PUT, path);
+    for (name, value) in headers {
+        req = req.header(name, value);
+    }
+    if let Some(body) = body {
+        req = req
+            .header("content-md5", &content_md5(body))
+            .body(body.to_owned());
+    }
+    req.send().await
+}
+
+async fn owner_id(t: &Target) -> String {
+    t.client
+        .list_buckets()
+        .send()
+        .await
+        .expect("ListBuckets")
+        .owner()
+        .and_then(|o| o.id())
+        .expect("owner id")
+        .to_owned()
+}
+
+/// `(owner id, [(grantee type, grantee id, permission)])` of GetBucketAcl or GetObjectAcl.
+type Acl = (
+    Option<String>,
+    Vec<(Option<Type>, Option<String>, Option<Permission>)>,
+);
+
+fn shape(owner: Option<&aws_sdk_s3::types::Owner>, grants: &[aws_sdk_s3::types::Grant]) -> Acl {
+    (
+        owner.and_then(|o| o.id()).map(str::to_owned),
+        grants
+            .iter()
+            .map(|g| {
+                (
+                    g.grantee().map(|g| g.r#type().clone()),
+                    g.grantee().and_then(|g| g.id()).map(str::to_owned),
+                    g.permission().cloned(),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn owner_full_control(owner: &str) -> Acl {
+    (
+        Some(owner.to_owned()),
+        vec![(
+            Some(Type::CanonicalUser),
+            Some(owner.to_owned()),
+            Some(Permission::FullControl),
+        )],
+    )
+}
+
+async fn bucket_acl(t: &Target, bucket: &str) -> Acl {
+    let got = t
+        .client
+        .get_bucket_acl()
+        .bucket(bucket)
+        .send()
+        .await
+        .expect("GetBucketAcl");
+    shape(got.owner(), got.grants())
+}
+
+async fn object_acl(t: &Target, bucket: &str, key: &str) -> Acl {
+    let got = t
+        .client
+        .get_object_acl()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .expect("GetObjectAcl");
+    shape(got.owner(), got.grants())
+}
+
+async fn head(t: &Target, path: &str) -> StatusCode {
+    t.raw().request(Method::HEAD, path).send().await.status
+}
+
+#[track_caller]
+fn assert_not_supported(resp: &RawResponse, what: &str) {
+    assert_eq!(
+        resp.status,
+        StatusCode::BAD_REQUEST,
+        "{what}: {:?}",
+        resp.body
+    );
+    assert_eq!(
+        resp.error_code().as_deref(),
+        Some("AccessControlListNotSupported"),
+        "{what}"
+    );
+    assert_eq!(
+        resp.error_field("Message").as_deref(),
+        Some(NOT_ALLOWED),
+        "{what}"
+    );
+}
+
+#[track_caller]
+fn assert_ok(resp: &RawResponse, what: &str) {
+    assert!(
+        resp.status.is_success(),
+        "{what}: {} {:?}",
+        resp.status,
+        resp.body
+    );
+}
+
+fn post_form(
+    t: &Target,
+    bucket: &str,
+    key: &str,
+    fields: &[(&str, &str)],
+) -> conformance::PostFormBuilder {
+    let mut conditions = vec![json!({ "bucket": bucket }), json!({ "key": key })];
+    let mut form = t.post_form(bucket).field("key", key);
+    for (name, value) in fields {
+        conditions.push(json!(["eq", format!("${name}"), value]));
+        form = form.field(name, value);
+    }
+    form.signed(
+        Value::Array(conditions),
+        SystemTime::now() + Duration::from_secs(600),
+    )
+    .file("f.txt", None, &b"hello"[..])
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html
+// unverified: x-amz-acl private is accepted like bucket-owner-full-control (owner-only; not named by the documentation)
+#[tokio::test]
+async fn object_writes_accept_owner_only_acls() {
+    let t = case("object_writes_accept_owner_only_acls").await;
+    let bucket = t.fresh_bucket().await;
+    let owner = owner_id(&t).await;
+    let raw = t.raw();
+    let mut results = Vec::new();
+    for acl in ["private", "bucket-owner-full-control"] {
+        let key = format!("put-{acl}");
+        let put = raw
+            .request(Method::PUT, &format!("/{bucket}/{key}"))
+            .header("x-amz-acl", acl)
+            .body("x")
+            .send()
+            .await;
+        results.push((format!("PutObject {acl}"), put));
+        let copy = raw
+            .request(Method::PUT, &format!("/{bucket}/copy-{acl}"))
+            .header("x-amz-copy-source", &format!("/{bucket}/{key}"))
+            .header("x-amz-acl", acl)
+            .send()
+            .await;
+        results.push((format!("CopyObject {acl}"), copy));
+        let create = raw
+            .request(Method::POST, &format!("/{bucket}/mp-{acl}?uploads"))
+            .header("x-amz-acl", acl)
+            .send()
+            .await;
+        results.push((format!("CreateMultipartUpload {acl}"), create));
+        let post = post_form(&t, &bucket, &format!("post-{acl}"), &[("acl", acl)])
+            .send()
+            .await;
+        results.push((format!("POST acl={acl}"), post));
+    }
+    let acls = [
+        object_acl(&t, &bucket, "put-private").await,
+        object_acl(&t, &bucket, "copy-bucket-owner-full-control").await,
+        object_acl(&t, &bucket, "post-private").await,
+    ];
+    t.destroy_bucket(&bucket).await;
+
+    for (what, resp) in &results {
+        assert_ok(resp, what);
+    }
+    for acl in acls {
+        assert_eq!(acl, owner_full_control(&owner));
+    }
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
+#[tokio::test]
+async fn object_writes_refuse_other_acls() {
+    let t = case("object_writes_refuse_other_acls").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "src", b"x").await;
+    let raw = t.raw();
+    let mut headers: Vec<(&str, &str)> =
+        REJECTED_CANNED.iter().map(|a| ("x-amz-acl", *a)).collect();
+    headers.extend(GRANT_HEADERS.iter().map(|h| (*h, GRANT_VALUE)));
+    let mut results = Vec::new();
+    for (i, (name, value)) in headers.iter().enumerate() {
+        let put = raw
+            .request(Method::PUT, &format!("/{bucket}/put-{i}"))
+            .header(name, value)
+            .body("x")
+            .send()
+            .await;
+        results.push((
+            format!("PutObject {name}: {value}"),
+            put,
+            format!("/{bucket}/put-{i}"),
+        ));
+        let copy = raw
+            .request(Method::PUT, &format!("/{bucket}/copy-{i}"))
+            .header("x-amz-copy-source", &format!("/{bucket}/src"))
+            .header(name, value)
+            .send()
+            .await;
+        results.push((
+            format!("CopyObject {name}: {value}"),
+            copy,
+            format!("/{bucket}/copy-{i}"),
+        ));
+        let create = raw
+            .request(Method::POST, &format!("/{bucket}/mp-{i}?uploads"))
+            .header(name, value)
+            .send()
+            .await;
+        results.push((
+            format!("CreateMultipartUpload {name}: {value}"),
+            create,
+            format!("/{bucket}/mp-{i}"),
+        ));
+    }
+    for (i, field) in [("acl", "public-read"), ("x-amz-grant-read", GRANT_VALUE)]
+        .into_iter()
+        .enumerate()
+    {
+        let key = format!("post-{i}");
+        let resp = post_form(&t, &bucket, &key, &[field]).send().await;
+        results.push((format!("POST {field:?}"), resp, format!("/{bucket}/{key}")));
+    }
+    let mut stored = Vec::new();
+    for (_, _, path) in &results {
+        stored.push(head(&t, path).await);
+    }
+    let uploads = t
+        .client
+        .list_multipart_uploads()
+        .bucket(&bucket)
+        .send()
+        .await
+        .expect("ListMultipartUploads");
+    t.destroy_bucket(&bucket).await;
+
+    for ((what, resp, _), stored) in results.iter().zip(stored) {
+        assert_not_supported(resp, what);
+        assert_eq!(stored, StatusCode::NOT_FOUND, "{what} stored an object");
+    }
+    assert!(uploads.uploads().is_empty(), "{uploads:?}");
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
+// unverified: CreateBucket with a canned ACL other than private or a grant header answers 400 AccessControlListNotSupported
+#[tokio::test]
+async fn create_bucket_refuses_acls() {
+    let t = case("create_bucket_refuses_acls").await;
+    let raw = t.raw();
+    let private = random_bucket_name();
+    let accepted = raw
+        .request(Method::PUT, &format!("/{private}"))
+        .header("x-amz-acl", "private")
+        .send()
+        .await;
+    let private_acl = if accepted.status.is_success() {
+        let acl = bucket_acl(&t, &private).await;
+        t.destroy_bucket(&private).await;
+        Some(acl)
+    } else {
+        None
+    };
+    let mut results = Vec::new();
+    for (name, value) in [
+        ("x-amz-acl", "public-read"),
+        ("x-amz-acl", "authenticated-read"),
+        ("x-amz-grant-full-control", GRANT_VALUE),
+        ("x-amz-grant-read", GRANT_VALUE),
+        ("x-amz-grant-read-acp", GRANT_VALUE),
+        ("x-amz-grant-write", GRANT_VALUE),
+        ("x-amz-grant-write-acp", GRANT_VALUE),
+    ] {
+        let name_ = random_bucket_name();
+        let resp = raw
+            .request(Method::PUT, &format!("/{name_}"))
+            .header(name, value)
+            .send()
+            .await;
+        let exists = head(&t, &format!("/{name_}")).await;
+        if exists != StatusCode::NOT_FOUND {
+            t.destroy_bucket(&name_).await;
+        }
+        results.push((format!("{name}: {value}"), resp, exists));
+    }
+    let owner = owner_id(&t).await;
+
+    assert_ok(&accepted, "x-amz-acl: private");
+    assert_eq!(private_acl, Some(owner_full_control(&owner)));
+    for (what, resp, exists) in &results {
+        assert_not_supported(resp, what);
+        assert_eq!(*exists, StatusCode::NOT_FOUND, "{what} created the bucket");
+    }
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
+// unverified: x-amz-acl private and an AccessControlPolicy granting only the owner FULL_CONTROL answer 200 and change nothing; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported
+#[tokio::test]
+async fn put_bucket_acl_accepts_only_owner_full_control() {
+    let t = case("put_bucket_acl_accepts_only_owner_full_control").await;
+    let bucket = t.fresh_bucket().await;
+    let owner = owner_id(&t).await;
+    let raw = t.raw();
+    let path = format!("/{bucket}?acl");
+    let canned = put_acl(&raw, &path, &[("x-amz-acl", "private")], None).await;
+    let xml = put_acl(&raw, &path, &[], Some(&owner_only_xml(&owner))).await;
+    let mut refused = Vec::new();
+    for acl in REJECTED_CANNED.iter().chain(&["bucket-owner-full-control"]) {
+        refused.push((
+            format!("x-amz-acl: {acl}"),
+            put_acl(&raw, &path, &[("x-amz-acl", acl)], None).await,
+        ));
+    }
+    for header in GRANT_HEADERS.iter().chain(&["x-amz-grant-write"]) {
+        refused.push((
+            (*header).to_owned(),
+            put_acl(&raw, &path, &[(header, GRANT_VALUE)], None).await,
+        ));
+    }
+    for (what, body) in wider_xml(&owner) {
+        refused.push((
+            what.to_owned(),
+            put_acl(&raw, &path, &[], Some(&body)).await,
+        ));
+    }
+    refused.push(("nothing".to_owned(), put_acl(&raw, &path, &[], None).await));
+    let after = bucket_acl(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_ok(&canned, "x-amz-acl: private");
+    assert_ok(&xml, "owner-only AccessControlPolicy");
+    for (what, resp) in &refused {
+        assert_not_supported(resp, what);
+    }
+    assert_eq!(after, owner_full_control(&owner));
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
+// unverified: PutObjectAcl with private, bucket-owner-full-control or an owner-only AccessControlPolicy answers 200 and changes nothing; it reads the object as HeadObject does (404 NoSuchKey, versionId)
+#[tokio::test]
+async fn put_object_acl_accepts_only_owner_full_control() {
+    let t = case("put_object_acl_accepts_only_owner_full_control").await;
+    let bucket = versioned_bucket(&t).await;
+    let owner = owner_id(&t).await;
+    let first = put_version(&t, &bucket, "k", b"one").await;
+    put_version(&t, &bucket, "k", b"two").await;
+    let raw = t.raw();
+    let path = format!("/{bucket}/k?acl");
+    let mut accepted = Vec::new();
+    for acl in ["private", "bucket-owner-full-control"] {
+        accepted.push((
+            format!("x-amz-acl: {acl}"),
+            put_acl(&raw, &path, &[("x-amz-acl", acl)], None).await,
+        ));
+    }
+    accepted.push((
+        "owner-only AccessControlPolicy".to_owned(),
+        put_acl(&raw, &path, &[], Some(&owner_only_xml(&owner))).await,
+    ));
+    accepted.push((
+        "versionId".to_owned(),
+        put_acl(
+            &raw,
+            &format!("/{bucket}/k?acl&versionId={first}"),
+            &[("x-amz-acl", "bucket-owner-full-control")],
+            None,
+        )
+        .await,
+    ));
+    let mut refused = Vec::new();
+    for acl in REJECTED_CANNED {
+        refused.push((
+            format!("x-amz-acl: {acl}"),
+            put_acl(&raw, &path, &[("x-amz-acl", acl)], None).await,
+        ));
+    }
+    for header in GRANT_HEADERS.iter().chain(&["x-amz-grant-write"]) {
+        refused.push((
+            (*header).to_owned(),
+            put_acl(&raw, &path, &[(header, GRANT_VALUE)], None).await,
+        ));
+    }
+    for (what, body) in wider_xml(&owner) {
+        refused.push((
+            what.to_owned(),
+            put_acl(&raw, &path, &[], Some(&body)).await,
+        ));
+    }
+    let missing = put_acl(
+        &raw,
+        &format!("/{bucket}/missing?acl"),
+        &[("x-amz-acl", "private")],
+        None,
+    )
+    .await;
+    let after = object_acl(&t, &bucket, "k").await;
+    let body = conformance::get_body(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
+
+    for (what, resp) in &accepted {
+        assert_ok(resp, what);
+    }
+    for (what, resp) in &refused {
+        assert_not_supported(resp, what);
+    }
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{:?}", missing.body);
+    assert_eq!(missing.error_code().as_deref(), Some("NoSuchKey"));
+    assert_eq!(after, owner_full_control(&owner));
+    assert_eq!(body, b"two");
+}
+
+// source: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html
+#[tokio::test]
+async fn acl_writes_need_permission() {
+    let t = case("acl_writes_need_permission").await;
+    let bucket = versioned_bucket(&t).await;
+    let version = put_version(&t, &bucket, "k", b"x").await;
+    let user = t.fresh_user().await;
+    let raw = t.raw_as(&user.creds);
+    let private = [("x-amz-acl", "private")];
+    let bucket_path = format!("/{bucket}?acl");
+    let object_path = format!("/{bucket}/k?acl");
+    let version_path = format!("/{bucket}/k?acl&versionId={version}");
+    let before = (
+        put_acl(&raw, &bucket_path, &private, None).await,
+        put_acl(&raw, &object_path, &private, None).await,
+    );
+    let unsigned = t
+        .raw()
+        .request(Method::PUT, &bucket_path)
+        .header("x-amz-acl", "private")
+        .unsigned()
+        .send()
+        .await;
+    t.put_user_policy(
+        &user.name,
+        &format!(
+            r#"{{"Effect":"Allow","Action":"s3:PutBucketAcl","Resource":"arn:aws:s3:::{bucket}"}},{{"Effect":"Allow","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::{bucket}/*"}}"#
+        ),
+    )
+    .await;
+    let after = t
+        .settle(|| async {
+            let b = put_acl(&raw, &bucket_path, &private, None).await;
+            let o = put_acl(&raw, &object_path, &private, None).await;
+            if b.status == StatusCode::OK && o.status == StatusCode::OK {
+                Ok((b, o))
+            } else {
+                Err((b, o))
+            }
+        })
+        .await;
+    let by_version = put_acl(&raw, &version_path, &private, None).await;
+    t.destroy_bucket(&bucket).await;
+    t.destroy_user(&user.name).await;
+
+    for (what, resp) in [
+        ("PutBucketAcl without a policy", &before.0),
+        ("PutObjectAcl without a policy", &before.1),
+        ("unsigned PutBucketAcl", &unsigned),
+        ("versionId with s3:PutObjectAcl only", &by_version),
+    ] {
+        assert_eq!(
+            resp.status,
+            StatusCode::FORBIDDEN,
+            "{what}: {:?}",
+            resp.body
+        );
+        assert_eq!(resp.error_code().as_deref(), Some("AccessDenied"), "{what}");
+    }
+    assert!(
+        after.is_ok(),
+        "with the policy: {:?}",
+        after.err().map(|(b, o)| (b.status, o.status))
+    );
+}

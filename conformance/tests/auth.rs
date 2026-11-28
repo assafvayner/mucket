@@ -116,7 +116,7 @@ async fn unsupported_operation_is_501() {
     let bucket = t.fresh_bucket().await;
     let resp = t
         .raw()
-        .request(Method::GET, &format!("/{bucket}?lifecycle"))
+        .request(Method::GET, &format!("/{bucket}?inventory"))
         .send()
         .await;
     t.destroy_bucket(&bucket).await;
@@ -130,7 +130,7 @@ async fn unsigned_unsupported_operation_is_denied() {
     let bucket = t.fresh_bucket().await;
     let resp = t
         .raw()
-        .request(Method::GET, &format!("/{bucket}?lifecycle"))
+        .request(Method::GET, &format!("/{bucket}?inventory"))
         .unsigned()
         .send()
         .await;

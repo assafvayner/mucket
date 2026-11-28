@@ -50,8 +50,8 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("DeleteObjects", Support::Implemented),
     ("DeletePublicAccessBlock", Support::Implemented),
     ("GetBucketAbac", Support::NotImplemented),
-    ("GetBucketAccelerateConfiguration", Support::NotImplemented),
-    ("GetBucketAcl", Support::NotImplemented),
+    ("GetBucketAccelerateConfiguration", Support::Stubbed),
+    ("GetBucketAcl", Support::Stubbed),
     ("GetBucketAnalyticsConfiguration", Support::NotImplemented),
     ("GetBucketCors", Support::Implemented),
     ("GetBucketEncryption", Support::Implemented),
@@ -60,33 +60,30 @@ pub const OP_TABLE: &[(&str, Support)] = &[
         Support::NotImplemented,
     ),
     ("GetBucketInventoryConfiguration", Support::NotImplemented),
-    ("GetBucketLifecycleConfiguration", Support::NotImplemented),
+    ("GetBucketLifecycleConfiguration", Support::Stubbed),
     ("GetBucketLocation", Support::Implemented),
-    ("GetBucketLogging", Support::NotImplemented),
+    ("GetBucketLogging", Support::Stubbed),
     ("GetBucketMetadataConfiguration", Support::NotImplemented),
     (
         "GetBucketMetadataTableConfiguration",
         Support::NotImplemented,
     ),
     ("GetBucketMetricsConfiguration", Support::NotImplemented),
-    (
-        "GetBucketNotificationConfiguration",
-        Support::NotImplemented,
-    ),
-    ("GetBucketOwnershipControls", Support::NotImplemented),
+    ("GetBucketNotificationConfiguration", Support::Stubbed),
+    ("GetBucketOwnershipControls", Support::Stubbed),
     ("GetBucketPolicy", Support::Implemented),
     ("GetBucketPolicyStatus", Support::Implemented),
-    ("GetBucketReplication", Support::NotImplemented),
-    ("GetBucketRequestPayment", Support::NotImplemented),
+    ("GetBucketReplication", Support::Stubbed),
+    ("GetBucketRequestPayment", Support::Stubbed),
     ("GetBucketTagging", Support::Implemented),
     ("GetBucketVersioning", Support::Implemented),
     ("GetBucketWebsite", Support::Implemented),
     ("GetObject", Support::Implemented),
-    ("GetObjectAcl", Support::NotImplemented),
+    ("GetObjectAcl", Support::Stubbed),
     ("GetObjectAnnotation", Support::NotImplemented),
     ("GetObjectAttributes", Support::Implemented),
     ("GetObjectLegalHold", Support::NotImplemented),
-    ("GetObjectLockConfiguration", Support::NotImplemented),
+    ("GetObjectLockConfiguration", Support::Stubbed),
     ("GetObjectRetention", Support::NotImplemented),
     ("GetObjectTagging", Support::Implemented),
     ("GetObjectTorrent", Support::NotImplemented),
@@ -112,7 +109,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("PostObject", Support::Implemented),
     ("PutBucketAbac", Support::NotImplemented),
     ("PutBucketAccelerateConfiguration", Support::NotImplemented),
-    ("PutBucketAcl", Support::NotImplemented),
+    ("PutBucketAcl", Support::Implemented),
     ("PutBucketAnalyticsConfiguration", Support::NotImplemented),
     ("PutBucketCors", Support::Implemented),
     ("PutBucketEncryption", Support::Implemented),
@@ -136,7 +133,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("PutBucketVersioning", Support::Implemented),
     ("PutBucketWebsite", Support::Implemented),
     ("PutObject", Support::Implemented),
-    ("PutObjectAcl", Support::NotImplemented),
+    ("PutObjectAcl", Support::Implemented),
     ("PutObjectAnnotation", Support::NotImplemented),
     ("PutObjectLegalHold", Support::NotImplemented),
     ("PutObjectLockConfiguration", Support::NotImplemented),
@@ -270,14 +267,10 @@ mod tests {
         ] {
             assert_eq!(support(op), Some(Support::Implemented), "{op}");
         }
-        for op in [
-            "PutBucketAcl",
-            "PutObjectAcl",
-            "GetBucketAcl",
-            "PutBucketOwnershipControls",
-        ] {
-            assert_eq!(support(op), Some(Support::NotImplemented), "{op}");
-        }
+        assert_eq!(
+            support("PutBucketOwnershipControls"),
+            Some(Support::NotImplemented)
+        );
     }
 
     #[test]
@@ -294,13 +287,33 @@ mod tests {
             assert_eq!(support(op), Some(Support::Implemented), "{op}");
         }
         for op in [
-            "PutBucketAcl",
-            "PutObjectAcl",
             "PutBucketLifecycleConfiguration",
             "PutBucketNotificationConfiguration",
             "RestoreObject",
         ] {
             assert_eq!(support(op), Some(Support::NotImplemented), "{op}");
         }
+    }
+
+    #[test]
+    fn stubbed_operations_are_exactly_the_spec_list() {
+        let stubbed: BTreeSet<&str> = OP_TABLE
+            .iter()
+            .filter(|(_, s)| *s == Support::Stubbed)
+            .map(|(n, _)| *n)
+            .collect();
+        let spec = BTreeSet::from([
+            "GetBucketAccelerateConfiguration",
+            "GetBucketAcl",
+            "GetBucketLifecycleConfiguration",
+            "GetBucketLogging",
+            "GetBucketNotificationConfiguration",
+            "GetBucketOwnershipControls",
+            "GetBucketReplication",
+            "GetBucketRequestPayment",
+            "GetObjectAcl",
+            "GetObjectLockConfiguration",
+        ]);
+        assert_eq!(stubbed, spec);
     }
 }

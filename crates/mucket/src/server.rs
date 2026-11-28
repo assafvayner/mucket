@@ -689,6 +689,7 @@ fn needs_body_digest(method: &Method, uri: &Uri, vh_bucket: Option<&str>) -> boo
     match *method {
         Method::PUT => {
             has_key("tagging")
+                || has_key("acl")
                 || ((has_key("versioning")
                     || has_key("policy")
                     || has_key("publicAccessBlock")
@@ -1172,6 +1173,9 @@ mod tests {
             None
         ));
         assert!(needs_body_digest(&Method::PUT, &uri("/b?encryption"), None));
+        assert!(needs_body_digest(&Method::PUT, &uri("/b?acl"), None));
+        assert!(needs_body_digest(&Method::PUT, &uri("/b/k?acl"), None));
+        assert!(!needs_body_digest(&Method::GET, &uri("/b?acl"), None));
         assert!(!needs_body_digest(
             &Method::GET,
             &uri("/b?encryption"),

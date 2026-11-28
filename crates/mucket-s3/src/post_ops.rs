@@ -27,6 +27,7 @@ use s3s::{Body, S3Error, S3Request, S3Result, s3_error};
 use s3s_sigv4::{AmzDate, CredentialV4, calculate_signature};
 use subtle::ConstantTimeEq as _;
 
+use crate::acl::acl_not_supported;
 use crate::addressing::{RequestTarget, encode_key_path};
 use crate::http_error::{escape_into, s3_error_response};
 use crate::object_headers::is_header_text;
@@ -194,6 +195,12 @@ impl PostService {
             .await?;
 
         let PostForm { fields, file, .. } = form;
+        if fields
+            .iter()
+            .any(|(name, _)| name.starts_with("x-amz-grant-"))
+        {
+            return Err(acl_not_supported());
+        }
         let (guard, verdict) = SizeGuard::new(file, file_range(range, MAX_POST_OBJECT_SIZE));
         let input = put_input(
             &fields,
