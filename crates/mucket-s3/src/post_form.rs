@@ -237,7 +237,7 @@ fn utf8(bytes: &[u8]) -> Result<String, FormError> {
 }
 
 /// `Content-Disposition` (`form-data`, a non-empty `name`, `filename`; quoted values verbatim,
-/// `filename*` not read) and `Content-Type` (UTF-8, not used: the object's type comes from the
+/// `filename*` not read) and `Content-Type` (not used: the object's type comes from the
 /// `Content-Type` field), each at most once; other headers are skipped.
 async fn read_head<S>(part: &mut Part<'_, S>) -> Result<PartHead, FormError>
 where
@@ -253,11 +253,10 @@ where
             if name.is_empty() || disposition.replace((name, file_name)).is_some() {
                 return Err(FormError::Malformed);
             }
-        } else if header.name.eq_ignore_ascii_case("content-type") {
-            utf8(header.value)?;
-            if std::mem::replace(&mut content_type, true) {
-                return Err(FormError::Malformed);
-            }
+        } else if header.name.eq_ignore_ascii_case("content-type")
+            && std::mem::replace(&mut content_type, true)
+        {
+            return Err(FormError::Malformed);
         }
     }
     let (name, file_name) = disposition.ok_or(FormError::Malformed)?;
@@ -890,6 +889,14 @@ mod tests {
         let f = read(&body).await.unwrap();
         assert_eq!(f.file_name, "e");
         assert_eq!(drain(f.file).await.unwrap(), b"");
+
+        let mut body = format!("--{B}\r\n").into_bytes();
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"file\"\r\nContent-Type: a/\xff\r\n\r\nx\r\n",
+        );
+        body.extend_from_slice(format!("--{B}--\r\n").as_bytes());
+        let f = read(&body).await.unwrap();
+        assert_eq!(drain(f.file).await.unwrap(), b"x");
 
         let data = format!("a--{B}b\n--{B}c\r\n--{B}");
         let body = form(&[("name=\"file\"", None, data.as_bytes())]);
