@@ -27,7 +27,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use mucket::{Config, LogFormat, Server, purge_expired_sessions};
+use mucket::{Config, LogFormat, MaxConnections, Server, purge_expired_sessions};
 use mucket_store::Store;
 use rand::Rng as _;
 use serde::Deserialize;
@@ -1006,6 +1006,7 @@ fn start_in_process_server() -> InProcess {
         default_public_access_block: true,
         log_s3s_debug: false,
         bootstrap: None,
+        max_connections: MaxConnections::Auto,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()

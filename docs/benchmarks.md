@@ -111,6 +111,8 @@ Unchanged from the baseline. Small PUTs are bound by fsync on EBS (CPU 22 %). La
 - Size-mix writes: lost to the OOM kill. The read phase was not planned.
 - Ranged GET across a part boundary: the tool has no range option.
 - Any repeat: no spread exists for this section's numbers.
+- 5 MB PUT above 128 in flight with the connection budget — owner check: `PHASES=custom SPECS=256:1 SIZES=5000000 CONCURRENCIES=512 OPS=put MAX_MINUTES=10 scripts/bench.sh`; expected: no OOM kill, 0 errors, `sock` peak ≤ 134 MiB.
+- 5 KB GET on one keep-alive connection since `TCP_NODELAY` (landed after the Plan 4 numbers; every keep-alive latency figure here predates it) — owner-run, inside the 30-minute box: `PHASES=custom SPECS=256:1 SIZES=5000 CONCURRENCIES=1 OPS=get MAX_MINUTES=30 scripts/bench.sh`; expected: well under the 38–40 ms per request measured before.
 
 ### Socket buffer cap (2026-11-27)
 

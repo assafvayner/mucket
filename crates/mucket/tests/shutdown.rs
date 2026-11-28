@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{IndexDocument, WebsiteConfiguration};
-use mucket::{Config, LogFormat, Server};
+use mucket::{Config, LogFormat, MaxConnections, Server};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -49,6 +49,7 @@ async fn start_with_drain_timeout(drain_timeout: Option<Duration>) -> Running {
         default_public_access_block: true,
         log_s3s_debug: false,
         bootstrap: None,
+        max_connections: MaxConnections::Auto,
     })
     .await
     .unwrap();

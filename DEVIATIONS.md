@@ -53,6 +53,7 @@
 
 ## By design
 
+- `connection-budget`: Mucket serves at most max_connections connections at once, by default derived from the container's memory limit; further connections wait in the accept queue; AWS has no such limit per endpoint
 - `no-throttling`: Mucket is strongly consistent and never answers SlowDown or applies request-rate limits; AWS throttles
 - `secrets-unencrypted`: Mucket stores the secret keys of access keys and of temporary (session) credentials unencrypted in meta.sqlite in the data directory, a file with mode 0600, because SigV4 verification needs the secret itself; protect the data directory like a credentials file
 - `single-account-region`: Mucket has one account and one region; there is no cross-account or cross-region behaviour

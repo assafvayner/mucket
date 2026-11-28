@@ -8,6 +8,7 @@ use aws_sigv4::http_request::{
     PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings, sign,
 };
 use aws_sigv4::sign::v4;
+use common::Mucket;
 use mucket::Server;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -123,6 +124,96 @@ async fn connections_beyond_the_cap_wait_for_a_free_slot() {
     drop(held.pop());
     let resp = common::read_response(&mut third, Duration::from_secs(2)).await;
     assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+}
+
+fn budget_vars(dir: &std::path::Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("MUCKET_ROOT_ACCESS_KEY", ACCESS_KEY.to_owned()),
+        ("MUCKET_ROOT_SECRET_KEY", SECRET_KEY.to_owned()),
+        ("MUCKET_DATA_DIR", dir.join("data").display().to_string()),
+        ("MUCKET_FSYNC", "off".to_owned()),
+    ]
+}
+
+fn field(line: &str, name: &str) -> Option<String> {
+    let start = line.find(&format!(" {name}="))? + name.len() + 2;
+    line[start..].split(' ').next().map(str::to_owned)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listening_line_reports_the_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut vars = budget_vars(tmp.path());
+    vars.push(("MUCKET_MAX_CONNECTIONS", "7".to_owned()));
+    let mut server = Mucket::spawn(tmp.path(), "fixed", vars);
+    let line = server
+        .wait_for_log("listening", Duration::from_secs(30))
+        .await;
+    assert_eq!(
+        field(&line, "max_connections").as_deref(),
+        Some("7"),
+        "{line}"
+    );
+    assert_eq!(
+        field(&line, "max_connections_source").as_deref(),
+        Some("\"setting\""),
+        "{line}"
+    );
+    drop(server);
+
+    let mut server = Mucket::spawn(tmp.path(), "auto", budget_vars(tmp.path()));
+    let line = server
+        .wait_for_log("listening", Duration::from_secs(30))
+        .await;
+    assert_eq!(
+        field(&line, "max_connections_source").as_deref(),
+        Some("\"auto\""),
+        "{line}"
+    );
+    let max: usize = field(&line, "max_connections").unwrap().parse().unwrap();
+    assert!((32..=1024).contains(&max), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_listeners_wait_on_one_configured_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let web = common::free_addr();
+    let mut vars = budget_vars(tmp.path());
+    vars.push(("MUCKET_MAX_CONNECTIONS", "2".to_owned()));
+    vars.push(("MUCKET_WEBSITE_ADDR", web.to_string()));
+    let mut server = Mucket::spawn(tmp.path(), "budget", vars);
+    server.wait_healthy().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut api = TcpStream::connect(server.addr).await.unwrap();
+    health_request(&mut api).await;
+    let resp = common::read_response(&mut api, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+    let mut website = TcpStream::connect(web).await.unwrap();
+    website
+        .write_all(b"GET / HTTP/1.1\r\nHost: nobucket.s3-website.localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let resp = common::read_response(&mut website, Duration::from_secs(2)).await;
+    assert!(
+        resp.status_line.starts_with("HTTP/1.1 404"),
+        "{}",
+        resp.status_line
+    );
+
+    let mut third = TcpStream::connect(server.addr).await.unwrap();
+    health_request(&mut third).await;
+    let mut buf = [0u8; 64];
+    let early = tokio::time::timeout(Duration::from_millis(500), third.read(&mut buf)).await;
+    assert!(
+        early.is_err(),
+        "third connection served while one API and one website connection were open"
+    );
+
+    drop(website);
+    let resp = common::read_response(&mut third, Duration::from_secs(5)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
+    drop(api);
 }
 
 #[tokio::test(flavor = "multi_thread")]

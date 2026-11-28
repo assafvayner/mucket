@@ -21,11 +21,20 @@ const DEFAULT_SOCKET_BUFFER: u32 = 256 * 1024;
 /// Below this the kernel's clamp leaves a buffer smaller than one loopback segment (64 KiB MSS).
 const MIN_SOCKET_BUFFER: u32 = 64 * 1024;
 const MAX_SOCKET_BUFFER: u32 = i32::MAX as u32;
+const MAX_MAX_CONNECTIONS: u32 = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogFormat {
     Text,
     Json,
+}
+
+/// How many connections are served at once on both listeners together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaxConnections {
+    /// Derived at startup from the container's memory limit and the applied receive buffer.
+    Auto,
+    Fixed(u32),
 }
 
 #[derive(Clone)]
@@ -54,6 +63,7 @@ pub struct Config {
     pub log_s3s_debug: bool,
     /// The bootstrap file applied before serving; `Config::load` does not open it.
     pub bootstrap: Option<PathBuf>,
+    pub max_connections: MaxConnections,
 }
 
 impl fmt::Debug for Config {
@@ -78,6 +88,7 @@ impl fmt::Debug for Config {
             )
             .field("log_s3s_debug", &self.log_s3s_debug)
             .field("bootstrap", &self.bootstrap)
+            .field("max_connections", &self.max_connections)
             .finish()
     }
 }
@@ -120,6 +131,7 @@ pub struct Sources {
     pub default_public_access_block: Source,
     pub log_s3s_debug: Source,
     pub bootstrap: Source,
+    pub max_connections: Source,
 }
 
 impl Sources {
@@ -142,6 +154,7 @@ impl Sources {
             default_public_access_block = self.default_public_access_block.as_str(),
             log_s3s_debug = self.log_s3s_debug.as_str(),
             bootstrap = self.bootstrap.as_str(),
+            max_connections = self.max_connections.as_str(),
             "configuration loaded"
         );
     }
@@ -286,6 +299,14 @@ impl Config {
             Some((path, source)) => (Some(path), source),
             None => (None, Source::Default),
         };
+        let (max_connections, max_connections_src) = or_default(
+            resolver.get(
+                &MAX_CONNECTIONS,
+                "auto or a whole number from 1 to 65536",
+                max_connections,
+            )?,
+            MaxConnections::Auto,
+        );
         let (root_access_key, root_access_key_src) =
             root_access_key.ok_or_else(|| ROOT_ACCESS_KEY.missing())?;
         let (root_secret_key, root_secret_key_src) =
@@ -309,6 +330,7 @@ impl Config {
                 default_public_access_block,
                 log_s3s_debug,
                 bootstrap,
+                max_connections,
             },
             sources: Sources {
                 file: path,
@@ -328,6 +350,7 @@ impl Config {
                 default_public_access_block: default_public_access_block_src,
                 log_s3s_debug: log_s3s_debug_src,
                 bootstrap: bootstrap_src,
+                max_connections: max_connections_src,
             },
         })
     }
@@ -370,6 +393,7 @@ struct FileValues {
     default_public_access_block: Option<Value>,
     log_s3s_debug: Option<Value>,
     bootstrap: Option<Value>,
+    max_connections: Option<Value>,
 }
 
 /// One setting: its environment variable, its config-file key and where the file keeps it.
@@ -463,6 +487,11 @@ const BOOTSTRAP: Setting = Setting {
     var: "MUCKET_BOOTSTRAP",
     key: "bootstrap",
     in_file: |f| f.bootstrap.as_ref(),
+};
+const MAX_CONNECTIONS: Setting = Setting {
+    var: "MUCKET_MAX_CONNECTIONS",
+    key: "max_connections",
+    in_file: |f| f.max_connections.as_ref(),
 };
 const DEFAULT_PUBLIC_ACCESS_BLOCK: Setting = Setting {
     var: "MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK",
@@ -603,6 +632,18 @@ fn socket_buffer(raw: Raw<'_>) -> Option<u32> {
     (bytes == 0 || (MIN_SOCKET_BUFFER..=MAX_SOCKET_BUFFER).contains(&bytes)).then_some(bytes)
 }
 
+fn max_connections(raw: Raw<'_>) -> Option<MaxConnections> {
+    let max: u32 = match raw {
+        Raw::Str("auto") => return Some(MaxConnections::Auto),
+        Raw::Str(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
+        Raw::Int(i) => u32::try_from(i).ok()?,
+        _ => return None,
+    };
+    (1..=MAX_MAX_CONNECTIONS)
+        .contains(&max)
+        .then_some(MaxConnections::Fixed(max))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -680,6 +721,7 @@ mod tests {
                 default_public_access_block: Source::Default,
                 log_s3s_debug: Source::Default,
                 bootstrap: Source::Default,
+                max_connections: Source::Default,
             }
         );
     }
@@ -1267,6 +1309,64 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn max_connections_setting() {
+        let loaded = load(&KEYS, &[]).unwrap();
+        assert_eq!(loaded.config.max_connections, MaxConnections::Auto);
+        assert_eq!(loaded.sources.max_connections, Source::Default);
+
+        for (value, expected) in [
+            ("auto", MaxConnections::Auto),
+            ("7", MaxConnections::Fixed(7)),
+            ("65536", MaxConnections::Fixed(65_536)),
+        ] {
+            let mut vars = KEYS.to_vec();
+            vars.push(("MUCKET_MAX_CONNECTIONS", value));
+            let loaded = load(&vars, &[]).unwrap();
+            assert_eq!(loaded.config.max_connections, expected, "{value}");
+            assert_eq!(loaded.sources.max_connections, Source::Env);
+        }
+
+        for (toml, expected) in [
+            ("max_connections = 300", MaxConnections::Fixed(300)),
+            ("max_connections = \"300\"", MaxConnections::Fixed(300)),
+            ("max_connections = \"auto\"", MaxConnections::Auto),
+        ] {
+            let loaded = with_file(&KEYS, toml).unwrap();
+            assert_eq!(loaded.config.max_connections, expected, "{toml}");
+            assert_eq!(loaded.sources.max_connections, Source::File);
+        }
+
+        for value in ["0", "65537", "many", "-1", "Auto"] {
+            let mut vars = KEYS.to_vec();
+            vars.push(("MUCKET_MAX_CONNECTIONS", value));
+            let err = load(&vars, &[]).unwrap_err().to_string();
+            assert!(
+                err.contains("MUCKET_MAX_CONNECTIONS") && err.contains("1 to 65536"),
+                "{value}: {err}"
+            );
+        }
+        for toml in [
+            "max_connections = 0",
+            "max_connections = 65537",
+            "max_connections = \"many\"",
+            "max_connections = true",
+            "max_connections = 1.5",
+        ] {
+            let err = with_file(&KEYS, toml).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidKey {
+                        key: "max_connections",
+                        ..
+                    }
+                ),
+                "{toml}: {err:?}"
+            );
+        }
     }
 
     #[test]

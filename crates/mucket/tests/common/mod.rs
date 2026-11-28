@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
-use mucket::{Config, LogFormat, Server};
+use mucket::{Config, LogFormat, MaxConnections, Server};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -124,6 +124,7 @@ pub fn config(data_dir: &Path, access_key: &str, secret_key: &str) -> Config {
         default_public_access_block: true,
         log_s3s_debug: false,
         bootstrap: None,
+        max_connections: MaxConnections::Auto,
     }
 }
 

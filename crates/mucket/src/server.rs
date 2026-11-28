@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::fs;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -45,7 +46,8 @@ use tokio::task::{JoinError, JoinSet};
 use tracing::Instrument as _;
 
 use crate::body_digest::DigestBody;
-use crate::config::Config;
+use crate::budget::{connection_budget, container_memory_limit};
+use crate::config::{Config, MaxConnections};
 use crate::idle_body::{BODY_IDLE_TIMEOUT, IdleFlag, IdleTimeoutBody};
 use crate::request_id::{rewrap_query_error, stamp_error_body};
 use crate::website_listener::WebsiteHttpService;
@@ -59,7 +61,6 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const FORM_DATA: &[u8] = b"multipart/form-data";
 const XML_BODY_LIMIT: usize = 20 * 1024 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_CONNECTIONS: usize = 1024;
 /// How long an IAM or STS request may take to deliver its form body, which is read before the
 /// request is authenticated.
 const QUERY_BODY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -124,6 +125,8 @@ pub struct Server {
     header_read_timeout: Duration,
     write_stall_timeout: Duration,
     max_connections: usize,
+    max_connections_source: &'static str,
+    memory_limit: Option<u64>,
     socket_buffers: SocketBuffers,
     website_socket_buffers: SocketBuffers,
 }
@@ -221,6 +224,20 @@ impl Server {
         let website_local_addr = website_listener
             .local_addr()
             .map_err(ServerError::LocalAddr)?;
+        let memory_limit = container_memory_limit(|path| fs::read_to_string(path));
+        let autotuning = socket_buffers.requested == 0;
+        let (max_connections, max_connections_source) = connection_budget(
+            config.max_connections,
+            memory_limit,
+            socket_buffers.recv,
+            autotuning,
+        );
+        if config.max_connections == MaxConnections::Auto && memory_limit.is_some() && autotuning {
+            tracing::warn!(
+                memory_limit,
+                "socket_buffer = 0 leaves kernel autotuning on: connection memory is not bounded by the memory limit"
+            );
+        }
 
         Ok(Server {
             listener,
@@ -233,7 +250,9 @@ impl Server {
             drain_timeout: GRACEFUL_SHUTDOWN_TIMEOUT,
             header_read_timeout: HEADER_READ_TIMEOUT,
             write_stall_timeout: WRITE_STALL_TIMEOUT,
-            max_connections: MAX_CONNECTIONS,
+            max_connections,
+            max_connections_source,
+            memory_limit,
             socket_buffers,
             website_socket_buffers,
         })
@@ -267,6 +286,8 @@ impl Server {
             header_read_timeout,
             write_stall_timeout,
             max_connections,
+            max_connections_source,
+            memory_limit,
             socket_buffers,
             website_socket_buffers,
         } = self;
@@ -289,6 +310,8 @@ impl Server {
                 listener,
                 addr = %addr,
                 max_connections,
+                max_connections_source,
+                memory_limit,
                 socket_buffer = buffers.requested,
                 autotuning = buffers.requested == 0,
                 so_rcvbuf = buffers.recv,
@@ -425,6 +448,7 @@ impl Server {
     #[doc(hidden)]
     pub fn set_max_connections(&mut self, max: usize) {
         self.max_connections = max;
+        self.max_connections_source = "setting";
     }
 }
 
@@ -1138,6 +1162,7 @@ mod tests {
             default_public_access_block: true,
             log_s3s_debug: false,
             bootstrap: None,
+            max_connections: MaxConnections::Auto,
         })
         .await
         .unwrap();
