@@ -1,0 +1,399 @@
+use conformance::{RawResponse, Target, case, get_body, put};
+use http::{Method, StatusCode};
+
+fn policy(statements: &[String]) -> String {
+    format!(
+        r#"{{"Version":"2012-10-17","Statement":[{}]}}"#,
+        statements.join(",")
+    )
+}
+
+fn statement(effect: &str, action: &str, resource: &str, condition: &str) -> String {
+    let condition = if condition.is_empty() {
+        String::new()
+    } else {
+        format!(r#","Condition":{condition}"#)
+    };
+    format!(
+        r#"{{"Effect":"{effect}","Principal":"*","Action":{action},"Resource":"{resource}"{condition}}}"#
+    )
+}
+
+async fn put_policy(t: &Target, bucket: &str, document: &str) {
+    let resp = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}?policy"))
+        .body(document.to_owned())
+        .send()
+        .await;
+    assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
+}
+
+async fn unsigned(t: &Target, method: Method, path: &str) -> RawResponse {
+    t.raw().request(method, path).unsigned().send().await
+}
+
+async fn unsigned_put(t: &Target, path: &str, body: &'static [u8]) -> RawResponse {
+    t.raw()
+        .request(Method::PUT, path)
+        .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .body(body)
+        .unsigned()
+        .send()
+        .await
+}
+
+fn assert_denied(resp: &RawResponse, name: &str) {
+    assert_eq!(
+        resp.status,
+        StatusCode::FORBIDDEN,
+        "{name}: {:?}",
+        resp.body
+    );
+    if !resp.body.is_empty() {
+        assert_eq!(resp.error_code().as_deref(), Some("AccessDenied"), "{name}");
+    }
+}
+
+fn assert_status(resp: &RawResponse, status: StatusCode, name: &str) {
+    assert_eq!(resp.status, status, "{name}: {:?}", resp.body);
+}
+
+#[tokio::test]
+async fn anonymous_is_denied_without_policy() {
+    let t = case("anonymous_is_denied_without_policy").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"secret").await;
+    let object = format!("/{bucket}/k");
+    let mut results = vec![
+        ("GET", unsigned(&t, Method::GET, &object).await),
+        ("HEAD", unsigned(&t, Method::HEAD, &object).await),
+        ("PUT", unsigned_put(&t, &object, b"overwrite").await),
+        ("DELETE", unsigned(&t, Method::DELETE, &object).await),
+    ];
+    results.push((
+        "list",
+        unsigned(&t, Method::GET, &format!("/{bucket}?list-type=2")).await,
+    ));
+    results.push((
+        "HEAD bucket",
+        unsigned(&t, Method::HEAD, &format!("/{bucket}")).await,
+    ));
+    let body = get_body(&t, &bucket, "k").await;
+    t.destroy_bucket(&bucket).await;
+
+    for (name, resp) in &results {
+        assert_denied(resp, name);
+    }
+    assert_eq!(body, b"secret");
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+#[tokio::test]
+async fn anonymous_read_through_public_policy() {
+    let t = case("anonymous_read_through_public_policy").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement(
+            "Allow",
+            r#""s3:GetObject""#,
+            &format!("arn:aws:s3:::{bucket}/pub/*"),
+            "",
+        )]),
+    )
+    .await;
+    put(&t, &bucket, "pub/a", b"public").await;
+    put(&t, &bucket, "priv/a", b"private").await;
+    let get = unsigned(&t, Method::GET, &format!("/{bucket}/pub/a")).await;
+    let head = unsigned(&t, Method::HEAD, &format!("/{bucket}/pub/a")).await;
+    let private = unsigned(&t, Method::GET, &format!("/{bucket}/priv/a")).await;
+    let write = unsigned_put(&t, &format!("/{bucket}/pub/b"), b"x").await;
+    let list = unsigned(&t, Method::GET, &format!("/{bucket}?list-type=2")).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_status(&get, StatusCode::OK, "GET pub/a");
+    assert_eq!(&get.body[..], b"public");
+    assert_status(&head, StatusCode::OK, "HEAD pub/a");
+    assert_denied(&private, "GET priv/a");
+    assert_denied(&write, "PUT pub/b");
+    assert_denied(&list, "list");
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+#[tokio::test]
+async fn missing_key_is_403_without_list_bucket() {
+    let t = case("missing_key_is_403_without_list_bucket").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    let get = statement(
+        "Allow",
+        r#""s3:GetObject""#,
+        &format!("arn:aws:s3:::{bucket}/*"),
+        "",
+    );
+    put_policy(&t, &bucket, &policy(std::slice::from_ref(&get))).await;
+    let nope = format!("/{bucket}/nope");
+    let hidden_get = unsigned(&t, Method::GET, &nope).await;
+    let hidden_head = unsigned(&t, Method::HEAD, &nope).await;
+    let root_hidden = t.raw().request(Method::GET, &nope).send().await;
+    let list = statement(
+        "Allow",
+        r#""s3:ListBucket""#,
+        &format!("arn:aws:s3:::{bucket}"),
+        "",
+    );
+    put_policy(&t, &bucket, &policy(&[get, list])).await;
+    let shown_get = unsigned(&t, Method::GET, &nope).await;
+    let shown_head = unsigned(&t, Method::HEAD, &nope).await;
+    let root_shown = t.raw().request(Method::GET, &nope).send().await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_denied(&hidden_get, "GET without ListBucket");
+    assert_eq!(hidden_get.error_code().as_deref(), Some("AccessDenied"));
+    assert_denied(&hidden_head, "HEAD without ListBucket");
+    for (name, resp) in [
+        ("GET with ListBucket", &shown_get),
+        ("root before", &root_hidden),
+        ("root after", &root_shown),
+    ] {
+        assert_status(resp, StatusCode::NOT_FOUND, name);
+        assert_eq!(resp.error_code().as_deref(), Some("NoSuchKey"), "{name}");
+    }
+    assert_status(&shown_head, StatusCode::NOT_FOUND, "HEAD with ListBucket");
+}
+
+#[tokio::test]
+async fn anonymous_write_through_policy() {
+    let t = case("anonymous_write_through_policy").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement(
+            "Allow",
+            r#"["s3:PutObject","s3:DeleteObject"]"#,
+            &format!("arn:aws:s3:::{bucket}/drop/*"),
+            "",
+        )]),
+    )
+    .await;
+    let write = unsigned_put(&t, &format!("/{bucket}/drop/x"), b"dropped").await;
+    let body = get_body(&t, &bucket, "drop/x").await;
+    let delete = unsigned(&t, Method::DELETE, &format!("/{bucket}/drop/x")).await;
+    let other = unsigned_put(&t, &format!("/{bucket}/other"), b"x").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_status(&write, StatusCode::OK, "PUT drop/x");
+    assert_eq!(body, b"dropped");
+    assert_status(&delete, StatusCode::NO_CONTENT, "DELETE drop/x");
+    assert_denied(&other, "PUT other");
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+#[tokio::test]
+async fn bucket_policy_deny_applies_to_owner() {
+    let t = case("bucket_policy_deny_applies_to_owner").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "locked/a", b"locked").await;
+    put(&t, &bucket, "open/a", b"open").await;
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement(
+            "Deny",
+            r#""s3:GetObject""#,
+            &format!("arn:aws:s3:::{bucket}/locked/*"),
+            "",
+        )]),
+    )
+    .await;
+    let locked = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/locked/a"))
+        .send()
+        .await;
+    let open = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/open/a"))
+        .send()
+        .await;
+    let delete_policy = t
+        .raw()
+        .request(Method::DELETE, &format!("/{bucket}?policy"))
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_denied(&locked, "GET locked/a");
+    assert_eq!(locked.error_code().as_deref(), Some("AccessDenied"));
+    assert_status(&open, StatusCode::OK, "GET open/a");
+    assert_eq!(&open.body[..], b"open");
+    assert_status(&delete_policy, StatusCode::NO_CONTENT, "DeleteBucketPolicy");
+}
+
+fn is_public(resp: &RawResponse) -> Option<String> {
+    let text = std::str::from_utf8(&resp.body).ok()?;
+    let doc = roxmltree::Document::parse(text).ok()?;
+    doc.root_element()
+        .children()
+        .find(|n| n.tag_name().name() == "IsPublic")
+        .and_then(|n| n.text())
+        .map(str::to_owned)
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+#[tokio::test]
+async fn restrict_public_buckets_blocks_anonymous() {
+    let t = case("restrict_public_buckets_blocks_anonymous").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    put(&t, &bucket, "k", b"data").await;
+    let object = format!("/{bucket}/k");
+    let resource = format!("arn:aws:s3:::{bucket}/*");
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement("Allow", r#""s3:GetObject""#, &resource, "")]),
+    )
+    .await;
+    let before = unsigned(&t, Method::GET, &object).await;
+    let restrict = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}?publicAccessBlock"))
+        .body(
+            r#"<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><BlockPublicAcls>false</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>false</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>"#,
+        )
+        .send()
+        .await;
+    let status = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}?policyStatus"))
+        .send()
+        .await;
+    let restricted = unsigned(&t, Method::GET, &object).await;
+    let root = t.raw().request(Method::GET, &object).send().await;
+    let narrowed = if t.is_aws {
+        None
+    } else {
+        put_policy(
+            &t,
+            &bucket,
+            &policy(&[statement(
+                "Allow",
+                r#""s3:GetObject""#,
+                &resource,
+                r#"{"IpAddress":{"aws:SourceIp":"127.0.0.0/8"}}"#,
+            )]),
+        )
+        .await;
+        Some(unsigned(&t, Method::GET, &object).await)
+    };
+    t.destroy_bucket(&bucket).await;
+
+    assert_status(&before, StatusCode::OK, "anonymous before");
+    assert_status(&restrict, StatusCode::OK, "PutPublicAccessBlock");
+    assert_eq!(is_public(&status).as_deref(), Some("true"));
+    assert_denied(&restricted, "anonymous restricted");
+    assert_eq!(restricted.error_code().as_deref(), Some("AccessDenied"));
+    assert_status(&root, StatusCode::OK, "root restricted");
+    if let Some(narrowed) = narrowed {
+        assert_status(
+            &narrowed,
+            StatusCode::OK,
+            "anonymous under a non-public policy",
+        );
+        assert_eq!(&narrowed.body[..], b"data");
+    }
+}
+
+// unverified: s3:prefix is absent when the request has no prefix parameter, and "" when it has an empty one
+#[tokio::test]
+async fn anonymous_condition_on_prefix() {
+    let t = case("anonymous_condition_on_prefix").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement(
+            "Allow",
+            r#""s3:ListBucket""#,
+            &format!("arn:aws:s3:::{bucket}"),
+            r#"{"StringLike":{"s3:prefix":"pub/*"}}"#,
+        )]),
+    )
+    .await;
+    let mut results = Vec::new();
+    for list in ["?list-type=2&", "?"] {
+        for (query, status) in [
+            ("prefix=pub/", StatusCode::OK),
+            ("prefix=priv/", StatusCode::FORBIDDEN),
+            ("prefix=", StatusCode::FORBIDDEN),
+        ] {
+            let path = format!("/{bucket}{list}{query}");
+            results.push((path.clone(), status, unsigned(&t, Method::GET, &path).await));
+        }
+        let path = format!("/{bucket}{}", list.trim_end_matches('&'));
+        let path = path.trim_end_matches('?').to_owned();
+        results.push((
+            path.clone(),
+            StatusCode::FORBIDDEN,
+            unsigned(&t, Method::GET, &path).await,
+        ));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (path, status, resp) in &results {
+        assert_status(resp, *status, path);
+    }
+}
+
+// unverified: x-amz-tagging-count is omitted when the caller may not s3:GetObjectTagging
+#[tokio::test]
+async fn tagging_count_needs_tag_read() {
+    let t = case("tagging_count_needs_tag_read").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    t.client
+        .put_object()
+        .bucket(&bucket)
+        .key("k")
+        .tagging("a=1")
+        .body(b"tagged".to_vec().into())
+        .send()
+        .await
+        .unwrap();
+    let object = format!("arn:aws:s3:::{bucket}/k");
+    let path = format!("/{bucket}/k");
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement("Allow", r#""s3:GetObject""#, &object, "")]),
+    )
+    .await;
+    let without = unsigned(&t, Method::GET, &path).await;
+    let root = t.raw().request(Method::GET, &path).send().await;
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement(
+            "Allow",
+            r#"["s3:GetObject","s3:GetObjectTagging"]"#,
+            &object,
+            "",
+        )]),
+    )
+    .await;
+    let with = unsigned(&t, Method::GET, &path).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_status(&without, StatusCode::OK, "anonymous without tag read");
+    assert_eq!(without.header("x-amz-tagging-count"), None);
+    assert_eq!(root.header("x-amz-tagging-count"), Some("1"));
+    assert_status(&with, StatusCode::OK, "anonymous with tag read");
+    assert_eq!(with.header("x-amz-tagging-count"), Some("1"));
+}

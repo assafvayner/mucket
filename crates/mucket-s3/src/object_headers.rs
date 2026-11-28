@@ -357,6 +357,11 @@ impl ObjectHeaders {
         Ok(self)
     }
 
+    pub(crate) fn without_tag_count(mut self) -> Self {
+        self.tag_count = 0;
+        self
+    }
+
     pub(crate) fn with_version_id(mut self, version_id: Option<String>) -> Self {
         self.version_id = version_id;
         self

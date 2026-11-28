@@ -201,6 +201,10 @@ pub(crate) fn request_actions(
 
 /// The action a copy needs on its source object, decided under the source bucket's policy; `None`
 /// for operations that have no source.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by the copy handlers (plan 4, task 15)")
+)]
 pub(crate) fn copy_source_action(
     rule: &ActionRule,
     source_has_version_id: bool,

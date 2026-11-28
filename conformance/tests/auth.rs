@@ -27,6 +27,21 @@ async fn unsigned_request_is_denied() {
     assert_eq!(resp.error_code().as_deref(), Some("AccessDenied"));
 }
 
+// unverified: 404 NoSuchBucket for an unsigned request
+#[tokio::test]
+async fn unsigned_request_for_missing_bucket() {
+    let t = case("unsigned_request_for_missing_bucket").await;
+    let bucket = format!("no-such-bucket-{}", random_bucket_name());
+    let resp = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/k"))
+        .unsigned()
+        .send()
+        .await;
+    assert_eq!(resp.status, StatusCode::NOT_FOUND);
+    assert_eq!(resp.error_code().as_deref(), Some("NoSuchBucket"));
+}
+
 #[tokio::test]
 async fn unknown_access_key() {
     let t = case("unknown_access_key").await;

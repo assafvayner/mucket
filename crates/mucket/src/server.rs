@@ -129,7 +129,7 @@ impl Server {
             region,
         )))));
         builder.set_auth(Auth(identities.clone()));
-        builder.set_access(Access);
+        builder.set_access(Access::new(identities.clone(), store.clone()));
         let host = match &config.domain {
             Some(domain) => {
                 builder.set_host(SingleDomain::new(domain)?);

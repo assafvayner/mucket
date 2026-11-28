@@ -7,6 +7,11 @@ deviation = "health-endpoint: Mucket answers GET and HEAD /-/health without auth
 ops = ["ListBuckets"]
 verified = false
 
+# unverified: 404 NoSuchBucket for an unsigned request
+[unsigned_request_for_missing_bucket]
+ops = ["GetObject"]
+verified = false
+
 [unknown_access_key]
 ops = ["ListBuckets"]
 verified = false
@@ -1341,4 +1346,44 @@ verified = false
 # unverified: 404 NoSuchBucket on a missing bucket, 400 MalformedXML for a body that is not XML, 400 BadDigest for a wrong Content-MD5
 [public_access_block_errors]
 ops = ["PutPublicAccessBlock", "GetPublicAccessBlock", "DeletePublicAccessBlock"]
+verified = false
+
+# unverified: anonymous requests without a bucket policy are 403 AccessDenied for every operation
+[anonymous_is_denied_without_policy]
+ops = ["GetObject", "PutObject", "ListObjectsV2", "HeadBucket", "DeleteObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+[anonymous_read_through_public_policy]
+ops = ["PutBucketPolicy", "GetObject", "HeadObject", "PutObject", "ListObjectsV2"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+[missing_key_is_403_without_list_bucket]
+ops = ["GetObject", "HeadObject", "PutBucketPolicy"]
+verified = false
+
+# unverified: an anonymous PutObject and DeleteObject succeed under a policy granting them to "*"
+[anonymous_write_through_policy]
+ops = ["PutObject", "DeleteObject", "PutBucketPolicy"]
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+[bucket_policy_deny_applies_to_owner]
+ops = ["PutBucketPolicy", "GetObject", "DeleteBucketPolicy"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+[restrict_public_buckets_blocks_anonymous]
+ops = ["PutPublicAccessBlock", "PutBucketPolicy", "GetObject", "GetBucketPolicyStatus"]
+verified = false
+
+# unverified: s3:prefix is absent when the request has no prefix parameter (research 36) and "" for an empty one
+[anonymous_condition_on_prefix]
+ops = ["ListObjectsV2", "ListObjects", "PutBucketPolicy"]
+verified = false
+
+# unverified: x-amz-tagging-count is omitted when the caller may not s3:GetObjectTagging (Decision 13)
+[tagging_count_needs_tag_read]
+ops = ["GetObject", "PutBucketPolicy", "PutObject"]
 verified = false

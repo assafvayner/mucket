@@ -5,9 +5,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{Stream, StreamExt as _, stream};
 use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
+use mucket_iam::{ConditionKey, Decision};
 use mucket_store::{
-    ChecksumKind, Deletion, ObjectVersion, PendingBlob, Store, StoredChecksum, VersionSelector,
-    Written,
+    Bucket, ChecksumKind, Deletion, ObjectVersion, PendingBlob, Store, StoredChecksum,
+    VersionSelector, Written,
 };
 use s3s::dto::{
     DeleteObjectInput, DeleteObjectOutput, DeleteObjectTaggingInput, DeleteObjectTaggingOutput,
@@ -24,6 +25,7 @@ use s3s::{
 };
 
 use crate::MucketS3;
+use crate::access::{Authz, authz};
 use crate::checksum::{
     self, Algo, Hasher, HeaderChecksums, body_digest, set_output_checksum, verify_body_digest,
 };
@@ -334,6 +336,7 @@ pub(crate) async fn get_object(
     check_get_object(&req.input)?;
     let part = requested_part(req.input.part_number, req.input.range.is_some())?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
+    let authz = authz(&req)?.clone();
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -343,7 +346,7 @@ pub(crate) async fn get_object(
         .store
         .get_object(&bucket, &req.input.key, &sel)
         .await
-        .map_err(to_s3_error)?;
+        .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
     let version_id = version_header(bucket.versioning, &version.version_id, sel.is_explicit());
     check_preconditions(
         &req,
@@ -376,8 +379,28 @@ pub(crate) async fn get_object(
             req.input.checksum_mode.as_ref(),
         )?;
     }
+    if !may_read_tags(
+        &authz,
+        &bucket,
+        &req.input.key,
+        req.input.version_id.as_deref(),
+    ) {
+        headers = headers.without_tag_count();
+    }
     let headers = headers.with_version_id(version_id);
     Ok(S3Response::new(headers.into_get_output(body)))
+}
+
+/// `x-amz-tagging-count` is returned only to a caller allowed to read the object's tags.
+fn may_read_tags(authz: &Authz, bucket: &Bucket, key: &str, version_id: Option<&str>) -> bool {
+    let (action, extra) = match version_id {
+        Some(id) => (
+            "s3:GetObjectVersionTagging",
+            vec![(ConditionKey::S3VersionId, id.to_owned())],
+        ),
+        None => ("s3:GetObjectTagging", Vec::new()),
+    };
+    authz.decide(bucket, action, Some(key), &extra) == Decision::Allow
 }
 
 pub(crate) async fn head_object(
@@ -387,25 +410,27 @@ pub(crate) async fn head_object(
     check_head_object(&req.input)?;
     let part = requested_part(req.input.part_number, req.input.range.is_some())?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
+    let authz = authz(&req)?.clone();
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
         .await
         .map_err(to_s3_error)?;
+    let hide = |e| authz.hide_missing_key(&bucket, to_s3_error(e));
     let (version, location) = match part {
         Some(number) => {
             let (version, location) = s3
                 .store
                 .head_part(&bucket, &req.input.key, &sel, number)
                 .await
-                .map_err(to_s3_error)?;
+                .map_err(hide)?;
             (version, Some(location.ok_or_else(invalid_part_number)?))
         }
         None => (
             s3.store
                 .head_object(&bucket, &req.input.key, &sel)
                 .await
-                .map_err(to_s3_error)?,
+                .map_err(hide)?,
             None,
         ),
     };
@@ -572,6 +597,7 @@ pub(crate) async fn get_object_tagging(
 ) -> S3Result<S3Response<GetObjectTaggingOutput>> {
     check_get_object_tagging(&req.input)?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
+    let authz = authz(&req)?;
     let bucket = s3
         .store
         .get_bucket(&req.input.bucket)
@@ -581,7 +607,7 @@ pub(crate) async fn get_object_tagging(
         .store
         .head_object(&bucket, &req.input.key, &sel)
         .await
-        .map_err(to_s3_error)?;
+        .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
     Ok(S3Response::new(GetObjectTaggingOutput {
         tag_set: tag_set(&version.meta.tags),
         version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),

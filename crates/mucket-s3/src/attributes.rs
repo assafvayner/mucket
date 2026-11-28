@@ -6,6 +6,7 @@ use s3s::dto::{
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
+use crate::access::authz;
 use crate::checksum::{Algo, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::multipart_ops::{MAX_PARTS, non_negative};
@@ -66,6 +67,7 @@ pub(crate) async fn get_object_attributes(
     s3: &MucketS3,
     req: S3Request<GetObjectAttributesInput>,
 ) -> S3Result<S3Response<GetObjectAttributesOutput>> {
+    let authz = authz(&req)?.clone();
     let input = req.input;
     check_get_object_attributes(&input)?;
     let wanted = Wanted::parse(&input.object_attributes)?;
@@ -87,7 +89,7 @@ pub(crate) async fn get_object_attributes(
             .await
             .map(|version| (version, Vec::new(), false))
     }
-    .map_err(to_s3_error)?;
+    .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
 
     let mut output = GetObjectAttributesOutput {
         last_modified: Some(last_modified(&version)),

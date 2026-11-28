@@ -1,4 +1,4 @@
-use mucket_store::{ListQuery, ObjectVersion, VersionListQuery};
+use mucket_store::{ListQuery, ObjectVersion, Store, VersionListQuery};
 use s3s::dto::{
     ChecksumAlgorithm, ChecksumType, CommonPrefix, DeleteMarkerEntry, ETag, EncodingType,
     ListObjectVersionsInput, ListObjectVersionsOutput, ListObjectsInput, ListObjectsOutput,
@@ -262,15 +262,11 @@ pub(crate) async fn list_object_versions(
     let max_keys = parse_max_keys(input.max_keys)?;
     let key_marker = input.key_marker.filter(|m| !m.is_empty());
     let version_id_marker = input.version_id_marker.filter(|m| !m.is_empty());
-    if let Some(marker) = &version_id_marker {
-        if key_marker.is_none() {
-            return Err(s3_error!(
-                InvalidArgument,
-                "A version-id marker cannot be specified without a key marker."
-            ));
-        }
-        selector(&s3.store, Some(marker))?;
-    }
+    check_version_id_marker(
+        &s3.store,
+        key_marker.as_deref(),
+        version_id_marker.as_deref(),
+    )?;
     let bucket = s3
         .store
         .get_bucket(&input.bucket)
@@ -329,6 +325,24 @@ pub(crate) async fn list_object_versions(
         ..Default::default()
     };
     Ok(S3Response::new(output))
+}
+
+/// A `version-id-marker` needs a `key-marker` and must be a version id; empty markers are absent.
+pub(crate) fn check_version_id_marker(
+    store: &Store,
+    key_marker: Option<&str>,
+    version_id_marker: Option<&str>,
+) -> S3Result<()> {
+    let Some(marker) = version_id_marker.filter(|m| !m.is_empty()) else {
+        return Ok(());
+    };
+    if key_marker.is_none_or(str::is_empty) {
+        return Err(s3_error!(
+            InvalidArgument,
+            "A version-id marker cannot be specified without a key marker."
+        ));
+    }
+    selector(store, Some(marker)).map(|_| ())
 }
 
 #[cfg(test)]
