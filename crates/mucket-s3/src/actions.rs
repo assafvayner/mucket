@@ -149,6 +149,7 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     row("ListObjects", Scope::Bucket, &["s3:ListBucket"]),
     row("ListObjectsV2", Scope::Bucket, &["s3:ListBucket"]),
     row("ListParts", Scope::Object, &["s3:ListMultipartUploadParts"]),
+    tagged("PostObject"),
     row("PutBucketCors", Scope::Bucket, &["s3:PutBucketCORS"]),
     row("PutBucketPolicy", Scope::Bucket, &["s3:PutBucketPolicy"]),
     row("PutBucketTagging", Scope::Bucket, &["s3:PutBucketTagging"]),
@@ -173,7 +174,12 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
 ];
 
 const LIST_OPS: &[&str] = &["ListObjectVersions", "ListObjects", "ListObjectsV2"];
-const STORAGE_CLASS_OPS: &[&str] = &["CopyObject", "CreateMultipartUpload", "PutObject"];
+const STORAGE_CLASS_OPS: &[&str] = &[
+    "CopyObject",
+    "CreateMultipartUpload",
+    "PostObject",
+    "PutObject",
+];
 
 pub(crate) fn rule(op: &str) -> Option<&'static ActionRule> {
     ACTIONS
@@ -483,6 +489,7 @@ mod tests {
             ("ListObjects", Bucket, &["s3:ListBucket"], &[]),
             ("ListObjectsV2", Bucket, &["s3:ListBucket"], &[]),
             ("ListParts", Object, &["s3:ListMultipartUploadParts"], &[]),
+            ("PostObject", Object, PUT, &[]),
             ("PutBucketCors", Bucket, &["s3:PutBucketCORS"], &[]),
             ("PutBucketPolicy", Bucket, &["s3:PutBucketPolicy"], &[]),
             ("PutBucketTagging", Bucket, &["s3:PutBucketTagging"], &[]),
@@ -518,7 +525,10 @@ mod tests {
             let exempt = matches!(row.op, "ListBuckets" | "CreateBucket");
             assert_eq!(row.needs_bucket, !exempt, "{}", row.op);
             assert_eq!(row.deferred, row.op == "DeleteObjects", "{}", row.op);
-            let tagged = matches!(row.op, "PutObject" | "CopyObject" | "CreateMultipartUpload");
+            let tagged = matches!(
+                row.op,
+                "PutObject" | "CopyObject" | "CreateMultipartUpload" | "PostObject"
+            );
             assert_eq!(
                 row.tagging,
                 tagged.then_some("s3:PutObjectTagging"),
@@ -609,7 +619,12 @@ mod tests {
         assert!(extras("ListMultipartUploads", "/b?uploads&prefix=a").is_empty());
 
         let glacier = storage_class(&[b"GLACIER"]);
-        for op in ["PutObject", "CopyObject", "CreateMultipartUpload"] {
+        for op in [
+            "PutObject",
+            "CopyObject",
+            "CreateMultipartUpload",
+            "PostObject",
+        ] {
             assert_eq!(
                 condition_extras(op, &uri("/b/k"), &glacier).unwrap(),
                 owned(&[(ConditionKey::S3StorageClass, "GLACIER")]),

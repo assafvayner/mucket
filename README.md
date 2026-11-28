@@ -76,6 +76,10 @@ XML and JSON request bodies are capped per operation before they are read: PutBu
 
 A bucket's CORS rules are set with `aws s3api put-bucket-cors` (and read and removed with `get-bucket-cors` and `delete-bucket-cors`). A preflight `OPTIONS` request is answered from those rules without authentication and without reading a request body. A request with an `Origin` header that matches a rule (by origin, by `Access-Control-Request-Method` or else the request's method, and by `Access-Control-Request-Headers`) gets the rule's `Access-Control-*` headers and `Vary` on every response, errors and `304` included; a request that matches no rule gets none, and the response is otherwise unchanged. Requests without `Origin` cost nothing: the configuration is read only when that header is present.
 
+## Browser uploads (POST Object)
+
+A browser form (`multipart/form-data`) posted to a bucket URL on the API listener (`POST /<bucket>`, or `POST /` on a virtual-host name) uploads one object, as on S3. A signed form (`policy`, `x-amz-algorithm`, `x-amz-credential`, `x-amz-date` and `x-amz-signature`, plus `x-amz-security-token` for temporary credentials) is verified against its policy (expiration, every condition, every field covered by a condition) and then authorized as `s3:PutObject` for the signing principal (plus `s3:PutObjectTagging` with a `tagging` field); an anonymous form needs a bucket policy allowing `s3:PutObject` to `*`. The fields before the file are limited to 20 KB and must arrive within 30 s, before anything is authenticated; the file is then streamed to disk like a PutObject body, with the policy's `content-length-range` enforced while it flows. Fields after the file and `x-ignore-*` fields are ignored as on S3, and a field S3 does not document must be covered by the policy of a signed form and is then ignored. A form request that also carries an `Authorization` header or query-string authentication is refused.
+
 ## Docker
 
 The image is a statically linked (musl) `mucket` binary on `scratch`, running as uid/gid `10001:10001`, listening on port 9000, with its data in the `/data` volume. Build it for the host platform and load it into the local daemon:
@@ -194,6 +198,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - ListObjects
 - ListObjectsV2
 - ListParts
+- PostObject
 - PutBucketCors
 - PutBucketPolicy
 - PutBucketTagging
@@ -223,7 +228,6 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `unsupported-object-headers`: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, non-private ACL and grant, and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them
 - `storage-class-archive-readable`: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first
 - `sse-s3-label`: SSE-S3 is reported but data is not encrypted at rest; S3 encrypts
-- `post-object-unsupported`: POST Object (browser form upload) answers 501 until implemented; S3 supports it
 - `range-unparseable`: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object
 - `conditional-date-invalid`: Mucket answers 400 InvalidArgument for an If-Modified-Since or If-Unmodified-Since value that is not an HTTP date; S3 is believed to ignore the header and serve the object (S3 behavior unverified)
 - `if-match-unquoted`: Mucket answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified
@@ -250,3 +254,5 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `anonymous-streaming-upload-unsupported`: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload
 - `multipart-initiator-is-owner`: Mucket reports the bucket owner as the Initiator of every multipart upload in ListParts and ListMultipartUploads; S3 reports the principal that created the upload (an IAM user's or assumed role's ARN as its ID)
 - `config-error-bucket-name`: Mucket's NoSuchCORSConfiguration error body carries no BucketName element; AWS includes the bucket name
+- `post-unsupported-fields`: Mucket answers 501 NotImplemented for a POST form that carries an SSE-KMS or SSE-C field, an x-amz-server-side-encryption other than AES256, an acl other than private or bucket-owner-full-control, an x-amz-grant-* or x-amz-object-lock-* field, an x-amz-checksum-* field other than those of CRC32, CRC32C, CRC64NVME, SHA1 and SHA256 or an x-amz-checksum-algorithm naming another algorithm S3 supports, If-Match or If-None-Match, or the Signature Version 2 fields AWSAccessKeyId and signature; AWS applies them
+- `multipart-post-content-type`: Mucket takes every POST whose Content-Type names a multipart type (or holds a byte outside visible ASCII) for a browser form upload and answers 405 MethodNotAllowed when it is sent to an object URL, without reading its body (for example CreateMultipartUpload of a multipart/related object); S3 performs the operation the query string names

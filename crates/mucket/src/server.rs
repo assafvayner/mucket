@@ -25,7 +25,9 @@ use mucket_iam::route::QueryRoute;
 use mucket_iam::{Auth, Identities, PeerInfo};
 use mucket_s3::addressing::request_target;
 use mucket_s3::cors::{grant_for, preflight, preflight_response, probe};
-use mucket_s3::{Access, BodyDigestSlot, BodyHasher, MucketS3, S3Settings, StatusOverride};
+use mucket_s3::{
+    Access, BodyDigestSlot, BodyHasher, MucketS3, PostService, S3Settings, StatusOverride,
+};
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
 use rand::Rng as _;
@@ -69,11 +71,6 @@ const MAX_MESSAGE_LENGTH_EXCEEDED: &str = concat!(
     r#"<?xml version="1.0" encoding="UTF-8"?>"#,
     "<Error><Code>MaxMessageLengthExceeded</Code>",
     "<Message>Your request was too big.</Message></Error>",
-);
-const POST_OBJECT_NOT_IMPLEMENTED: &str = concat!(
-    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-    "<Error><Code>NotImplemented</Code>",
-    "<Message>POST Object (browser form upload) is not implemented</Message></Error>",
 );
 
 #[derive(Debug, thiserror::Error)]
@@ -135,14 +132,17 @@ impl Server {
             config.root_secret_key,
             config.account_id.clone(),
         ));
-        let mut builder = S3ServiceBuilder::new(MucketS3::new(
-            store.clone(),
-            S3Settings {
-                region: config.region,
-                account_id: config.account_id,
-                default_public_access_block: config.default_public_access_block,
-            },
+        let settings = S3Settings {
+            region: config.region,
+            account_id: config.account_id,
+            default_public_access_block: config.default_public_access_block,
+        };
+        let post = Arc::new(PostService::new(
+            MucketS3::new(store.clone(), settings.clone()),
+            Access::new(identities.clone(), store.clone()),
+            identities.clone(),
         ));
+        let mut builder = S3ServiceBuilder::new(MucketS3::new(store.clone(), settings));
         builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(s3_config(
             region,
         )))));
@@ -158,6 +158,7 @@ impl Server {
         };
         let service = HttpService {
             s3: builder.build(),
+            post,
             host,
             store: store.clone(),
             peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -315,6 +316,14 @@ impl Server {
         self.service.query_body_timeout = timeout;
     }
 
+    /// Overrides how long a POST form may take to deliver its fields before the file.
+    #[doc(hidden)]
+    pub fn set_post_form_timeout(&mut self, timeout: Duration) {
+        Arc::get_mut(&mut self.service.post)
+            .expect("the POST service is shared only once serving starts")
+            .set_form_timeout(timeout);
+    }
+
     /// Overrides how many connections are served at once.
     #[doc(hidden)]
     pub fn set_max_connections(&mut self, max: usize) {
@@ -387,6 +396,7 @@ fn log_connection_end(res: Result<(), JoinError>) {
 #[derive(Clone)]
 struct HttpService {
     s3: S3Service,
+    post: Arc<PostService>,
     /// The same host parser s3s routes with, so the XML-body gate agrees with routing.
     host: Option<Arc<SingleDomain>>,
     store: Store,
@@ -431,6 +441,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         }
         let query_body_timeout = self.query_body_timeout;
         let s3 = self.s3.clone();
+        let post = self.post.clone();
         let store = self.store.clone();
         let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers());
         let cors_probe = (!is_preflight && query.is_none() && req.headers().contains_key(ORIGIN))
@@ -444,8 +455,12 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             let result = async {
                 let mut resp = if is_preflight {
                     answer_preflight(&store, vh_bucket.as_deref(), req).await
-                } else if is_post_object(req.method(), req.headers()) {
-                    post_object_not_implemented()
+                } else if is_post_form(req.method(), req.headers()) {
+                    let (mut parts, body) = req.into_parts();
+                    if let Some(target) = request_target(vh_bucket.as_deref(), parts.uri.path()) {
+                        parts.extensions.insert(target);
+                    }
+                    post.call(parts, Body::from(body)).await
                 } else if query.is_some() {
                     match buffer_query_body(req, query_body_timeout).await {
                         Ok(req) => s3.call(req).await?,
@@ -550,18 +565,15 @@ fn mark_partial_head(method: &Method, resp: &mut HttpResponse) {
     }
 }
 
-/// s3s parses a POST Object form (buffering parts of it in memory) before
-/// authenticating it, so these requests are answered here without reading
-/// their body.
-///
-/// Invariant: this must reject a superset of what `s3s::ops::is_multipart_post`
-/// accepts. s3s decides with the `mime` parser, whose quirks (for example
-/// `+suffix` subtypes counting as `form-data`) are not worth mirroring, so the
-/// test is deliberately structural: any `Content-Type` value containing
-/// `multipart` (case-insensitive) or any byte outside visible ASCII, space and
-/// tab is rejected. No implemented S3 operation sends such a POST, so the
-/// over-rejection (e.g. `application/x-multipart-thing`) is intended.
-fn is_post_object(method: &Method, headers: &HeaderMap) -> bool {
+/// The POSTs handed to `PostService`. Invariant: s3s never receives a form, because it parses
+/// one (buffering parts of it in memory) before authenticating it. This must therefore match a
+/// superset of what `s3s::ops::is_multipart_post` accepts. s3s decides with the `mime` parser,
+/// whose quirks (for example `+suffix` subtypes counting as `form-data`) are not worth
+/// mirroring, so the test is deliberately structural: any `Content-Type` value containing
+/// `multipart` (case-insensitive) or any byte outside visible ASCII, space and tab. Such a POST
+/// that is not a form for a bucket URL is refused by `PostService` (`405` for an object URL,
+/// `412` for another content type) without reading its body.
+fn is_post_form(method: &Method, headers: &HeaderMap) -> bool {
     method == Method::POST
         && headers
             .get_all(CONTENT_TYPE)
@@ -578,15 +590,6 @@ fn form_or_opaque(value: &[u8]) -> bool {
             .to_ascii_lowercase()
             .windows(MULTIPART.len())
             .any(|w| w == MULTIPART)
-}
-
-fn post_object_not_implemented() -> HttpResponse {
-    let mut resp = HttpResponse::new(Body::from(POST_OBJECT_NOT_IMPLEMENTED.to_owned()));
-    *resp.status_mut() = StatusCode::NOT_IMPLEMENTED;
-    let headers = resp.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-    headers.insert(CONNECTION, HeaderValue::from_static("close"));
-    resp
 }
 
 /// s3s drops the raw bytes of an XML body after parsing it, so `Content-MD5` and
@@ -948,7 +951,7 @@ mod tests {
         for value in content_types {
             headers.append(CONTENT_TYPE, HeaderValue::from_bytes(value).unwrap());
         }
-        is_post_object(&Method::POST, &headers)
+        is_post_form(&Method::POST, &headers)
     }
 
     #[test]
@@ -1120,6 +1123,28 @@ mod tests {
     }
 
     #[test]
+    fn post_forms_are_dispatched() {
+        for content_types in [
+            &[&b"Multipart/Mixed; boundary=b"[..]][..],
+            &[b"application/x-multipart-thing"],
+            &[b"multipart/form-data+x; boundary=b"],
+            &[b"multipart/form-data"],
+            &[b"application/xml", b"multipart/form-data; boundary=b"],
+            &["multipart/form-data; boundary=b; x=\"\u{e9}\"".as_bytes()],
+            &[b"multipart/form-data; boundary=b"],
+        ] {
+            assert!(post_with(content_types), "{content_types:?}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=b"),
+        );
+        assert!(!is_post_form(&Method::PUT, &headers));
+        assert!(!post_with(&[b"application/xml"]));
+    }
+
+    #[test]
     fn leaves_other_requests_alone() {
         for content_types in [
             &[&b"application/xml"[..]][..],
@@ -1134,7 +1159,7 @@ mod tests {
             CONTENT_TYPE,
             HeaderValue::from_static("multipart/form-data; boundary=b"),
         );
-        assert!(!is_post_object(&Method::PUT, &headers));
+        assert!(!is_post_form(&Method::PUT, &headers));
     }
 
     #[test]

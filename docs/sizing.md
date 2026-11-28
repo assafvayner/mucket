@@ -31,6 +31,7 @@ Reasoning from where memory goes (all numbers are from the runs below):
 | Per-connection buffers + 64 KiB read buffer per in-flight GET | 256 connections of 4 KiB GETs: 12–17 MiB anon (64 KiB × 256 = 16 MiB is the bound for the GET buffers alone) | in-flight GETs; at most 1,024 connections (`MAX_CONNECTIONS`) → ~64 MiB of GET buffers |
 | Tokio blocking-pool threads (file I/O, SQLite) | 63–117 threads at peak under 32–256 concurrent requests (kernel stack 16 KiB each + touched user stack); tokio's default cap is 512 | concurrent requests doing I/O |
 | IAM/STS request body, buffered before authentication | ≤ 40 KiB per connection (read within 10 s); 40 MiB at 1,024 connections; derived, not measured | concurrent IAM/STS requests |
+| POST Object form fields before the file, held before authentication | ≤ ~30 KiB per connection (20 KiB of fields plus one 8 KiB part header, read within 30 s); 30 MiB at 1,024 connections; derived, not measured | concurrent form uploads |
 | Kernel dentry/inode slab for blob files | ~1.3–1.5 KiB per blob file: +30 MiB after 20k objects, up to +128 MiB after 100k objects when the limit allows; reclaimable, it shrinks to fit smaller limits | number of blob files touched |
 | Page cache (dirty and clean) | fills whatever the limit leaves; dirty pages during large uploads are not reclaimable until written back | upload rate vs. disk write-back rate |
 

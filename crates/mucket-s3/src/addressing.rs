@@ -3,7 +3,15 @@
 
 use std::borrow::Cow;
 
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+
+/// Every byte except the unreserved characters and `/`.
+const KEY_PATH: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'/');
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestTarget {
@@ -37,6 +45,11 @@ pub fn request_target(vh_bucket: Option<&str>, path: &str) -> Option<RequestTarg
     }
 }
 
+/// A key as a URL path: every byte percent-encoded except `A-Z a-z 0-9 - . _ ~` and `/`.
+pub fn encode_key_path(key: &str) -> String {
+    utf8_percent_encode(key, KEY_PATH).to_string()
+}
+
 fn decode(path: &str) -> Option<String> {
     percent_decode_str(path)
         .decode_utf8()
@@ -54,6 +67,14 @@ mod tests {
             key: key.map(str::to_owned),
             virtual_host,
         })
+    }
+
+    #[test]
+    fn key_path_encoding() {
+        assert_eq!(encode_key_path("a b/c+d/é?#"), "a%20b/c%2Bd/%C3%A9%3F%23");
+        assert_eq!(encode_key_path(""), "");
+        assert_eq!(encode_key_path("~._-"), "~._-");
+        assert_eq!(encode_key_path("a\r\n%"), "a%0D%0A%25");
     }
 
     #[test]

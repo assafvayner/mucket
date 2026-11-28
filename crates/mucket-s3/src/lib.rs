@@ -15,15 +15,8 @@ mod object_headers;
 mod object_ops;
 mod op_table;
 mod policy_ops;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by the POST service of Task 8")
-)]
 mod post_form;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by the POST service of Task 8")
-)]
+mod post_ops;
 mod post_policy;
 mod storage_class;
 mod tagging;
@@ -62,6 +55,7 @@ pub use access::Access;
 pub use checksum::{BodyDigest, BodyDigestSlot, BodyHasher, digest_body};
 pub use error::to_s3_error;
 pub use op_table::{OP_TABLE, Support, support};
+pub use post_ops::{POST_FORM_TIMEOUT, PostService};
 
 pub const OWNER_DISPLAY_NAME: &str = "mucket";
 

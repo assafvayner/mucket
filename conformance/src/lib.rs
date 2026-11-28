@@ -13,7 +13,7 @@ use aws_credential_types::provider::ProvideCredentials as _;
 use aws_sdk_iam::error::ProvideErrorMetadata;
 use aws_sdk_s3::config::{BehaviorVersion, Region};
 use aws_sdk_s3::presigning::PresigningConfig;
-use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::primitives::{ByteStream, DateTime, DateTimeFormat};
 use aws_sdk_s3::types::{
     BucketLocationConstraint, BucketVersioningStatus, CompletedMultipartUpload, CompletedPart,
     CreateBucketConfiguration, VersioningConfiguration,
@@ -23,6 +23,8 @@ use aws_sigv4::http_request::{
     SigningSettings, UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use mucket::{Config, LogFormat, Server, purge_expired_sessions};
@@ -774,6 +776,21 @@ impl Target {
             .unwrap_or_else(|e| panic!("deleting public access block of {bucket}: {e:?}"));
     }
 
+    /// A browser-style form upload to `POST {endpoint}/{bucket}`, unsigned until `signed*`.
+    pub fn post_form(&self, bucket: &str) -> PostFormBuilder {
+        PostFormBuilder {
+            http: no_redirects(),
+            url: format!("{}/{bucket}", self.endpoint),
+            region: self.region.clone(),
+            creds: self.creds(),
+            fields: Vec::new(),
+            after_file: Vec::new(),
+            headers: Vec::new(),
+            file: None,
+            chunked: false,
+        }
+    }
+
     pub fn raw(&self) -> RawClient {
         self.raw_as(&self.creds())
     }
@@ -980,7 +997,7 @@ pub struct RawRequest {
 impl RawClient {
     fn new(endpoint: &str, region: &str, service: &str, creds: &Creds) -> RawClient {
         RawClient {
-            http: reqwest::Client::new(),
+            http: no_redirects(),
             endpoint: endpoint.to_owned(),
             region: region.to_owned(),
             service: service.to_owned(),
@@ -1189,6 +1206,202 @@ impl RawRequest {
         .expect("signable request");
         let (instructions, _signature) = sign(signable, &params).expect("signing").into_parts();
         instructions.apply_to_request_http1x(req);
+    }
+}
+
+fn no_redirects() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("building HTTP client")
+}
+
+/// `<yyyymmdd>T<hhmmss>Z` and RFC 3339 (whole seconds) of `time`.
+fn form_dates(time: SystemTime) -> (String, String) {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .expect("time after 1970")
+        .as_secs();
+    let rfc3339 = DateTime::from_secs(seconds as i64)
+        .fmt(DateTimeFormat::DateTime)
+        .expect("formatting a date");
+    (rfc3339.replace(['-', ':'], ""), rfc3339)
+}
+
+/// A `multipart/form-data` POST Object request: fields in call order, then the file, then the
+/// fields after it.
+pub struct PostFormBuilder {
+    http: reqwest::Client,
+    url: String,
+    region: String,
+    creds: Creds,
+    fields: Vec<(String, String)>,
+    after_file: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    file: Option<(String, Option<String>, Bytes)>,
+    chunked: bool,
+}
+
+impl PostFormBuilder {
+    pub fn field(mut self, name: &str, value: &str) -> Self {
+        self.fields.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Replaces the value of a field already added.
+    pub fn set(mut self, name: &str, value: &str) -> Self {
+        let field = self
+            .fields
+            .iter_mut()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("no form field {name}"));
+        field.1 = value.to_owned();
+        self
+    }
+
+    pub fn remove(mut self, name: &str) -> Self {
+        self.fields.retain(|(n, _)| n != name);
+        self
+    }
+
+    /// Signs with the target's credentials.
+    pub fn signed(self, conditions: serde_json::Value, expiration: SystemTime) -> Self {
+        let creds = self.creds.clone();
+        self.signed_as(&creds, conditions, expiration)
+    }
+
+    /// Adds the SigV4 signing fields: the policy (`expiration` and `conditions`, plus conditions
+    /// on the signing fields), base64-encoded, signed with `creds` for service `s3`.
+    pub fn signed_as(
+        mut self,
+        creds: &Creds,
+        mut conditions: serde_json::Value,
+        expiration: SystemTime,
+    ) -> Self {
+        let now = SystemTime::now();
+        let (amz_date, _) = form_dates(now);
+        let (_, expiration) = form_dates(expiration);
+        let credential = format!(
+            "{}/{}/{}/s3/aws4_request",
+            creds.access_key,
+            &amz_date[..8],
+            self.region
+        );
+        let mut signing = vec![
+            ("x-amz-algorithm", "AWS4-HMAC-SHA256".to_owned()),
+            ("x-amz-credential", credential),
+            ("x-amz-date", amz_date),
+        ];
+        if let Some(token) = &creds.session_token {
+            signing.push(("x-amz-security-token", token.clone()));
+        }
+        let list = conditions
+            .as_array_mut()
+            .expect("POST policy conditions are a JSON array");
+        for (name, value) in &signing {
+            list.push(serde_json::json!({ *name: value }));
+        }
+        let policy = serde_json::json!({ "expiration": expiration, "conditions": conditions });
+        let policy = BASE64.encode(policy.to_string());
+        let key = v4::generate_signing_key(&creds.secret_key, now, &self.region, "s3");
+        let signature = v4::calculate_signature(key, policy.as_bytes());
+        for (name, value) in signing {
+            self = self.field(name, &value);
+        }
+        self.field("policy", &policy)
+            .field("x-amz-signature", &signature)
+    }
+
+    pub fn file(
+        mut self,
+        filename: &str,
+        content_type: Option<&str>,
+        bytes: impl Into<Bytes>,
+    ) -> Self {
+        self.file = Some((
+            filename.to_owned(),
+            content_type.map(str::to_owned),
+            bytes.into(),
+        ));
+        self
+    }
+
+    pub fn after_file(mut self, name: &str, value: &str) -> Self {
+        self.after_file.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Sends the body with `Transfer-Encoding: chunked` instead of a `Content-Length`.
+    pub fn chunked(mut self) -> Self {
+        self.chunked = true;
+        self
+    }
+
+    pub async fn send(self) -> RawResponse {
+        let boundary = format!("----mucketform{}", random_hex(16));
+        let mut body = Vec::new();
+        let part = |body: &mut Vec<u8>, name: &str, extra: &str, data: &[u8]| {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"{extra}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        };
+        for (name, value) in &self.fields {
+            part(&mut body, name, "", value.as_bytes());
+        }
+        if let Some((filename, content_type, bytes)) = &self.file {
+            let extra = match content_type {
+                Some(ct) => format!("; filename=\"{filename}\"\r\nContent-Type: {ct}"),
+                None => format!("; filename=\"{filename}\""),
+            };
+            part(&mut body, "file", &extra, bytes);
+        }
+        for (name, value) in &self.after_file {
+            part(&mut body, name, "", value.as_bytes());
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let mut req = self.http.post(&self.url).header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        );
+        for (name, value) in &self.headers {
+            req = req.header(name, value);
+        }
+        let req = if self.chunked {
+            let chunks: Vec<Result<Bytes, io::Error>> = body
+                .chunks(16 * 1024)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .collect();
+            req.body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+                chunks,
+            )))
+        } else {
+            req.body(body)
+        };
+        let resp = req
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("POST {}: {e:?}", self.url));
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        let body = resp
+            .bytes()
+            .await
+            .unwrap_or_else(|e| panic!("POST {}: reading response body: {e:?}", self.url));
+        RawResponse {
+            status,
+            headers,
+            body,
+        }
     }
 }
 

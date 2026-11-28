@@ -12,15 +12,18 @@ aws-sdk-iam = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-sts = { version = "1", features = ["behavior-version-latest"] }
 aws-sigv4 = "1"
+base64.workspace = true
+futures-util.workspace = true
 mucket = { path = "../crates/mucket" }
 mucket-store = { path = "../crates/mucket-store", features = ["test-hooks"] }
 bytes = "1"
 http.workspace = true
 hyper.workspace = true
 rand.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
 serde_urlencoded = "0.7"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
@@ -29,11 +32,9 @@ toml = "0.8"
 [dev-dependencies]
 mucket-s3 = { path = "../crates/mucket-s3" }
 aws-smithy-checksums = "0.65"
-base64.workspace = true
 http-body = "1"
 md-5.workspace = true
 percent-encoding = "2"
-serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }
 

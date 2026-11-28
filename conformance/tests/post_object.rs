@@ -1,0 +1,1154 @@
+use std::time::{Duration, SystemTime};
+
+use aws_sdk_s3::types::{CorsConfiguration, CorsRule, PublicAccessBlockConfiguration};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use conformance::{
+    Creds, PostFormBuilder, RawResponse, Target, all_versions, case, random_bucket_name,
+    versioned_bucket,
+};
+use http::{Method, StatusCode};
+use md5::{Digest as _, Md5};
+use serde_json::{Value, json};
+
+const HELLO_ETAG: &str = "\"5d41402abc4b2a76b9719d911017c592\"";
+/// CRC32 (IEEE) of `hello`, base64.
+const HELLO_CRC32: &str = "NhCmhg==";
+
+fn soon() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(600)
+}
+
+fn conds(conditions: Value) -> Value {
+    conditions
+}
+
+fn base(t: &Target, bucket: &str, key: &str) -> PostFormBuilder {
+    t.post_form(bucket).field("key", key)
+}
+
+/// A form for `key` signed by the target with conditions on the bucket, the key and every field
+/// of `fields`, which are added before the file `hello`.
+fn covered(t: &Target, bucket: &str, key: &str, fields: &[(&str, &str)]) -> PostFormBuilder {
+    let mut conditions = vec![json!({ "bucket": bucket }), json!({ "key": key })];
+    let mut form = base(t, bucket, key);
+    for (name, value) in fields {
+        conditions.push(json!(["eq", format!("${name}"), value]));
+        form = form.field(name, value);
+    }
+    form.signed(Value::Array(conditions), soon())
+        .file("f.txt", None, &b"hello"[..])
+}
+
+async fn head(t: &Target, bucket: &str, key: &str) -> RawResponse {
+    t.raw()
+        .request(Method::HEAD, &format!("/{bucket}/{key}"))
+        .send()
+        .await
+}
+
+async fn exists(t: &Target, bucket: &str, key: &str) -> bool {
+    head(t, bucket, key).await.status == StatusCode::OK
+}
+
+fn message(resp: &RawResponse) -> String {
+    resp.error_field("Message").unwrap_or_default()
+}
+
+fn status_and_code(resp: &RawResponse) -> (StatusCode, Option<String>) {
+    (resp.status, resp.error_code())
+}
+
+fn denied(code: &str) -> (StatusCode, Option<String>) {
+    (StatusCode::FORBIDDEN, Some(code.to_owned()))
+}
+
+fn bad(code: &str) -> (StatusCode, Option<String>) {
+    (StatusCode::BAD_REQUEST, Some(code.to_owned()))
+}
+
+fn query_of(url: &str) -> Vec<(String, String)> {
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or_default();
+    serde_urlencoded::from_str(query).unwrap()
+}
+
+fn first<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+async fn put_bucket_policy(t: &Target, bucket: &str, statements: &str) -> RawResponse {
+    let document = format!(r#"{{"Version":"2012-10-17","Statement":[{statements}]}}"#);
+    t.eventually("PutBucketPolicy", || async {
+        let resp = t
+            .raw()
+            .request(Method::PUT, &format!("/{bucket}?policy"))
+            .body(document.clone())
+            .send()
+            .await;
+        if resp.status == StatusCode::NO_CONTENT {
+            Ok(resp)
+        } else {
+            Err((resp.status, resp.body))
+        }
+    })
+    .await
+}
+
+/// Sends the form `make` builds until `ok` holds (one attempt on Mucket; on AWS while IAM and
+/// policy changes propagate) and returns the last answer.
+async fn settle_post(
+    t: &Target,
+    make: impl Fn() -> PostFormBuilder,
+    ok: impl Fn(&RawResponse) -> bool,
+) -> RawResponse {
+    let settled = t
+        .settle(|| {
+            let form = make();
+            let ok = &ok;
+            async move {
+                let resp = form.send().await;
+                if ok(&resp) { Ok(resp) } else { Err(resp) }
+            }
+        })
+        .await;
+    match settled {
+        Ok(resp) | Err(resp) => resp,
+    }
+}
+
+fn is(status: StatusCode) -> impl Fn(&RawResponse) -> bool {
+    move |resp| resp.status == status
+}
+
+#[tokio::test]
+async fn post_object_signed() {
+    let t = case("post_object_signed").await;
+    let bucket = t.fresh_bucket().await;
+    let form = || {
+        base(&t, &bucket, "dir/a.txt")
+            .field("Content-Type", "text/plain")
+            .field("x-amz-meta-color", "blue")
+            .signed(
+                conds(json!([
+                    {"bucket": bucket},
+                    ["starts-with", "$key", "dir/"],
+                    {"content-type": "text/plain"},
+                    {"x-amz-meta-color": "blue"},
+                ])),
+                soon(),
+            )
+            .file("a.txt", None, &b"hello"[..])
+    };
+    let resp = form().send().await;
+    let get = t
+        .client
+        .get_object()
+        .bucket(&bucket)
+        .key("dir/a.txt")
+        .send()
+        .await
+        .unwrap();
+    let content_type = get.content_type().map(str::to_owned);
+    let color = get.metadata().and_then(|m| m.get("color").cloned());
+    let body = get.body.collect().await.unwrap().into_bytes();
+    let chunked = form().chunked().send().await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
+    assert!(resp.body.is_empty());
+    assert_eq!(resp.header("etag"), Some(HELLO_ETAG));
+    let location = resp.header("location").unwrap_or_default();
+    assert!(location.ends_with("/dir/a.txt"), "{location}");
+    assert_eq!(&body[..], b"hello");
+    assert_eq!(content_type.as_deref(), Some("text/plain"));
+    assert_eq!(color.as_deref(), Some("blue"));
+    assert_eq!(chunked.status, StatusCode::NO_CONTENT, "{:?}", chunked.body);
+}
+
+#[tokio::test]
+async fn post_success_action_status() {
+    let t = case("post_success_action_status").await;
+    let bucket = t.fresh_bucket().await;
+    let mut answers = Vec::new();
+    for status in [Some("200"), Some("201"), Some("999"), None] {
+        let key = format!("s-{}", status.unwrap_or("none"));
+        let fields: Vec<(&str, &str)> = status
+            .map(|s| ("success_action_status", s))
+            .into_iter()
+            .collect();
+        answers.push((
+            status,
+            key.clone(),
+            covered(&t, &bucket, &key, &fields).send().await,
+        ));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (status, key, resp) in answers {
+        let expected = match status {
+            Some("200") => StatusCode::OK,
+            Some("201") => StatusCode::CREATED,
+            _ => StatusCode::NO_CONTENT,
+        };
+        assert_eq!(resp.status, expected, "{status:?}: {:?}", resp.body);
+        if expected != StatusCode::CREATED {
+            assert!(resp.body.is_empty(), "{status:?}");
+            continue;
+        }
+        let text = std::str::from_utf8(&resp.body).unwrap();
+        let doc = roxmltree::Document::parse(text).unwrap();
+        let root = doc.root_element();
+        assert_eq!(root.tag_name().name(), "PostResponse");
+        let child = |name: &str| {
+            root.children()
+                .find(|n| n.tag_name().name() == name)
+                .and_then(|n| n.text())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(child("Bucket"), bucket);
+        assert_eq!(child("Key"), key);
+        assert_eq!(child("ETag"), HELLO_ETAG);
+        assert!(child("Location").ends_with(&format!("/{key}")), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn post_success_action_redirect() {
+    let t = case("post_success_action_redirect").await;
+    let bucket = t.fresh_bucket().await;
+    let target = "https://app.example/done?x=1";
+    let redirected = covered(&t, &bucket, "r/a b", &[("success_action_redirect", target)])
+        .send()
+        .await;
+    let invalid = covered(
+        &t,
+        &bucket,
+        "r/invalid",
+        &[("success_action_redirect", "not a url")],
+    )
+    .send()
+    .await;
+    let invalid_exists = exists(&t, &bucket, "r/invalid").await;
+    let both = covered(
+        &t,
+        &bucket,
+        "r/both",
+        &[
+            ("success_action_redirect", target),
+            ("success_action_status", "201"),
+        ],
+    )
+    .send()
+    .await;
+    let failed = base(&t, &bucket, "r/failed")
+        .field("success_action_redirect", target)
+        .signed(
+            conds(json!([
+                {"bucket": bucket},
+                {"key": "r/failed"},
+                {"success_action_redirect": target},
+            ])),
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .file("f", None, &b"hello"[..])
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        redirected.status,
+        StatusCode::SEE_OTHER,
+        "{:?}",
+        redirected.body
+    );
+    assert!(redirected.body.is_empty());
+    let location = redirected.header("location").unwrap_or_default();
+    assert!(location.starts_with(target), "{location}");
+    let query = query_of(location);
+    assert_eq!(first(&query, "x"), Some("1"));
+    assert_eq!(first(&query, "bucket"), Some(bucket.as_str()));
+    assert_eq!(first(&query, "key"), Some("r/a b"));
+    assert_eq!(first(&query, "etag"), Some(HELLO_ETAG));
+    assert_eq!(invalid.status, StatusCode::NO_CONTENT, "{:?}", invalid.body);
+    assert!(invalid_exists);
+    assert_eq!(both.status, StatusCode::SEE_OTHER, "{:?}", both.body);
+    assert_eq!(status_and_code(&failed), denied("AccessDenied"));
+    assert_eq!(failed.header("location"), None);
+}
+
+#[tokio::test]
+async fn post_filename_variable() {
+    let t = case("post_filename_variable").await;
+    let bucket = t.fresh_bucket().await;
+    let resp = base(&t, &bucket, "up/${filename}")
+        .signed(
+            conds(json!([{"bucket": bucket}, ["starts-with", "$key", "up/"]])),
+            soon(),
+        )
+        .file("C:\\x\\photo.jpg", Some("image/jpeg"), &b"jpeg"[..])
+        .send()
+        .await;
+    let stored = head(&t, &bucket, "up/photo.jpg").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
+    assert_eq!(stored.status, StatusCode::OK);
+    assert_eq!(stored.header("content-type"), Some("image/jpeg"));
+}
+
+#[tokio::test]
+async fn post_policy_violations_store_nothing() {
+    let t = case("post_policy_violations_store_nothing").await;
+    let bucket = t.fresh_bucket().await;
+    let any_key = json!(["starts-with", "$key", ""]);
+    let key_prefix = base(&t, &bucket, "other/a")
+        .signed(
+            conds(json!([{"bucket": bucket}, ["starts-with", "$key", "dir/"]])),
+            soon(),
+        )
+        .file("f", None, &b"hello"[..])
+        .send()
+        .await;
+    let other_bucket = base(&t, &bucket, "b/a")
+        .signed(
+            conds(json!([{"bucket": "some-other-bucket"}, any_key])),
+            soon(),
+        )
+        .file("f", None, &b"hello"[..])
+        .send()
+        .await;
+    let eq_array = base(&t, &bucket, "e/a")
+        .field("content-type", "text/plain")
+        .signed(
+            conds(json!([
+                {"bucket": bucket},
+                any_key,
+                ["eq", "$content-type", "image/png"],
+            ])),
+            soon(),
+        )
+        .file("f", None, &b"hello"[..])
+        .send()
+        .await;
+    let extra = base(&t, &bucket, "x/a")
+        .signed(conds(json!([{"bucket": bucket}, any_key])), soon())
+        .field("x-amz-meta-b", "1")
+        .file("f", None, &b"hello"[..])
+        .send()
+        .await;
+    let expired = base(&t, &bucket, "p/a")
+        .signed(
+            conds(json!([{"bucket": bucket}, any_key])),
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .file("f", None, &b"hello"[..])
+        .send()
+        .await;
+    let ignored = base(&t, &bucket, "i/a")
+        .signed(conds(json!([{"bucket": bucket}, any_key])), soon())
+        .field("x-ignore-note", "anything")
+        .file("f", None, &b"hello"[..])
+        .send()
+        .await;
+    let mut stored = Vec::new();
+    for key in ["other/a", "b/a", "e/a", "x/a", "p/a"] {
+        stored.push(exists(&t, &bucket, key).await);
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for resp in [&key_prefix, &other_bucket, &eq_array, &extra, &expired] {
+        assert_eq!(
+            status_and_code(resp),
+            denied("AccessDenied"),
+            "{:?}",
+            resp.body
+        );
+    }
+    assert!(
+        message(&key_prefix).starts_with("Invalid according to Policy: Policy Condition failed"),
+        "{}",
+        message(&key_prefix)
+    );
+    assert!(
+        message(&eq_array).starts_with("Invalid according to Policy: Policy Condition failed"),
+        "{}",
+        message(&eq_array)
+    );
+    assert_eq!(
+        message(&extra),
+        "Invalid according to Policy: Extra input fields: x-amz-meta-b"
+    );
+    assert_eq!(
+        message(&expired),
+        "Invalid according to Policy: Policy expired."
+    );
+    assert_eq!(stored, [false; 5]);
+    assert_eq!(ignored.status, StatusCode::NO_CONTENT, "{:?}", ignored.body);
+}
+
+#[tokio::test]
+async fn post_undocumented_fields() {
+    let t = case("post_undocumented_fields").await;
+    let bucket = t.fresh_bucket().await;
+    let covered_field = covered(&t, &bucket, "u/a", &[("frobnicate", "1")])
+        .send()
+        .await;
+    let meta = head(&t, &bucket, "u/a").await;
+    let uncovered = base(&t, &bucket, "u/b")
+        .signed(conds(json!([{"bucket": bucket}, {"key": "u/b"}])), soon())
+        .field("frobnicate", "1")
+        .file("f", None, &b"hello"[..])
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        covered_field.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        covered_field.body
+    );
+    assert_eq!(meta.status, StatusCode::OK);
+    assert!(
+        !meta
+            .headers
+            .keys()
+            .any(|name| name.as_str().contains("frobnicate"))
+    );
+    assert_eq!(status_and_code(&uncovered), denied("AccessDenied"));
+    assert_eq!(
+        message(&uncovered),
+        "Invalid according to Policy: Extra input fields: frobnicate"
+    );
+}
+
+#[tokio::test]
+async fn post_tampered_policy_is_rejected() {
+    let t = case("post_tampered_policy_is_rejected").await;
+    let bucket = t.fresh_bucket().await;
+    let signed = || {
+        base(&t, &bucket, "t/a")
+            .signed(
+                conds(json!([{"bucket": bucket}, ["starts-with", "$key", "t/"]])),
+                soon(),
+            )
+            .file("f", None, &b"hello"[..])
+    };
+    let looser = BASE64.encode(
+        json!({
+            "expiration": "2100-01-01T00:00:00Z",
+            "conditions": [["starts-with", "$key", ""]],
+        })
+        .to_string(),
+    );
+    let wrong_secret = Creds {
+        access_key: t.access_key.clone(),
+        secret_key: format!("{}x", t.secret_key),
+        session_token: None,
+    };
+    let unknown = Creds {
+        access_key: "mucketunknownpostkey".to_owned(),
+        secret_key: "secret".to_owned(),
+        session_token: None,
+    };
+    let unsigned_as = |creds: &Creds| {
+        base(&t, &bucket, "t/a")
+            .signed_as(
+                creds,
+                conds(json!([{"bucket": bucket}, ["starts-with", "$key", "t/"]])),
+                soon(),
+            )
+            .file("f", None, &b"hello"[..])
+    };
+    let answers = [
+        (
+            "policy replaced",
+            signed().set("policy", &looser).send().await,
+            denied("SignatureDoesNotMatch"),
+        ),
+        (
+            "signature zeroed",
+            signed()
+                .set("x-amz-signature", &"0".repeat(64))
+                .send()
+                .await,
+            denied("SignatureDoesNotMatch"),
+        ),
+        (
+            "wrong secret",
+            unsigned_as(&wrong_secret).send().await,
+            denied("SignatureDoesNotMatch"),
+        ),
+        (
+            "unknown key",
+            unsigned_as(&unknown).send().await,
+            denied("InvalidAccessKeyId"),
+        ),
+        (
+            "no signature",
+            signed().remove("x-amz-signature").send().await,
+            bad("InvalidArgument"),
+        ),
+        (
+            "no policy",
+            signed().remove("policy").send().await,
+            bad("InvalidArgument"),
+        ),
+    ];
+    let stored = exists(&t, &bucket, "t/a").await;
+    t.destroy_bucket(&bucket).await;
+
+    for (what, resp, expected) in &answers {
+        assert_eq!(&status_and_code(resp), expected, "{what}: {:?}", resp.body);
+    }
+    assert!(!stored);
+}
+
+#[tokio::test]
+async fn post_content_length_range() {
+    let t = case("post_content_length_range").await;
+    let bucket = t.fresh_bucket().await;
+    let upload = |key: &str, len: usize| {
+        base(&t, &bucket, key)
+            .signed(
+                conds(json!([
+                    {"bucket": bucket},
+                    ["starts-with", "$key", "len/"],
+                    ["content-length-range", 5, 10],
+                ])),
+                soon(),
+            )
+            .file("f", None, vec![b'x'; len])
+            .send()
+    };
+    let five = upload("len/5", 5).await;
+    let ten = upload("len/10", 10).await;
+    let eleven = upload("len/11", 11).await;
+    let four = upload("len/4", 4).await;
+    let stored = (
+        exists(&t, &bucket, "len/11").await,
+        exists(&t, &bucket, "len/4").await,
+    );
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(five.status, StatusCode::NO_CONTENT, "{:?}", five.body);
+    assert_eq!(ten.status, StatusCode::NO_CONTENT, "{:?}", ten.body);
+    assert_eq!(status_and_code(&eleven), bad("EntityTooLarge"));
+    assert_eq!(status_and_code(&four), bad("EntityTooSmall"));
+    assert_eq!(stored, (false, false));
+}
+
+fn raw_form(key: Option<&str>, file: bool) -> String {
+    let mut body = String::new();
+    if let Some(key) = key {
+        body.push_str(&format!(
+            "--b0und4ry\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{key}\r\n"
+        ));
+    }
+    if file {
+        body.push_str(
+            "--b0und4ry\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\nx\r\n",
+        );
+    }
+    body.push_str("--b0und4ry--\r\n");
+    body
+}
+
+async fn raw_post(t: &Target, path: &str, body: String) -> RawResponse {
+    t.raw()
+        .request(Method::POST, path)
+        .header("content-type", "multipart/form-data; boundary=b0und4ry")
+        .body(body)
+        .unsigned()
+        .send()
+        .await
+}
+
+#[tokio::test]
+async fn post_malformed_requests() {
+    let t = case("post_malformed_requests").await;
+    let bucket = t.fresh_bucket().await;
+    let no_key = t.post_form(&bucket).file("f", None, &b"x"[..]).send().await;
+    let no_file = raw_post(&t, &format!("/{bucket}"), raw_form(Some("k"), false)).await;
+    let junk = t
+        .raw()
+        .request(Method::POST, &format!("/{bucket}"))
+        .header("content-type", "multipart/form-data; boundary=x")
+        .body("junk")
+        .unsigned()
+        .send()
+        .await;
+    let too_large = base(&t, &bucket, "k")
+        .field("x-ignore-pad", &"p".repeat(21_000))
+        .file("f", None, &b"x"[..])
+        .send()
+        .await;
+    let object_url = raw_post(&t, &format!("/{bucket}/k"), raw_form(Some("k"), true)).await;
+    let no_bucket = base(&t, &random_bucket_name(), "k")
+        .file("f", None, &b"x"[..])
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(status_and_code(&no_key), bad("InvalidArgument"));
+    assert_eq!(
+        message(&no_key),
+        "Bucket POST must contain a field named 'key'.  If it is specified, please check the order of the fields."
+    );
+    assert_eq!(status_and_code(&no_file), bad("InvalidArgument"));
+    assert_eq!(status_and_code(&junk), bad("MalformedPOSTRequest"));
+    assert_eq!(too_large.status, StatusCode::BAD_REQUEST);
+    let code = too_large.error_code().unwrap_or_default();
+    assert!(code.starts_with("MaxPostPreDataLengthExceeded"), "{code}");
+    assert_eq!(
+        status_and_code(&object_url),
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Some("MethodNotAllowed".to_owned())
+        )
+    );
+    assert_eq!(
+        status_and_code(&no_bucket),
+        (StatusCode::NOT_FOUND, Some("NoSuchBucket".to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn post_with_request_credentials_is_refused() {
+    let t = case("post_with_request_credentials_is_refused").await;
+    let bucket = t.fresh_bucket().await;
+    let with_header = covered(&t, &bucket, "c/a", &[])
+        .header(
+            "authorization",
+            "AWS4-HMAC-SHA256 Credential=AKIAX/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00",
+        )
+        .send()
+        .await;
+    let with_query = raw_post(
+        &t,
+        &format!("/{bucket}?X-Amz-Security-Token=abc"),
+        raw_form(Some("c/b"), true),
+    )
+    .await;
+    let stored = (
+        exists(&t, &bucket, "c/a").await,
+        exists(&t, &bucket, "c/b").await,
+    );
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(status_and_code(&with_header), bad("InvalidArgument"));
+    assert_eq!(status_and_code(&with_query), bad("InvalidArgument"));
+    assert_eq!(stored, (false, false));
+}
+
+#[tokio::test]
+async fn post_fields_after_file_are_ignored() {
+    let t = case("post_fields_after_file_are_ignored").await;
+    let bucket = t.fresh_bucket().await;
+    let resp = covered(&t, &bucket, "late", &[])
+        .after_file("submit", "Upload")
+        .after_file("x-amz-meta-late", "1")
+        .send()
+        .await;
+    let meta = head(&t, &bucket, "late").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
+    assert_eq!(meta.status, StatusCode::OK);
+    assert_eq!(meta.header("x-amz-meta-late"), None);
+}
+
+#[tokio::test]
+async fn post_into_versioned_bucket() {
+    let t = case("post_into_versioned_bucket").await;
+    let bucket = versioned_bucket(&t).await;
+    let one = covered(&t, &bucket, "v", &[]).send().await;
+    let two = covered(&t, &bucket, "v", &[]).send().await;
+    let versions = all_versions(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(one.status, StatusCode::NO_CONTENT, "{:?}", one.body);
+    assert_eq!(two.status, StatusCode::NO_CONTENT, "{:?}", two.body);
+    let (v1, v2) = (
+        one.header("x-amz-version-id").unwrap_or_default(),
+        two.header("x-amz-version-id").unwrap_or_default(),
+    );
+    assert!(!v1.is_empty() && !v2.is_empty() && v1 != v2, "{v1} {v2}");
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    let latest: Vec<&str> = versions
+        .iter()
+        .filter(|v| v.is_latest)
+        .map(|v| v.version_id.as_str())
+        .collect();
+    assert_eq!(latest, [v2]);
+    assert!(versions.iter().any(|v| v.version_id == v1 && !v.is_latest));
+}
+
+#[tokio::test]
+async fn post_checksum_mismatch_is_bad_digest() {
+    let t = case("post_checksum_mismatch_is_bad_digest").await;
+    let bucket = t.fresh_bucket().await;
+    let crc32 = covered(
+        &t,
+        &bucket,
+        "c/ok",
+        &[
+            ("x-amz-checksum-algorithm", "CRC32"),
+            ("x-amz-checksum-crc32", HELLO_CRC32),
+        ],
+    )
+    .send()
+    .await;
+    let wrong = covered(
+        &t,
+        &bucket,
+        "c/wrong",
+        &[
+            ("x-amz-checksum-algorithm", "CRC32"),
+            ("x-amz-checksum-crc32", "AAAAAA=="),
+        ],
+    )
+    .send()
+    .await;
+    let other_md5 = BASE64.encode(Md5::digest(b"other"));
+    let md5 = covered(&t, &bucket, "c/md5", &[("content-md5", &other_md5)])
+        .send()
+        .await;
+    let mismatch = covered(
+        &t,
+        &bucket,
+        "c/algo",
+        &[
+            ("x-amz-checksum-algorithm", "SHA256"),
+            ("x-amz-checksum-crc32", HELLO_CRC32),
+        ],
+    )
+    .send()
+    .await;
+    let stored = (
+        exists(&t, &bucket, "c/wrong").await,
+        exists(&t, &bucket, "c/md5").await,
+        exists(&t, &bucket, "c/algo").await,
+    );
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(crc32.status, StatusCode::NO_CONTENT, "{:?}", crc32.body);
+    assert_eq!(crc32.header("x-amz-checksum-crc32"), Some(HELLO_CRC32));
+    assert_eq!(status_and_code(&wrong), bad("BadDigest"));
+    assert_eq!(status_and_code(&md5), bad("BadDigest"));
+    assert_eq!(
+        mismatch.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        mismatch.body
+    );
+    if !t.is_aws {
+        assert_eq!(mismatch.error_code().as_deref(), Some("InvalidRequest"));
+    }
+    assert_eq!(stored, (false, false, false));
+}
+
+#[tokio::test]
+async fn post_object_fields() {
+    let t = case("post_object_fields").await;
+    let bucket = t.fresh_bucket().await;
+    let tagging = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";
+    let resp = covered(
+        &t,
+        &bucket,
+        "f/a",
+        &[
+            ("x-amz-storage-class", "STANDARD_IA"),
+            ("tagging", tagging),
+            ("x-amz-website-redirect-location", "/x"),
+            ("cache-control", "max-age=60"),
+            ("x-amz-server-side-encryption", "AES256"),
+            ("acl", "private"),
+        ],
+    )
+    .send()
+    .await;
+    let meta = head(&t, &bucket, "f/a").await;
+    let tags = t
+        .client
+        .get_object_tagging()
+        .bucket(&bucket)
+        .key("f/a")
+        .send()
+        .await
+        .unwrap();
+    let tags: Vec<(String, String)> = tags
+        .tag_set()
+        .iter()
+        .map(|tag| (tag.key().to_owned(), tag.value().to_owned()))
+        .collect();
+    let class = covered(&t, &bucket, "f/b", &[("x-amz-storage-class", "NOPE")])
+        .send()
+        .await;
+    let redirect = covered(
+        &t,
+        &bucket,
+        "f/c",
+        &[("x-amz-website-redirect-location", "x")],
+    )
+    .send()
+    .await;
+    let bad_tagging = covered(&t, &bucket, "f/d", &[("tagging", "<bad")])
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
+    assert_eq!(meta.header("x-amz-storage-class"), Some("STANDARD_IA"));
+    assert_eq!(meta.header("cache-control"), Some("max-age=60"));
+    assert_eq!(meta.header("x-amz-website-redirect-location"), Some("/x"));
+    assert_eq!(meta.header("x-amz-server-side-encryption"), Some("AES256"));
+    assert_eq!(tags, [("a".to_owned(), "1".to_owned())]);
+    assert_eq!(status_and_code(&class), bad("InvalidStorageClass"));
+    assert_eq!(status_and_code(&redirect), bad("InvalidRedirectLocation"));
+    assert_eq!(status_and_code(&bad_tagging), bad("MalformedXML"));
+}
+
+#[tokio::test]
+async fn post_is_authorized_as_put_object() {
+    let t = case("post_is_authorized_as_put_object").await;
+    let bucket = t.fresh_bucket().await;
+    let u1 = t.fresh_user().await;
+    let u2 = t.fresh_user().await;
+    let put_up = format!(
+        r#"{{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::{bucket}/up/*"}}"#
+    );
+    t.put_user_policy(&u1.name, &put_up).await;
+    let form = |creds: &Creds, key: &str, tagging: bool| {
+        let mut conditions = vec![json!({"bucket": bucket}), json!({"key": key})];
+        let mut form = base(&t, &bucket, key);
+        if tagging {
+            let xml = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";
+            conditions.push(json!({"tagging": xml}));
+            form = form.field("tagging", xml);
+        }
+        form.signed_as(creds, Value::Array(conditions), soon())
+            .file("f", None, &b"hello"[..])
+    };
+    let allowed = settle_post(
+        &t,
+        || form(&u1.creds, "up/a", false),
+        is(StatusCode::NO_CONTENT),
+    )
+    .await;
+    let other_key = form(&u1.creds, "other/a", false).send().await;
+    let no_policy = form(&u2.creds, "up/a", false).send().await;
+    let untagged_only = form(&u1.creds, "up/t", true).send().await;
+    t.put_user_policy(
+        &u1.name,
+        &format!(
+            r#"{{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectTagging"],"Resource":"arn:aws:s3:::{bucket}/up/*"}}"#
+        ),
+    )
+    .await;
+    let tagged = settle_post(
+        &t,
+        || form(&u1.creds, "up/t", true),
+        is(StatusCode::NO_CONTENT),
+    )
+    .await;
+    put_bucket_policy(
+        &t,
+        &bucket,
+        &format!(
+            r#"{{"Effect":"Deny","Principal":{{"AWS":"{}"}},"Action":"s3:PutObject","Resource":"arn:aws:s3:::{bucket}/*"}}"#,
+            t.user_arn(&u1.name)
+        ),
+    )
+    .await;
+    let bucket_deny = settle_post(
+        &t,
+        || form(&u1.creds, "up/b", false),
+        is(StatusCode::FORBIDDEN),
+    )
+    .await;
+    let stored = (
+        exists(&t, &bucket, "other/a").await,
+        exists(&t, &bucket, "up/b").await,
+    );
+    t.destroy_bucket(&bucket).await;
+    t.destroy_user(&u1.name).await;
+    t.destroy_user(&u2.name).await;
+
+    assert_eq!(allowed.status, StatusCode::NO_CONTENT, "{:?}", allowed.body);
+    assert_eq!(status_and_code(&other_key), denied("AccessDenied"));
+    assert_eq!(status_and_code(&no_policy), denied("AccessDenied"));
+    assert_eq!(status_and_code(&untagged_only), denied("AccessDenied"));
+    assert_eq!(tagged.status, StatusCode::NO_CONTENT, "{:?}", tagged.body);
+    assert_eq!(status_and_code(&bucket_deny), denied("AccessDenied"));
+    assert_eq!(stored, (false, false));
+}
+
+#[tokio::test]
+async fn post_with_temporary_credentials() {
+    let t = case("post_with_temporary_credentials").await;
+    let bucket = t.fresh_bucket().await;
+    let user = t.fresh_user().await;
+    t.put_user_policy(
+        &user.name,
+        &format!(
+            r#"{{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::{bucket}/*"}}"#
+        ),
+    )
+    .await;
+    let session = t.session_token(&user.creds).await;
+    let other = t.session_token(&user.creds).await;
+    let form = |key: &str| {
+        base(&t, &bucket, key)
+            .signed_as(
+                &session,
+                conds(json!([{"bucket": bucket}, ["starts-with", "$key", "s/"]])),
+                soon(),
+            )
+            .file("f", None, &b"hello"[..])
+    };
+    let with_token = settle_post(&t, || form("s/a"), is(StatusCode::NO_CONTENT)).await;
+    let without = form("s/b").remove("x-amz-security-token").send().await;
+    let replaced = form("s/c")
+        .set(
+            "x-amz-security-token",
+            other.session_token.as_deref().unwrap_or_default(),
+        )
+        .send()
+        .await;
+    let expired = if t.expire_session(&session).await {
+        Some(form("s/d").send().await)
+    } else {
+        None
+    };
+    let stored = (
+        exists(&t, &bucket, "s/b").await,
+        exists(&t, &bucket, "s/c").await,
+        exists(&t, &bucket, "s/d").await,
+    );
+    t.destroy_bucket(&bucket).await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(
+        with_token.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        with_token.body
+    );
+    assert_eq!(status_and_code(&without), denied("InvalidAccessKeyId"));
+    assert_eq!(status_and_code(&replaced), bad("InvalidToken"));
+    if let Some(expired) = expired {
+        assert_eq!(status_and_code(&expired), bad("ExpiredToken"));
+    }
+    assert_eq!(stored, (false, false, false));
+}
+
+#[tokio::test]
+async fn anonymous_post_needs_public_policy() {
+    let t = case("anonymous_post_needs_public_policy").await;
+    let bucket = t.fresh_bucket().await;
+    let anonymous = |key: &str| {
+        base(&t, &bucket, key)
+            .field("submit", "Upload")
+            .file("f", None, &b"hello"[..])
+    };
+    let before = anonymous("pub/a").send().await;
+    let before_stored = exists(&t, &bucket, "pub/a").await;
+    t.allow_public_policies(&bucket).await;
+    put_bucket_policy(
+        &t,
+        &bucket,
+        &format!(
+            r#"{{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::{bucket}/pub/*"}}"#
+        ),
+    )
+    .await;
+    let public = settle_post(&t, || anonymous("pub/a"), is(StatusCode::NO_CONTENT)).await;
+    let private = anonymous("priv/a").send().await;
+    t.client
+        .put_public_access_block()
+        .bucket(&bucket)
+        .public_access_block_configuration(
+            PublicAccessBlockConfiguration::builder()
+                .restrict_public_buckets(true)
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    let restricted = settle_post(&t, || anonymous("pub/b"), is(StatusCode::FORBIDDEN)).await;
+    let stored = (
+        exists(&t, &bucket, "priv/a").await,
+        exists(&t, &bucket, "pub/b").await,
+    );
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(status_and_code(&before), denied("AccessDenied"));
+    assert!(!before_stored);
+    assert_eq!(public.status, StatusCode::NO_CONTENT, "{:?}", public.body);
+    assert_eq!(status_and_code(&private), denied("AccessDenied"));
+    assert_eq!(status_and_code(&restricted), denied("AccessDenied"));
+    assert_eq!(stored, (false, false));
+}
+
+#[tokio::test]
+async fn post_unsupported_fields_are_501() {
+    let t = case("post_unsupported_fields_are_501").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let mut answers = Vec::new();
+    for (i, field) in [
+        ("x-amz-server-side-encryption", "aws:kms"),
+        ("x-amz-server-side-encryption-aws-kms-key-id", "k"),
+        ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+        ("acl", "public-read"),
+        ("x-amz-checksum-md5", "XUFAKrxLKna5cZ2REBfFkg=="),
+        ("if-none-match", "*"),
+        ("AWSAccessKeyId", "AKIAX"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("n/{i}");
+        let resp = covered(&t, &bucket, &key, &[field]).send().await;
+        answers.push((field, resp, exists(&t, &bucket, &key).await));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (field, resp, stored) in answers {
+        assert_eq!(
+            status_and_code(&resp),
+            (
+                StatusCode::NOT_IMPLEMENTED,
+                Some("NotImplemented".to_owned())
+            ),
+            "{field:?}"
+        );
+        assert!(!stored, "{field:?}");
+    }
+}
+
+#[tokio::test]
+async fn post_response_gets_cors_headers() {
+    let t = case("post_response_gets_cors_headers").await;
+    let bucket = t.fresh_bucket().await;
+    let config = CorsConfiguration::builder()
+        .cors_rules(
+            CorsRule::builder()
+                .allowed_origins("https://app.example")
+                .allowed_methods("POST")
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .unwrap();
+    t.eventually("PutBucketCors", || {
+        t.client
+            .put_bucket_cors()
+            .bucket(&bucket)
+            .cors_configuration(config.clone())
+            .send()
+    })
+    .await;
+    let ok = settle_post(
+        &t,
+        || covered(&t, &bucket, "cors/a", &[]).header("origin", "https://app.example"),
+        |r| r.header("access-control-allow-origin").is_some(),
+    )
+    .await;
+    let failed = base(&t, &bucket, "cors/b")
+        .header("origin", "https://app.example")
+        .signed(
+            conds(json!([{"bucket": bucket}, {"key": "cors/b"}])),
+            SystemTime::now() - Duration::from_secs(60),
+        )
+        .file("f", None, &b"hello"[..])
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(ok.status, StatusCode::NO_CONTENT, "{:?}", ok.body);
+    assert_eq!(
+        ok.header("access-control-allow-origin"),
+        Some("https://app.example")
+    );
+    assert_eq!(status_and_code(&failed), denied("AccessDenied"));
+    assert_eq!(
+        failed.header("access-control-allow-origin"),
+        Some("https://app.example")
+    );
+}
+
+async fn multipart_typed_create_upload(t: &Target, bucket: &str) -> RawResponse {
+    t.raw()
+        .request(Method::POST, &format!("/{bucket}/k?uploads"))
+        .header("content-type", "multipart/related; boundary=b")
+        .send()
+        .await
+}
+
+#[tokio::test]
+async fn multipart_typed_post_to_object_url() {
+    let t = case("multipart_typed_post_to_object_url").await;
+    if !t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let resp = multipart_typed_create_upload(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
+}
+
+#[tokio::test]
+async fn multipart_typed_post_to_object_url_current_behavior() {
+    let t = case("multipart_typed_post_to_object_url_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let resp = multipart_typed_create_upload(&t, &bucket).await;
+    let uploads = t
+        .client
+        .list_multipart_uploads()
+        .bucket(&bucket)
+        .send()
+        .await
+        .unwrap();
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(
+        status_and_code(&resp),
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Some("MethodNotAllowed".to_owned())
+        )
+    );
+    assert!(uploads.uploads().is_empty());
+}
+
+#[tokio::test]
+async fn post_expected_bucket_owner() {
+    let t = case("post_expected_bucket_owner").await;
+    let bucket = t.fresh_bucket().await;
+    let wrong = covered(&t, &bucket, "o/a", &[])
+        .header("x-amz-expected-bucket-owner", "000000000000")
+        .send()
+        .await;
+    let right = covered(&t, &bucket, "o/b", &[])
+        .header("x-amz-expected-bucket-owner", &t.account_id)
+        .send()
+        .await;
+    let stored = exists(&t, &bucket, "o/a").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(status_and_code(&wrong), denied("AccessDenied"));
+    assert_eq!(right.status, StatusCode::NO_CONTENT, "{:?}", right.body);
+    assert!(!stored);
+}

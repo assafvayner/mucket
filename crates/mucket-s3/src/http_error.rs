@@ -2,7 +2,7 @@
 
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderValue, StatusCode};
-use s3s::Body;
+use s3s::{Body, S3Error};
 
 /// `<?xml …?><Error><Code/><Message/>{<Name>value</Name> per extra}</Error>`, text XML-escaped.
 pub fn error_response(
@@ -31,7 +31,18 @@ pub fn error_response(
     resp
 }
 
-fn escape_into(out: &mut String, text: &str) {
+/// The `<Error>` document of `err`: its status (else its code's, else 500) and its message.
+pub fn s3_error_response(err: &S3Error) -> http::Response<Body> {
+    error_response(
+        err.status_code()
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        err.code().as_str(),
+        err.message().unwrap_or_default(),
+        &[],
+    )
+}
+
+pub(crate) fn escape_into(out: &mut String, text: &str) {
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -47,6 +58,46 @@ fn escape_into(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn code_and_message(resp: &mut http::Response<Body>) -> (String, String) {
+        let body = resp.body_mut().bytes().unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        let doc = roxmltree::Document::parse(text).unwrap();
+        let field = |name: &str| {
+            doc.root_element()
+                .children()
+                .find(|n| n.tag_name().name() == name)
+                .map(|n| n.text().unwrap_or_default().to_owned())
+                .unwrap()
+        };
+        (field("Code"), field("Message"))
+    }
+
+    #[test]
+    fn error_response_from_s3_error() {
+        let mut resp = s3_error_response(&s3s::s3_error!(NoSuchBucket));
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(code_and_message(&mut resp).0, "NoSuchBucket");
+
+        let mut resp = s3_error_response(&s3s::s3_error!(AccessDenied, "m"));
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            code_and_message(&mut resp),
+            ("AccessDenied".to_owned(), "m".to_owned())
+        );
+
+        let mut custom = S3Error::new(s3s::S3ErrorCode::Custom("Precondition".into()));
+        custom.set_status_code(StatusCode::PRECONDITION_FAILED);
+        let mut resp = s3_error_response(&custom);
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            code_and_message(&mut resp),
+            ("Precondition".to_owned(), String::new())
+        );
+
+        let resp = s3_error_response(&S3Error::new(s3s::S3ErrorCode::Custom("X".into())));
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[test]
     fn error_bodies() {

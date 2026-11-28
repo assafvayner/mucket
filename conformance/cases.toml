@@ -157,11 +157,6 @@ ops = ["PutObject", "GetObject", "HeadObject"]
 verified = false
 deviation = "sse-s3-label: SSE-S3 is reported but data is not encrypted at rest; S3 encrypts"
 
-[post_object_is_501]
-ops = ["PostObject"]
-verified = false
-deviation = "post-object-unsupported: POST Object (browser form upload) answers 501 until implemented; S3 supports it"
-
 [streaming_chunked_upload]
 ops = ["PutObject", "GetObject"]
 verified = false
@@ -1935,4 +1930,118 @@ verified = false
 # unverified: copying an object onto itself is allowed when the request sets a website redirect location (inferred from the InvalidRequest message naming it as a change)
 [self_copy_changing_redirect_location]
 ops = ["CopyObject", "PutObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
+[post_object_signed]
+ops = ["PostObject", "GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTForms.html
+[post_success_action_status]
+ops = ["PostObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTForms.html
+[post_success_action_redirect]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
+[post_filename_variable]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# unverified: the "Extra input fields" and "Policy expired" messages
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
+[post_policy_violations_store_nothing]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# unverified: undocumented covered fields are ignored
+[post_undocumented_fields]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# unverified: codes for missing signing fields
+[post_tampered_policy_is_rejected]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
+[post_content_length_range]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# source: https://groups.google.com/g/ruby-shrine/c/xqEBgCXKeqc
+[post_malformed_requests]
+ops = ["PostObject"]
+verified = false
+
+# unverified: a form POST that also carries an Authorization header or query-string authentication is refused with 400 InvalidArgument
+[post_with_request_credentials_is_refused]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTForms.html
+[post_fields_after_file_are_ignored]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# unverified: POST Object versions like PutObject and reports x-amz-version-id
+[post_into_versioned_bucket]
+ops = ["PostObject", "ListObjectVersions", "PutBucketVersioning"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectPOST.html
+[post_checksum_mismatch_is_bad_digest]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectPOST.html
+[post_object_fields]
+ops = ["PostObject", "HeadObject", "GetObjectTagging"]
+verified = false
+
+# unverified: POST Object is authorized as s3:PutObject (plus s3:PutObjectTagging with a tagging field) for the signing principal
+[post_is_authorized_as_put_object]
+ops = ["PostObject", "PutBucketPolicy", "HeadObject"]
+verified = false
+
+# unverified: the session token field is checked as the header is (missing InvalidAccessKeyId, wrong InvalidToken, expired ExpiredToken)
+[post_with_temporary_credentials]
+ops = ["PostObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTForms.html
+[anonymous_post_needs_public_policy]
+ops = ["PostObject", "PutBucketPolicy", "DeletePublicAccessBlock", "PutPublicAccessBlock", "HeadObject"]
+verified = false
+
+# unverified: the documented but unimplemented POST fields answer 501
+[post_unsupported_fields_are_501]
+ops = ["PostObject", "HeadObject"]
+verified = false
+deviation = "post-unsupported-fields: Mucket answers 501 NotImplemented for a POST form that carries an SSE-KMS or SSE-C field, an x-amz-server-side-encryption other than AES256, an acl other than private or bucket-owner-full-control, an x-amz-grant-* or x-amz-object-lock-* field, an x-amz-checksum-* field other than those of CRC32, CRC32C, CRC64NVME, SHA1 and SHA256 or an x-amz-checksum-algorithm naming another algorithm S3 supports, If-Match or If-None-Match, or the Signature Version 2 fields AWSAccessKeyId and signature; AWS applies them"
+
+# unverified: a POST Object response, success or error, gets the CORS headers of a matching rule
+[post_response_gets_cors_headers]
+ops = ["PostObject", "PutBucketCors"]
+verified = false
+
+# unverified: S3 routes a POST with a multipart/related Content-Type by its query string
+[multipart_typed_post_to_object_url]
+ops = ["CreateMultipartUpload"]
+verified = false
+deviation = "multipart-post-content-type: Mucket takes every POST whose Content-Type names a multipart type (or holds a byte outside visible ASCII) for a browser form upload and answers 405 MethodNotAllowed when it is sent to an object URL, without reading its body (for example CreateMultipartUpload of a multipart/related object); S3 performs the operation the query string names"
+
+# unverified: Mucket refuses a multipart-typed POST to an object URL unread
+[multipart_typed_post_to_object_url_current_behavior]
+ops = ["CreateMultipartUpload", "ListMultipartUploads"]
+verified = false
+deviation = "multipart-post-content-type: Mucket takes every POST whose Content-Type names a multipart type (or holds a byte outside visible ASCII) for a browser form upload and answers 405 MethodNotAllowed when it is sent to an object URL, without reading its body (for example CreateMultipartUpload of a multipart/related object); S3 performs the operation the query string names"
+
+# unverified: x-amz-expected-bucket-owner applies to a POST form request as to PutObject
+[post_expected_bucket_owner]
+ops = ["PostObject", "HeadObject"]
 verified = false

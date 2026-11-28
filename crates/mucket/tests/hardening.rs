@@ -143,13 +143,11 @@ async fn head_health_is_ok_without_a_body() {
     assert!(raw.ends_with("\r\n\r\n"), "HEAD response has a body: {raw}");
 }
 
-/// Sends only the head of a chunked POST with the given raw `Content-Type`
-/// header lines and asserts an immediate 501 S3 error: the server must answer
-/// without waiting for any of the body.
-async fn assert_post_rejected_unread(content_types: &[&[u8]]) {
-    let (addr, _data_dir) = start().await;
+/// Sends only the head of a chunked POST to `path` with the given raw `Content-Type` header
+/// lines: the answer must come without any of the body.
+async fn post_head_only(addr: SocketAddr, path: &str, content_types: &[&[u8]]) -> common::Response {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let mut head = format!("POST /nosuchbucketxyz HTTP/1.1\r\nHost: {addr}\r\n").into_bytes();
+    let mut head = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\n").into_bytes();
     for value in content_types {
         head.extend_from_slice(b"Content-Type: ");
         head.extend_from_slice(value);
@@ -157,66 +155,213 @@ async fn assert_post_rejected_unread(content_types: &[&[u8]]) {
     }
     head.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
     stream.write_all(&head).await.unwrap();
+    common::read_response(&mut stream, Duration::from_secs(2)).await
+}
 
-    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
-    assert_eq!(resp.status_line, "HTTP/1.1 501 Not Implemented");
+fn assert_s3_error(resp: &common::Response, status_line: &str, code: &str) {
+    assert_eq!(resp.status_line, status_line);
     let request_id = resp.header("x-amz-request-id").expect("request id");
     assert!(resp.header("x-amz-id-2").is_some());
     let body = String::from_utf8_lossy(&resp.body);
-    assert!(body.contains("<Code>NotImplemented</Code>"), "{body}");
+    assert!(body.contains(&format!("<Code>{code}</Code>")), "{body}");
     assert!(
         body.contains(&format!("<RequestId>{request_id}</RequestId>")),
         "{body}"
     );
+    assert_eq!(resp.header("connection"), Some("close"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn multipart_post_is_rejected_without_reading_the_body() {
-    assert_post_rejected_unread(&[b"multipart/form-data; boundary=b0und4ry"]).await;
+async fn non_form_multipart_post_is_412_without_reading_the_body() {
+    let (addr, _data_dir) = start().await;
+    for content_types in [
+        &[&b"Multipart/Mixed; boundary=b"[..]][..],
+        &[b"application/x-multipart-thing"],
+        &[b"multipart/form-data+x; boundary=b"],
+        &[b"multipart/form-data"],
+        &[b"application/xml", b"multipart/form-data; boundary=b"],
+        &["multipart/form-data; boundary=b; x=\"\u{e9}\"".as_bytes()],
+    ] {
+        let resp = post_head_only(addr, "/nosuchbucketxyz", content_types).await;
+        assert_s3_error(
+            &resp,
+            "HTTP/1.1 412 Precondition Failed",
+            "RequestIsNotMultiPartContent",
+        );
+    }
+}
+
+/// A multipart POST to an object URL is not a form upload; it is refused unread, whatever the
+/// operation its query names (deviation `multipart-post-content-type`).
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_post_to_an_object_url_is_405_without_reading_the_body() {
+    let (addr, _data_dir) = start().await;
+    for (path, content_type) in [
+        (
+            "/nosuchbucketxyz/k?uploads",
+            &b"multipart/related; boundary=b"[..],
+        ),
+        ("/nosuchbucketxyz/k", b"multipart/form-data; boundary=b"),
+        ("/", b"multipart/form-data; boundary=b"),
+    ] {
+        let resp = post_head_only(addr, path, &[content_type]).await;
+        assert_s3_error(&resp, "HTTP/1.1 405 Method Not Allowed", "MethodNotAllowed");
+    }
+}
+
+fn form_body(boundary: &str, fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(file);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn multipart_post_mixed_case_is_rejected() {
-    assert_post_rejected_unread(&[b"Multipart/Form-Data; boundary=b0und4ry"]).await;
+async fn form_variants_are_parsed() {
+    let (addr, _data_dir) = start().await;
+    let body = form_body("b0und4ry", &[("key", "k")], b"x");
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /nosuchbucketxyz HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: Multipart/Form-Data ; charset=utf-8; boundary=b0und4ry; x=y\r\n\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 404 Not Found");
+    let text = String::from_utf8_lossy(&resp.body);
+    assert!(text.contains("<Code>NoSuchBucket</Code>"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn multipart_post_with_space_before_semicolon_is_rejected() {
-    assert_post_rejected_unread(&[b"multipart/form-data ; boundary=b0und4ry"]).await;
+async fn stalled_form_times_out() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_post_form_timeout(Duration::from_millis(200))).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /nosuchbucketxyz HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: multipart/form-data; boundary=b\r\nContent-Length: 1000\r\n\r\n\
+         --b\r\nContent-Disposition: form-data; name=\"ke"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    assert_s3_error(&resp, "HTTP/1.1 400 Bad Request", "RequestTimeout");
 }
 
+/// `<yyyymmdd>T<hhmmss>Z` and RFC 3339 of `time`, whole seconds.
+fn form_dates(time: SystemTime) -> (String, String) {
+    let rfc3339 = aws_sdk_s3::primitives::DateTime::from(time)
+        .fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
+        .unwrap();
+    let rfc3339 = match rfc3339.split_once('.') {
+        Some((seconds, _)) => format!("{seconds}Z"),
+        None => rfc3339,
+    };
+    (rfc3339.replace(['-', ':'], ""), rfc3339)
+}
+
+/// The fields of a form for `key` in `bucket` signed by the root key, valid for 10 minutes.
+fn root_signed_fields(bucket: &str, key: &str) -> Vec<(String, String)> {
+    use base64::Engine as _;
+    let now = SystemTime::now();
+    let (amz_date, _) = form_dates(now);
+    let (_, expiration) = form_dates(now + Duration::from_secs(600));
+    let credential = format!("{ACCESS_KEY}/{}/us-east-1/s3/aws4_request", &amz_date[..8]);
+    let policy = serde_json::json!({
+        "expiration": expiration,
+        "conditions": [
+            {"bucket": bucket},
+            {"key": key},
+            {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+            {"x-amz-credential": credential},
+            {"x-amz-date": amz_date},
+        ],
+    });
+    let policy = base64::engine::general_purpose::STANDARD.encode(policy.to_string());
+    let signing_key = v4::generate_signing_key(SECRET_KEY, now, "us-east-1", "s3");
+    let signature = v4::calculate_signature(signing_key, policy.as_bytes());
+    [
+        ("key", key.to_owned()),
+        ("x-amz-algorithm", "AWS4-HMAC-SHA256".to_owned()),
+        ("x-amz-credential", credential),
+        ("x-amz-date", amz_date),
+        ("policy", policy),
+        ("x-amz-signature", signature),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value))
+    .collect()
+}
+
+/// A connection dropped in the middle of the file stores nothing and leaves no tmp file.
 #[tokio::test(flavor = "multi_thread")]
-async fn multipart_post_with_extra_parameters_is_rejected() {
-    assert_post_rejected_unread(&[b"multipart/form-data; charset=utf-8; boundary=b0und4ry; x=y"])
+async fn truncated_form_upload_stores_nothing() {
+    let (addr, data_dir) = start().await;
+    let client = common::client(addr, "us-east-1", ACCESS_KEY, SECRET_KEY);
+    client
+        .create_bucket()
+        .bucket("post-bucket")
+        .send()
+        .await
+        .unwrap();
+    let fields = root_signed_fields("post-bucket", "big");
+    let fields: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    let declared = form_body("b0und4ry", &fields, &vec![b'x'; 64 * 1024 * 1024]).len();
+    let prefix = form_body("b0und4ry", &fields, b"");
+    let prefix = &prefix[..prefix.len() - "\r\n--b0und4ry--\r\n".len()];
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /post-bucket HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: multipart/form-data; boundary=b0und4ry\r\nContent-Length: {declared}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(prefix).await.unwrap();
+    let chunk = vec![b'x'; 256 * 1024];
+    let started = std::time::Instant::now();
+    let mut sent = 0;
+    while sent < 4 * 1024 * 1024 || !common::has_tmp_data(data_dir.path()) {
+        assert!(started.elapsed() < Duration::from_secs(10), "no tmp data");
+        stream.write_all(&chunk).await.unwrap();
+        sent += chunk.len();
+    }
+    drop(stream);
+
+    let tmp = data_dir.path().join("tmp");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::fs::read_dir(&tmp).unwrap().next().is_some() {
+        assert!(std::time::Instant::now() < deadline, "tmp file left behind");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let head = client
+        .head_object()
+        .bucket("post-bucket")
+        .key("big")
+        .send()
         .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn multipart_post_with_non_ascii_parameter_is_rejected() {
-    assert_post_rejected_unread(&["multipart/form-data; boundary=b; x=\"é\"".as_bytes()]).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn multipart_post_with_subtype_suffix_is_rejected() {
-    assert_post_rejected_unread(&[b"multipart/form-data+x; boundary=b"]).await;
-    assert_post_rejected_unread(&[b"multipart/form-data+"]).await;
-}
-
-/// The gate rejects any POST mentioning `multipart`, not only form uploads; no
-/// implemented S3 operation sends such a body, so the over-rejection is intended.
-#[tokio::test(flavor = "multi_thread")]
-async fn any_multipart_post_is_rejected() {
-    assert_post_rejected_unread(&[b"Multipart/Mixed; boundary=b"]).await;
-    assert_post_rejected_unread(&[b"application/x-multipart-thing"]).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn multipart_post_in_a_repeated_content_type_is_rejected() {
-    assert_post_rejected_unread(&[
-        b"application/xml",
-        b"multipart/form-data; boundary=b0und4ry",
-    ])
-    .await;
+    assert!(
+        head.unwrap_err().into_service_error().is_not_found(),
+        "a truncated upload was stored"
+    );
 }
 
 fn health_request_with_headers(total: usize) -> Vec<u8> {
