@@ -166,6 +166,7 @@ IAM and STS requests arrive on the API listener and are told apart from S3 by th
 - `versions` — bucket, key (BLOB; SQLite's default BLOB ordering is byte order = S3's UTF-8 binary order), version id, monotonic sequence, is-latest (a stored copy of 'highest sequence of the key', kept for the current-objects listing index), is-delete-marker, size, ETag, checksums + checksum type, storage class, system headers (`Content-Type`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`, website redirect), user metadata, tags, last-modified, and either one blob id or a part manifest (neither for a delete marker).
 - `uploads`, `parts` — in-progress multipart state.
 - `users`, `access_keys`, `user_policies`, `roles`, `role_policies`, `sts_sessions`.
+- `secrets` — the per-data-dir key that masks version ids (below).
 
 **Restart and volume attach (owner):** data must survive container restarts, and a volume must work when attached to a new container.
 
@@ -192,7 +193,7 @@ Version ids are 32 characters of `[A-Za-z0-9._]`: 16 random bytes (CSPRNG) follo
 
 ### Identities
 
-- **Root:** one access key pair from environment. Always allowed, except where a bucket policy explicitly denies.
+- **Root:** one access key pair from environment. Always allowed, except where a bucket policy explicitly denies. The root principal can always call Get/Put/DeleteBucketPolicy, as on AWS.
 - **Users:** long-term access keys, inline policies.
 - **Roles:** trust policy + inline policies; assumed through STS.
 - One fixed account id (default `000000000000`, configurable). ARNs are well-formed: `arn:aws:iam::<acct>:user/<name>`, `arn:aws:sts::<acct>:assumed-role/<role>/<session>`.
@@ -203,22 +204,22 @@ No groups, no managed policies, no permission boundaries.
 
 `CreateUser`, `GetUser`, `DeleteUser`, `ListUsers`, `CreateAccessKey`, `DeleteAccessKey`, `ListAccessKeys`, `PutUserPolicy`, `GetUserPolicy`, `DeleteUserPolicy`, `ListUserPolicies`, `CreateRole`, `GetRole`, `DeleteRole`, `ListRoles`, `PutRolePolicy`, `GetRolePolicy`, `DeleteRolePolicy`, `ListRolePolicies`.
 
-**[call]** Only root may call IAM. Other IAM actions → `NotImplemented`-equivalent IAM error.
+**[call]** Only root may call IAM. Other IAM and STS actions → `501` with `<Code>NotImplemented</Code>` in the query error envelope (AWS: `400 InvalidAction` for unknown actions).
 
 **Fidelity bar for IAM and STS is lower than for S3 (owner agreed):** the stock `aws iam` / `aws sts` CLI and the AWS SDKs must work, with correct success shapes and the common errors (`NoSuchEntity`, `EntityAlreadyExists`, `DeleteConflict`, `MalformedPolicyDocument`, `AccessDenied`). Exhaustive parity with IAM's validation rules, limits and pagination is not a goal. S3 *authorization outcomes* produced by these identities and policies are held to the full S3 bar.
 
 ### STS subset
 
 - `GetCallerIdentity`.
-- `GetSessionToken` — temporary credentials for the calling user.
-- `AssumeRole` — checks the role's trust policy; honors `DurationSeconds`, `RoleSessionName`, and an inline session `Policy`.
+- `GetSessionToken` — temporary credentials for the calling user. Not available to the root credentials (they are never stored, so a root session could outlive their rotation).
+- `AssumeRole` — checks the role's trust policy; honors `DurationSeconds`, `RoleSessionName`, and an inline session `Policy`. A trust policy naming a user or an assumed-role session grants on its own; one naming `*`, the account or a role delegates, so the caller's identity policies must also allow `sts:AssumeRole` on the role. Root cannot assume a role, as on AWS.
 
-Temporary credentials are an `ASIA…` key, a secret, and a session token, stored with expiry. No web-identity, SAML, or federation-token flows.
+Temporary credentials are an `ASIA…` key, a secret, and a session token, stored with expiry (the secret in plaintext, the token as SHA-256). An expired session is kept 7 days, then forgotten. No web-identity, SAML, or federation-token flows.
 
 ### Request authentication
 
 - `S3Auth` returns the secret for long-term or temporary keys; `s3s` verifies the signature.
-- For a temporary key, `S3Access` then requires the matching `X-Amz-Security-Token` (header or query) → otherwise `InvalidToken`; past expiry → `ExpiredToken`.
+- For a temporary key, the authentication step shared by `S3Access` and the IAM/STS route then requires the matching `X-Amz-Security-Token` (header or query) → otherwise `InvalidToken`; past expiry → `ExpiredToken`; once the session is forgotten (7 days after expiry) → `InvalidAccessKeyId`. A long-term or root key sent with a token → `InvalidToken`.
 - Presigned URLs: `X-Amz-Expires` enforced, 7-day maximum, signed headers must be present and match. A URL signed with temporary credentials stops working when those credentials expire, even if `X-Amz-Expires` is later.
 
 ### Policy evaluation (owner chose "core policy engine")
@@ -226,16 +227,19 @@ Temporary credentials are an `ASIA…` key, a secret, and a session token, store
 Inputs: principal, action, resource ARN, request context. Policies in play: identity policies (user or role), session policy (if any), bucket policy.
 
 - Any matching explicit `Deny` → denied.
-- Otherwise allowed if the identity policies **or** the bucket policy allow (single account, so same-account rules).
+- Otherwise allowed if the identity policies **or** the bucket policy allow (single account, so same-account rules). A bucket-policy `Allow` naming the account (its id or `…:root`) only delegates: the identity policies must also allow.
 - A session policy can only narrow: the identity side must be allowed by both role policy and session policy.
+- A bucket-policy grant naming the role or the account is narrowed by the session policy; one naming the session, the user or `*` is not.
+- `NotPrincipal` exempts only the principals it lists exactly: a role ARN does not exempt the role's sessions.
 - Anonymous requests are allowed only by a bucket policy statement whose principal is `*`.
 - Supported elements: `Effect`, `Principal` / `NotPrincipal`, `Action` / `NotAction`, `Resource` / `NotResource`, wildcards `*` and `?`, `Condition`.
 - Condition operators: `StringEquals`, `StringNotEquals`, `StringLike`, `StringNotLike`, `Bool`, `IpAddress`, `NotIpAddress`, `NumericLessThanEquals` and siblings, with `IfExists` and `Null`.
 - Condition keys: `s3:prefix`, `s3:delimiter`, `s3:max-keys`, `s3:x-amz-storage-class`, `s3:VersionId`, `aws:SourceIp`, `aws:SecureTransport`, `aws:username`, `aws:PrincipalArn`. Policy variable `${aws:username}`.
-- **A policy using an unsupported operator, key, or variable is rejected when written** (`MalformedPolicy`). Nothing is stored that the engine would not fully evaluate.
+- **A policy using an unsupported operator, key, or variable, or an `s3:` action that matches no S3 action, is rejected when written** (`MalformedPolicy`; `MalformedPolicyDocument` for IAM and STS). Nothing is stored that the engine would not fully evaluate.
+- Policies are stored in a canonical form with the account id replaced by a placeholder, so a volume attached under another `MUCKET_ACCOUNT_ID` keeps its grants; reads return the canonical form.
 - `aws:SecureTransport` is false unless `MUCKET_TRUST_FORWARDED_PROTO=1` and the proxy says HTTPS **[call]**.
 
-Operation → action mapping follows AWS's service authorization reference, including the non-obvious cases: `HeadObject` → `s3:GetObject`; `ListObjects*` → `s3:ListBucket`; reads with `versionId` → `s3:GetObjectVersion`; multipart writes → `s3:PutObject`; `CopyObject` → read on source and write on destination; `DeleteObjects` is authorized per key with per-key errors in the response body. A missing key returns `404` only when the caller holds `s3:ListBucket`, else `403`, as on AWS.
+Operation → action mapping follows AWS's service authorization reference, including the non-obvious cases: `HeadObject` → `s3:GetObject`; `ListObjects*` → `s3:ListBucket`; reads with `versionId` → `s3:GetObjectVersion`; multipart writes → `s3:PutObject`; `CopyObject` → read on source and write on destination; `DeleteObjects` is authorized per key with per-key errors in the response body. A missing key or version returns `404` only when the caller holds `s3:ListBucket`, else `403`, as on AWS. A copy that carries a tagged source's tags also needs `s3:GetObjectTagging` on the source.
 
 ## 9. CORS and POST
 
@@ -261,7 +265,7 @@ Operation → action mapping follows AWS's service authorization reference, incl
 | `MUCKET_WEBSITE_DOMAIN` | `s3-website.localhost` | Base domain for the website endpoint |
 | `MUCKET_API_ADDR`, `MUCKET_WEBSITE_ADDR` | `0.0.0.0:9000`, `0.0.0.0:9001` | Listeners |
 | `MUCKET_BOOTSTRAP` | unset | Path to a file declaring buckets, users, keys, roles and policies to create at startup if absent |
-| `MUCKET_ACCOUNT_ID` | `000000000000` | Account id in ARNs |
+| `MUCKET_ACCOUNT_ID` | `000000000000` | Account id in ARNs and owner ids; exactly 12 digits; a data dir keeps its grants under another value |
 | `MUCKET_FSYNC` | `on` | See §7 |
 | `MUCKET_TRUST_FORWARDED_PROTO` | `0` | See §8 |
 | `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK` | `on` | Block Public Access flags applied to new buckets |
@@ -271,9 +275,9 @@ Operation → action mapping follows AWS's service authorization reference, incl
 
 **Config file.** Every setting except `MUCKET_CONFIG` can also be given in a TOML file under its variable name without the `MUCKET_` prefix, lowercased (`root_access_key`, `data_dir`, `log_format`, …; `fsync` also accepts a TOML boolean, `socket_buffer` a TOML integer). Precedence, highest first: environment variable (an empty value counts as unset) → config file → built-in default. The file is the one named by `MUCKET_CONFIG`, which must exist and be readable, or else `/etc/mucket/mucket.toml` if it exists. An unknown key, a wrong type or an invalid value in the file is a startup error (exit 2) naming the file and the key, even when the environment overrides that key. At startup the server logs which file it loaded and, per setting, whether the value came from env, file or default — never credential values.
 
-Defaults above are the binary's and follow S3. **Container relaxations [call]:** the image sets `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off` (once that setting exists, through its shipped config file), so a public bucket policy works without first calling `DeletePublicAccessBlock`. This is the only relaxation at design time; any added later goes in this paragraph and in `DEVIATIONS.md`.
+Defaults above are the binary's and follow S3. **Container relaxations [call]:** the image sets `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK=off` through its shipped config file, so a public bucket policy works without first calling `DeletePublicAccessBlock`. This is the only relaxation at design time; any added later goes in this paragraph and in `DEVIATIONS.md`.
 
-**No default credentials [call]:** neither the binary nor the image has built-in root credentials. The image's shipped `/etc/mucket/mucket.toml` sets only `data_dir = "/data"`, `api_addr = "0.0.0.0:9000"`, `region = "us-east-1"`, `fsync = "on"` and `log_format = "text"`; a container without credentials from env or a mounted config file exits 2 with a message naming `MUCKET_ROOT_ACCESS_KEY`. A well-known default key pair would make every forgotten deployment open.
+**No default credentials [call]:** neither the binary nor the image has built-in root credentials. The image's shipped `/etc/mucket/mucket.toml` sets only `data_dir = "/data"`, `api_addr = "0.0.0.0:9000"`, `region = "us-east-1"`, `fsync = "on"`, `log_format = "text"` and `default_public_access_block = "off"`; a container without credentials from env or a mounted config file exits 2 with a message naming `MUCKET_ROOT_ACCESS_KEY`. A well-known default key pair would make every forgotten deployment open.
 
 - Image: static musl binary on `scratch`, uid/gid `10001:10001`, `/data` owned by that user so a fresh named volume inherits it, `VOLUME /data`, `EXPOSE 9000`, `HEALTHCHECK` running `mucket healthcheck` (which loads the same config and probes `/-/health` on loopback with a 3 s timeout), shipped config at `/etc/mucket/mucket.toml`. Drain on SIGTERM takes up to 30 s, so containers need a stop timeout above Docker's default 10 s (`--stop-timeout 35`). `scripts/docker-build.sh`, `docker-export.sh` and `docker-smoke.sh` build, save and smoke-test it.
 - Logs: `tracing`, text or JSON. Every response carries `x-amz-request-id` and `x-amz-id-2`; the request id appears in logs and error bodies.
@@ -295,13 +299,17 @@ Known deviations at design time:
 
 1. Storage classes are labels only; archive classes are readable; no `RestoreObject`.
 2. Single account, single region; no cross-account behavior.
-3. IAM: inline policies only; root-only IAM administration; reduced condition-key set (unsupported → rejected at write).
+3. IAM: inline policies only; root-only IAM administration; reduced condition-key set (unsupported → rejected at write); principals matched by name; expired sessions forgotten after 7 days.
 4. Unsupported features return `NotImplemented` (lists in §2 and §5).
 5. No eventual-consistency or throttling behavior (`SlowDown`), no request-rate limits.
 6. SSE-S3 is reported but data is not encrypted at rest.
 7. The container image creates buckets with Block Public Access off; the binary's default matches AWS.
-8. IAM and STS APIs are a working subset, not an exact replica.
+8. IAM and STS APIs are a working subset, not an exact replica; unimplemented actions answer `501` in the query error envelope; root cannot call GetSessionToken.
 9. `ListObjectVersions` returns every `DeleteMarker` element before every `Version` element (s3s serialization); S3 interleaves them. SDK clients see no difference.
+10. Policies are returned in a canonical re-serialized form, not the bytes that were put.
+11. An unsigned upload with an aws-chunked body is refused (`501`), not decoded.
+12. XML and JSON request bodies are capped per operation (PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, CreateBucket 4,096; PutObjectTagging 16,384; PutBucketTagging 65,536; DeleteObjects 8 MiB; others 20 MiB) and the capped operations need `Content-Length`.
+13. Access-key secrets and the secrets of temporary credentials are stored unencrypted in the data dir (SigV4 needs them); protect it like a credentials file.
 
 ## 13. Suggested build order
 

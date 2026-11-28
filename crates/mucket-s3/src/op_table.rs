@@ -256,4 +256,28 @@ mod tests {
             assert_eq!(support(op), Some(Support::NotImplemented), "{op}");
         }
     }
+
+    #[test]
+    fn plan_four_surface() {
+        for op in [
+            "DeleteBucketPolicy",
+            "DeletePublicAccessBlock",
+            "GetBucketPolicy",
+            "GetBucketPolicyStatus",
+            "GetPublicAccessBlock",
+            "PutBucketPolicy",
+            "PutPublicAccessBlock",
+        ] {
+            assert_eq!(support(op), Some(Support::Implemented), "{op}");
+        }
+        for op in [
+            "PutBucketAcl",
+            "PutObjectAcl",
+            "GetBucketAcl",
+            "PutBucketOwnershipControls",
+            "PostObject",
+        ] {
+            assert_eq!(support(op), Some(Support::NotImplemented), "{op}");
+        }
+    }
 }
