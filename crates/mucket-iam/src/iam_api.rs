@@ -1,5 +1,8 @@
 use http::StatusCode;
-use mucket_store::{AccessKeyInfo, Entity, IamRole, IamUser, NewRole, StoreError};
+use mucket_store::{
+    AccessKeyInfo, Entity, IamRole, IamUser, MAX_ROLE_POLICY_CHARS, MAX_USER_POLICY_CHARS, NewRole,
+    StoreError,
+};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::credentials::{self, CredentialError};
@@ -16,10 +19,6 @@ const DEFAULT_SESSION_SECS: u32 = 3600;
 const MAX_SESSION_SECS: u32 = 43_200;
 const DEFAULT_MAX_ITEMS: u32 = 100;
 const MAX_ITEMS: u32 = 1000;
-/// All inline policies of one user together, in characters of their stored form.
-const MAX_USER_POLICY_CHARS: usize = 2_048;
-/// All inline policies of one role together, in characters of their stored form.
-const MAX_ROLE_POLICY_CHARS: usize = 10_240;
 /// Key ids generated for one CreateAccessKey, GetSessionToken or AssumeRole before giving up: each
 /// attempt fails only on the root key id or an id already stored, both of probability ~2^-80.
 pub(crate) const KEY_ID_ATTEMPTS: usize = 5;
@@ -641,7 +640,7 @@ pub(crate) fn parse_document(
 
 /// The characters of a JSON text that count toward IAM's inline policy quotas: all of it but the
 /// whitespace between tokens.
-pub(crate) fn counted_chars(text: &str) -> usize {
+pub fn counted_chars(text: &str) -> usize {
     let (mut count, mut in_string, mut escaped) = (0, false, false);
     for c in text.chars() {
         if in_string {

@@ -9,6 +9,10 @@ use crate::error::StoreError;
 use crate::open::Store;
 
 const MAX_ACCESS_KEYS: i64 = 2;
+/// All inline policies of one user together, in counted characters (IAM's quota).
+pub const MAX_USER_POLICY_CHARS: usize = 2_048;
+/// All inline policies of one role together, in counted characters (IAM's quota).
+pub const MAX_ROLE_POLICY_CHARS: usize = 10_240;
 const MAX_PAGE: u32 = 1000;
 /// Sessions removed by one `purge_expired_sessions` call at most.
 pub const SESSION_PURGE_BATCH: u32 = 1000;
@@ -47,7 +51,7 @@ pub struct NewRole {
 }
 
 /// A policy document in `Debug` output: its size, never its text.
-struct Document<'a>(&'a str);
+pub(crate) struct Document<'a>(pub(crate) &'a str);
 
 impl fmt::Debug for Document<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -196,7 +200,7 @@ pub struct Page<T> {
     pub next: Option<String>,
 }
 
-fn to_time(ms: i64) -> SystemTime {
+pub(crate) fn to_time(ms: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)
 }
 
@@ -263,7 +267,7 @@ fn role_from_row(r: &Row<'_>) -> rusqlite::Result<IamRole> {
 
 /// Name lookups ignore ASCII case, like the uniqueness rule (`COLLATE NOCASE` on the column);
 /// the stored spelling is what every answer, ARN and policy match uses.
-fn user_id(conn: &Connection, name: &str) -> Result<i64, StoreError> {
+pub(crate) fn user_id(conn: &Connection, name: &str) -> Result<i64, StoreError> {
     conn.prepare_cached("SELECT id FROM users WHERE name = ?1")?
         .query_row([name], |r| r.get(0))
         .optional()?
@@ -278,7 +282,7 @@ fn user_ref(conn: &Connection, name: &str) -> Result<(i64, String), StoreError> 
         .ok_or(StoreError::NoSuchEntity)
 }
 
-fn role_id(conn: &Connection, name: &str) -> Result<i64, StoreError> {
+pub(crate) fn role_id(conn: &Connection, name: &str) -> Result<i64, StoreError> {
     conn.prepare_cached("SELECT id FROM roles WHERE name = ?1")?
         .query_row([name], |r| r.get(0))
         .optional()?
@@ -309,10 +313,11 @@ fn policy_owner(
     conn: &Connection,
     owner: Entity<'_>,
 ) -> Result<(i64, &'static str, &'static str), StoreError> {
-    Ok(match owner {
-        Entity::User(name) => (user_id(conn, name)?, "user_policies", "user_id"),
-        Entity::Role(name) => (role_id(conn, name)?, "role_policies", "role_id"),
-    })
+    let (id, (table, column)) = match owner {
+        Entity::User(name) => (user_id(conn, name)?, USER_POLICIES),
+        Entity::Role(name) => (role_id(conn, name)?, ROLE_POLICIES),
+    };
+    Ok((id, table, column))
 }
 
 fn documents(
@@ -388,6 +393,108 @@ fn session_credential(conn: &Connection, row: SessionRow) -> Result<Credential, 
     })
 }
 
+pub(crate) fn insert_user(
+    conn: &Connection,
+    name: &str,
+    unique_id: &str,
+    created_ms: i64,
+) -> Result<i64, StoreError> {
+    conn.execute(
+        "INSERT INTO users (name, unique_id, created_ms) VALUES (?1, ?2, ?3)",
+        params![name, unique_id, created_ms],
+    )
+    .map_err(duplicate)?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// `LimitExceeded` when the user already has two keys; `EntityAlreadyExists` when the id is a
+/// long-term or a session key id already.
+pub(crate) fn insert_access_key(
+    conn: &Connection,
+    user_id: i64,
+    access_key_id: &str,
+    secret_key: &str,
+    created_ms: i64,
+) -> Result<(), StoreError> {
+    let keys: i64 = conn.query_row(
+        "SELECT count(*) FROM access_keys WHERE user_id = ?1",
+        [user_id],
+        |r| r.get(0),
+    )?;
+    if keys >= MAX_ACCESS_KEYS {
+        return Err(StoreError::LimitExceeded);
+    }
+    if key_id_taken(conn, "sts_sessions", access_key_id)? {
+        return Err(StoreError::EntityAlreadyExists);
+    }
+    conn.execute(
+        "INSERT INTO access_keys (access_key_id, user_id, secret_key, created_ms) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![access_key_id, user_id, secret_key, created_ms],
+    )
+    .map_err(duplicate)?;
+    Ok(())
+}
+
+pub(crate) fn insert_role(
+    conn: &Connection,
+    role: &NewRole,
+    created_ms: i64,
+) -> Result<i64, StoreError> {
+    conn.execute(
+        "INSERT INTO roles (name, unique_id, trust_policy, description, \
+         max_session_secs, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            role.name,
+            role.unique_id,
+            role.trust_policy,
+            role.description,
+            role.max_session_secs,
+            created_ms
+        ],
+    )
+    .map_err(duplicate)?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The inline policy table and its owner column.
+pub(crate) const USER_POLICIES: (&str, &str) = ("user_policies", "user_id");
+pub(crate) const ROLE_POLICIES: (&str, &str) = ("role_policies", "role_id");
+
+/// Creates or replaces inline policy `name` of owner row `id`; `LimitExceeded` when the owner's
+/// policies would count more than `max_total_chars` in all.
+pub(crate) fn upsert_policy(
+    conn: &Connection,
+    (table, column): (&str, &str),
+    id: i64,
+    name: &str,
+    document: &str,
+    counted_chars: usize,
+    max_total_chars: usize,
+) -> Result<(), StoreError> {
+    let others: i64 = conn.query_row(
+        &format!(
+            "SELECT coalesce(sum(counted_chars), 0) FROM {table} \
+             WHERE {column} = ?1 AND name <> ?2"
+        ),
+        params![id, name],
+        |r| r.get(0),
+    )?;
+    if usize::try_from(others).map_or(true, |o| o.saturating_add(counted_chars) > max_total_chars) {
+        return Err(StoreError::LimitExceeded);
+    }
+    let counted = i64::try_from(counted_chars).unwrap_or(i64::MAX);
+    conn.execute(
+        &format!(
+            "INSERT INTO {table} ({column}, name, document, counted_chars) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT ({column}, name) DO UPDATE \
+             SET document = excluded.document, counted_chars = excluded.counted_chars"
+        ),
+        params![id, name, document, counted],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub async fn create_user(&self, name: &str, unique_id: &str) -> Result<IamUser, StoreError> {
         let name = name.to_owned();
@@ -398,11 +505,7 @@ impl Store {
             .write(move |conn| {
                 let created_ms = now_ms();
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "INSERT INTO users (name, unique_id, created_ms) VALUES (?1, ?2, ?3)",
-                    params![name, unique_id, created_ms],
-                )
-                .map_err(duplicate)?;
+                insert_user(&tx, &name, &unique_id, created_ms)?;
                 tx.commit()?;
                 Ok(IamUser {
                     name,
@@ -496,24 +599,8 @@ impl Store {
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let (id, user_name) = user_ref(&tx, &user_name)?;
-                let keys: i64 = tx.query_row(
-                    "SELECT count(*) FROM access_keys WHERE user_id = ?1",
-                    [id],
-                    |r| r.get(0),
-                )?;
-                if keys >= MAX_ACCESS_KEYS {
-                    return Err(StoreError::LimitExceeded);
-                }
-                if key_id_taken(&tx, "sts_sessions", &access_key_id)? {
-                    return Err(StoreError::EntityAlreadyExists);
-                }
                 let created_ms = now_ms();
-                tx.execute(
-                    "INSERT INTO access_keys (access_key_id, user_id, secret_key, created_ms) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![access_key_id, id, secret_key, created_ms],
-                )
-                .map_err(duplicate)?;
+                insert_access_key(&tx, id, &access_key_id, &secret_key, created_ms)?;
                 tx.commit()?;
                 Ok(AccessKeyInfo {
                     access_key_id,
@@ -594,19 +681,7 @@ impl Store {
             .write(move |conn| {
                 let created_ms = now_ms();
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "INSERT INTO roles (name, unique_id, trust_policy, description, \
-                     max_session_secs, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        role.name,
-                        role.unique_id,
-                        role.trust_policy,
-                        role.description,
-                        role.max_session_secs,
-                        created_ms
-                    ],
-                )
-                .map_err(duplicate)?;
+                insert_role(&tx, &role, created_ms)?;
                 tx.commit()?;
                 Ok(IamRole {
                     name: role.name,
@@ -709,8 +784,6 @@ impl Store {
         counted_chars: usize,
         max_total_chars: usize,
     ) -> Result<(), StoreError> {
-        let chars = counted_chars;
-        let counted = i64::try_from(counted_chars).unwrap_or(i64::MAX);
         let owner_name = match owner {
             Entity::User(n) | Entity::Role(n) => n,
         };
@@ -723,26 +796,14 @@ impl Store {
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let (id, table, column) = policy_owner(&tx, entity.as_entity())?;
-                let others: i64 = tx.query_row(
-                    &format!(
-                        "SELECT coalesce(sum(counted_chars), 0) FROM {table} \
-                         WHERE {column} = ?1 AND name <> ?2"
-                    ),
-                    params![id, policy],
-                    |r| r.get(0),
-                )?;
-                if usize::try_from(others)
-                    .map_or(true, |o| o.saturating_add(chars) > max_total_chars)
-                {
-                    return Err(StoreError::LimitExceeded);
-                }
-                tx.execute(
-                    &format!(
-                        "INSERT INTO {table} ({column}, name, document, counted_chars) \
-                         VALUES (?1, ?2, ?3, ?4) ON CONFLICT ({column}, name) DO UPDATE \
-                         SET document = excluded.document, counted_chars = excluded.counted_chars"
-                    ),
-                    params![id, policy, document, counted],
+                upsert_policy(
+                    &tx,
+                    (table, column),
+                    id,
+                    &policy,
+                    &document,
+                    counted_chars,
+                    max_total_chars,
                 )?;
                 tx.commit()?;
                 Ok(())

@@ -152,6 +152,16 @@ pub(crate) fn bucket_state(
         .ok_or(StoreError::NoSuchBucket)
 }
 
+/// The configuration columns a new bucket row starts with.
+#[derive(Default)]
+pub(crate) struct NewBucket {
+    pub(crate) versioning: Option<Versioning>,
+    pub(crate) public_access_block: Option<PublicAccessBlock>,
+    pub(crate) policy: Option<String>,
+    pub(crate) cors: Option<String>,
+    pub(crate) website: Option<String>,
+}
+
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -168,8 +178,33 @@ impl Store {
         name: &str,
         public_access_block: Option<PublicAccessBlock>,
     ) -> Result<Bucket, StoreError> {
+        self.insert_bucket(
+            name,
+            NewBucket {
+                public_access_block,
+                ..NewBucket::default()
+            },
+        )
+        .await
+    }
+
+    /// One transaction: the row with its configuration columns, the blob directory and its 256
+    /// prefix directories (fsynced), then the commit; the directory is removed when anything
+    /// fails. `BucketAlreadyExists` when the name is taken.
+    pub(crate) async fn insert_bucket(
+        &self,
+        name: &str,
+        columns: NewBucket,
+    ) -> Result<Bucket, StoreError> {
         let name = name.to_owned();
-        let public_access_block = public_access_block.map(PublicAccessBlock::to_bits);
+        let public_access_block = columns.public_access_block.map(PublicAccessBlock::to_bits);
+        let versioning = columns.versioning.unwrap_or(Versioning::Unversioned);
+        let NewBucket {
+            policy,
+            cors,
+            website,
+            ..
+        } = columns;
         let uuid = uuid::Uuid::new_v4().to_string();
         let blobs = self.inner.data_dir.join("blobs");
         let fsync = self.inner.opts.fsync;
@@ -179,9 +214,18 @@ impl Store {
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let inserted = tx.execute(
-                    "INSERT INTO buckets (uuid, name, created_ms, public_access_block) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![uuid, name, now_ms(), public_access_block],
+                    "INSERT INTO buckets (uuid, name, created_ms, public_access_block, \
+                     versioning, policy, cors, website) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        uuid,
+                        name,
+                        now_ms(),
+                        public_access_block,
+                        versioning.as_str(),
+                        policy,
+                        cors,
+                        website
+                    ],
                 );
                 match inserted {
                     Err(rusqlite::Error::SqliteFailure(e, _))
