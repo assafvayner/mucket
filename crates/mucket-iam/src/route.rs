@@ -1,8 +1,10 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use http_body_util::Full;
 use s3s::route::S3Route;
 use s3s::{Body, S3Error, S3Request, S3Response, S3Result};
 
@@ -80,7 +82,9 @@ impl S3Route for QueryRoute {
             status = status.as_u16(),
             "query-protocol request"
         );
-        let mut resp = S3Response::new(Body::from(body));
+        // A boxed body: s3s logs every response at debug, and its `Debug` prints a `Body::from`
+        // body's bytes, which here hold minted secret keys and session tokens.
+        let mut resp = S3Response::new(Body::http_body(Full::new(Bytes::from(body))));
         resp.status = Some(status);
         resp.headers
             .insert(CONTENT_TYPE, HeaderValue::from_static("text/xml"));

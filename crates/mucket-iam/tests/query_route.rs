@@ -97,13 +97,16 @@ fn request(service: &str, key: &str, form: &str, token: Option<&str>) -> S3Reque
 async fn answer(route: &QueryRoute, req: S3Request<Body>) -> Answer {
     let mut resp = route.call(req).await.expect("the route always answers");
     assert_eq!(resp.headers[CONTENT_TYPE], "text/xml");
+    let debug = format!("{resp:?}");
+    assert!(!debug.contains("<?xml"), "the body is printable: {debug}");
+    let body = resp.output.store_all_limited(1 << 20).await.unwrap();
     Answer {
         status: resp.status.expect("status set"),
         request_id: resp
             .headers
             .get("x-amzn-requestid")
             .map(|v| v.to_str().unwrap().to_owned()),
-        body: String::from_utf8(resp.output.take_bytes().unwrap().to_vec()).unwrap(),
+        body: String::from_utf8(body.to_vec()).unwrap(),
     }
 }
 

@@ -9,9 +9,17 @@ use mucket::{
 };
 use mucket_store::Store;
 use tokio::signal::unix::{SignalKind, signal};
-use tracing_subscriber::EnvFilter;
+use tracing::{Level, Subscriber};
+use tracing_subscriber::filter::{FilterExt as _, filter_fn};
+use tracing_subscriber::layer::{Filter, Layer as _, SubscriberExt as _};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{EnvFilter, fmt};
 
 const DEFAULT_LOG_FILTER: &str = "warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off";
+/// Lets s3s log below `info`: its debug lines print request and response details, among them the
+/// expected signature of a request whose signature does not match.
+const S3S_DEBUG_VAR: &str = "MUCKET_LOG_S3S_DEBUG";
 const GC_INTERVAL: Duration = Duration::from_secs(3600);
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(3);
 const USAGE: &str = "usage: mucket [healthcheck]";
@@ -79,21 +87,34 @@ fn check_health() -> anyhow::Result<()> {
 }
 
 fn init_tracing(format: LogFormat) {
-    let filter = log_filter(std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref());
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(std::io::stdout().is_terminal());
+    let filter = log_filter(
+        std::env::var(EnvFilter::DEFAULT_ENV).ok().as_deref(),
+        std::env::var(S3S_DEBUG_VAR).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+    );
+    let layer = fmt::layer().with_ansi(std::io::stdout().is_terminal());
     match format {
-        LogFormat::Text => builder.init(),
-        LogFormat::Json => builder.json().init(),
+        LogFormat::Text => tracing_subscriber::registry()
+            .with(layer.with_filter(filter))
+            .init(),
+        LogFormat::Json => tracing_subscriber::registry()
+            .with(layer.json().with_filter(filter))
+            .init(),
     }
 }
 
-fn log_filter(rust_log: Option<&str>) -> EnvFilter {
-    rust_log
+/// `RUST_LOG` (or the default), with every `s3s` target held at `info` or above unless
+/// `s3s_debug` is set.
+fn log_filter<S>(rust_log: Option<&str>, s3s_debug: bool) -> impl Filter<S> + use<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let env = rust_log
         .filter(|v| !v.is_empty())
         .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER))
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER));
+    env.and(filter_fn(move |meta| {
+        s3s_debug || !meta.target().starts_with("s3s") || *meta.level() <= Level::INFO
+    }))
 }
 
 fn run(config: Config) -> anyhow::Result<()> {
@@ -159,13 +180,18 @@ async fn collect_garbage(store: Store) {
 
 #[cfg(test)]
 mod tests {
-    use tracing::Level;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
     use super::*;
 
     fn with_filter(rust_log: Option<&str>, check: impl FnOnce()) {
-        let subscriber = tracing_subscriber::registry().with(log_filter(rust_log));
+        with_filters(rust_log, false, check);
+    }
+
+    fn with_filters(rust_log: Option<&str>, s3s_debug: bool, check: impl FnOnce()) {
+        let subscriber = tracing_subscriber::registry().with(
+            fmt::layer()
+                .with_writer(std::io::sink)
+                .with_filter(log_filter(rust_log, s3s_debug)),
+        );
         tracing::subscriber::with_default(subscriber, check);
     }
 
@@ -182,11 +208,38 @@ mod tests {
 
     #[test]
     fn rust_log_overrides_the_default_filter() {
-        with_filter(Some("s3s=debug"), || {
-            assert!(tracing::enabled!(target: "s3s::service", Level::DEBUG));
+        with_filter(Some("s3s=info"), || {
+            assert!(tracing::enabled!(target: "s3s::service", Level::INFO));
         });
         with_filter(Some(""), || {
             assert!(!tracing::enabled!(target: "s3s::service", Level::ERROR));
+        });
+    }
+
+    #[test]
+    fn s3s_stays_at_info_unless_explicitly_allowed() {
+        for rust_log in [
+            "trace",
+            "s3s=debug",
+            "s3s::service=trace",
+            "s3s_sigv4=trace",
+        ] {
+            with_filter(Some(rust_log), || {
+                assert!(
+                    !tracing::enabled!(target: "s3s::service", Level::DEBUG),
+                    "{rust_log}"
+                );
+                assert!(!tracing::enabled!(target: "s3s::ops::signature", Level::DEBUG));
+                assert!(!tracing::enabled!(target: "s3s_sigv4", Level::TRACE));
+            });
+        }
+        with_filter(Some("trace"), || {
+            assert!(tracing::enabled!(target: "s3s::service", Level::INFO));
+            assert!(tracing::enabled!(target: "mucket::server", Level::TRACE));
+        });
+        with_filters(Some("trace"), true, || {
+            assert!(tracing::enabled!(target: "s3s::service", Level::DEBUG));
+            assert!(tracing::enabled!(target: "s3s_sigv4", Level::TRACE));
         });
     }
 }

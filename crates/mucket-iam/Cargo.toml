@@ -7,7 +7,9 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+bytes = "1"
 http.workspace = true
+http-body-util = "0.1"
 ipnet = "2"
 mucket-store = { path = "../mucket-store" }
 percent-encoding = "2"
