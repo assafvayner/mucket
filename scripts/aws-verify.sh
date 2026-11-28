@@ -63,7 +63,8 @@ LOG="dist/aws-verify/${stamp}.log"
 echo "log ${LOG}"
 
 echo "building the test binaries (outside the time box)"
-cargo test -p conformance --no-run "${tests[@]}" 2>&1 | tee -a "${LOG}" >/dev/null
+cargo test -p conformance --no-run "${tests[@]}" >>"${LOG}" 2>&1 \
+    || die "building the test binaries failed; the compiler output is in ${LOG}"
 
 deadline=$(($(date +%s) + MAX_MINUTES * 60))
 incomplete=""
@@ -84,12 +85,37 @@ for name in "${binaries[@]}"; do
 done
 
 cases="$(sed -n 's/^\[\([a-z0-9_]*\)\]$/\1/p' conformance/cases.toml | sort -u)"
-passed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. ok$/\1/p' "${LOG}" | sort -u)"
-failed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. FAILED$/\1/p' "${LOG}" | sort -u)"
+passed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. ok$/\1/p' "${LOG}" | sort -u | comm -12 - <(echo "${cases}"))"
+failed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. FAILED$/\1/p' "${LOG}" | sort -u | comm -12 - <(echo "${cases}"))"
 not_run="$(comm -23 <(echo "${cases}") <(printf '%s\n%s\n' "${passed}" "${failed}" | sort -u) | sed '/^$/d')"
+# A case is a review candidate when its function, or a helper of the same file it calls
+# (transitively), mentions is_aws or expire_session: such a pass may be an early return on AWS.
 review="$(awk '
-    /^(async )?fn [a-z0-9_]+/ { match($0, /fn [a-z0-9_]+/); f = substr($0, RSTART + 3, RLENGTH - 3) }
-    /is_aws|expire_session/ && f != "" { print f }
+    FNR == 1 { f = "" }
+    /^(async )?fn [a-z0-9_]+/ {
+        match($0, /fn [a-z0-9_]+/)
+        f = FILENAME ":" substr($0, RSTART + 3, RLENGTH - 3)
+        fns[f] = 1
+    }
+    f != "" { body[f] = body[f] " " $0 }
+    /is_aws|expire_session/ && f != "" { flagged[f] = 1 }
+    END {
+        do {
+            changed = 0
+            for (g in flagged) {
+                split(g, part, ":")
+                for (h in fns) {
+                    if (h in flagged) continue
+                    split(h, other, ":")
+                    if (other[1] == part[1] && body[h] ~ ("[^a-z0-9_]" part[2] "\\(")) {
+                        flagged[h] = 1
+                        changed = 1
+                    }
+                }
+            }
+        } while (changed)
+        for (g in flagged) { split(g, part, ":"); print part[2] }
+    }
 ' conformance/tests/*.rs | sort -u | comm -12 - <(echo "${cases}"))"
 
 count() { sed '/^$/d' <<<"$1" | wc -l | tr -d ' '; }
@@ -101,14 +127,22 @@ section() {
 section "passed" "${passed}"
 section "failed" "${failed}"
 section "not run" "${not_run}"
-section "review by hand before marking verified (test mentions is_aws or expire_session)" "${review}"
+section "review by hand before marking verified (the test or a helper it calls mentions is_aws or expire_session)" "${review}"
 
 echo
 if [[ -n "${incomplete}" ]]; then
     echo "INCOMPLETE: the ${MAX_MINUTES}-minute box ended in ${incomplete}"
 fi
+# The skip list carries the cases this invocation was told to skip (earlier runs' passes) plus
+# this run's passes, so each continuation run skips everything that has passed so far.
+skipped=""
+prev=""
+for arg in "$@"; do
+    [[ "${prev}" != "--skip" ]] || skipped+="${arg}"$'\n'
+    prev="${arg}"
+done
 skip_file="dist/aws-verify/${stamp}.skip"
-sed '/^$/d; s/^/--skip /' <<<"${passed}" | tr '\n' ' ' >"${skip_file}"
+printf '%s\n%s\n' "${skipped}" "${passed}" | sed '/^$/d' | sort -u | sed 's/^/--skip /' | tr '\n' ' ' >"${skip_file}"
 echo "continue with what did not pass:"
 echo "  CONFORMANCE_TARGET=aws AWS_REGION=${AWS_REGION} scripts/aws-verify.sh --i-accept-the-cost --exact \$(cat ${skip_file})"
 

@@ -92,9 +92,9 @@ The users and roles the suite creates get their own inline policies from the tes
 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 scripts/aws-verify.sh --i-accept-the-cost
 ```
 
-The script refuses to start without `CONFORMANCE_TARGET=aws`, `AWS_REGION` and `--i-accept-the-cost` as its first argument, prints the account id the harness will use, builds the test binaries, then runs `cargo test -p conformance --no-fail-fast --test <binary> -- --test-threads 4` one binary at a time under a 30-minute box (`MAX_MINUTES`), in value order: `objects get_semantics list_v2 list_v1 multipart multipart_checksums copy checksums conditional_writes tagging versioning list_versions delete_objects attributes storage_class buckets auth`, then every other file under `conformance/tests/` alphabetically, so the box cuts the least valuable last. The output goes to `dist/aws-verify/<UTC>.log`. Afterwards it prints the passed, failed and not-run cases, the cases whose test mentions `is_aws` or `expire_session` (section 8), and an `aws_sweep` dry run.
+The script refuses to start without `CONFORMANCE_TARGET=aws`, `AWS_REGION` and `--i-accept-the-cost` as its first argument, prints the account id the harness will use, builds the test binaries, then runs `cargo test -p conformance --no-fail-fast --test <binary> -- --test-threads 4` one binary at a time under a 30-minute box (`MAX_MINUTES`), in value order: `objects get_semantics list_v2 list_v1 multipart multipart_checksums copy checksums conditional_writes tagging versioning list_versions delete_objects attributes storage_class buckets auth`, then every other file under `conformance/tests/` alphabetically, so the box cuts the least valuable last. The output goes to `dist/aws-verify/<UTC>.log`. Afterwards it prints the passed, failed and not-run cases, the cases whose test, or a helper of the same file it calls, mentions `is_aws` or `expire_session` (section 8), and an `aws_sweep` dry run.
 
-A run cut by the box says `INCOMPLETE`. A second run continues with `-- --exact --skip <case>` of everything that passed; the script prints that command (the skip list is written next to the log). The expiry cases run in their own invocation with `CONFORMANCE_SLOW=1`, for example `CONFORMANCE_SLOW=1 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance --test sts --test post_object -- --exact expired_session_is_refused_everywhere presigned_url_dies_with_session post_with_temporary_credentials`.
+A run cut by the box says `INCOMPLETE`. A second run continues with `-- --exact --skip <case>` of everything that passed; the script prints that command (the skip list is written next to the log, and it also carries the `--skip`s the run was started with, so a third run skips what passed in the first two). The expiry cases run in their own invocation with `CONFORMANCE_SLOW=1`, for example `CONFORMANCE_SLOW=1 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance --test sts --test post_object -- --exact expired_session_is_refused_everywhere presigned_url_dies_with_session post_with_temporary_credentials`.
 
 ## 6. Cost
 
@@ -117,6 +117,8 @@ CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo run -p conformance --example a
 ```
 
 It touches only names of the three exact shapes (`mucket-` + 20 lowercase hex digits, `mucket-u-` + 12, `mucket-r-` + 12) that are older than one hour (`--min-age`, default `1h`), so a running suite is never swept; a dry run prints `dry run: <n> resources would be deleted`. Deleting goes through the harness's own `destroy_bucket`, `destroy_role` and `destroy_user` (objects, versions and uploads first; policies and access keys first).
+
+The sweeper lists buckets in `AWS_REGION` only: an owner who ran the suite in two regions sweeps each one. One kind of leak it does not see: `list_buckets_prefix_and_pagination` (`buckets.rs`) creates buckets named `mucket-<20 hex>-<n>` (29 characters), which do not have the sweeper's shape; if that case panics before its cleanup, find them with `aws s3api list-buckets --prefix mucket-` and delete them by hand.
 
 ## 8. After the run (Plan 7)
 

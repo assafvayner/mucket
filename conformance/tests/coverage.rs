@@ -313,8 +313,8 @@ fn runbook_documents_every_conformance_variable() {
     assert!(used.contains("CONFORMANCE_TARGET"), "{used:?}");
     for name in used {
         assert!(
-            runbook.contains(&name),
-            "docs/aws-verification.md does not document {name}"
+            runbook.contains(&format!("`{name}`")),
+            "docs/aws-verification.md does not document `{name}`"
         );
     }
 }
