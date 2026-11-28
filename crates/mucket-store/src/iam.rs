@@ -674,6 +674,20 @@ impl Store {
         name: &str,
         document: &str,
     ) -> Result<(), StoreError> {
+        self.put_policy_within(owner, name, document, usize::MAX)
+            .await
+    }
+
+    /// `put_policy`, failing with `LimitExceeded` when the owner's inline policies would hold more
+    /// than `max_total_chars` characters in all.
+    pub async fn put_policy_within(
+        &self,
+        owner: Entity<'_>,
+        name: &str,
+        document: &str,
+        max_total_chars: usize,
+    ) -> Result<(), StoreError> {
+        let chars = document.chars().count();
         let owner_name = match owner {
             Entity::User(n) | Entity::Role(n) => n,
         };
@@ -686,6 +700,19 @@ impl Store {
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let (id, table, column) = policy_owner(&tx, entity.as_entity())?;
+                let others: i64 = tx.query_row(
+                    &format!(
+                        "SELECT coalesce(sum(length(document)), 0) FROM {table} \
+                         WHERE {column} = ?1 AND name <> ?2"
+                    ),
+                    params![id, policy],
+                    |r| r.get(0),
+                )?;
+                if usize::try_from(others)
+                    .map_or(true, |o| o.saturating_add(chars) > max_total_chars)
+                {
+                    return Err(StoreError::LimitExceeded);
+                }
                 tx.execute(
                     &format!(
                         "INSERT INTO {table} ({column}, name, document) VALUES (?1, ?2, ?3) \

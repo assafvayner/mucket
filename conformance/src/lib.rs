@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aws_config::SdkConfig;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::ProvideCredentials as _;
+use aws_sdk_iam::error::ProvideErrorMetadata;
 use aws_sdk_s3::config::{BehaviorVersion, Region};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
@@ -261,6 +262,12 @@ impl Creds {
     }
 }
 
+/// An IAM user made by `Target::fresh_user`, with its access key.
+pub struct TestUser {
+    pub name: String,
+    pub creds: Creds,
+}
+
 pub struct Target {
     pub client: aws_sdk_s3::Client,
     pub iam: aws_sdk_iam::Client,
@@ -377,13 +384,80 @@ impl Target {
         name
     }
 
-    /// Deletes the user; a user that does not exist is not an error.
+    /// A new user (see `create_user`) with one access key.
+    pub async fn fresh_user(&self) -> TestUser {
+        let name = self.create_user().await;
+        let key = self
+            .iam
+            .create_access_key()
+            .user_name(&name)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("creating an access key for {name}: {e:?}"));
+        let key = key
+            .access_key()
+            .unwrap_or_else(|| panic!("CreateAccessKey for {name} returned no key"));
+        TestUser {
+            creds: Creds {
+                access_key: key.access_key_id().to_owned(),
+                secret_key: key.secret_access_key().to_owned(),
+                session_token: None,
+            },
+            name,
+        }
+    }
+
+    /// Puts the user's inline policy `p`: version 2012-10-17, `Statement` the array of
+    /// `statements_json` (one or more statement objects separated by commas).
+    pub async fn put_user_policy(&self, user: &str, statements_json: &str) {
+        let document = format!(r#"{{"Version":"2012-10-17","Statement":[{statements_json}]}}"#);
+        self.iam
+            .put_user_policy()
+            .user_name(user)
+            .policy_name("p")
+            .policy_document(&document)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("putting policy p of {user}: {e:?}"));
+    }
+
+    /// Deletes the user's access keys, inline policies and then the user; a user that does not
+    /// exist is not an error.
     pub async fn destroy_user(&self, name: &str) {
+        let keys = match self.iam.list_access_keys().user_name(name).send().await {
+            Ok(keys) => keys,
+            Err(e) if is_no_such_entity(&e) => return,
+            Err(e) => panic!("listing access keys of {name}: {e:?}"),
+        };
+        for key in keys.access_key_metadata() {
+            let id = key.access_key_id().unwrap_or_default();
+            self.iam
+                .delete_access_key()
+                .user_name(name)
+                .access_key_id(id)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("deleting access key {id} of {name}: {e:?}"));
+        }
+        let policies = self
+            .iam
+            .list_user_policies()
+            .user_name(name)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("listing policies of {name}: {e:?}"));
+        for policy in policies.policy_names() {
+            self.iam
+                .delete_user_policy()
+                .user_name(name)
+                .policy_name(policy)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("deleting policy {policy} of {name}: {e:?}"));
+        }
         match self.iam.delete_user().user_name(name).send().await {
             Ok(_) => {}
-            Err(e)
-                if e.as_service_error()
-                    .is_some_and(|e| e.is_no_such_entity_exception()) => {}
+            Err(e) if is_no_such_entity(&e) => {}
             Err(e) => panic!("deleting user {name}: {e:?}"),
         }
     }
@@ -553,6 +627,12 @@ impl Target {
             session_token: self.session_token.clone(),
         }
     }
+}
+
+fn is_no_such_entity<E: ProvideErrorMetadata>(
+    e: &aws_sdk_iam::error::SdkError<E, aws_sdk_iam::config::http::HttpResponse>,
+) -> bool {
+    e.as_service_error().and_then(ProvideErrorMetadata::code) == Some("NoSuchEntity")
 }
 
 fn random_hex(len: usize) -> String {

@@ -30,6 +30,7 @@ aws-smithy-checksums = "0.65"
 base64.workspace = true
 http-body = "1"
 md-5.workspace = true
+percent-encoding = "2"
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }

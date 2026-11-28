@@ -270,6 +270,37 @@ async fn iam_validation() {
             create_user_raw(&raw, &name).await,
         ));
     }
+    for (field, value) in [
+        ("PolicyName", "a".repeat(129)),
+        ("PolicyName", "a b".to_owned()),
+    ] {
+        let resp = call(
+            &raw,
+            &[
+                ("Action", "GetUserPolicy"),
+                ("Version", VERSION),
+                ("UserName", &random_user_name()),
+                (field, &value),
+            ],
+        )
+        .send()
+        .await;
+        results.push((format!("{field} {value:?}"), resp));
+    }
+    for id in ["AKIA", "AKIA-NOT-A-KEY-ID-123"] {
+        let resp = call(
+            &raw,
+            &[
+                ("Action", "DeleteAccessKey"),
+                ("Version", VERSION),
+                ("UserName", &random_user_name()),
+                ("AccessKeyId", id),
+            ],
+        )
+        .send()
+        .await;
+        results.push((format!("AccessKeyId {id:?}"), resp));
+    }
     for max_items in ["0", "1001"] {
         let resp = call(
             &raw,
@@ -407,6 +438,9 @@ async fn iam_subset_current_behavior() {
     let get_self = call(&raw, &[("Action", "GetUser"), ("Version", VERSION)])
         .send()
         .await;
+    let own_key = call(&raw, &[("Action", "CreateAccessKey"), ("Version", VERSION)])
+        .send()
+        .await;
     let unsigned = call(
         &raw,
         &[
@@ -438,12 +472,19 @@ async fn iam_subset_current_behavior() {
             "{what}"
         );
     }
-    assert_eq!(
-        get_self.status,
-        StatusCode::BAD_REQUEST,
-        "{:?}",
-        get_self.body
-    );
+    for (resp, what) in [(&get_self, "GetUser"), (&own_key, "CreateAccessKey")] {
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_REQUEST,
+            "{what} without UserName: {:?}",
+            resp.body
+        );
+        assert_eq!(
+            query_code(resp).as_deref(),
+            Some("ValidationError"),
+            "{what}"
+        );
+    }
     assert_eq!(
         (unsigned.status, unsigned.error_code().as_deref()),
         (StatusCode::NOT_IMPLEMENTED, Some("NotImplemented")),
@@ -457,4 +498,537 @@ async fn iam_subset_current_behavior() {
             .as_deref(),
         Some("NoSuchEntity")
     );
+}
+
+fn error_of<T, E: ProvideErrorMetadata>(
+    r: Result<T, SdkError<E, aws_sdk_iam::config::http::HttpResponse>>,
+    what: &str,
+) -> (Option<String>, Option<u16>) {
+    match r {
+        Ok(_) => panic!("{what} succeeded"),
+        Err(e) => sdk_error(&e),
+    }
+}
+
+fn s3_object_policy(action: &str, resource: &str) -> String {
+    format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{action}","Resource":"{resource}"}}]}}"#
+    )
+}
+
+/// The `PolicyDocument` of GetUserPolicy, percent-decoded (RFC 3986) and parsed.
+fn decoded_document(document: &str) -> serde_json::Value {
+    let text = percent_encoding::percent_decode_str(document)
+        .decode_utf8()
+        .expect("percent-decoded document is UTF-8");
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{text}: {e}"))
+}
+
+fn statement_field<'a>(doc: &'a serde_json::Value, field: &str) -> &'a serde_json::Value {
+    let statement = &doc["Statement"];
+    let statement = statement.as_array().map_or(statement, |s| &s[0]);
+    &statement[field]
+}
+
+/// A JSON string, or the only element of a JSON array.
+fn single(value: &serde_json::Value) -> &str {
+    value
+        .as_str()
+        .or_else(|| value.as_array().and_then(|a| a[0].as_str()))
+        .unwrap_or_else(|| panic!("{value}"))
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateAccessKey.html
+#[tokio::test]
+async fn access_key_lifecycle() {
+    let t = case("access_key_lifecycle").await;
+    let name = t.create_user().await;
+    let raw = t.raw_iam();
+    let first = t.iam.create_access_key().user_name(&name).send().await;
+    let listed_raw = call(
+        &raw,
+        &[
+            ("Action", "ListAccessKeys"),
+            ("Version", VERSION),
+            ("UserName", &name),
+        ],
+    )
+    .send()
+    .await;
+    let second = t.iam.create_access_key().user_name(&name).send().await;
+    let third = t.iam.create_access_key().user_name(&name).send().await;
+    let first_id = first
+        .as_ref()
+        .ok()
+        .and_then(|k| k.access_key())
+        .map(|k| k.access_key_id().to_owned())
+        .unwrap_or_default();
+    let deleted = t
+        .iam
+        .delete_access_key()
+        .user_name(&name)
+        .access_key_id(&first_id)
+        .send()
+        .await;
+    let after = t.iam.list_access_keys().user_name(&name).send().await;
+    let unknown_key = t
+        .iam
+        .delete_access_key()
+        .user_name(&name)
+        .access_key_id("AKIAIOSFODNN7EXAMPLE")
+        .send()
+        .await;
+    let unknown_user = t
+        .iam
+        .create_access_key()
+        .user_name(random_user_name())
+        .send()
+        .await;
+    let unknown_user_list = t
+        .iam
+        .list_access_keys()
+        .user_name(random_user_name())
+        .send()
+        .await;
+    t.destroy_user(&name).await;
+
+    let first = first.expect("CreateAccessKey");
+    let key = first.access_key().expect("CreateAccessKey returns the key");
+    assert_eq!(key.user_name(), name);
+    assert!(key.access_key_id().starts_with("AKIA"), "{key:?}");
+    assert_eq!(key.access_key_id().len(), 20, "{key:?}");
+    assert_eq!(key.secret_access_key().len(), 40);
+    assert_eq!(key.status().as_str(), "Active");
+    assert!(key.create_date().is_some());
+
+    assert_eq!(listed_raw.status, StatusCode::OK, "{:?}", listed_raw.body);
+    let text = std::str::from_utf8(&listed_raw.body).unwrap();
+    assert!(!text.contains(key.secret_access_key()), "{text}");
+    assert!(!text.contains("SecretAccessKey"), "{text}");
+    let doc = roxmltree::Document::parse(text).unwrap();
+    let result = child(doc.root_element(), "ListAccessKeysResult");
+    assert_eq!(child(result, "UserName").text(), Some(name.as_str()));
+    let member = child(child(result, "AccessKeyMetadata"), "member");
+    assert_eq!(
+        child(member, "AccessKeyId").text(),
+        Some(key.access_key_id())
+    );
+    assert_eq!(child(member, "Status").text(), Some("Active"));
+    assert_eq!(child(result, "IsTruncated").text(), Some("false"));
+
+    second.expect("second CreateAccessKey");
+    assert_eq!(
+        error_of(third, "third CreateAccessKey"),
+        (Some("LimitExceeded".to_owned()), Some(409))
+    );
+    deleted.expect("DeleteAccessKey");
+    let after = after.expect("ListAccessKeys after delete");
+    let ids: Vec<&str> = after
+        .access_key_metadata()
+        .iter()
+        .filter_map(|k| k.access_key_id())
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert!(!ids.contains(&key.access_key_id()), "{ids:?}");
+    for (what, r) in [
+        (
+            "unknown key",
+            error_of(unknown_key, "DeleteAccessKey of an unknown id"),
+        ),
+        (
+            "unknown user",
+            error_of(unknown_user, "CreateAccessKey for an unknown user"),
+        ),
+        (
+            "unknown user list",
+            error_of(unknown_user_list, "ListAccessKeys for an unknown user"),
+        ),
+    ] {
+        assert_eq!(r, (Some("NoSuchEntity".to_owned()), Some(404)), "{what}");
+    }
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_GetUserPolicy.html
+#[tokio::test]
+async fn user_policy_lifecycle() {
+    let t = case("user_policy_lifecycle").await;
+    let name = t.create_user().await;
+    let put = |action: &'static str| {
+        t.iam
+            .put_user_policy()
+            .user_name(&name)
+            .policy_name("p1")
+            .policy_document(s3_object_policy(action, "arn:aws:s3:::x/*"))
+            .send()
+    };
+    let get = || {
+        t.iam
+            .get_user_policy()
+            .user_name(&name)
+            .policy_name("p1")
+            .send()
+    };
+    let first = put("s3:GetObject").await;
+    let fetched = get().await;
+    let listed = t.iam.list_user_policies().user_name(&name).send().await;
+    let replaced = put("s3:PutObject").await;
+    let fetched_again = get().await;
+    let listed_again = t.iam.list_user_policies().user_name(&name).send().await;
+    let deleted = t
+        .iam
+        .delete_user_policy()
+        .user_name(&name)
+        .policy_name("p1")
+        .send()
+        .await;
+    let gone = get().await;
+    let deleted_again = t
+        .iam
+        .delete_user_policy()
+        .user_name(&name)
+        .policy_name("p1")
+        .send()
+        .await;
+    let unknown_user = t
+        .iam
+        .put_user_policy()
+        .user_name(random_user_name())
+        .policy_name("p1")
+        .policy_document(s3_object_policy("s3:GetObject", "arn:aws:s3:::x/*"))
+        .send()
+        .await;
+    t.destroy_user(&name).await;
+
+    first.expect("PutUserPolicy");
+    let fetched = fetched.expect("GetUserPolicy");
+    assert_eq!(fetched.user_name(), name);
+    assert_eq!(fetched.policy_name(), "p1");
+    let doc = decoded_document(fetched.policy_document());
+    assert_eq!(single(statement_field(&doc, "Action")), "s3:GetObject");
+    assert_eq!(
+        single(statement_field(&doc, "Resource")),
+        "arn:aws:s3:::x/*"
+    );
+    assert_eq!(single(statement_field(&doc, "Effect")), "Allow");
+    assert_eq!(listed.expect("ListUserPolicies").policy_names(), ["p1"]);
+    replaced.expect("second PutUserPolicy");
+    let doc = decoded_document(fetched_again.expect("GetUserPolicy").policy_document());
+    assert_eq!(single(statement_field(&doc, "Action")), "s3:PutObject");
+    assert_eq!(
+        listed_again.expect("ListUserPolicies").policy_names(),
+        ["p1"]
+    );
+    deleted.expect("DeleteUserPolicy");
+    for (what, r) in [
+        (
+            "get after delete",
+            error_of(gone, "GetUserPolicy after delete"),
+        ),
+        (
+            "delete again",
+            error_of(deleted_again, "second DeleteUserPolicy"),
+        ),
+        (
+            "unknown user",
+            error_of(unknown_user, "PutUserPolicy for an unknown user"),
+        ),
+    ] {
+        assert_eq!(r, (Some("NoSuchEntity".to_owned()), Some(404)), "{what}");
+    }
+}
+
+// unverified: PolicyDocument of GetUserPolicy is RFC 3986 percent-encoded on the wire (research 34)
+#[tokio::test]
+async fn user_policy_document_is_url_encoded() {
+    let t = case("user_policy_document_is_url_encoded").await;
+    let name = t.create_user().await;
+    let put = t
+        .iam
+        .put_user_policy()
+        .user_name(&name)
+        .policy_name("p")
+        .policy_document(s3_object_policy("s3:GetObject", "arn:aws:s3:::x/a b*"))
+        .send()
+        .await;
+    let resp = call(
+        &t.raw_iam(),
+        &[
+            ("Action", "GetUserPolicy"),
+            ("Version", VERSION),
+            ("UserName", &name),
+            ("PolicyName", "p"),
+        ],
+    )
+    .send()
+    .await;
+    t.destroy_user(&name).await;
+
+    put.expect("PutUserPolicy");
+    assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
+    let text = std::str::from_utf8(&resp.body).unwrap();
+    let doc = roxmltree::Document::parse(text).unwrap();
+    let result = child(doc.root_element(), "GetUserPolicyResult");
+    let document = child(result, "PolicyDocument").text().unwrap_or_default();
+    assert!(document.starts_with("%7B"), "{document}");
+    assert!(!document.contains(['{', '"', ' ', ':']), "{document}");
+    let decoded = decoded_document(document);
+    assert_eq!(
+        single(statement_field(&decoded, "Resource")),
+        "arn:aws:s3:::x/a b*"
+    );
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_PutUserPolicy.html
+#[tokio::test]
+async fn put_user_policy_rejects_malformed() {
+    let t = case("put_user_policy_rejects_malformed").await;
+    let name = t.create_user().await;
+    let documents = [
+        ("not json", "not json".to_owned()),
+        (
+            "Principal",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"*"}]}"#.to_owned(),
+        ),
+        ("no Statement", r#"{"Version":"2012-10-17"}"#.to_owned()),
+        (
+            "Effect Permit",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Permit","Action":"s3:GetObject","Resource":"*"}]}"#.to_owned(),
+        ),
+    ];
+    let mut results = Vec::new();
+    for (what, document) in documents {
+        let r = t
+            .iam
+            .put_user_policy()
+            .user_name(&name)
+            .policy_name("p")
+            .policy_document(document)
+            .send()
+            .await;
+        results.push((what, r));
+    }
+    let listed = t.iam.list_user_policies().user_name(&name).send().await;
+    t.destroy_user(&name).await;
+
+    for (what, r) in results {
+        assert_eq!(
+            error_of(r, what),
+            (Some("MalformedPolicyDocument".to_owned()), Some(400)),
+            "{what}"
+        );
+    }
+    assert!(listed.expect("ListUserPolicies").policy_names().is_empty());
+}
+
+// unverified: Mucket rejects these documents at write; AWS accepts them
+#[tokio::test]
+async fn put_user_policy_rejects_unsupported() {
+    let t = case("put_user_policy_rejects_unsupported").await;
+    if t.is_aws {
+        return;
+    }
+    let name = t.create_user().await;
+    let statement = |extra: &str, resource: &str| {
+        format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":"{resource}"{extra}}}]}}"#
+        )
+    };
+    let documents = [
+        (
+            "ForAllValues",
+            statement(
+                r#","Condition":{"ForAllValues:StringEquals":{"aws:TagKeys":["a"]}}"#,
+                "*",
+            ),
+        ),
+        (
+            "aws:RequestedRegion",
+            statement(
+                r#","Condition":{"StringEquals":{"aws:RequestedRegion":"us-east-1"}}"#,
+                "*",
+            ),
+        ),
+        (
+            "${aws:userid}",
+            statement("", "arn:aws:s3:::x/${aws:userid}/*"),
+        ),
+    ];
+    let mut results = Vec::new();
+    for (what, document) in documents {
+        let r = t
+            .iam
+            .put_user_policy()
+            .user_name(&name)
+            .policy_name("p")
+            .policy_document(document)
+            .send()
+            .await;
+        results.push((what, r));
+    }
+    t.destroy_user(&name).await;
+
+    for (what, r) in results {
+        assert_eq!(
+            error_of(r, what),
+            (Some("MalformedPolicyDocument".to_owned()), Some(400)),
+            "{what}"
+        );
+    }
+}
+
+/// A policy whose `Resource` lists `n` distinct ARNs of 23 characters.
+fn sized_policy(n: usize) -> String {
+    let resources: Vec<String> = (0..n)
+        .map(|i| format!(r#""arn:aws:s3:::bkt/{i:05}/*""#))
+        .collect();
+    format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":[{}]}}]}}"#,
+        resources.join(",")
+    )
+}
+
+// unverified: 2,048 characters for all of a user's inline policies together (research 33, mem); whitespace is not counted
+#[tokio::test]
+async fn user_policy_size_limit() {
+    let t = case("user_policy_size_limit").await;
+    let name = t.create_user().await;
+    let put = |policy: &'static str, document: String| {
+        t.iam
+            .put_user_policy()
+            .user_name(&name)
+            .policy_name(policy)
+            .policy_document(document)
+            .send()
+    };
+    let too_big = put("big", sized_policy(90)).await;
+    let pretty = put("pretty", sized_policy(40).replace(',', ",\n        ")).await;
+    let second = put("second", sized_policy(40)).await;
+    let shrunk = put("pretty", sized_policy(10)).await;
+    let second_again = put("second", sized_policy(40)).await;
+    let listed = t.iam.list_user_policies().user_name(&name).send().await;
+    t.destroy_user(&name).await;
+
+    assert_eq!(
+        error_of(too_big, "a 2,200-character policy"),
+        (Some("LimitExceeded".to_owned()), Some(409))
+    );
+    pretty.expect("a 1,000-character policy with whitespace");
+    assert_eq!(
+        error_of(
+            second,
+            "a second 1,000-character policy beyond 2,048 in all"
+        ),
+        (Some("LimitExceeded".to_owned()), Some(409))
+    );
+    shrunk.expect("replacing the first policy by a smaller one");
+    second_again.expect("the second policy once the first shrank");
+    assert_eq!(
+        listed.expect("ListUserPolicies").policy_names(),
+        ["pretty", "second"]
+    );
+}
+
+// source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_DeleteUser.html
+#[tokio::test]
+async fn delete_user_with_keys_or_policies_conflicts() {
+    let t = case("delete_user_with_keys_or_policies_conflicts").await;
+    let user = t.fresh_user().await;
+    let with_key = t.iam.delete_user().user_name(&user.name).send().await;
+    let removed_key = t
+        .iam
+        .delete_access_key()
+        .user_name(&user.name)
+        .access_key_id(&user.creds.access_key)
+        .send()
+        .await;
+    let added_policy = t
+        .iam
+        .put_user_policy()
+        .user_name(&user.name)
+        .policy_name("p")
+        .policy_document(s3_object_policy("s3:GetObject", "*"))
+        .send()
+        .await;
+    let with_policy = t.iam.delete_user().user_name(&user.name).send().await;
+    let removed_policy = t
+        .iam
+        .delete_user_policy()
+        .user_name(&user.name)
+        .policy_name("p")
+        .send()
+        .await;
+    let deleted = t.iam.delete_user().user_name(&user.name).send().await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(
+        error_of(with_key, "DeleteUser with a key"),
+        (Some("DeleteConflict".to_owned()), Some(409))
+    );
+    removed_key.expect("DeleteAccessKey");
+    added_policy.expect("PutUserPolicy");
+    assert_eq!(
+        error_of(with_policy, "DeleteUser with a policy"),
+        (Some("DeleteConflict".to_owned()), Some(409))
+    );
+    removed_policy.expect("DeleteUserPolicy");
+    deleted.expect("DeleteUser");
+}
+
+// unverified: AccessDenied 403 for a user without IAM permissions
+#[tokio::test]
+async fn iam_is_root_only() {
+    let t = case("iam_is_root_only").await;
+    let user = t.fresh_user().await;
+    let iam = t.iam_as(&user.creds);
+    let other = random_user_name();
+    let denied = |r: (Option<String>, Option<u16>)| {
+        if r.0.as_deref() == Some("AccessDenied") {
+            Ok(r)
+        } else {
+            Err(r)
+        }
+    };
+    let list = t
+        .eventually("ListUsers as a user answering AccessDenied", || async {
+            denied(error_of(
+                iam.list_users().send().await,
+                "ListUsers as a user",
+            ))
+        })
+        .await;
+    let create = error_of(
+        iam.create_user().user_name(&other).send().await,
+        "CreateUser as a user",
+    );
+    let own_key = error_of(
+        iam.create_access_key().user_name(&user.name).send().await,
+        "CreateAccessKey for itself",
+    );
+    let raw = t
+        .raw_iam()
+        .request(Method::POST, "/")
+        .form(&[("Action", "ListUsers"), ("Version", VERSION)])
+        .sign_with(&user.creds.access_key, &user.creds.secret_key)
+        .send()
+        .await;
+    let created = t.iam.get_user().user_name(&other).send().await;
+    let keys = t.iam.list_access_keys().user_name(&user.name).send().await;
+    t.destroy_user(&user.name).await;
+    t.destroy_user(&other).await;
+
+    let expected = (Some("AccessDenied".to_owned()), Some(403));
+    assert_eq!(list, expected, "ListUsers");
+    assert_eq!(create, expected, "CreateUser");
+    assert_eq!(own_key, expected, "CreateAccessKey");
+    assert_eq!(raw.status, StatusCode::FORBIDDEN, "{:?}", raw.body);
+    let (code, message) = raw.query_error().expect("query error envelope");
+    assert_eq!(code, "AccessDenied");
+    assert!(message.contains(&user.name), "{message}");
+    assert_eq!(
+        error_of(created, "GetUser of the user a user tried to create")
+            .0
+            .as_deref(),
+        Some("NoSuchEntity")
+    );
+    assert_eq!(keys.expect("ListAccessKeys").access_key_metadata().len(), 1);
 }

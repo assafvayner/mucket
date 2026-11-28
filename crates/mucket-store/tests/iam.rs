@@ -197,6 +197,30 @@ async fn inline_policies_for_users_and_roles() {
 }
 
 #[tokio::test]
+async fn inline_policy_total_is_capped() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    s.create_user("alice", "AIDAALICE").await.unwrap();
+    let owner = Entity::User("alice");
+    s.put_policy_within(owner, "a", &"é".repeat(6), 10)
+        .await
+        .unwrap();
+    s.put_policy_within(owner, "b", "1234", 10).await.unwrap();
+    let r = s.put_policy_within(owner, "c", "x", 10).await;
+    assert!(matches!(r, Err(StoreError::LimitExceeded)), "{r:?}");
+    s.put_policy_within(owner, "a", "123456", 10).await.unwrap();
+    let r = s.put_policy_within(owner, "a", "1234567", 10).await;
+    assert!(matches!(r, Err(StoreError::LimitExceeded)), "{r:?}");
+    assert_eq!(s.get_policy(owner, "a").await.unwrap(), "123456");
+    assert_eq!(
+        s.list_policies(owner, None, 10).await.unwrap().items,
+        ["a", "b"]
+    );
+    let r = s.put_policy_within(Entity::User("bob"), "a", "1", 10).await;
+    assert!(matches!(r, Err(StoreError::NoSuchEntity)), "{r:?}");
+}
+
+#[tokio::test]
 async fn role_lifecycle() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path());

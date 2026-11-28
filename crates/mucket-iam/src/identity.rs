@@ -90,7 +90,7 @@ impl Identities {
         &self.store
     }
 
-    fn is_root_key(&self, access_key: &str) -> bool {
+    pub(crate) fn is_root_key(&self, access_key: &str) -> bool {
         bool::from(access_key.as_bytes().ct_eq(self.root_access_key.as_bytes()))
     }
 

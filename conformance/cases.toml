@@ -1438,6 +1438,47 @@ ops = []
 verified = false
 deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request"
 
+# source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateAccessKey.html
+[access_key_lifecycle]
+ops = []
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_GetUserPolicy.html
+[user_policy_lifecycle]
+ops = []
+verified = false
+
+# unverified: PolicyDocument of GetUserPolicy is RFC 3986 percent-encoded on the wire (research 34)
+[user_policy_document_is_url_encoded]
+ops = []
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_PutUserPolicy.html
+[put_user_policy_rejects_malformed]
+ops = []
+verified = false
+
+# unverified: Mucket rejects these documents at write; AWS accepts them
+[put_user_policy_rejects_unsupported]
+ops = []
+verified = false
+deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, or NotPrincipal with Allow; it matches principals by name and does not check action names against the S3 action list; AWS accepts and evaluates all of these"
+
+# unverified: 2,048 characters for all of a user's inline policies together, whitespace not counted (research 33, mem); 409 LimitExceeded
+[user_policy_size_limit]
+ops = []
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_DeleteUser.html
+[delete_user_with_keys_or_policies_conflicts]
+ops = []
+verified = false
+
+# unverified: AccessDenied 403 for a user without IAM permissions
+[iam_is_root_only]
+ops = []
+verified = false
+
 # unverified: AWS stores the decoded payload of an anonymous aws-chunked upload (what `aws --no-sign-request s3 cp` sends)
 [anonymous_streaming_upload]
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
@@ -1468,4 +1509,74 @@ verified = false
 # unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps; DeleteObjects 2 MiB by controller ruling)
 [oversized_xml_bodies_are_refused]
 ops = ["PutBucketTagging", "PutObjectTagging", "PutPublicAccessBlock", "PutBucketVersioning", "DeleteObjects", "CreateBucket", "HeadBucket"]
+verified = false
+
+# unverified: an IAM user without policies is denied every S3 operation, ListBuckets included
+[user_without_policy_is_denied]
+ops = ["GetObject", "PutObject", "ListObjectsV2", "ListBuckets", "HeadBucket"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+[user_identity_policy_grants]
+ops = ["GetObject", "PutObject", "DeleteObject", "ListObjectsV2", "HeadObject"]
+verified = false
+
+# unverified: DeleteUserPolicy revokes what the policy granted (on AWS after propagation)
+[deleted_user_policy_revokes]
+ops = ["GetObject"]
+verified = false
+
+# unverified: no prefix parameter → the key is absent → denied
+[user_list_with_prefix_condition]
+ops = ["ListObjectsV2", "ListObjects", "ListObjectVersions"]
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html
+[user_home_prefix_policy]
+ops = ["GetObject", "PutObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html
+[user_source_ip_condition]
+ops = ["GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+[user_bucket_policy_grant_needs_no_identity_policy]
+ops = ["PutBucketPolicy", "DeleteBucketPolicy", "GetObject"]
+verified = false
+
+# unverified: a bucket policy naming the account only delegates to the account's identity policies (controller ruling; research 5 infers a grant)
+[user_account_principal_only_delegates]
+ops = ["PutBucketPolicy", "GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+[explicit_deny_overrides_for_user]
+ops = ["PutBucketPolicy", "GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+[user_missing_key_404_needs_list_bucket]
+ops = ["GetObject", "HeadObject", "GetObjectTagging", "GetObjectAttributes"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+[version_actions_are_separate]
+ops = ["GetObject", "DeleteObject", "GetObjectTagging", "PutObjectTagging"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+[write_sub_permissions]
+ops = ["PutObject", "CreateMultipartUpload", "GetObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+[bucket_level_actions_for_user]
+ops = ["ListBuckets", "GetBucketLocation", "GetBucketVersioning", "PutBucketVersioning", "GetBucketTagging", "PutBucketTagging", "DeleteBucketTagging", "ListMultipartUploads", "ListParts", "AbortMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetBucketPolicy", "GetPublicAccessBlock"]
+verified = false
+
+# unverified: a deleted access key answers 403 InvalidAccessKeyId (on AWS after propagation)
+[deleted_access_key_stops_working]
+ops = ["ListBuckets"]
 verified = false
