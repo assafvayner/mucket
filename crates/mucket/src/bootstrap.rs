@@ -217,12 +217,41 @@ pub fn parse(path: &Path, text: &str) -> Result<BootstrapFile, BootstrapError> {
     })
 }
 
-/// serde's `invalid type: <value>, expected <what>` and `invalid value: …` quote the value, which
-/// may be a secret key: only what was expected is kept.
+const INVALID_VALUE: &str = "invalid value";
+
+/// The labels toml's parser names in `invalid <label>`.
+const TOML_LABELS: &[&str] = &[
+    "array",
+    "basic string",
+    "binary integer",
+    "date-time",
+    "escape sequence",
+    "floating-point number",
+    "hexadecimal integer",
+    "inline table",
+    "integer",
+    "key",
+    "literal string",
+    "multiline basic string",
+    "multiline literal string",
+    "octal integer",
+    "string",
+    "table header",
+    "time",
+    "time offset",
+    "unicode 4-digit hex code",
+    "unicode 8-digit hex code",
+];
+
+/// A TOML error message with no value of the file in it. serde's value forms keep what was
+/// expected and drop the value; key forms and toml's syntax forms name only keys and static
+/// texts; any other message (a form this code does not know) becomes `invalid value`.
 fn redacted(message: &str) -> String {
     for (prefix, kind) in [
         ("invalid type: ", "invalid type"),
         ("invalid value: ", "invalid value"),
+        ("invalid length ", "invalid length"),
+        ("unknown variant `", "unknown variant"),
     ] {
         if message.starts_with(prefix) {
             return match message.rfind(", expected ") {
@@ -231,7 +260,27 @@ fn redacted(message: &str) -> String {
             };
         }
     }
-    message.to_owned()
+    let single_line_key_form = !message.contains('\n')
+        && [
+            "unknown field `",
+            "missing field `",
+            "duplicate key `",
+            "duplicate field `",
+        ]
+        .iter()
+        .any(|p| message.starts_with(p));
+    let syntax_form = !message.is_empty()
+        && message.lines().all(|line| {
+            line.starts_with("expected ")
+                || line
+                    .strip_prefix("invalid ")
+                    .is_some_and(|label| TOML_LABELS.contains(&label))
+        });
+    if single_line_key_form || syntax_form {
+        message.to_owned()
+    } else {
+        INVALID_VALUE.to_owned()
+    }
 }
 
 struct Check<'a> {
@@ -1144,8 +1193,14 @@ error_document = "404.html"                           # optional
                 "[[bucket]]\nname='b'\n[bucket.website]\nredirect_all_requests_to={host_name='h', port=1}",
                 "port",
             ),
-            ("[[bucket]]\nname='b'\nversioning='Enabled'", "Enabled"),
-            ("[[bucket]]\nname='b'\npublic_access_block='yes'", "yes"),
+            (
+                "[[bucket]]\nname='b'\nversioning='Enabled'",
+                "unknown variant, expected `enabled`",
+            ),
+            (
+                "[[bucket]]\nname='b'\npublic_access_block='yes'",
+                "unknown variant, expected `on` or `off`",
+            ),
         ] {
             match parse(path(), text) {
                 Err(BootstrapError::Parse { message, .. }) => {
@@ -1187,6 +1242,126 @@ error_document = "404.html"                           # optional
             let shown = format!("{err} {err:?}");
             assert!(shown.contains(expected), "{shown}");
             assert!(!shown.contains("TopSecret"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn redaction_is_default_deny() {
+        for (message, expected) in [
+            (
+                "unknown variant `TopSecret`, expected `enabled` or `suspended`",
+                "unknown variant, expected `enabled` or `suspended`",
+            ),
+            (
+                "invalid type: string \"TopSecret, expected x\", expected u32",
+                "invalid type, expected u32",
+            ),
+            (
+                "invalid value: integer `-5`, expected u32",
+                "invalid value, expected u32",
+            ),
+            (
+                "unknown field `nam`, expected `name`",
+                "unknown field `nam`, expected `name`",
+            ),
+            ("missing field `name`", "missing field `name`"),
+            (
+                "duplicate key `p` in table `user.policies`",
+                "duplicate key `p` in table `user.policies`",
+            ),
+            (
+                "invalid table header\nexpected `.`, `]]`",
+                "invalid table header\nexpected `.`, `]]`",
+            ),
+            ("invalid basic string", "invalid basic string"),
+            ("unexpected keys in table: TopSecret", INVALID_VALUE),
+            ("TopSecret", INVALID_VALUE),
+            ("", INVALID_VALUE),
+            ("invalid TopSecret", INVALID_VALUE),
+            ("unknown field `a`\nTopSecret", INVALID_VALUE),
+        ] {
+            assert_eq!(redacted(message), expected, "{message}");
+        }
+    }
+
+    /// Every field of the model, given a wrong type or an unknown variant that carries the marker.
+    #[test]
+    fn no_field_echoes_a_wrong_value() {
+        const M: &str = "MarkerLeak4242";
+        let key = "access_keys = [{ access_key = \"KEY001\", secret_key = \"SECRET-ok-01\" }]";
+        let user = |line: &str| format!("[[user]]\nname = \"u\"\n{line}");
+        let key_field =
+            |line: &str| format!("[[user]]\nname = \"u\"\naccess_keys = [{{ {line} }}]");
+        let role = |line: &str| format!("[[role]]\nname = \"r\"\ntrust_policy = '{{}}'\n{line}");
+        let bucket = |line: &str| format!("[[bucket]]\nname = \"bk1\"\n{line}");
+        let cors = |line: &str| {
+            bucket(&format!(
+                "[[bucket.cors]]\nallowed_origins = [\"*\"]\nallowed_methods = [\"GET\"]\n{line}"
+            ))
+        };
+        let website = |line: &str| bucket(&format!("[bucket.website]\n{line}"));
+        let s = format!("\"{M}\"");
+        let a = format!("[\"{M}\"]");
+        let t = format!("{{ x = \"{M}\" }}");
+        let mut files = vec![
+            format!("user = {s}"),
+            format!("user = {a}"),
+            format!("role = {a}"),
+            format!("bucket = {s}"),
+            format!("[[user]]\nname = {a}"),
+            user(&format!("access_keys = {s}")),
+            user(&format!("access_keys = {a}")),
+            user(&format!("access_keys = {t}")),
+            user(&format!("access_keys = [{a}]")),
+            key_field(&format!("access_key = {a}, secret_key = {s}")),
+            key_field(&format!("access_key = \"KEY001\", secret_key = {a}")),
+            key_field(&format!("access_key = \"KEY001\", secret_key = {t}")),
+            key_field(&format!(
+                "access_key = \"KEY001\", secret_key = 1, note = {s}"
+            )),
+            user(&format!("policies = {s}")),
+            user(&format!("policies = {{ p = {a} }}")),
+            format!("{}\n{key}\npolicies = {a}", user("")),
+            format!("[[role]]\nname = \"r\"\ntrust_policy = {a}"),
+            role(&format!("description = {a}")),
+            role(&format!("max_session_duration = {s}")),
+            role(&format!("policies = {{ p = {t} }}")),
+            bucket(&format!("versioning = {s}")),
+            bucket(&format!("versioning = {a}")),
+            bucket(&format!("public_access_block = {s}")),
+            bucket(&format!("public_access_block = {t}")),
+            bucket(&format!("policy = {a}")),
+            bucket(&format!("cors = {s}")),
+            bucket(&format!("website = {s}")),
+            cors(&format!("id = {a}")),
+            cors(&format!("allowed_headers = {s}")),
+            cors(&format!("expose_headers = {t}")),
+            cors(&format!("max_age_seconds = {s}")),
+            bucket(&format!(
+                "[[bucket.cors]]\nallowed_origins = {s}\nallowed_methods = [\"GET\"]"
+            )),
+            bucket(&format!(
+                "[[bucket.cors]]\nallowed_origins = [\"*\"]\nallowed_methods = {t}"
+            )),
+            website(&format!("index_document = {a}")),
+            website(&format!("error_document = {t}")),
+            website(&format!("redirect_all_requests_to = {s}")),
+            website(&format!("redirect_all_requests_to = {{ host_name = {a} }}")),
+            website(&format!(
+                "redirect_all_requests_to = {{ host_name = \"h\", protocol = {a} }}"
+            )),
+        ];
+        files.push(format!("x = \"{M}\" \"{M}\""));
+        files.push(format!("[[user]]\nname = \"{M}"));
+        for text in &files {
+            let err = parse(path(), text).unwrap_err();
+            assert!(
+                matches!(err, BootstrapError::Parse { .. }),
+                "{text}: {err:?}"
+            );
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains(M), "{text}\n{shown}");
+            assert!(shown.contains("line "), "{shown}");
         }
     }
 
@@ -1371,6 +1546,14 @@ error_document = "404.html"                           # optional
                 "TopSecret-11",
             ),
             ("user = \"TopSecret-12\"", "TopSecret-12"),
+            (
+                "[[bucket]]\nname = \"bk1\"\nversioning = \"TopSecretLeak999\"",
+                "TopSecretLeak999",
+            ),
+            (
+                "[[bucket]]\nname = \"bk1\"\npublic_access_block = \"TopSecret-14\"",
+                "TopSecret-14",
+            ),
             ("user = [\"TopSecret-13\"]", "TopSecret-13"),
         ] {
             let err = parse(path(), text).unwrap_err();
