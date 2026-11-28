@@ -284,10 +284,13 @@ async fn temp_key_requires_matching_token() {
         assert_code(&err, S3ErrorCode::InvalidToken, StatusCode::BAD_REQUEST);
     };
 
-    invalid(
-        ids.caller(Some(&c), &HeaderMap::new(), &uri(""), now)
+    // unverified: AWS looks a temporary key presented without a token up as a long-term key.
+    assert_code(
+        &ids.caller(Some(&c), &HeaderMap::new(), &uri(""), now)
             .await
             .unwrap_err(),
+        S3ErrorCode::InvalidAccessKeyId,
+        StatusCode::FORBIDDEN,
     );
     invalid(
         ids.caller(Some(&c), &hdr(&other.token), &uri(""), now)
@@ -387,7 +390,7 @@ async fn expired_session_is_refused() {
         .caller(Some(&c), &HeaderMap::new(), &uri(""), expires)
         .await
         .unwrap_err();
-    assert_code(&err, S3ErrorCode::InvalidToken, StatusCode::BAD_REQUEST);
+    assert_code(&err, S3ErrorCode::InvalidAccessKeyId, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

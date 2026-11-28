@@ -609,12 +609,12 @@ async fn identities_survive_restart(signal: Signal) {
     let s_without_token = clients(addr, &s.access_key, &s.secret_key, None);
     assert_eq!(
         put(&s_without_token.s3, BUCKET, "up/x").await,
-        Err("InvalidToken".to_owned())
+        Err("InvalidAccessKeyId".to_owned())
     );
     let g_without_token = clients(addr, &g.access_key, &g.secret_key, None);
     assert_eq!(
         code_of_get(&g_without_token.s3, BUCKET, "priv/a").await,
-        "InvalidToken"
+        "InvalidAccessKeyId"
     );
     let s_wrong_token = clients(addr, &s.access_key, &s.secret_key, Some(&g.token));
     assert_eq!(

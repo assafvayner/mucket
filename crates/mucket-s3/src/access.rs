@@ -1789,7 +1789,7 @@ mod tests {
         );
         assert_eq!(
             code(f.at("GetObject", &object, Some(&temp), "/b/k").await),
-            Some(S3ErrorCode::InvalidToken)
+            Some(S3ErrorCode::InvalidAccessKeyId)
         );
         f.store
             .set_session_expiry(&temp.access_key, SystemTime::now() - Duration::from_secs(1))

@@ -124,7 +124,10 @@ impl Identities {
         let Credential { session, owner } = credential;
         match (&session, token) {
             (None, None) => {}
-            (None, Some(_)) | (Some(_), None) => return Err(s3_error!(InvalidToken)),
+            (None, Some(_)) => return Err(s3_error!(InvalidToken)),
+            // unverified: AWS looks a temporary key presented without a token up as a long-term
+            // key, which does not exist.
+            (Some(_), None) => return Err(s3_error!(InvalidAccessKeyId)),
             (Some(session), Some(token)) => {
                 if !bool::from(token_sha256(&token).ct_eq(&session.token_sha256)) {
                     return Err(s3_error!(InvalidToken));

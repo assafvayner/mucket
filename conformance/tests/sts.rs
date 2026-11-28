@@ -781,7 +781,7 @@ async fn session_policy_narrows_role() {
     );
 }
 
-// unverified: InvalidToken 400 for a missing or foreign token
+// unverified: a temporary key without its token is looked up as a long-term key (403 InvalidAccessKeyId); a foreign token answers 400 InvalidToken, as does a long-term key sent with a token
 #[tokio::test]
 async fn temporary_credentials_need_their_token() {
     let t = case("temporary_credentials_need_their_token").await;
@@ -821,7 +821,7 @@ async fn temporary_credentials_need_their_token() {
     let invalid_token = (StatusCode::BAD_REQUEST, Some("InvalidToken".to_owned()));
     assert_eq!(
         s3_code(&missing),
-        invalid_token,
+        (StatusCode::FORBIDDEN, Some("InvalidAccessKeyId".to_owned())),
         "no token: {:?}",
         missing.body
     );

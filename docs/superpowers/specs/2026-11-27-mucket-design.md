@@ -220,7 +220,7 @@ Temporary credentials are an `ASIA…` key, a secret, and a session token, store
 ### Request authentication
 
 - `S3Auth` returns the secret for long-term or temporary keys; `s3s` verifies the signature.
-- For a temporary key, the authentication step shared by `S3Access` and the IAM/STS route then requires the matching `X-Amz-Security-Token` (header or query) → otherwise `InvalidToken`; past expiry → `ExpiredToken`; once the session is forgotten (7 days after expiry) → `InvalidAccessKeyId`. A long-term or root key sent with a token → `InvalidToken`.
+- For a temporary key, the authentication step shared by `S3Access` and the IAM/STS route then requires the matching `X-Amz-Security-Token` (header or query): without one the key is unknown → `InvalidAccessKeyId` (403), with another session's or a malformed one → `InvalidToken` (400); past expiry → `ExpiredToken`; once the session is forgotten (7 days after expiry) → `InvalidAccessKeyId`. A long-term or root key sent with a token → `InvalidToken`.
 - Presigned URLs: `X-Amz-Expires` enforced, 7-day maximum, signed headers must be present and match. A URL signed with temporary credentials stops working when those credentials expire, even if `X-Amz-Expires` is later.
 
 ### Policy evaluation (owner chose "core policy engine")
