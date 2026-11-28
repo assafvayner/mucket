@@ -276,6 +276,16 @@ fn role_id(conn: &Connection, name: &str) -> Result<i64, StoreError> {
         .ok_or(StoreError::NoSuchEntity)
 }
 
+/// Row id and unique id of the user or role (`table`) named exactly `name`.
+fn entity_ids(conn: &Connection, table: &str, name: &str) -> Result<(i64, String), StoreError> {
+    conn.prepare_cached(&format!(
+        "SELECT id, unique_id FROM {table} WHERE name = ?1 AND name = ?1 COLLATE BINARY"
+    ))?
+    .query_row([name], |r| Ok((r.get(0)?, r.get(1)?)))
+    .optional()?
+    .ok_or(StoreError::NoSuchEntity)
+}
+
 /// Long-term keys and session keys share one id space: s3s resolves either by id alone.
 fn key_id_taken(conn: &Connection, table: &str, access_key_id: &str) -> Result<bool, StoreError> {
     Ok(conn
@@ -808,6 +818,26 @@ impl Store {
 
     /// `NoSuchEntity` when the owning user or role does not exist.
     pub async fn create_session(&self, session: NewSession) -> Result<(), StoreError> {
+        self.insert_session(session, None).await
+    }
+
+    /// `create_session` for an owner that was authorized under `owner_unique_id`: `NoSuchEntity`
+    /// also when the user or role of that name has another unique id (deleted and recreated
+    /// since), checked in the insert's transaction.
+    pub async fn create_session_bound(
+        &self,
+        session: NewSession,
+        owner_unique_id: &str,
+    ) -> Result<(), StoreError> {
+        self.insert_session(session, Some(owner_unique_id.to_owned()))
+            .await
+    }
+
+    async fn insert_session(
+        &self,
+        session: NewSession,
+        owner_unique_id: Option<String>,
+    ) -> Result<(), StoreError> {
         let access_key_id = session.access_key_id.clone();
         let expires_ms = to_ms(session.expires);
         self.inner
@@ -817,11 +847,17 @@ impl Store {
                 if key_id_taken(&tx, "access_keys", &session.access_key_id)? {
                     return Err(StoreError::EntityAlreadyExists);
                 }
+                let (table, name) = match &session.owner {
+                    SessionOwner::User { name } => ("users", name),
+                    SessionOwner::Role { name, .. } => ("roles", name),
+                };
+                let (id, unique_id) = entity_ids(&tx, table, name)?;
+                if owner_unique_id.is_some_and(|expected| expected != unique_id) {
+                    return Err(StoreError::NoSuchEntity);
+                }
                 let (user, role, session_name) = match &session.owner {
-                    SessionOwner::User { name } => (Some(user_id(&tx, name)?), None, None),
-                    SessionOwner::Role { name, session_name } => {
-                        (None, Some(role_id(&tx, name)?), Some(session_name))
-                    }
+                    SessionOwner::User { .. } => (Some(id), None, None),
+                    SessionOwner::Role { session_name, .. } => (None, Some(id), Some(session_name)),
                 };
                 tx.execute(
                     "INSERT INTO sts_sessions (access_key_id, secret_key, token_sha256, \

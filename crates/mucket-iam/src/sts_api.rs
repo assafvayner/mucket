@@ -1,7 +1,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use http::StatusCode;
-use mucket_store::{NewSession, SessionOwner, StoreError};
+use mucket_store::{IamRole, NewSession, SessionOwner, StoreError};
 
 use crate::credentials;
 use crate::eval::{Caller, Decision, may_assume};
@@ -60,12 +60,13 @@ fn get_caller_identity(call: &Call<'_>) -> Result<String, QueryError> {
 
 async fn get_session_token(call: &Call<'_>) -> Result<String, QueryError> {
     call.params.only(&["DurationSeconds"])?;
-    let name = match &call.caller {
+    let (name, unique_id) = match &call.caller {
         Caller::User {
             name,
+            unique_id,
             temporary: false,
             ..
-        } => name,
+        } => (name, unique_id),
         Caller::Root => {
             return Err(access_denied(
                 "GetSessionToken with the root credentials is not supported",
@@ -80,11 +81,13 @@ async fn get_session_token(call: &Call<'_>) -> Result<String, QueryError> {
     };
     let secs = duration_secs(call, DEFAULT_USER_SESSION_SECS, MAX_USER_SESSION_SECS)?;
     let owner = SessionOwner::User { name: name.clone() };
-    issue(call, owner, secs, None).await.map_err(|e| match e {
-        IssueError::OwnerGone => QueryError::authentication("InvalidAccessKeyId")
-            .unwrap_or_else(QueryError::service_failure),
-        IssueError::Query(e) => e,
-    })
+    issue(call, owner, unique_id, secs, None)
+        .await
+        .map_err(|e| match e {
+            IssueError::OwnerGone => QueryError::authentication("InvalidAccessKeyId")
+                .unwrap_or_else(QueryError::service_failure),
+            IssueError::Query(e) => e,
+        })
 }
 
 async fn assume_role(call: &Call<'_>) -> Result<String, QueryError> {
@@ -109,23 +112,7 @@ async fn assume_role(call: &Call<'_>) -> Result<String, QueryError> {
         Caller::Anonymous => return Err(denied()),
         Caller::User { .. } | Caller::Role { .. } => {}
     }
-    let Some(name) = requested_arn
-        .strip_prefix(&format!("arn:aws:iam::{account}:role/"))
-        .filter(|name| check_name(name, "roleName", MAX_ROLE_NAME).is_ok())
-    else {
-        return Err(denied());
-    };
-    let role = match call.identities.store().get_role(name).await {
-        Ok(role) => role,
-        Err(StoreError::NoSuchEntity) => return Err(denied()),
-        Err(e) => return Err(e.into()),
-    };
     let secs = duration_secs(call, DEFAULT_ROLE_SESSION_SECS, MAX_ROLE_SESSION_SECS)?;
-    if secs > u64::from(role.max_session_secs) {
-        return Err(QueryError::validation(
-            "The requested DurationSeconds exceeds the MaxSessionDuration set for this role.",
-        ));
-    }
     if matches!(call.caller, Caller::Role { .. }) && secs > MAX_CHAINED_SESSION_SECS {
         return Err(QueryError::validation(format!(
             "The requested DurationSeconds exceeds the {MAX_CHAINED_SESSION_SECS} second limit \
@@ -137,22 +124,20 @@ async fn assume_role(call: &Call<'_>) -> Result<String, QueryError> {
         .get("Policy")
         .map(|text| session_policy(text, account))
         .transpose()?;
-    let trust = Policy::parse(&role.trust_policy, PolicyKind::Trust, ACCOUNT_PLACEHOLDER).map_err(
-        |_| {
-            tracing::error!(role = %role.name, "stored trust policy does not parse");
-            QueryError::service_failure()
-        },
-    )?;
-    let arn = role_arn(account, &role.name);
-    if may_assume(&call.caller, &trust, &arn, &call.context, account) != Decision::Allow {
-        return Err(denied());
+    let role = authorized_role(call, requested_arn)
+        .await?
+        .ok_or_else(denied)?;
+    if secs > u64::from(role.max_session_secs) {
+        return Err(QueryError::validation(
+            "The requested DurationSeconds exceeds the MaxSessionDuration set for this role.",
+        ));
     }
     let owner = SessionOwner::Role {
         name: role.name.clone(),
         session_name: session_name.to_owned(),
     };
     let stored_policy = session_policy.map(|p| p.to_json(ACCOUNT_PLACEHOLDER));
-    let credentials = issue(call, owner, secs, stored_policy)
+    let credentials = issue(call, owner, &role.unique_id, secs, stored_policy)
         .await
         .map_err(|e| match e {
             IssueError::OwnerGone => denied(),
@@ -169,6 +154,35 @@ async fn assume_role(call: &Call<'_>) -> Result<String, QueryError> {
     Ok(format!(
         "<AssumedRoleUser>{assumed}</AssumedRoleUser>{credentials}<PackedPolicySize>0</PackedPolicySize>"
     ))
+}
+
+/// The role `requested_arn` names, when it exists in this account and `call.caller` may assume
+/// it; `None` for every other case alike (unknown role, malformed ARN, unparseable stored trust
+/// policy, trust denied), so a refusal says nothing about the role.
+async fn authorized_role(
+    call: &Call<'_>,
+    requested_arn: &str,
+) -> Result<Option<IamRole>, QueryError> {
+    let account = call.identities.account_id();
+    let Some(name) = requested_arn
+        .strip_prefix(&format!("arn:aws:iam::{account}:role/"))
+        .filter(|name| check_name(name, "roleName", MAX_ROLE_NAME).is_ok())
+    else {
+        return Ok(None);
+    };
+    let role = match call.identities.store().get_role(name).await {
+        Ok(role) => role,
+        Err(StoreError::NoSuchEntity) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Ok(trust) = Policy::parse(&role.trust_policy, PolicyKind::Trust, ACCOUNT_PLACEHOLDER)
+    else {
+        tracing::error!(role = %role.name, "stored trust policy does not parse; AssumeRole denied");
+        return Ok(None);
+    };
+    let arn = role_arn(account, &role.name);
+    let decision = may_assume(&call.caller, &trust, &arn, &call.context, account);
+    Ok((decision == Decision::Allow).then_some(role))
 }
 
 /// A session policy as AssumeRole accepts it.
@@ -209,16 +223,18 @@ fn duration_secs(call: &Call<'_>, default: u64, max: u64) -> Result<u64, QueryEr
 }
 
 enum IssueError {
-    /// The user or role the session belongs to no longer exists.
+    /// The user or role the session belongs to no longer exists under the authorized unique id.
     OwnerGone,
     Query(QueryError),
 }
 
-/// Stores a new session expiring `secs` from now (whole seconds, as `Expiration` shows it) and
-/// returns its `<Credentials>` element; the secret and the token appear in that XML only.
+/// Stores a new session expiring `secs` from now (whole seconds, as `Expiration` shows it),
+/// bound to the owner authorized under `owner_unique_id`, and returns its `<Credentials>`
+/// element; the secret and the token appear in that XML only.
 async fn issue(
     call: &Call<'_>,
     owner: SessionOwner,
+    owner_unique_id: &str,
     secs: u64,
     session_policy: Option<String>,
 ) -> Result<String, IssueError> {
@@ -244,7 +260,12 @@ async fn issue(
             owner: owner.clone(),
             session_policy: session_policy.clone(),
         };
-        match call.identities.store().create_session(session).await {
+        match call
+            .identities
+            .store()
+            .create_session_bound(session, owner_unique_id)
+            .await
+        {
             Ok(()) => {
                 let xml = [
                     elem("AccessKeyId", &access_key_id),

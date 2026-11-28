@@ -425,6 +425,44 @@ async fn sessions_die_with_their_owner() {
 }
 
 #[tokio::test]
+async fn bound_sessions_check_the_owner_unique_id() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    s.create_user("alice", "AIDAOLD").await.unwrap();
+    s.create_role(new_role("r", None)).await.unwrap();
+    s.delete_user("alice").await.unwrap();
+    s.create_user("alice", "AIDANEW").await.unwrap();
+    s.delete_role("r").await.unwrap();
+    let mut recreated = new_role("r", None);
+    recreated.unique_id = "AROANEW".to_owned();
+    s.create_role(recreated).await.unwrap();
+
+    for (id, owner, unique_id) in [
+        ("ASIAU1", user_owner("alice"), "AIDAOLD"),
+        ("ASIAR1", role_owner("r", "s"), "AROAR"),
+    ] {
+        let r = s
+            .create_session_bound(session(id, owner, t(1)), unique_id)
+            .await;
+        assert!(matches!(r, Err(StoreError::NoSuchEntity)), "{id}: {r:?}");
+        assert_eq!(s.credential(id).await.unwrap(), None, "{id}");
+    }
+    for (id, owner, unique_id) in [
+        ("ASIAU2", user_owner("alice"), "AIDANEW"),
+        ("ASIAR2", role_owner("r", "s"), "AROANEW"),
+    ] {
+        s.create_session_bound(session(id, owner, t(1)), unique_id)
+            .await
+            .unwrap();
+        assert!(s.credential(id).await.unwrap().is_some(), "{id}");
+    }
+    let r = s
+        .create_session_bound(session("ASIAU3", user_owner("bob"), t(1)), "AIDABOB")
+        .await;
+    assert!(matches!(r, Err(StoreError::NoSuchEntity)), "{r:?}");
+}
+
+#[tokio::test]
 async fn key_ids_share_one_namespace() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path());

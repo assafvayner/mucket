@@ -5,6 +5,7 @@ use aws_sdk_sts::primitives::{DateTime, DateTimeFormat};
 use conformance::{Creds, RawResponse, Target, case, put, random_role_name};
 use http::{Method, StatusCode};
 use mucket::SESSION_RETENTION;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 const STS_VERSION: &str = "2011-06-15";
 
@@ -215,6 +216,14 @@ async fn session_token_has_the_users_permissions() {
         .await;
     let iam = t.iam_as(&c).list_users().send().await;
     let again = sts_raw(&t, &c, "GetSessionToken", &[]).await;
+    let revoke = t
+        .iam
+        .delete_user_policy()
+        .user_name(&u.name)
+        .policy_name("p")
+        .send()
+        .await;
+    let after_revoke = get_as(&t, &c, &object, StatusCode::FORBIDDEN).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&u.name).await;
 
@@ -232,6 +241,13 @@ async fn session_token_has_the_users_permissions() {
         Some("AccessDenied")
     );
     assert_eq!(query_outcome(&again), denied(), "{:?}", again.body);
+    revoke.expect("DeleteUserPolicy");
+    assert_eq!(
+        s3_code(&after_revoke),
+        (StatusCode::FORBIDDEN, Some("AccessDenied".to_owned())),
+        "GET after the user's policy was deleted: {:?}",
+        after_revoke.body
+    );
 }
 
 // Mucket only: root GetSessionToken is refused (on AWS the target's credentials are not root).
@@ -526,6 +542,20 @@ async fn assume_role_refusals_and_limits() {
     )
     .await;
     let now = unix_secs(SystemTime::now());
+    let stranger = t.fresh_user().await;
+    let over_max = [("DurationSeconds", "7200")];
+    let stranger_existing = t
+        .settle(|| async {
+            let resp = assume_raw(&t, &stranger.creds, arn, "sess", &over_max).await;
+            if query_outcome(&resp) == denied() {
+                Ok(resp)
+            } else {
+                Err(resp)
+            }
+        })
+        .await
+        .unwrap_or_else(|resp| resp);
+    let stranger_missing = assume_raw(&t, &stranger.creds, &unknown, "sess", &over_max).await;
     let as_root = if t.is_aws {
         None
     } else {
@@ -534,6 +564,7 @@ async fn assume_role_refusals_and_limits() {
     t.destroy_role(&role).await;
     t.destroy_role(&long_role).await;
     t.destroy_user(&u.name).await;
+    t.destroy_user(&stranger.name).await;
 
     for (what, got, expected, body) in outcomes {
         assert_eq!(got, expected, "{what}: {body:?}");
@@ -544,6 +575,28 @@ async fn assume_role_refusals_and_limits() {
         .expect("ISO 8601 Expiration")
         .secs();
     assert!((expires - now - 7200).abs() <= 60, "{expiration}");
+    for (what, resp) in [
+        ("existing role", &stranger_existing),
+        ("missing role", &stranger_missing),
+    ] {
+        assert_eq!(query_outcome(resp), denied(), "{what}: {:?}", resp.body);
+    }
+    let message = |resp: &RawResponse, role_arn: &str| {
+        resp.query_error()
+            .map(|(_, message)| message.replace(role_arn, "<role>"))
+    };
+    assert_eq!(
+        message(&stranger_existing, arn),
+        message(&stranger_missing, &unknown),
+        "an untrusted caller cannot tell an existing role from a missing one"
+    );
+    assert_eq!(
+        message(&stranger_existing, arn),
+        Some(format!(
+            "User: {} is not authorized to perform: sts:AssumeRole on resource: <role>",
+            t.user_arn(&stranger.name)
+        ))
+    );
     if let Some(as_root) = as_root {
         assert_eq!(query_outcome(&as_root), denied(), "{:?}", as_root.body);
         assert_eq!(
@@ -639,15 +692,44 @@ async fn session_policy_narrows_role() {
     let get_a = get_as(&t, &c, &at("a/x"), StatusCode::OK).await;
     let get_b = raw.request(Method::GET, &at("b/x")).send().await;
     let put_a = raw.request(Method::PUT, &at("a/y")).body("y").send().await;
-    let grant = |principal: &str| {
+    let grant = |principals: &str| {
         format!(
-            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"{principal}"}},"Action":"s3:PutObject","Resource":"arn:aws:s3:::{bucket}/*"}}]}}"#
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":{principals}}},"Action":"s3:PutObject","Resource":"arn:aws:s3:::{bucket}/*"}}]}}"#
         )
     };
-    let role_grant = put_bucket_policy(&t, &bucket, &grant(&t.role_arn(&role))).await;
+    let role_grant = put_bucket_policy(
+        &t,
+        &bucket,
+        &grant(&format!(
+            r#"["{}","{}"]"#,
+            t.role_arn(&role),
+            t.user_arn(&u.name)
+        )),
+    )
+    .await;
+    let user_put = t
+        .settle(|| async {
+            let resp = t
+                .raw_as(&u.creds)
+                .request(Method::PUT, &at("a/by-user"))
+                .body("u")
+                .send()
+                .await;
+            if resp.status == StatusCode::OK {
+                Ok(resp)
+            } else {
+                Err(resp)
+            }
+        })
+        .await
+        .unwrap_or_else(|resp| resp);
     let put_role_granted = raw.request(Method::PUT, &at("a/y")).body("y").send().await;
-    let session_grant =
-        put_bucket_policy(&t, &bucket, &grant(&session_arn(&t, &role, "narrow"))).await;
+    let session_grant = put_bucket_policy(
+        &t,
+        &bucket,
+        &grant(&format!(r#""{}""#, session_arn(&t, &role, "narrow"))),
+    )
+    .await;
     let put_session_granted = t
         .settle(|| async {
             let resp = raw.request(Method::PUT, &at("a/y")).body("y").send().await;
@@ -673,6 +755,12 @@ async fn session_policy_narrows_role() {
         StatusCode::NO_CONTENT,
         "{:?}",
         role_grant.body
+    );
+    assert_eq!(
+        user_put.status,
+        StatusCode::OK,
+        "the bucket policy is in effect: {:?}",
+        user_put.body
     );
     assert_eq!(
         s3_code(&put_role_granted),
@@ -860,6 +948,34 @@ async fn presigned_url_with_temporary_credentials() {
         .filter(|pair| !pair.starts_with("X-Amz-Security-Token="))
         .collect();
     let stripped = fetch(&format!("{base}?{}", stripped_query.join("&"))).await;
+    let other = assume(&t, &u.creds, &role, "other").await;
+    let other_token = other.session_token.as_deref().expect("session token");
+    let swapped_query: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if pair.starts_with("X-Amz-Security-Token=") {
+                format!(
+                    "X-Amz-Security-Token={}",
+                    utf8_percent_encode(other_token, NON_ALPHANUMERIC)
+                )
+            } else {
+                pair.to_owned()
+            }
+        })
+        .collect();
+    let swapped = fetch(&format!("{base}?{}", swapped_query.join("&"))).await;
+    let foreign_url = t
+        .presign_get(
+            &Creds {
+                session_token: other.session_token.clone(),
+                ..c.clone()
+            },
+            &bucket,
+            "k",
+            Duration::from_secs(3600),
+        )
+        .await;
+    let foreign = fetch(&foreign_url).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_role(&role).await;
     t.destroy_user(&u.name).await;
@@ -872,6 +988,18 @@ async fn presigned_url_with_temporary_credentials() {
         "{} {:?}",
         stripped.status,
         stripped.body
+    );
+    assert!(
+        swapped.status == StatusCode::FORBIDDEN || swapped.status == StatusCode::BAD_REQUEST,
+        "token swapped after signing: {} {:?}",
+        swapped.status,
+        swapped.body
+    );
+    assert_eq!(
+        s3_code(&foreign),
+        (StatusCode::BAD_REQUEST, Some("InvalidToken".to_owned())),
+        "signed with another session's token: {:?}",
+        foreign.body
     );
 }
 
