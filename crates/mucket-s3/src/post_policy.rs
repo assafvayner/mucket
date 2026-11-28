@@ -40,8 +40,9 @@ fn exempt(name: &str) -> bool {
 
 /// Verifies a signed form's policy against its fields (lowercased names, `${filename}` already
 /// expanded) and the URL bucket, in this order: the document (`InvalidPolicyDocument`), its
-/// expiration, every `eq` / `starts-with` condition (an absent field is ""; `bucket` is the URL
-/// bucket; `starts-with` on `content-type` applies to each `,`-separated element), then every
+/// expiration, every `eq` / `starts-with` condition (one on a field absent from the form fails,
+/// also with an empty prefix — research row 24; `bucket` is the URL bucket; `starts-with` on
+/// `content-type` applies to each `,`-separated element), then every
 /// field outside the exempt set needs a condition on its name (`AccessDenied`). Returns the
 /// intersection of the `content-length-range` conditions.
 pub(crate) fn check_policy(
@@ -63,29 +64,30 @@ pub(crate) fn check_policy(
             "Invalid according to Policy: Policy expired.".to_owned(),
         ));
     }
-    let value = |field: &str| -> &str {
+    let value = |field: &str| -> Option<&str> {
         if field == "bucket" {
-            return bucket;
+            return Some(bucket);
         }
         fields
             .iter()
             .find(|(n, _)| n == field)
-            .map_or("", |(_, v)| v.as_str())
+            .map(|(_, v)| v.as_str())
     };
     let mut range: Option<SizeRange> = None;
     for condition in &policy.conditions {
         match condition {
             PostPolicyCondition::Eq { field, value: want } => {
-                if value(field) != want {
+                if value(field) != Some(want.as_str()) {
                     return Err(condition_failed("eq", field, want));
                 }
             }
             PostPolicyCondition::StartsWith { field, prefix } => {
-                let actual = value(field);
-                let holds = if field == "content-type" {
-                    actual.split(',').all(|v| v.starts_with(prefix.as_str()))
-                } else {
-                    actual.starts_with(prefix.as_str())
+                let holds = match value(field) {
+                    None => false,
+                    Some(actual) if field == "content-type" => {
+                        actual.split(',').all(|v| v.starts_with(prefix.as_str()))
+                    }
+                    Some(actual) => actual.starts_with(prefix.as_str()),
                 };
                 if !holds {
                     return Err(condition_failed("starts-with", field, prefix));
@@ -198,6 +200,16 @@ mod tests {
             &failed(r#"["starts-with", "$key", "user/"]"#),
         );
         ok(r#"[["starts-with","$key",""]]"#, &[("key", "anything")]);
+        ok(r#"[["starts-with","$utf8",""]]"#, &[("utf8", "")]);
+        assert_denied(
+            &err(r#"[["starts-with","$utf8",""]]"#, &[]),
+            &failed(r#"["starts-with", "$utf8", ""]"#),
+        );
+        assert_denied(
+            &err(r#"[["eq","$x-amz-meta-b",""]]"#, &[]),
+            &failed(r#"["eq", "$x-amz-meta-b", ""]"#),
+        );
+        ok(r#"[["eq","$x-amz-meta-b",""]]"#, &[("x-amz-meta-b", "")]);
         ok(r#"[["eq","$Key","a"]]"#, &[("key", "a")]);
         ok(r#"[{"bucket":"bkt"}]"#, &[]);
         assert_denied(

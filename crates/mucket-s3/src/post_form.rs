@@ -2,7 +2,11 @@
 //!
 //! Only the fields before the part named `file` are held, under `MAX_PRE_FILE_BYTES`; the file
 //! part is handed to the caller as a stream that ends at the delimiter after it. Nothing behind
-//! that delimiter is read.
+//! that delimiter is read. A file whose data contains `\r\n--<boundary>` followed by other bytes
+//! ends there: the sender broke RFC 2046 §5.1.1 and the reader cannot tell.
+//!
+//! The pre-file budget counts the bytes handed to the parser; one transport chunk (at most
+//! 64 KiB, already allocated by hyper) may be held beyond it.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -341,11 +345,10 @@ impl PostForm {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Replaces every `${filename}` in the `key` field; AWS documents the variable for `key` only.
     pub(crate) fn expand_filename(&mut self) {
-        for (_, value) in &mut self.fields {
-            if value.contains("${filename}") {
-                *value = value.replace("${filename}", &self.file_name);
-            }
+        if let Some((_, key)) = self.fields.iter_mut().find(|(n, _)| n == "key") {
+            *key = key.replace("${filename}", &self.file_name);
         }
     }
 }
@@ -1003,19 +1006,68 @@ mod tests {
                     _ => body.truncate(at),
                 }
             }
-            let sent = body.len();
-            let r = read_form(chunks(&body, 1 + next(40)), B.as_bytes()).await;
-            if let Ok(f) = r {
-                let mut file = f.file;
-                let mut got = 0;
-                while let Some(chunk) = file.next().await {
-                    match chunk {
-                        Ok(c) => got += c.len(),
-                        Err(_) => break,
-                    }
-                }
-                assert!(got <= sent);
+            let Ok(f) = read_form(chunks(&body, 1 + next(40)), B.as_bytes()).await else {
+                continue;
+            };
+            match drain_all(f.file).await {
+                (got, true) => assert!(is_file_slice(&body, &got), "{body:?} {got:?}"),
+                (got, false) => assert!(got.len() <= body.len()),
             }
+        }
+    }
+
+    /// The bytes delivered, and whether the stream ended cleanly.
+    async fn drain_all(mut file: FileStream) -> (Vec<u8>, bool) {
+        let mut got = Vec::new();
+        while let Some(chunk) = file.next().await {
+            match chunk {
+                Ok(c) => got.extend_from_slice(&c),
+                Err(_) => return (got, false),
+            }
+        }
+        (got, true)
+    }
+
+    /// `data` sits in `body` right after the empty line ending a part-header block (httparse
+    /// also takes a bare LF as a line end there), contains no delimiter
+    /// and is followed by one: the exact data of some part up to its first full delimiter.
+    fn is_file_slice(body: &[u8], data: &[u8]) -> bool {
+        let delimiter = format!("\r\n--{B}");
+        let delimiter = delimiter.as_bytes();
+        let has_delimiter = |s: &[u8]| s.windows(delimiter.len()).any(|w| w == delimiter);
+        !has_delimiter(data)
+            && (2..=body.len()).any(|start| {
+                (body[..start].ends_with(b"\n\r\n") || body[..start].ends_with(b"\n\n"))
+                    && body[start..].starts_with(data)
+                    && body[start + data.len()..].starts_with(delimiter)
+            })
+    }
+
+    #[tokio::test]
+    async fn every_truncation_of_a_form_fails_until_the_file_delimiter() {
+        let base = form(&[
+            ("name=\"key\"", None, b"k"),
+            ("name=\"file\"; filename=\"p\"", None, b"0123456789abcdef"),
+            ("name=\"submit\"", None, b"Upload"),
+        ]);
+        let file_end = format!("0123456789abcdef\r\n--{B}");
+        let complete = base
+            .windows(file_end.len())
+            .position(|w| w == file_end.as_bytes())
+            .unwrap()
+            + file_end.len();
+        for cut in 0..=base.len() {
+            let clean = match read_form(chunks(&base[..cut], 5), B.as_bytes()).await {
+                Ok(f) => match drain_all(f.file).await {
+                    (got, true) => {
+                        assert_eq!(got, b"0123456789abcdef", "cut {cut}");
+                        true
+                    }
+                    (_, false) => false,
+                },
+                Err(_) => false,
+            };
+            assert_eq!(clean, cut >= complete, "cut {cut}");
         }
     }
 
@@ -1032,14 +1084,23 @@ mod tests {
             file: Box::pin(stream::empty()),
         };
         f.expand_filename();
+        // unverified: fields other than `key` keep `${filename}` literally.
         assert_eq!(
             f.fields,
             fields(&[
                 ("key", "user/p.jpg"),
-                ("x-amz-meta-a", "p.jpg/p.jpg"),
-                ("x-amz-meta-t", "t=p.jpg"),
+                ("x-amz-meta-a", "${filename}/${filename}"),
+                ("x-amz-meta-t", "t=${filename}"),
             ])
         );
+        let mut f = PostForm {
+            fields: fields(&[("key", "${filename}/${filename}")]),
+            file_name: "p.jpg".to_owned(),
+            file_content_type: None,
+            file: Box::pin(stream::empty()),
+        };
+        f.expand_filename();
+        assert_eq!(f.get("key"), Some("p.jpg/p.jpg"));
         let mut f = PostForm {
             fields: fields(&[("key", "a/${filename}")]),
             file_name: String::new(),
@@ -1163,6 +1224,9 @@ mod tests {
             ("signature", "s", Unsupported),
             ("x-ignore-note", "n", Ignored),
             ("x-ignore-", "n", Ignored),
+            // unverified: a repeated field is classified by its joined value.
+            ("acl", "private,private", Unsupported),
+            ("x-amz-server-side-encryption", "AES256,AES256", Unsupported),
             ("submit", "Upload", Undocumented),
             ("frobnicate", "1", Undocumented),
             ("x-amz-request-payer", "requester", Undocumented),
