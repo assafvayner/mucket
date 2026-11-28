@@ -467,18 +467,28 @@ async fn iam_head_is_refused() {
 
 /// A head s3s would verify under an `sts` scope with the current date, so that without the shim
 /// s3s would wait for the withheld body before comparing the signature.
-fn tab_scoped_head(method: &str, path: &str, content_type: &str) -> Vec<u8> {
+fn sts_scoped_head(
+    method: &str,
+    path: &str,
+    content_type: &str,
+    separator: &str,
+    signed_headers: &str,
+) -> Vec<u8> {
     let amz_date = mucket_iam::query::iso8601(SystemTime::now()).replace(['-', ':'], "");
     let date = &amz_date[..8];
     format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\
-         Authorization: AWS4-HMAC-SHA256\tCredential={ACCESS_KEY}/{date}/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature={}\r\n\
+         Authorization: AWS4-HMAC-SHA256{separator}Credential={ACCESS_KEY}/{date}/us-east-1/sts/aws4_request, SignedHeaders={signed_headers}, Signature={}\r\n\
          X-Amz-Date: {amz_date}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: 100\r\n\r\n",
         "0".repeat(64)
     )
     .into_bytes()
+}
+
+fn tab_scoped_head(method: &str, path: &str, content_type: &str) -> Vec<u8> {
+    sts_scoped_head(method, path, content_type, "\t", "host;x-amz-date")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -510,6 +520,58 @@ async fn tab_separated_sts_scope_is_not_held_open() {
     )
     .await;
     assert_closed_by_server(stream, Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn utf8_in_signed_headers_is_not_held_open() {
+    let (addr, _data_dir) =
+        start_with(|s| s.set_query_body_timeout(Duration::from_millis(200))).await;
+    let utf8 = "host;x-amz-dé";
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&sts_scoped_head("PUT", "/bkt1/k", "text/plain", " ", utf8))
+        .await
+        .unwrap();
+    assert_query_error(&mut stream, "HTTP/1.1 400 Bad Request", "ValidationError").await;
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&sts_scoped_head(
+            "POST",
+            "/",
+            "application/x-www-form-urlencoded",
+            " ",
+            utf8,
+        ))
+        .await
+        .unwrap();
+    assert_query_error(
+        &mut stream,
+        "HTTP/1.1 408 Request Timeout",
+        "RequestTimeout",
+    )
+    .await;
+    assert_closed_by_server(stream, Duration::from_secs(2)).await;
+}
+
+/// A value that is not UTF-8 is no `Authorization` header to s3s: the request is anonymous and is
+/// decided before any body is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn non_utf8_authorization_is_answered_without_the_body() {
+    let (addr, _data_dir) = start().await;
+    let mut head = sts_scoped_head("PUT", "/bkt1/k", "text/plain", " ", "host;x-amz-d\u{e9}");
+    let at = head.windows(2).position(|w| w == "é".as_bytes()).unwrap();
+    head.splice(at..at + 2, [0xff]);
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(&head).await.unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    assert!(
+        resp.status_line.starts_with("HTTP/1.1 4"),
+        "{}",
+        resp.status_line
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

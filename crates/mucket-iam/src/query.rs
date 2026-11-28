@@ -52,8 +52,7 @@ pub fn query_service(headers: &HeaderMap) -> Option<QueryService> {
     let (Some(value), None) = (values.next(), values.next()) else {
         return None;
     };
-    let (scheme, rest) = value
-        .to_str()
+    let (scheme, rest) = std::str::from_utf8(value.as_bytes())
         .ok()?
         .trim_start()
         .split_once(|c: char| c.is_ascii_whitespace())?;
@@ -532,6 +531,47 @@ mod tests {
         ] {
             assert_eq!(query_service(&with_auth(&[&value])), None, "{value:?}");
         }
+    }
+
+    /// s3s reads the header with `str::from_utf8`, so any UTF-8 is as good as ASCII to it; a
+    /// value that is not UTF-8 is no header to s3s (anonymous, no body read before the decision).
+    #[test]
+    fn header_is_read_as_utf8() {
+        let utf8 = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+            );
+            query_service(&headers)
+        };
+        assert_eq!(
+            utf8(
+                "AWS4-HMAC-SHA256 Credential=AKID/20261127/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-dé, Signature=ab"
+            ),
+            Some(QueryService::Sts)
+        );
+        assert_eq!(
+            utf8(
+                "AWS4-HMAC-SHA256 Credential=AKÏD/20261127/us-east-1/iam/aws4_request, SignedHeaders=host, Signature=ab"
+            ),
+            Some(QueryService::Iam)
+        );
+        assert_eq!(
+            utf8(
+                "AWS4-HMAC-SHA256 Credential=AKID/20261127/ü/sts/aws4_request,SignedHeaders=host,Signature=ab"
+            ),
+            Some(QueryService::Sts)
+        );
+        let mut invalid = HeaderMap::new();
+        invalid.insert(
+            AUTHORIZATION,
+            HeaderValue::from_bytes(
+                b"AWS4-HMAC-SHA256 Credential=AKID/20261127/us-east-1/sts/aws4_request, SignedHeaders=host;x-\xff, Signature=ab",
+            )
+            .unwrap(),
+        );
+        assert_eq!(query_service(&invalid), None);
     }
 
     #[test]
