@@ -596,7 +596,7 @@ fn form_or_opaque(value: &[u8]) -> bool {
 /// `x-amz-checksum-*` can only be checked against a digest computed while s3s reads the body. The
 /// body is wrapped for every PUT whose query, decoded the way s3s decodes it, names `tagging`,
 /// every PUT to a bucket (not an object: that is a PutObject) whose query names `versioning`,
-/// `policy` or `publicAccessBlock`, and every POST whose query names `delete`, so the wrapper
+/// `policy`, `publicAccessBlock`, `cors` or `website`, and every POST whose query names `delete`, so the wrapper
 /// cannot disagree with routing about percent-encoded keys.
 fn needs_body_digest(method: &Method, uri: &Uri, vh_bucket: Option<&str>) -> bool {
     let has_key = |key: &str| {
@@ -610,7 +610,8 @@ fn needs_body_digest(method: &Method, uri: &Uri, vh_bucket: Option<&str>) -> boo
                 || ((has_key("versioning")
                     || has_key("policy")
                     || has_key("publicAccessBlock")
-                    || has_key("cors"))
+                    || has_key("cors")
+                    || has_key("website"))
                     && is_bucket_path(uri, vh_bucket))
         }
         Method::POST => has_key("delete"),
@@ -1017,6 +1018,13 @@ mod tests {
         assert!(needs_body_digest(&Method::PUT, &uri("/b?cors"), None));
         assert!(!needs_body_digest(&Method::GET, &uri("/b?cors"), None));
         assert!(!needs_body_digest(&Method::DELETE, &uri("/b?cors"), None));
+        assert!(needs_body_digest(&Method::PUT, &uri("/b?website"), None));
+        assert!(!needs_body_digest(&Method::GET, &uri("/b?website"), None));
+        assert!(!needs_body_digest(
+            &Method::DELETE,
+            &uri("/b?website"),
+            None
+        ));
     }
 
     #[test]
@@ -1046,6 +1054,11 @@ mod tests {
         assert!(!put("/b/k?cors", None));
         assert!(put("/?cors", Some("b")));
         assert!(!put("/k?cors", Some("b")));
+        assert!(put("/b?website", None));
+        assert!(put("/b/?website", None));
+        assert!(!put("/b/k?website", None));
+        assert!(put("/?website", Some("b")));
+        assert!(!put("/k?website", Some("b")));
         assert!(put("/b/k?tagging", None));
         assert!(put("/k?tagging", Some("b")));
     }

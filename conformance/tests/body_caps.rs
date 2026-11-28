@@ -9,6 +9,7 @@ const PUBLIC_ACCESS_BLOCK: &str = r#"<PublicAccessBlockConfiguration xmlns="http
 const VERSIONING: &str = r#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>"#;
 const DELETE: &str = "<Delete><Object><Key>k</Key></Object></Delete>";
 const CORS: &str = r#"<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>"#;
+const WEBSITE: &str = r#"<WebsiteConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IndexDocument><Suffix>index.html</Suffix></IndexDocument></WebsiteConfiguration>"#;
 const OVER_ATTEMPTS: usize = 50;
 
 fn content_md5(body: &[u8]) -> String {
@@ -178,6 +179,35 @@ async fn oversized_cors_body_stores_nothing() {
     assert_eq!(
         after_over.error_code().as_deref(),
         Some("NoSuchCORSConfiguration")
+    );
+    assert_eq!(within.status, StatusCode::OK, "{:?}", within.body);
+}
+
+// unverified: a PutBucketWebsite body over 131,072 bytes is refused before it is read and stores nothing (plan cap: the documented 128 KB request limit)
+#[tokio::test]
+async fn oversized_website_body_stores_nothing() {
+    let t = case("oversized_website_body_stores_nothing").await;
+    let bucket = t.fresh_bucket().await;
+    let path = format!("/{bucket}?website");
+    let over = send_over(&t, Method::PUT, &path, padded(WEBSITE, 131_073)).await;
+    let after_over = t.raw().request(Method::GET, &path).send().await;
+    let within = send(&t, Method::PUT, &path, padded(WEBSITE, 131_072)).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(over.status, StatusCode::BAD_REQUEST, "{:?}", over.body);
+    assert_eq!(
+        over.error_code().as_deref(),
+        Some("MaxMessageLengthExceeded")
+    );
+    assert_eq!(
+        after_over.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        after_over.body
+    );
+    assert_eq!(
+        after_over.error_code().as_deref(),
+        Some("NoSuchWebsiteConfiguration")
     );
     assert_eq!(within.status, StatusCode::OK, "{:?}", within.body);
 }

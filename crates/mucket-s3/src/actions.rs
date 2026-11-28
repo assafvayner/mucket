@@ -77,6 +77,11 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         Scope::Bucket,
         &["s3:PutBucketTagging"],
     ),
+    row(
+        "DeleteBucketWebsite",
+        Scope::Bucket,
+        &["s3:DeleteBucketWebsite"],
+    ),
     versioned(
         "DeleteObject",
         &["s3:DeleteObject"],
@@ -114,6 +119,7 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         Scope::Bucket,
         &["s3:GetBucketVersioning"],
     ),
+    row("GetBucketWebsite", Scope::Bucket, &["s3:GetBucketWebsite"]),
     versioned("GetObject", &["s3:GetObject"], &["s3:GetObjectVersion"]),
     versioned(
         "GetObjectAttributes",
@@ -158,6 +164,7 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         Scope::Bucket,
         &["s3:PutBucketVersioning"],
     ),
+    row("PutBucketWebsite", Scope::Bucket, &["s3:PutBucketWebsite"]),
     tagged("PutObject"),
     versioned(
         "PutObjectTagging",
@@ -418,6 +425,12 @@ mod tests {
             ),
             ("DeleteBucketTagging", Bucket, &["s3:PutBucketTagging"], &[]),
             (
+                "DeleteBucketWebsite",
+                Bucket,
+                &["s3:DeleteBucketWebsite"],
+                &[],
+            ),
+            (
                 "DeleteObject",
                 Object,
                 &["s3:DeleteObject"],
@@ -452,6 +465,7 @@ mod tests {
                 &["s3:GetBucketVersioning"],
                 &[],
             ),
+            ("GetBucketWebsite", Bucket, &["s3:GetBucketWebsite"], &[]),
             ("GetObject", Object, OBJ_GET, OBJ_GET_V),
             (
                 "GetObjectAttributes",
@@ -499,6 +513,7 @@ mod tests {
                 &["s3:PutBucketVersioning"],
                 &[],
             ),
+            ("PutBucketWebsite", Bucket, &["s3:PutBucketWebsite"], &[]),
             ("PutObject", Object, PUT, &[]),
             (
                 "PutObjectTagging",

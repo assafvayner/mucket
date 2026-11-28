@@ -368,6 +368,26 @@ async fn put_bucket_cors_hundred_rules() {
     assert_eq!(stored, rules);
 }
 
+async fn get_website_raw(raw: &RawClient, bucket: &str) -> RawResponse {
+    raw.request(Method::GET, &format!("/{bucket}?website"))
+        .send()
+        .await
+}
+
+#[track_caller]
+fn assert_no_website(resp: &RawResponse) {
+    assert_error(
+        resp,
+        StatusCode::NOT_FOUND,
+        "NoSuchWebsiteConfiguration",
+        "GetBucketWebsite",
+    );
+    assert_eq!(
+        resp.error_field("Message").as_deref(),
+        Some("The specified bucket does not have a website configuration")
+    );
+}
+
 // source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
 #[tokio::test]
 async fn cors_error_has_bucket_name() {
@@ -377,11 +397,17 @@ async fn cors_error_has_bucket_name() {
     }
     let bucket = t.fresh_bucket().await;
     let resp = get_raw(&t.raw(), &bucket).await;
+    let website = get_website_raw(&t.raw(), &bucket).await;
     t.destroy_bucket(&bucket).await;
 
     assert_no_config(&resp, "fresh bucket");
     assert_eq!(
         resp.error_field("BucketName").as_deref(),
+        Some(bucket.as_str())
+    );
+    assert_no_website(&website);
+    assert_eq!(
+        website.error_field("BucketName").as_deref(),
         Some(bucket.as_str())
     );
 }
@@ -394,10 +420,13 @@ async fn cors_error_has_bucket_name_current_behavior() {
     }
     let bucket = t.fresh_bucket().await;
     let resp = get_raw(&t.raw(), &bucket).await;
+    let website = get_website_raw(&t.raw(), &bucket).await;
     t.destroy_bucket(&bucket).await;
 
     assert_no_config(&resp, "fresh bucket");
     assert_eq!(resp.error_field("BucketName"), None);
+    assert_no_website(&website);
+    assert_eq!(website.error_field("BucketName"), None);
 }
 
 const NOT_ALLOWED_PREFIX: &str = "CORSResponse: This CORS request is not allowed.";

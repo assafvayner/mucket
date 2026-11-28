@@ -212,6 +212,7 @@ async fn object_put_with_bucket_level_query_is_not_capped() {
         "policy",
         "publicAccessBlock",
         "cors",
+        "website",
     ] {
         let path = format!("/{BUCKET}/k?{query}");
         let headers = signed_headers(addr, "PUT", &path, &[], None);

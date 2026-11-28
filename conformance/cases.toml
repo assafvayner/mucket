@@ -1127,11 +1127,11 @@ ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
 deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
-# unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock and PutBucketCors; Mucket answers 501
+# unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors and PutBucketWebsite; Mucket answers 501
 [xml_body_trailer_is_501]
-ops = ["PutBucketVersioning", "PutBucketTagging", "PutObjectTagging", "DeleteObjects", "GetBucketVersioning", "GetBucketTagging", "GetObjectTagging", "PutObject", "HeadObject", "PutBucketPolicy", "GetBucketPolicy", "PutPublicAccessBlock", "GetPublicAccessBlock", "PutBucketCors", "GetBucketCors"]
+ops = ["PutBucketVersioning", "PutBucketTagging", "PutObjectTagging", "DeleteObjects", "GetBucketVersioning", "GetBucketTagging", "GetObjectTagging", "PutObject", "HeadObject", "PutBucketPolicy", "GetBucketPolicy", "PutPublicAccessBlock", "GetPublicAccessBlock", "PutBucketCors", "GetBucketCors", "PutBucketWebsite", "GetBucketWebsite"]
 verified = false
-deviation = "xml-body-trailer-unsupported: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock and PutBucketCors (trailing checksums on XML request bodies are not implemented); S3 behavior unverified"
+deviation = "xml-body-trailer-unsupported: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors and PutBucketWebsite (trailing checksums on XML request bodies are not implemented); S3 behavior unverified"
 
 # unverified: no x-amz-version-id in a never-versioned bucket; x-amz-version-id: null on a Suspended PUT
 [put_returns_version_ids_per_state]
@@ -1841,16 +1841,21 @@ verified = false
 ops = ["PutBucketCors", "GetBucketCors"]
 verified = false
 
+# unverified: a PutBucketWebsite body over 131,072 bytes is refused before it is read and stores nothing (plan cap: the documented 128 KB request limit)
+[oversized_website_body_stores_nothing]
+ops = ["PutBucketWebsite", "GetBucketWebsite"]
+verified = false
+
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
 [cors_error_has_bucket_name]
-ops = ["GetBucketCors"]
+ops = ["GetBucketCors", "GetBucketWebsite"]
 verified = false
-deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration error body carries no BucketName element; AWS includes the bucket name"
+deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration and NoSuchWebsiteConfiguration error bodies carry no BucketName element; AWS includes the bucket name"
 
 [cors_error_has_bucket_name_current_behavior]
-ops = ["GetBucketCors"]
+ops = ["GetBucketCors", "GetBucketWebsite"]
 verified = false
-deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration error body carries no BucketName element; AWS includes the bucket name"
+deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration and NoSuchWebsiteConfiguration error bodies carry no BucketName element; AWS includes the bucket name"
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
 [preflight_allowed]
@@ -2044,4 +2049,25 @@ deviation = "multipart-post-content-type: Mucket takes every POST whose Content-
 # unverified: x-amz-expected-bucket-owner applies to a POST form request as to PutObject
 [post_expected_bucket_owner]
 ops = ["PostObject", "HeadObject"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketWebsite.html
+[put_get_delete_bucket_website]
+ops = ["PutBucketWebsite", "GetBucketWebsite", "DeleteBucketWebsite"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketWebsite.html
+[bucket_website_routing_rules_round_trip]
+ops = ["PutBucketWebsite", "GetBucketWebsite"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+# unverified: HttpRedirectCode accepts 301, 302, 303, 304, 305, 307 and 308 only (a comment in ceph s3-tests quotes the message for 314)
+[put_bucket_website_validation]
+ops = ["PutBucketWebsite", "GetBucketWebsite"]
+verified = false
+
+# unverified: a missing bucket answers NoSuchBucket on the three operations; an IAM user without policies is denied all three; Content-MD5 is checked when sent and not required
+[bucket_website_errors]
+ops = ["PutBucketWebsite", "GetBucketWebsite", "DeleteBucketWebsite"]
 verified = false
