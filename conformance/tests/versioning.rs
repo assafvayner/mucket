@@ -394,7 +394,7 @@ async fn versioning_unsupported_checksums_are_501() {
     assert_eq!(state.status(), None);
 }
 
-// unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging and DeleteObjects; Mucket answers 501
+// unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy and PutPublicAccessBlock; Mucket answers 501
 #[tokio::test]
 async fn xml_body_trailer_is_501() {
     let t = case("xml_body_trailer_is_501").await;
@@ -406,6 +406,11 @@ async fn xml_body_trailer_is_501() {
     let versioning = versioning_xml("<Status>Enabled</Status>");
     let tagging = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";
     let delete = "<Delete><Object><Key>k</Key></Object></Delete>";
+    let policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"arn:aws:iam::{}:root"}},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{bucket}/*"}}]}}"#,
+        t.account_id
+    );
+    let public_access_block = "<PublicAccessBlockConfiguration><BlockPublicAcls>false</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>false</BlockPublicPolicy><RestrictPublicBuckets>false</RestrictPublicBuckets></PublicAccessBlockConfiguration>";
     let mut results = Vec::new();
     for (what, method, path, body) in [
         (
@@ -432,6 +437,18 @@ async fn xml_body_trailer_is_501() {
             format!("/{bucket}?delete"),
             delete,
         ),
+        (
+            "PutBucketPolicy",
+            Method::PUT,
+            format!("/{bucket}?policy"),
+            policy.as_str(),
+        ),
+        (
+            "PutPublicAccessBlock",
+            Method::PUT,
+            format!("/{bucket}?publicAccessBlock"),
+            public_access_block,
+        ),
     ] {
         let resp = t
             .raw()
@@ -453,6 +470,16 @@ async fn xml_body_trailer_is_501() {
         .send()
         .await;
     let head = t.client.head_object().bucket(&bucket).key("k").send().await;
+    let stored_policy = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}?policy"))
+        .send()
+        .await;
+    let stored_block = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}?publicAccessBlock"))
+        .send()
+        .await;
     t.destroy_bucket(&bucket).await;
 
     for (what, resp) in results {
@@ -465,6 +492,20 @@ async fn xml_body_trailer_is_501() {
         "object tagged"
     );
     assert!(head.is_ok(), "object deleted: {head:?}");
+    assert_error(
+        &stored_policy,
+        StatusCode::NOT_FOUND,
+        "NoSuchBucketPolicy",
+        "GetBucketPolicy",
+    );
+    assert_eq!(stored_block.status, StatusCode::OK, "GetPublicAccessBlock");
+    assert!(
+        std::str::from_utf8(&stored_block.body)
+            .unwrap()
+            .contains("<BlockPublicPolicy>true</BlockPublicPolicy>"),
+        "public access block changed: {:?}",
+        stored_block.body
+    );
 }
 
 // The page documents the MfaDelete element and the x-amz-mfa and x-amz-expected-bucket-owner

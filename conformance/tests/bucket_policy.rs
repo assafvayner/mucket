@@ -1,4 +1,5 @@
 use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{RawResponse, Target, case, random_bucket_name};
@@ -334,15 +335,130 @@ async fn bucket_policy_size_limit() {
     let t = case("bucket_policy_size_limit").await;
     let bucket = t.fresh_bucket().await;
     let fits = put_policy(&t, &bucket, &padded_policy(&t, &bucket, 20_400)).await;
+    let at_limit = padded_policy(&t, &bucket, 20_480);
+    let exact = put_policy(&t, &bucket, &at_limit).await;
+    let stored = get_policy(&t, &bucket).await;
+    let over_by_one = put_policy(&t, &bucket, &padded_policy(&t, &bucket, 20_481)).await;
     let too_big = put_policy(&t, &bucket, &padded_policy(&t, &bucket, 20_600)).await;
+    let still = get_policy(&t, &bucket).await;
     t.destroy_bucket(&bucket).await;
 
     assert_no_content(&fits, "20,400 bytes");
+    assert_no_content(&exact, "20,480 bytes");
+    assert_eq!(stored.status, StatusCode::OK, "{:?}", stored.body);
+    let expected: Value = serde_json::from_str(&at_limit).unwrap();
+    let got: Value = serde_json::from_slice(&stored.body).expect("policy is JSON");
+    assert_eq!(
+        got["Statement"].as_array().map(Vec::len),
+        expected["Statement"].as_array().map(Vec::len)
+    );
+    for (resp, name) in [(&over_by_one, "20,481 bytes"), (&too_big, "20,600 bytes")] {
+        assert_error(
+            resp,
+            StatusCode::BAD_REQUEST,
+            "MaxMessageLengthExceeded",
+            name,
+        );
+    }
+    assert_eq!(still.body, stored.body, "a rejected put changed the policy");
+}
+
+// unverified: validation order on PutBucketPolicy: size (MaxMessageLengthExceeded) before Content-MD5 (BadDigest) before the document (MalformedPolicy, unknown principals included) before BlockPublicPolicy (403 AccessDenied)
+#[tokio::test]
+async fn put_bucket_policy_validation_order() {
+    let t = case("put_bucket_policy_validation_order").await;
+    let bucket = t.fresh_bucket().await;
+    let oversized_garbage = "x".repeat(20_481);
+    let wrong_md5 = content_md5("something else");
+    let public_with_unknown_user = policy(&[
+        statement(r#""*""#, &format!("arn:aws:s3:::{bucket}/*"), ""),
+        statement(
+            &format!(
+                r#"{{"AWS":"arn:aws:iam::{}:user/mucket-u-doesnotexist"}}"#,
+                t.account_id
+            ),
+            &format!("arn:aws:s3:::{bucket}/*"),
+            "",
+        ),
+    ]);
+    let public = policy(&[statement(r#""*""#, &format!("arn:aws:s3:::{bucket}/*"), "")]);
+    let rows = [
+        (
+            "oversized and unparseable",
+            put_policy(&t, &bucket, &oversized_garbage).await,
+            StatusCode::BAD_REQUEST,
+            "MaxMessageLengthExceeded",
+        ),
+        (
+            "oversized with a wrong Content-MD5",
+            put_policy_with(
+                &t,
+                &bucket,
+                &oversized_garbage,
+                &[("content-md5", &wrong_md5)],
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "MaxMessageLengthExceeded",
+        ),
+        (
+            "unparseable with a wrong Content-MD5",
+            put_policy_with(&t, &bucket, "not json", &[("content-md5", &wrong_md5)]).await,
+            StatusCode::BAD_REQUEST,
+            "BadDigest",
+        ),
+        (
+            "public with an unknown principal",
+            put_policy(&t, &bucket, &public_with_unknown_user).await,
+            StatusCode::BAD_REQUEST,
+            "MalformedPolicy",
+        ),
+        (
+            "public under BlockPublicPolicy",
+            put_policy(&t, &bucket, &public).await,
+            StatusCode::FORBIDDEN,
+            "AccessDenied",
+        ),
+    ];
+    let after = get_policy(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    for (name, resp, status, code) in &rows {
+        assert_error(resp, *status, code, name);
+    }
+    assert_error(&after, StatusCode::NOT_FOUND, "NoSuchBucketPolicy", "Get");
+}
+
+// unverified: a bucket recreated under the same name starts without the old bucket's policy
+#[tokio::test]
+async fn recreated_bucket_has_no_policy() {
+    let t = case("recreated_bucket_has_no_policy").await;
+    let bucket = t.fresh_bucket().await;
+    let put = put_policy(&t, &bucket, &policy(&[account_statement(&t, &bucket)])).await;
+    t.client
+        .delete_bucket()
+        .bucket(&bucket)
+        .send()
+        .await
+        .expect("DeleteBucket");
+    let mut create = t.client.create_bucket().bucket(&bucket);
+    if t.region != "us-east-1" {
+        create = create.create_bucket_configuration(
+            CreateBucketConfiguration::builder()
+                .location_constraint(BucketLocationConstraint::from(t.region.as_str()))
+                .build(),
+        );
+    }
+    create.send().await.expect("CreateBucket again");
+    let after = get_policy(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_no_content(&put, "Put");
     assert_error(
-        &too_big,
-        StatusCode::BAD_REQUEST,
-        "MaxMessageLengthExceeded",
-        "20,600 bytes",
+        &after,
+        StatusCode::NOT_FOUND,
+        "NoSuchBucketPolicy",
+        "Get after recreate",
     );
 }
 

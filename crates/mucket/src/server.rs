@@ -491,12 +491,12 @@ fn post_object_not_implemented() -> HttpResponse {
     resp
 }
 
-/// s3s drops the raw bytes of an XML body after parsing it, so `Content-MD5` and `x-amz-checksum-*`
-/// can only be checked against a digest computed while s3s reads the body. The body is wrapped
-/// for every PUT whose query, decoded the way s3s decodes it, names `tagging`, every PUT to a
-/// bucket (not an object: that is a PutObject) whose query names `versioning`, `policy` or
-/// `publicAccessBlock`, and every POST whose
-/// query names `delete`, so the wrapper cannot disagree with routing about percent-encoded keys.
+/// s3s drops the raw bytes of an XML body after parsing it, so `Content-MD5` and
+/// `x-amz-checksum-*` can only be checked against a digest computed while s3s reads the body. The
+/// body is wrapped for every PUT whose query, decoded the way s3s decodes it, names `tagging`,
+/// every PUT to a bucket (not an object: that is a PutObject) whose query names `versioning`,
+/// `policy` or `publicAccessBlock`, and every POST whose query names `delete`, so the wrapper
+/// cannot disagree with routing about percent-encoded keys.
 fn needs_body_digest(method: &Method, uri: &Uri, vh_bucket: Option<&str>) -> bool {
     let has_key = |key: &str| {
         uri.query()
