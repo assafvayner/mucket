@@ -4,6 +4,7 @@ mod attributes;
 mod bucket_ops;
 mod checksum;
 mod copy_ops;
+pub mod cors;
 mod error;
 mod list_ops;
 mod multipart_ops;

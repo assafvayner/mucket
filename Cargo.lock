@@ -1962,6 +1962,8 @@ dependencies = [
  "mucket-store",
  "percent-encoding",
  "s3s",
+ "serde",
+ "serde_json",
  "serde_urlencoded",
  "tempfile",
  "tokio",
