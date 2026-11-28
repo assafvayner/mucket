@@ -1,0 +1,129 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use conformance::{RawResponse, Target, case, put, random_bucket_name};
+use http::{HeaderMap, Method, StatusCode};
+use mucket_s3::digest_body;
+
+const TAGGING: &str = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";
+const PUBLIC_ACCESS_BLOCK: &str = r#"<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>"#;
+const VERSIONING: &str = r#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>"#;
+const DELETE: &str = "<Delete><Object><Key>k</Key></Object></Delete>";
+
+fn content_md5(body: &[u8]) -> String {
+    BASE64.encode(digest_body(&HeaderMap::new(), body).md5)
+}
+
+/// `body` padded with spaces after its closing tag to `len` bytes.
+fn padded(body: &str, len: usize) -> Vec<u8> {
+    let mut bytes = body.as_bytes().to_vec();
+    bytes.resize(len, b' ');
+    bytes
+}
+
+async fn send(t: &Target, method: Method, path: &str, body: Vec<u8>) -> RawResponse {
+    let md5 = content_md5(&body);
+    t.raw()
+        .request(method, path)
+        .header("content-md5", &md5)
+        .body(body)
+        .send()
+        .await
+}
+
+// unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps: PutBucketTagging 65,536, PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 2 MiB)
+#[tokio::test]
+async fn oversized_xml_bodies_are_refused() {
+    let t = case("oversized_xml_bodies_are_refused").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"data").await;
+    let new_bucket = random_bucket_name();
+    let rows: Vec<(&str, Method, String, &str, usize, StatusCode)> = vec![
+        (
+            "PutBucketTagging",
+            Method::PUT,
+            format!("/{bucket}?tagging"),
+            TAGGING,
+            65_536,
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "PutObjectTagging",
+            Method::PUT,
+            format!("/{bucket}/k?tagging"),
+            TAGGING,
+            16_384,
+            StatusCode::OK,
+        ),
+        (
+            "PutPublicAccessBlock",
+            Method::PUT,
+            format!("/{bucket}?publicAccessBlock"),
+            PUBLIC_ACCESS_BLOCK,
+            4_096,
+            StatusCode::OK,
+        ),
+        (
+            "PutBucketVersioning",
+            Method::PUT,
+            format!("/{bucket}?versioning"),
+            VERSIONING,
+            4_096,
+            StatusCode::OK,
+        ),
+        (
+            "DeleteObjects",
+            Method::POST,
+            format!("/{bucket}?delete"),
+            DELETE,
+            2 * 1024 * 1024,
+            StatusCode::OK,
+        ),
+    ];
+    let mut results = Vec::new();
+    for (op, method, path, body, cap, ok) in rows {
+        let over = send(&t, method.clone(), &path, padded(body, cap + 1)).await;
+        let within = send(&t, method, &path, body.as_bytes().to_vec()).await;
+        results.push((op, over, within, ok));
+    }
+    let create_over = t
+        .raw()
+        .request(Method::PUT, &format!("/{new_bucket}"))
+        .body(padded("", 4_097))
+        .send()
+        .await;
+    let created = t
+        .raw()
+        .request(Method::HEAD, &format!("/{new_bucket}"))
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+    if created.status == StatusCode::OK {
+        t.destroy_bucket(&new_bucket).await;
+    }
+
+    for (op, over, within, ok) in &results {
+        assert_eq!(
+            over.status,
+            StatusCode::BAD_REQUEST,
+            "{op}: {:?}",
+            over.body
+        );
+        assert_eq!(
+            over.error_code().as_deref(),
+            Some("MaxMessageLengthExceeded"),
+            "{op}"
+        );
+        assert_eq!(within.status, *ok, "{op} within the cap: {:?}", within.body);
+    }
+    assert_eq!(create_over.status, StatusCode::BAD_REQUEST, "CreateBucket");
+    assert_eq!(
+        create_over.error_code().as_deref(),
+        Some("MaxMessageLengthExceeded"),
+        "CreateBucket"
+    );
+    assert_eq!(
+        created.status,
+        StatusCode::NOT_FOUND,
+        "CreateBucket created the bucket"
+    );
+}

@@ -1459,3 +1459,13 @@ verified = false
 [missing_key_hidden_on_every_read]
 ops = ["GetObject", "HeadObject", "GetObjectAttributes", "GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutBucketPolicy", "PutBucketVersioning", "DeleteObject"]
 verified = false
+
+# unverified: AWS's order of validation vs authorization is not documented
+[invalid_query_precedes_authorization]
+ops = ["GetObject", "ListObjectsV2", "PutObject"]
+verified = false
+
+# unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps; DeleteObjects 2 MiB by controller ruling)
+[oversized_xml_bodies_are_refused]
+ops = ["PutBucketTagging", "PutObjectTagging", "PutPublicAccessBlock", "PutBucketVersioning", "DeleteObjects", "CreateBucket", "HeadBucket"]
+verified = false

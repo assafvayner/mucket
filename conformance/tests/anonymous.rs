@@ -647,3 +647,41 @@ async fn missing_key_hidden_on_every_read() {
         }
     }
 }
+
+// unverified: AWS's order of validation vs authorization is not documented
+#[tokio::test]
+async fn invalid_query_precedes_authorization() {
+    let t = case("invalid_query_precedes_authorization").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"private").await;
+    let mut results = Vec::new();
+    for (name, path) in [
+        (
+            "GetObject versionId=abc",
+            format!("/{bucket}/k?versionId=abc"),
+        ),
+        (
+            "ListObjectsV2 max-keys=-1",
+            format!("/{bucket}?list-type=2&max-keys=-1"),
+        ),
+        (
+            "ListObjectsV2 prefix twice",
+            format!("/{bucket}?list-type=2&prefix=a&prefix=b"),
+        ),
+        ("GetObject", format!("/{bucket}/k")),
+    ] {
+        results.push((name, unsigned(&t, Method::GET, &path).await));
+    }
+    t.destroy_bucket(&bucket).await;
+
+    let expected = [
+        (StatusCode::BAD_REQUEST, "InvalidArgument"),
+        (StatusCode::BAD_REQUEST, "InvalidArgument"),
+        (StatusCode::BAD_REQUEST, "InvalidRequest"),
+        (StatusCode::FORBIDDEN, "AccessDenied"),
+    ];
+    for ((name, resp), (status, code)) in results.iter().zip(expected) {
+        assert_status(resp, status, name);
+        assert_eq!(resp.error_code().as_deref(), Some(code), "{name}");
+    }
+}
