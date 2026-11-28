@@ -96,10 +96,11 @@ impl Store {
 }
 
 /// `blobs/` and `tmp/` are made private (0700), also when they exist; the data directory itself
-/// only when this call creates it, since an existing one may be a mount point managed elsewhere.
+/// only when this call creates it (its missing parents get default modes), since an existing one
+/// may be a mount point managed elsewhere.
 fn prepare_dirs(data_dir: &Path, tmp: &Path) -> std::io::Result<()> {
     let mut private = DirBuilder::new();
-    private.recursive(true).mode(PRIVATE_DIR);
+    private.mode(PRIVATE_DIR);
     if data_dir.exists() {
         let mode = fs::metadata(data_dir)?.mode() & 0o777;
         if mode & 0o077 != 0 {
@@ -110,17 +111,27 @@ fn prepare_dirs(data_dir: &Path, tmp: &Path) -> std::io::Result<()> {
             );
         }
     } else {
-        private.create(data_dir)?;
+        if let Some(parent) = data_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        create_dir(&private, data_dir)?;
     }
     for dir in [&data_dir.join("blobs"), tmp] {
-        private.create(dir)?;
-        fs::set_permissions(dir, Permissions::from_mode(PRIVATE_DIR))?;
+        create_dir(&private, dir)?;
+        tighten(dir, PRIVATE_DIR);
     }
     let probe = tmp.join(".probe");
     File::create(&probe)?;
     match fs::remove_file(&probe) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
+    }
+}
+
+fn create_dir(builder: &DirBuilder, dir: &Path) -> std::io::Result<()> {
+    match builder.create(dir) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        res => res,
     }
 }
 
@@ -135,12 +146,38 @@ fn private_db_files(data_dir: &Path, db_path: &Path) -> std::io::Result<()> {
         .mode(PRIVATE_FILE)
         .open(db_path)?;
     for name in [DB_FILE, "meta.sqlite-wal", "meta.sqlite-shm"] {
-        match fs::set_permissions(data_dir.join(name), Permissions::from_mode(PRIVATE_FILE)) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            res => res?,
-        }
+        tighten(&data_dir.join(name), PRIVATE_FILE);
     }
     Ok(())
+}
+
+fn tighten(path: &Path, mode: u32) {
+    tighten_with(path, mode, |path, perm| fs::set_permissions(path, perm));
+}
+
+/// Sets `mode` on `path` when it differs. A filesystem that refuses (NFS, FUSE, files of another
+/// owner) gets a warning, not a refusal to start: the directory worked before this check existed.
+fn tighten_with(path: &Path, mode: u32, chmod: impl Fn(&Path, Permissions) -> std::io::Result<()>) {
+    let current = match fs::metadata(path) {
+        Ok(meta) => meta.mode() & 0o777,
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "reading mode");
+            return;
+        }
+    };
+    if current == mode {
+        return;
+    }
+    if let Err(error) = chmod(path, Permissions::from_mode(mode)) {
+        tracing::warn!(
+            path = %path.display(),
+            mode = format!("{mode:o}"),
+            current = format!("{current:o}"),
+            %error,
+            "could not restrict the mode; it holds secret keys or object data, restrict it by hand"
+        );
+    }
 }
 
 fn not_writable(data_dir: &Path, e: std::io::Error) -> StoreError {
@@ -224,4 +261,44 @@ fn empty_dir(dir: &Path) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn a_refused_chmod_is_not_fatal() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("blobs");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        let refuse = |_: &Path, _: Permissions| Err(io::Error::from(ErrorKind::PermissionDenied));
+        tighten_with(&dir, PRIVATE_DIR, refuse);
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn chmod_only_when_the_mode_differs() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("meta.sqlite");
+        fs::write(&file, b"").unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(PRIVATE_FILE)).unwrap();
+        let calls = Cell::new(0);
+        let count = |p: &Path, perm: Permissions| {
+            calls.set(calls.get() + 1);
+            fs::set_permissions(p, perm)
+        };
+        tighten_with(&file, PRIVATE_FILE, count);
+        assert_eq!(calls.get(), 0);
+        fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+        tighten_with(&file, PRIVATE_FILE, count);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, PRIVATE_FILE);
+        tighten_with(&d.path().join("missing"), PRIVATE_FILE, count);
+        assert_eq!(calls.get(), 1);
+    }
 }

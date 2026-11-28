@@ -192,3 +192,18 @@ fn reopen_tightens_an_open_data_dir() {
     assert_private(d.path());
     drop(store);
 }
+
+#[test]
+fn missing_parents_get_default_modes() {
+    let d = tempfile::tempdir().unwrap();
+    let reference = d.path().join("reference");
+    fs::create_dir(&reference).unwrap();
+    let data_dir = d.path().join("a/b/data");
+    let store = Store::open(&data_dir, StoreOptions::default()).unwrap();
+    for parent in ["a", "a/b"] {
+        assert_eq!(mode(&d.path().join(parent)), mode(&reference), "{parent}");
+    }
+    assert_eq!(mode(&data_dir), 0o700);
+    assert_private(&data_dir);
+    drop(store);
+}
