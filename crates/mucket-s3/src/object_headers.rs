@@ -1,7 +1,7 @@
 use std::ops;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, header};
 use mucket_store::{ChecksumKind, ObjectMeta, ObjectVersion, WriteCondition};
 use s3s::dto::{
     ChecksumMode, ETag, ETagCondition, GetObjectInput, GetObjectOutput, HeadObjectInput,
@@ -480,6 +480,47 @@ impl ObjectHeaders {
         }
         output
     }
+
+    /// The headers of a website response: content and caching headers and user metadata, nothing
+    /// about versions, storage, tags or checksums. A value that is not header text is left out.
+    pub(crate) fn into_http_headers(self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let mut put = |name: HeaderName, value: &str| {
+            if is_header_text(value)
+                && let Ok(value) = HeaderValue::from_str(value)
+            {
+                headers.insert(name, value);
+            }
+        };
+        put(header::CONTENT_TYPE, &self.content_type);
+        put(header::CONTENT_LENGTH, &self.content_length.to_string());
+        put(header::ETAG, &format!("\"{}\"", self.e_tag.value()));
+        if let Ok(date) = http_date(&self.last_modified) {
+            put(header::LAST_MODIFIED, &date);
+        }
+        put(header::ACCEPT_RANGES, "bytes");
+        for (name, value) in [
+            (header::CONTENT_RANGE, self.content_range),
+            (header::CACHE_CONTROL, self.cache_control),
+            (header::CONTENT_DISPOSITION, self.content_disposition),
+            (header::CONTENT_ENCODING, self.content_encoding),
+            (header::CONTENT_LANGUAGE, self.content_language),
+            (header::EXPIRES, self.expires),
+        ] {
+            if let Some(value) = value {
+                put(name, &value);
+            }
+        }
+        for (name, value) in self.metadata.into_iter().flatten() {
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(format!("x-amz-meta-{name}").as_bytes()),
+                s3s_rfc2047::encode(&value),
+            ) {
+                put(name, &value);
+            }
+        }
+        headers
+    }
 }
 
 /// What `HeaderValue::to_str` accepts, and so what s3s reads from a request header: visible ASCII,
@@ -779,6 +820,83 @@ mod tests {
             );
             assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
         }
+    }
+
+    #[test]
+    fn http_headers_from_a_version() {
+        let version = ObjectVersion {
+            key: "k".to_owned(),
+            version_id: "3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY".to_owned(),
+            size: 5,
+            etag: ETAG.to_owned(),
+            last_modified: UNIX_EPOCH + Duration::from_millis(1_500),
+            meta: ObjectMeta {
+                content_type: Some("text/plain".to_owned()),
+                headers: [
+                    (CACHE_CONTROL.to_owned(), "max-age=60".to_owned()),
+                    (
+                        WEBSITE_REDIRECT_LOCATION.to_owned(),
+                        "/elsewhere".to_owned(),
+                    ),
+                ]
+                .into(),
+                user_meta: [
+                    ("a".to_owned(), "1".to_owned()),
+                    ("u".to_owned(), "\u{e9}t\u{e9}".to_owned()),
+                ]
+                .into(),
+                checksum: None,
+                storage_class: Some("STANDARD_IA".to_owned()),
+                tags: [("t".to_owned(), "v".to_owned())].into(),
+            },
+            parts_count: None,
+            is_latest: true,
+            is_delete_marker: false,
+        };
+        let headers = ObjectHeaders::new(&version, Some(&(1..4)), Default::default(), None)
+            .unwrap()
+            .with_version_id(Some(version.version_id.clone()))
+            .into_http_headers();
+        let mut names: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "accept-ranges",
+                "cache-control",
+                "content-length",
+                "content-range",
+                "content-type",
+                "etag",
+                "last-modified",
+                "x-amz-meta-a",
+                "x-amz-meta-u",
+            ]
+        );
+        let get = |name: &str| headers.get(name).unwrap().to_str().unwrap();
+        assert_eq!(get("content-type"), "text/plain");
+        assert_eq!(get("content-length"), "3");
+        assert_eq!(get("content-range"), "bytes 1-3/5");
+        assert_eq!(get("etag"), format!("\"{ETAG}\""));
+        assert_eq!(get("last-modified"), "Thu, 01 Jan 1970 00:00:01 GMT");
+        assert_eq!(get("accept-ranges"), "bytes");
+        assert_eq!(get("cache-control"), "max-age=60");
+        assert_eq!(get("x-amz-meta-a"), "1");
+        assert_eq!(get("x-amz-meta-u"), "=?UTF-8?B?w6l0w6k=?=");
+        assert!(headers.get("x-amz-server-side-encryption").is_none());
+
+        let mut bad = version.clone();
+        bad.meta.content_type = Some("a\r\nb".to_owned());
+        bad.meta
+            .headers
+            .insert(EXPIRES.to_owned(), "\u{e9}".to_owned());
+        let headers = ObjectHeaders::new(&bad, None, Default::default(), None)
+            .unwrap()
+            .into_http_headers();
+        assert!(headers.get("content-type").is_none());
+        assert!(headers.get("expires").is_none());
+        assert_eq!(headers.get("content-length").unwrap(), "5");
+        assert!(headers.get("content-range").is_none());
     }
 
     #[test]

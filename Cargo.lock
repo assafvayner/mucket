@@ -1979,6 +1979,7 @@ dependencies = [
  "rusqlite",
  "s3s",
  "s3s-multipart",
+ "s3s-rfc2047",
  "s3s-sigv4",
  "serde",
  "serde_json",

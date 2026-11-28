@@ -69,3 +69,53 @@ pub(crate) async fn delete_bucket_website(
         .map_err(to_s3_error)?;
     Ok(S3Response::new(DeleteBucketWebsiteOutput::default()))
 }
+
+#[cfg(test)]
+mod tests {
+    use http::{Extensions, HeaderMap, Method, Uri};
+    use mucket_store::{Store, StoreOptions};
+    use s3s::S3ErrorCode;
+
+    use super::*;
+    use crate::S3Settings;
+
+    #[tokio::test]
+    async fn corrupt_stored_configuration_is_internal_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let s3 = MucketS3::new(
+            store.clone(),
+            S3Settings {
+                region: "us-east-1".to_owned(),
+                account_id: "123456789012".to_owned(),
+                default_public_access_block: true,
+            },
+        );
+        let bucket = store.create_bucket("b").await.unwrap();
+        let get = || S3Request {
+            input: GetBucketWebsiteInput::builder()
+                .bucket("b".to_owned())
+                .build()
+                .unwrap(),
+            method: Method::GET,
+            uri: Uri::from_static("/b?website"),
+            headers: HeaderMap::new(),
+            extensions: Extensions::new(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        };
+        for stored in [
+            "{",
+            r#"{"index_suffix":null,"error_key":null,"redirect_all":null,"rules":[]}"#,
+        ] {
+            store
+                .set_bucket_website(&bucket, Some(stored.to_owned()))
+                .await
+                .unwrap();
+            let err = get_bucket_website(&s3, get()).await.unwrap_err();
+            assert_eq!(err.code(), &S3ErrorCode::InternalError, "{stored}");
+        }
+    }
+}

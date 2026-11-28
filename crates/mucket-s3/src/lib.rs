@@ -24,14 +24,8 @@ mod unsupported;
 mod versions;
 pub mod website;
 mod website_ops;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the website handler (Task 11) is its first reader"
-    )
-)]
 mod website_route;
+mod website_serve;
 
 use mucket_iam::owner_id;
 use mucket_store::Store;
@@ -68,6 +62,7 @@ pub use checksum::{BodyDigest, BodyDigestSlot, BodyHasher, digest_body};
 pub use error::to_s3_error;
 pub use op_table::{OP_TABLE, Support, support};
 pub use post_ops::{POST_FORM_TIMEOUT, PostService};
+pub use website_serve::{WebsiteRequest, WebsiteService};
 
 pub const OWNER_DISPLAY_NAME: &str = "mucket";
 

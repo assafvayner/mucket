@@ -333,7 +333,7 @@ impl Authz {
         if matches!(
             err.code(),
             S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchVersion
-        ) && self.decide(bucket, "s3:ListBucket", None, &[]) != Decision::Allow
+        ) && !reveals_missing_keys(|action, key, extra| self.decide(bucket, action, key, extra))
         {
             return s3_error!(AccessDenied);
         }
@@ -342,6 +342,17 @@ impl Authz {
 
     pub(crate) fn caller(&self) -> &Caller {
         &self.caller
+    }
+
+    /// The anonymous caller of the website endpoint, decided through the same policy evaluation.
+    pub(crate) fn anonymous(peer: PeerInfo, account_id: Arc<str>) -> Authz {
+        Self {
+            caller: Arc::new(Caller::Anonymous),
+            source_ip: peer.addr,
+            secure_transport: peer.secure,
+            account_id,
+            parsed: None,
+        }
     }
 
     #[cfg(test)]
@@ -354,6 +365,13 @@ impl Authz {
             parsed: None,
         }
     }
+}
+
+/// Whether a caller may learn that a key is missing: only one allowed to list the bucket.
+pub(crate) fn reveals_missing_keys(
+    decide: impl FnOnce(&str, Option<&str>, &[(ConditionKey, String)]) -> Decision,
+) -> bool {
+    decide("s3:ListBucket", None, &[]) == Decision::Allow
 }
 
 pub(crate) fn authz<T>(req: &S3Request<T>) -> S3Result<&Authz> {
@@ -1295,6 +1313,40 @@ mod tests {
         )]))
         .await;
         f.object("GetObject", "k", None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn anonymous_authz_is_anonymous() {
+        let f = fixture().await;
+        let bucket = f.store.get_bucket("b").await.unwrap();
+        let authz = Authz::anonymous(
+            PeerInfo {
+                addr: IpAddr::from(Ipv4Addr::new(10, 0, 0, 9)),
+                secure: true,
+            },
+            Arc::from(ACCOUNT),
+        );
+        assert_eq!(authz.caller(), &Caller::Anonymous);
+        assert_eq!(
+            authz.decide(&bucket, "s3:GetObject", Some("k"), &[]),
+            Decision::ImplicitDeny
+        );
+        f.set_policy(&policy(&[allow(
+            r#""*""#,
+            r#""s3:GetObject""#,
+            r#""arn:aws:s3:::b/*""#,
+            r#"{"Bool":{"aws:SecureTransport":"true"},"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}"#,
+        )]))
+        .await;
+        let bucket = f.store.get_bucket("b").await.unwrap();
+        assert_eq!(
+            authz.decide(&bucket, "s3:GetObject", Some("k"), &[]),
+            Decision::Allow
+        );
+        assert_eq!(
+            authz.decide(&bucket, "s3:PutObject", Some("k"), &[]),
+            Decision::ImplicitDeny
+        );
     }
 
     #[tokio::test]
