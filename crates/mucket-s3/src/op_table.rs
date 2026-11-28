@@ -22,7 +22,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
         "DeleteBucketAnalyticsConfiguration",
         Support::NotImplemented,
     ),
-    ("DeleteBucketCors", Support::NotImplemented),
+    ("DeleteBucketCors", Support::Implemented),
     ("DeleteBucketEncryption", Support::NotImplemented),
     (
         "DeleteBucketIntelligentTieringConfiguration",
@@ -53,7 +53,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("GetBucketAccelerateConfiguration", Support::NotImplemented),
     ("GetBucketAcl", Support::NotImplemented),
     ("GetBucketAnalyticsConfiguration", Support::NotImplemented),
-    ("GetBucketCors", Support::NotImplemented),
+    ("GetBucketCors", Support::Implemented),
     ("GetBucketEncryption", Support::NotImplemented),
     (
         "GetBucketIntelligentTieringConfiguration",
@@ -114,7 +114,7 @@ pub const OP_TABLE: &[(&str, Support)] = &[
     ("PutBucketAccelerateConfiguration", Support::NotImplemented),
     ("PutBucketAcl", Support::NotImplemented),
     ("PutBucketAnalyticsConfiguration", Support::NotImplemented),
-    ("PutBucketCors", Support::NotImplemented),
+    ("PutBucketCors", Support::Implemented),
     ("PutBucketEncryption", Support::NotImplemented),
     (
         "PutBucketIntelligentTieringConfiguration",

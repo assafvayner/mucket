@@ -1132,11 +1132,11 @@ ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
 deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
-# unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy and PutPublicAccessBlock; Mucket answers 501
+# unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock and PutBucketCors; Mucket answers 501
 [xml_body_trailer_is_501]
-ops = ["PutBucketVersioning", "PutBucketTagging", "PutObjectTagging", "DeleteObjects", "GetBucketVersioning", "GetBucketTagging", "GetObjectTagging", "PutObject", "HeadObject", "PutBucketPolicy", "GetBucketPolicy", "PutPublicAccessBlock", "GetPublicAccessBlock"]
+ops = ["PutBucketVersioning", "PutBucketTagging", "PutObjectTagging", "DeleteObjects", "GetBucketVersioning", "GetBucketTagging", "GetObjectTagging", "PutObject", "HeadObject", "PutBucketPolicy", "GetBucketPolicy", "PutPublicAccessBlock", "GetPublicAccessBlock", "PutBucketCors", "GetBucketCors"]
 verified = false
-deviation = "xml-body-trailer-unsupported: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy and PutPublicAccessBlock (trailing checksums on XML request bodies are not implemented); S3 behavior unverified"
+deviation = "xml-body-trailer-unsupported: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock and PutBucketCors (trailing checksums on XML request bodies are not implemented); S3 behavior unverified"
 
 # unverified: no x-amz-version-id in a never-versioned bucket; x-amz-version-id: null on a Suspended PUT
 [put_returns_version_ids_per_state]
@@ -1814,3 +1814,45 @@ deviation = "multipart-initiator-is-owner: Mucket reports the bucket owner as th
 [authorization_matrix]
 ops = ["PutBucketPolicy", "DeleteBucketPolicy", "GetBucketPolicyStatus", "GetBucketPolicy", "PutPublicAccessBlock", "DeletePublicAccessBlock", "GetPublicAccessBlock", "CreateBucket", "DeleteBucket", "HeadBucket", "PutObjectTagging", "DeleteObjectTagging", "GetObjectTagging", "GetObjectAttributes", "ListObjectsV2", "ListObjectVersions", "GetObject", "PutObject", "DeleteObject", "CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload", "ListMultipartUploads", "DeleteObjects", "CopyObject"]
 verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketCors.html
+[put_get_delete_bucket_cors]
+ops = ["PutBucketCors", "GetBucketCors", "DeleteBucketCors"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+# unverified: the codes for an origin or header with two wildcards and for 101 rules
+[put_bucket_cors_validation]
+ops = ["PutBucketCors", "GetBucketCors"]
+verified = false
+
+# unverified: InvalidRequest when neither Content-MD5 nor a checksum header is sent
+[put_bucket_cors_integrity_header]
+ops = ["PutBucketCors", "GetBucketCors"]
+verified = false
+
+# unverified: a missing bucket answers NoSuchBucket on the three operations; an IAM user needs s3:GetBucketCORS for Get and s3:PutBucketCORS for Put and Delete
+[bucket_cors_errors]
+ops = ["PutBucketCors", "GetBucketCors", "DeleteBucketCors"]
+verified = false
+
+# unverified: a 100-rule configuration of about 50 KB is stored and returned whole
+[put_bucket_cors_hundred_rules]
+ops = ["PutBucketCors", "GetBucketCors"]
+verified = false
+
+# unverified: a PutBucketCors body over 65,536 bytes is refused before it is read and stores nothing (plan cap: the documented 64 KB CORS document limit)
+[oversized_cors_body_stores_nothing]
+ops = ["PutBucketCors", "GetBucketCors"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+[cors_error_has_bucket_name]
+ops = ["GetBucketCors"]
+verified = false
+deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration error body carries no BucketName element; AWS includes the bucket name"
+
+[cors_error_has_bucket_name_current_behavior]
+ops = ["GetBucketCors"]
+verified = false
+deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration error body carries no BucketName element; AWS includes the bucket name"

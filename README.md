@@ -68,7 +68,7 @@ The root credentials come from the environment (`MUCKET_ROOT_ACCESS_KEY`, `MUCKE
 
 Policies support `Effect`, `Principal` / `NotPrincipal`, `Action` / `NotAction`, `Resource` / `NotResource` with the wildcards `*` and `?`, and `Condition` with the operators, keys and variable listed under `policy-reduced-language`; anything else, including an `s3:` action that matches no S3 action, is rejected when the policy is written, and every policy is returned in a canonical form (`policy-canonical-form`). Every request is decided by the caller's identity policies, its session policy and the bucket policy, with an explicit `Deny` in any of them winning over every `Allow`; root is allowed everything except what a bucket policy explicitly denies, and can always get, put and delete the bucket policy. A bucket-policy `Allow` naming a user, an assumed-role session or `*` grants on its own; one naming a role grants to the role's sessions within their session policy; one naming the account grants nothing by itself, the caller's identity policies must also allow. `NotPrincipal` exempts only the principals it lists exactly: naming a role does not exempt its sessions. DeleteObjects decides each entry on its own key (`s3:DeleteObject`, `s3:DeleteObjectVersion` with a `VersionId`) and reports denied entries as `AccessDenied` errors; a copy needs `s3:GetObject` (`s3:GetObjectVersion`) on the source under the source bucket's policy, plus `s3:GetObjectTagging` on the source and `s3:PutObjectTagging` on the destination when it copies a tagged source's tags (`s3:PutObjectTagging` also when it sets tags with `x-amz-tagging`). An unsigned request reaches a bucket only through a bucket-policy `Allow` naming the principal `*`, and never while `RestrictPublicBuckets` is on and that policy is public (see **Block Public Access** above). Even then an unsigned request cannot get, put or delete the bucket policy (`405 MethodNotAllowed`, as for any caller outside the bucket owner's account), cannot use the `response-*` overrides of GetObject and HeadObject (`400 InvalidRequest`), and needs a `Content-Length` for PutObject and UploadPart (`411 MissingContentLength`). A missing key is answered `404 NoSuchKey` only to a caller allowed `s3:ListBucket` on the bucket, `403 AccessDenied` otherwise. `aws:SourceIp` is the TCP peer address and `X-Forwarded-For` is never trusted, so behind a reverse proxy every request has the proxy's address; `aws:SecureTransport` is `true` only with `MUCKET_TRUST_FORWARDED_PROTO=1` and an `X-Forwarded-Proto: https` header.
 
-XML and JSON request bodies are capped per operation before they are read: PutBucketPolicy 20,480 bytes, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, PutObjectTagging 16,384, PutBucketTagging 65,536 and DeleteObjects 8 MiB (`400 MaxMessageLengthExceeded`); these operations need a `Content-Length` (`411 MissingContentLength` without one), and CompleteMultipartUpload is bounded at 20 MiB. An IAM or STS request body is read before authentication, at most 40 KiB within 10 seconds.
+XML and JSON request bodies are capped per operation before they are read: PutBucketPolicy 20,480 bytes, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, PutObjectTagging 16,384, PutBucketTagging and PutBucketCors 65,536 and DeleteObjects 8 MiB (`400 MaxMessageLengthExceeded`); these operations need a `Content-Length` (`411 MissingContentLength` without one), and CompleteMultipartUpload is bounded at 20 MiB. An IAM or STS request body is read before authentication, at most 40 KiB within 10 seconds.
 
 **Security note.** Access-key secrets and the secrets of temporary credentials are stored unencrypted in `meta.sqlite` in the data directory, because SigV4 verification needs the secret itself; session tokens are stored only as SHA-256 hashes, and the per-data-dir key that masks version ids is in the same database (`secrets` table). Protect the data directory like a credentials file: Mucket creates `blobs/` and `tmp/` with mode 0700 and `meta.sqlite` (and its `-wal` and `-shm` files) with mode 0600, tightens them to those modes at every start, creates a missing data directory with mode 0700, and logs a warning at startup when an existing data directory is open to other users (it does not change that directory's mode or any ownership). A session stays valid until it expires, is answered `ExpiredToken` afterwards, and is forgotten 7 days after expiry (an hourly purge). A GetSessionToken session belongs to the user, not to the access key that minted it: deleting that key leaves the session valid until it expires, as on AWS; deleting the user ends it, and a `Deny` in the user's policies applies to it at once, so to cut a user's live sessions attach a `Deny` or delete the user (`aws:TokenIssueTime` is not supported). The s3s library's `debug` lines print request and response details, among them the expected signature of a request whose signature does not match (which lets a log reader confirm a guessed signature for that request); Mucket keeps them out of the log unless `MUCKET_LOG_S3S_DEBUG=1` is set, and then the log must be protected like the data directory. IAM and STS response bodies (which carry new secret keys and session tokens) are not printed even then.
 
@@ -165,12 +165,14 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - CreateBucket
 - CreateMultipartUpload
 - DeleteBucket
+- DeleteBucketCors
 - DeleteBucketPolicy
 - DeleteBucketTagging
 - DeleteObject
 - DeleteObjectTagging
 - DeleteObjects
 - DeletePublicAccessBlock
+- GetBucketCors
 - GetBucketLocation
 - GetBucketPolicy
 - GetBucketPolicyStatus
@@ -188,6 +190,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - ListObjects
 - ListObjectsV2
 - ListParts
+- PutBucketCors
 - PutBucketPolicy
 - PutBucketTagging
 - PutBucketVersioning
@@ -225,7 +228,7 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `checksum-extra-algorithms`: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified
 - `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them
 - `tagging-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-request-payer on object tagging operations; AWS applies it
-- `xml-body-trailer-unsupported`: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy and PutPublicAccessBlock (trailing checksums on XML request bodies are not implemented); S3 behavior unverified
+- `xml-body-trailer-unsupported`: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock and PutBucketCors (trailing checksums on XML request bodies are not implemented); S3 behavior unverified
 - `versioning-unsupported-inputs`: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented); AWS applies them
 - `list-versions-xml-order`: s3s serializes every DeleteMarker element before every Version element in ListObjectVersions; S3 interleaves them in key order, newest first (SDK clients parse them into separate lists and see no difference)
 - `delete-objects-unsupported-inputs`: Mucket answers 501 NotImplemented for DeleteObjects entries with ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them
@@ -242,3 +245,4 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `expired-session-retention`: Mucket forgets a temporary credential 7 days after it expired and then answers 403 InvalidAccessKeyId; AWS keeps answering 400 ExpiredToken
 - `anonymous-streaming-upload-unsupported`: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload
 - `multipart-initiator-is-owner`: Mucket reports the bucket owner as the Initiator of every multipart upload in ListParts and ListMultipartUploads; S3 reports the principal that created the upload (an IAM user's or assumed role's ARN as its ID)
+- `config-error-bucket-name`: Mucket's NoSuchCORSConfiguration error body carries no BucketName element; AWS includes the bucket name

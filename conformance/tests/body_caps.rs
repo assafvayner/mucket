@@ -8,6 +8,7 @@ const TAGGING: &str = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag><
 const PUBLIC_ACCESS_BLOCK: &str = r#"<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>"#;
 const VERSIONING: &str = r#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>"#;
 const DELETE: &str = "<Delete><Object><Key>k</Key></Object></Delete>";
+const CORS: &str = r#"<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>"#;
 const OVER_ATTEMPTS: usize = 50;
 
 fn content_md5(body: &[u8]) -> String {
@@ -150,4 +151,33 @@ async fn oversized_xml_bodies_are_refused() {
         StatusCode::NOT_FOUND,
         "CreateBucket created the bucket"
     );
+}
+
+// unverified: a PutBucketCors body over 65,536 bytes is refused before it is read and stores nothing (plan cap: the documented 64 KB CORS document limit)
+#[tokio::test]
+async fn oversized_cors_body_stores_nothing() {
+    let t = case("oversized_cors_body_stores_nothing").await;
+    let bucket = t.fresh_bucket().await;
+    let path = format!("/{bucket}?cors");
+    let over = send_over(&t, Method::PUT, &path, padded(CORS, 65_537)).await;
+    let after_over = t.raw().request(Method::GET, &path).send().await;
+    let within = send(&t, Method::PUT, &path, padded(CORS, 65_536)).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(over.status, StatusCode::BAD_REQUEST, "{:?}", over.body);
+    assert_eq!(
+        over.error_code().as_deref(),
+        Some("MaxMessageLengthExceeded")
+    );
+    assert_eq!(
+        after_over.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        after_over.body
+    );
+    assert_eq!(
+        after_over.error_code().as_deref(),
+        Some("NoSuchCORSConfiguration")
+    );
+    assert_eq!(within.status, StatusCode::OK, "{:?}", within.body);
 }

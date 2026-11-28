@@ -394,7 +394,7 @@ async fn versioning_unsupported_checksums_are_501() {
     assert_eq!(state.status(), None);
 }
 
-// unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy and PutPublicAccessBlock; Mucket answers 501
+// unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock and PutBucketCors; Mucket answers 501
 #[tokio::test]
 async fn xml_body_trailer_is_501() {
     let t = case("xml_body_trailer_is_501").await;
@@ -411,6 +411,7 @@ async fn xml_body_trailer_is_501() {
         t.account_id
     );
     let public_access_block = "<PublicAccessBlockConfiguration><BlockPublicAcls>false</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>false</BlockPublicPolicy><RestrictPublicBuckets>false</RestrictPublicBuckets></PublicAccessBlockConfiguration>";
+    let cors = "<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>";
     let mut results = Vec::new();
     for (what, method, path, body) in [
         (
@@ -449,6 +450,12 @@ async fn xml_body_trailer_is_501() {
             format!("/{bucket}?publicAccessBlock"),
             public_access_block,
         ),
+        (
+            "PutBucketCors",
+            Method::PUT,
+            format!("/{bucket}?cors"),
+            cors,
+        ),
     ] {
         let resp = t
             .raw()
@@ -480,6 +487,11 @@ async fn xml_body_trailer_is_501() {
         .request(Method::GET, &format!("/{bucket}?publicAccessBlock"))
         .send()
         .await;
+    let stored_cors = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}?cors"))
+        .send()
+        .await;
     t.destroy_bucket(&bucket).await;
 
     for (what, resp) in results {
@@ -505,6 +517,12 @@ async fn xml_body_trailer_is_501() {
             .contains("<BlockPublicPolicy>true</BlockPublicPolicy>"),
         "public access block changed: {:?}",
         stored_block.body
+    );
+    assert_error(
+        &stored_cors,
+        StatusCode::NOT_FOUND,
+        "NoSuchCORSConfiguration",
+        "GetBucketCors",
     );
 }
 

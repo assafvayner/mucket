@@ -556,7 +556,10 @@ fn needs_body_digest(method: &Method, uri: &Uri, vh_bucket: Option<&str>) -> boo
     match *method {
         Method::PUT => {
             has_key("tagging")
-                || ((has_key("versioning") || has_key("policy") || has_key("publicAccessBlock"))
+                || ((has_key("versioning")
+                    || has_key("policy")
+                    || has_key("publicAccessBlock")
+                    || has_key("cors"))
                     && is_bucket_path(uri, vh_bucket))
         }
         Method::POST => has_key("delete"),
@@ -928,6 +931,9 @@ mod tests {
             &uri("/b?publicAccessBlock"),
             None
         ));
+        assert!(needs_body_digest(&Method::PUT, &uri("/b?cors"), None));
+        assert!(!needs_body_digest(&Method::GET, &uri("/b?cors"), None));
+        assert!(!needs_body_digest(&Method::DELETE, &uri("/b?cors"), None));
     }
 
     #[test]
@@ -952,6 +958,11 @@ mod tests {
         assert!(!put("/b/k?publicAccessBlock", None));
         assert!(put("/?publicAccessBlock", Some("b")));
         assert!(!put("/k?publicAccessBlock", Some("b")));
+        assert!(put("/b?cors", None));
+        assert!(put("/b/?cors", None));
+        assert!(!put("/b/k?cors", None));
+        assert!(put("/?cors", Some("b")));
+        assert!(!put("/k?cors", Some("b")));
         assert!(put("/b/k?tagging", None));
         assert!(put("/k?tagging", Some("b")));
     }

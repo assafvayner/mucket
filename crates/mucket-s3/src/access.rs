@@ -430,7 +430,7 @@ pub(crate) fn body_cap(op: &str) -> Option<u64> {
         "PutBucketPolicy" => Some(20_480),
         "PutPublicAccessBlock" | "PutBucketVersioning" | "CreateBucket" => Some(4_096),
         "PutObjectTagging" => Some(16_384),
-        "PutBucketTagging" => Some(65_536),
+        "PutBucketTagging" | "PutBucketCors" => Some(65_536),
         "DeleteObjects" => Some(DELETE_OBJECTS_CAP),
         _ => None,
     }
@@ -1403,6 +1403,7 @@ mod tests {
         const DECODED: &str = "x-amz-decoded-content-length";
         assert_eq!(body_cap("PutBucketPolicy"), Some(20_480));
         assert_eq!(body_cap("PutBucketTagging"), Some(65_536));
+        assert_eq!(body_cap("PutBucketCors"), Some(65_536));
         assert_eq!(body_cap("PutPublicAccessBlock"), Some(4_096));
         assert_eq!(body_cap("PutObjectTagging"), Some(16_384));
         assert_eq!(body_cap("DeleteObjects"), Some(8 * 1024 * 1024));

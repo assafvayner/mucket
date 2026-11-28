@@ -66,6 +66,7 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     },
     tagged("CreateMultipartUpload"),
     row("DeleteBucket", Scope::Bucket, &["s3:DeleteBucket"]),
+    row("DeleteBucketCors", Scope::Bucket, &["s3:PutBucketCORS"]),
     row(
         "DeleteBucketPolicy",
         Scope::Bucket,
@@ -95,6 +96,7 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         Scope::Bucket,
         &["s3:PutBucketPublicAccessBlock"],
     ),
+    row("GetBucketCors", Scope::Bucket, &["s3:GetBucketCORS"]),
     row(
         "GetBucketLocation",
         Scope::Bucket,
@@ -147,6 +149,7 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     row("ListObjects", Scope::Bucket, &["s3:ListBucket"]),
     row("ListObjectsV2", Scope::Bucket, &["s3:ListBucket"]),
     row("ListParts", Scope::Object, &["s3:ListMultipartUploadParts"]),
+    row("PutBucketCors", Scope::Bucket, &["s3:PutBucketCORS"]),
     row("PutBucketPolicy", Scope::Bucket, &["s3:PutBucketPolicy"]),
     row("PutBucketTagging", Scope::Bucket, &["s3:PutBucketTagging"]),
     row(
@@ -400,6 +403,7 @@ mod tests {
             ("CreateBucket", Bucket, &["s3:CreateBucket"], &[]),
             ("CreateMultipartUpload", Object, PUT, &[]),
             ("DeleteBucket", Bucket, &["s3:DeleteBucket"], &[]),
+            ("DeleteBucketCors", Bucket, &["s3:PutBucketCORS"], &[]),
             (
                 "DeleteBucketPolicy",
                 Bucket,
@@ -426,6 +430,7 @@ mod tests {
                 &["s3:PutBucketPublicAccessBlock"],
                 &[],
             ),
+            ("GetBucketCors", Bucket, &["s3:GetBucketCORS"], &[]),
             ("GetBucketLocation", Bucket, &["s3:GetBucketLocation"], &[]),
             ("GetBucketPolicy", Bucket, &["s3:GetBucketPolicy"], &[]),
             (
@@ -478,6 +483,7 @@ mod tests {
             ("ListObjects", Bucket, &["s3:ListBucket"], &[]),
             ("ListObjectsV2", Bucket, &["s3:ListBucket"], &[]),
             ("ListParts", Object, &["s3:ListMultipartUploadParts"], &[]),
+            ("PutBucketCors", Bucket, &["s3:PutBucketCORS"], &[]),
             ("PutBucketPolicy", Bucket, &["s3:PutBucketPolicy"], &[]),
             ("PutBucketTagging", Bucket, &["s3:PutBucketTagging"], &[]),
             (

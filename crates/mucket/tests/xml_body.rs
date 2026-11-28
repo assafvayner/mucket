@@ -206,7 +206,13 @@ async fn decoded_length_header_does_not_lift_the_cap() {
 #[tokio::test(flavor = "multi_thread")]
 async fn object_put_with_bucket_level_query_is_not_capped() {
     let (addr, _dir) = start().await;
-    for query in ["delete", "versioning", "policy", "publicAccessBlock"] {
+    for query in [
+        "delete",
+        "versioning",
+        "policy",
+        "publicAccessBlock",
+        "cors",
+    ] {
         let path = format!("/{BUCKET}/k?{query}");
         let headers = signed_headers(addr, "PUT", &path, &[], None);
         let mut stream = TcpStream::connect(addr).await.unwrap();
