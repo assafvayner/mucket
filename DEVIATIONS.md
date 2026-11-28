@@ -81,4 +81,4 @@ CreateBucketMetadataConfiguration, CreateBucketMetadataTableConfiguration, Creat
 
 - Suite: ceph/s3-tests at `5b39871`, `test_s3.py` and `test_headers.py`, AWS-compatible markers
 - Expected failures: 233
-- By reason: acl 86, bug 6, deviation 47, multi-account 9, not-implemented 44, rgw-specific 41
+- By reason: acl 86, bug 21, deviation 47, multi-account 9, not-implemented 44, rgw-specific 26

@@ -19,7 +19,7 @@
 # volume is named s3-tests-<8 hex>-* and removed on exit; nothing else is touched.
 # Output: dist/s3-tests/<UTC>/ with junit.xml, pytest.log, pip-freeze.txt, server.log,
 # s3tests.conf, summary.txt. The last line is `PASS: …` (exit 0), `FAIL: …` (exit 1) or
-# `INCOMPLETE: …` (exit 2).
+# `INCOMPLETE: …` (exit 2, also when the deadline cuts the fetch or the runner container).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,6 +51,19 @@ finish() { RESULT="$1"; RESULT_CODE="$2"; exit "$2"; }
 fail() { finish "FAIL: $*" 1; }
 
 remaining_s() { echo $((DEADLINE_S - $(date +%s))); }
+
+tests_run() { { grep -o '<testcase ' "${OUT}/junit.xml" 2>/dev/null || true; } | wc -l; }
+
+incomplete() { finish "INCOMPLETE: time box of ${MAX_MINUTES} minutes reached after $(tests_run) tests" 2; }
+
+# budget_s : seconds left before the deadline; ends the run INCOMPLETE when none are left, so a
+# `timeout` never gets 0 (which would mean no limit).
+budget_s() {
+    local r
+    r="$(remaining_s)"
+    ((r > 0)) || incomplete
+    BUDGET="${r}"
+}
 
 cleanup() {
     local status=$?
@@ -87,8 +100,13 @@ docker image inspect "${TAG}" >/dev/null 2>&1 || fail "image ${TAG} not found (r
 
 log "fetching ceph/s3-tests ${S3TESTS_REF}"
 git init --quiet "${OUT}/s3-tests"
-timeout "$(remaining_s)" git -C "${OUT}/s3-tests" fetch --quiet --depth 1 https://github.com/ceph/s3-tests "${S3TESTS_REF}" \
-    || fail "git fetch of ceph/s3-tests ${S3TESTS_REF}"
+budget_s
+set +e
+timeout "${BUDGET}" git -C "${OUT}/s3-tests" fetch --quiet --depth 1 https://github.com/ceph/s3-tests "${S3TESTS_REF}"
+fetch_status=$?
+set -e
+((fetch_status != 124)) || incomplete
+((fetch_status == 0)) || fail "git fetch of ceph/s3-tests ${S3TESTS_REF} (exit ${fetch_status})"
 git -C "${OUT}/s3-tests" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
 [[ "$(git -C "${OUT}/s3-tests" rev-parse HEAD)" == "${S3TESTS_REF}" ]] || fail "checkout is not ${S3TESTS_REF}"
 
@@ -167,7 +185,7 @@ docker run --detach --name "${SERVER}" --network "${NETWORK}" --network-alias mu
     "${TAG}" >/dev/null
 log "started ${SERVER} from ${TAG}"
 for _ in $(seq 1 60); do
-    (($(remaining_s) > 0)) || finish "INCOMPLETE: time box of ${MAX_MINUTES} minutes reached after 0 tests" 2
+    (($(remaining_s) > 0)) || incomplete
     status="$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "${SERVER}")"
     case "${status}" in
         "running healthy") break ;;
@@ -182,8 +200,9 @@ COMPARE_FLAGS=""
 [[ "${UPDATE}" == 1 ]] && COMPARE_FLAGS="--update"
 CONTAINERS+=("${RUNNER}")
 log "running s3-tests in ${RUNNER} (${RUNNER_IMAGE})"
+budget_s
 set +e
-timeout --signal=KILL "$(remaining_s)" docker run --name "${RUNNER}" --network "${NETWORK}" \
+timeout --signal=KILL "${BUDGET}" docker run --name "${RUNNER}" --network "${NETWORK}" \
     --user "$(id -u):$(id -g)" --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
     --env S3TEST_CONF=/out/s3tests.conf --env AWS_DEFAULT_REGION=us-east-1 \
     --env DEADLINE_S="${DEADLINE_S}" --env MARKERS="${MARKERS}" --env COMPARE_FLAGS="${COMPARE_FLAGS}" \
@@ -211,13 +230,15 @@ timeout --signal=KILL "$(remaining_s)" docker run --name "${RUNNER}" --network "
     ' >"${OUT}/runner.log" 2>&1
 runner_status=$?
 set -e
+if [[ "${runner_status}" == 124 || "${runner_status}" == 137 ]]; then
+    incomplete
+fi
 [[ "${runner_status}" == 0 ]] || { tail -n 20 "${OUT}/runner.log" >&2; fail "runner container exited ${runner_status} (see ${OUT}/runner.log)"; }
 
 cat "${OUT}/compare.txt" >"${OUT}/summary.txt" 2>/dev/null || true
-tests_run() { { grep -o '<testcase ' "${OUT}/junit.xml" 2>/dev/null || true; } | wc -l; }
 pytest_exit="$(cat "${OUT}/pytest.exit")"
 if [[ "${pytest_exit}" == 124 && ! -f "${OUT}/compare.exit" ]]; then
-    finish "INCOMPLETE: time box of ${MAX_MINUTES} minutes reached after $(tests_run) tests" 2
+    incomplete
 fi
 [[ -f "${OUT}/compare.exit" ]] || fail "pytest exited ${pytest_exit} without writing junit.xml (see ${OUT}/pytest.log)"
 cat "${OUT}/compare.txt"
@@ -231,9 +252,9 @@ counts="$(grep '^counts:' "${OUT}/compare.txt" | tail -n 1)"
 count() { sed -n "s/.* $1=\([0-9]*\).*/\1/p" <<<"${counts}"; }
 listed() { sed -n "s/^$1: \([0-9]*\)$/\1/p" "${OUT}/compare.txt" | tail -n 1; }
 if [[ "${pytest_exit}" == 124 ]]; then
-    finish "INCOMPLETE: time box of ${MAX_MINUTES} minutes reached after $(tests_run) tests" 2
+    incomplete
 fi
 case "${compare_exit}" in
     0) finish "PASS: s3-tests ${S3TESTS_REF:0:7}: $(count passed) passed, $(count expected_failed) failed as expected, $(count skipped) skipped" 0 ;;
-    *) fail "$(listed 'unexpected failures') unexpected failures, $(listed 'unexpected passes') unexpected passes" ;;
+    *) fail "$(listed 'unexpected failures') unexpected failures, $(listed 'unexpected passes') unexpected passes, $(listed 'not run') not run" ;;
 esac

@@ -150,3 +150,99 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 **Test expected:** `200`.
 
 **AWS documents:** "The date can be specified using either the HTTP `Date` or the `x-amz-date` header. If both headers are present, `x-amz-date` takes precedence" (Signature Version 4, *Authenticating Requests: Using the Authorization Header*).
+
+## s3-tests: checksum-header-invalid-value
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_object_checksum_sha256` and `::test_object_checksum_crc64nvme`. Suspected defect, recorded, not fixed.
+
+**Request:** `PutObject` with `x-amz-sdk-checksum-algorithm` SHA256 (CRC64NVME) and `x-amz-checksum-sha256: bad` (`x-amz-checksum-crc64nvme: bad`), a value that is not a base64 digest of the right length.
+
+**Mucket answered:** `400 InvalidRequest` "Value for x-amz-checksum-sha256 header is invalid."
+
+**Test expected:** `400 BadDigest`.
+
+**AWS documents:** nothing for a malformed (as opposed to mismatching) checksum value; Mucket's code is this project's unverified choice. The tests are not marked `fails_on_aws`.
+
+## s3-tests: complete-missing-part-checksum
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_multipart_checksum_sha256` and `::test_get_multipart_checksum_object_attributes`. Suspected defect, recorded, not fixed.
+
+**Request:** an upload created with `x-amz-checksum-algorithm: SHA256` (COMPOSITE), parts uploaded with their SHA256, then `CompleteMultipartUpload` whose `<Part>` entries carry no `ChecksumSHA256` (in the first test also with an object-level `x-amz-checksum-sha256: bad`).
+
+**Mucket answered:** `400 InvalidRequest` "The upload was created using a sha256 checksum. The complete request must include the checksum for each part. It was missing for part 1 in the request."
+
+**Test expected:** `400 BadDigest` for the wrong object checksum; `200` (the checksums the parts were uploaded with are used) when none is given.
+
+**AWS documents:** nothing that settles it; `InvalidRequest` for a missing part checksum is this project's unverified choice (`cases.toml`, `complete_part_checksum_claims`). The tests are not marked `fails_on_aws`.
+
+## s3-tests: copy-source-range-past-end
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_multipart_copy_invalid_range`. Suspected defect, recorded, not fixed.
+
+**Request:** `UploadPartCopy` with `x-amz-copy-source-range: bytes=0-21` from a 5-byte source.
+
+**Mucket answered:** `400 InvalidArgument`.
+
+**Test expected:** `400` or `416` with `InvalidRange`.
+
+**AWS documents:** nothing for a range past the end of the source; `InvalidArgument` is this project's unverified choice (`cases.toml`, `upload_part_copy_bad_ranges`, which notes that s3-tests expects `InvalidRange`). The test is not marked `fails_on_aws`.
+
+## s3-tests: get-part-checksum-type
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_multipart_use_cksum_helper_crc32`, `::test_multipart_use_cksum_helper_crc32c` and `::test_multipart_use_cksum_helper_crc64nvme`. Suspected defect, recorded, not fixed.
+
+**Request:** a `FULL_OBJECT` CRC32 (CRC32C, CRC64NVME) multipart upload, completed; then `GetObject` with `partNumber=1`.
+
+**Mucket answered:** `200` without `x-amz-checksum-type` and without a checksum header (also with `x-amz-checksum-mode: ENABLED`).
+
+**Test expected:** `x-amz-checksum-type: FULL_OBJECT` and the part's own checksum. Complete, HeadObject and GetObjectAttributes in the same test pass.
+
+**AWS documents:** nothing about checksums of a part read; "none for a full-object upload" is this project's unverified choice (`cases.toml`, `part_number_checksum_mode`). The tests are not marked `fails_on_aws`.
+
+## s3-tests: key-with-control-character
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_object_read_unreadable`. Suspected defect, recorded, not fixed.
+
+**Request:** `GetObject` of the key `'\xae\x8a-'` (botocore sends it UTF-8 percent-encoded: `%C2%AE%C2%8A-`, the second character being the C1 control U+008A) in an empty bucket.
+
+**Mucket answered:** `404 NoSuchKey`.
+
+**Test expected:** `400` with the message "Couldn't parse the specified URI." (S3's `InvalidURI`).
+
+**AWS documents:** the object key naming guide lists control characters among the characters that "might require special handling"; it does not say they are refused. The test is not marked `fails_on_aws`. Unverified either way.
+
+## s3-tests: policy-status-without-policy
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_get_bucket_policy_status`, `::test_get_publicpolicy_acl_bucket_policy_status` and `::test_get_nonpublicpolicy_acl_bucket_policy_status`. Suspected defect, recorded, not fixed.
+
+**Request:** `GetBucketPolicyStatus` on a new bucket that has no bucket policy.
+
+**Mucket answered:** `404 NoSuchBucketPolicy`.
+
+**Test expected:** `200` with `<PolicyStatus><IsPublic>false</IsPublic></PolicyStatus>`.
+
+**AWS documents:** nothing about a bucket without a policy; `NoSuchBucketPolicy` is this project's unverified choice (`cases.toml`, `bucket_policy_status`). The tests are not marked `fails_on_aws`.
+
+## s3-tests: presigned-negative-expires
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_object_raw_put_authenticated_expired`. Suspected defect, recorded, not fixed.
+
+**Request:** a presigned `PUT` URL generated with `ExpiresIn=-1000` (`X-Amz-Expires=-1000`).
+
+**Mucket answered:** `400 AuthorizationQueryParametersError`.
+
+**Test expected:** `403` (the request has expired).
+
+**AWS documents:** `X-Amz-Expires` ranges from 1 to 604800 seconds; the status for a negative value is not documented. The test is not marked `fails_on_aws`. Unverified.
+
+## s3-tests: suspended-put-version-id-null
+
+**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_versioning_bucket_atomic_upload_return_version_id` (line 12409) and `::test_versioning_bucket_multipart_upload_return_version_id` (line 12450). Suspected defect, recorded, not fixed. The never-versioned assertions of both tests pass; only the Suspended ones fail.
+
+**Request:** `PutObject` (and `CompleteMultipartUpload`) in a bucket whose versioning is `Suspended`.
+
+**Mucket answered:** `200` with `x-amz-version-id: null`.
+
+**Test expected:** no `x-amz-version-id` header.
+
+**AWS documents:** in a Suspended bucket a PUT stores the object with version ID `null` (*Adding objects to versioning-suspended buckets*); whether the response carries `x-amz-version-id: null` is not stated. Returning it is this project's unverified choice (`cases.toml`, `put_returns_version_ids_per_state`). The tests are not marked `fails_on_aws`.

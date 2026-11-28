@@ -21,7 +21,7 @@ A secondary conformance signal: the Rust conformance suite in `conformance/` is 
 - `sigv2`: the test uses Signature Version 2.
 - `not-implemented:<feature>`: the test fails on a `501` of a feature Mucket does not implement (`object-lock`, `ownership-controls`, `other`, …).
 - `deviation:<id>`: the failure is a deviation listed in `DEVIATIONS.md`.
-- `rgw-specific`: the test asserts RGW's own answer where AWS documents or the conformance suite pins another (an empty bucket's `GetBucketPolicyStatus`, `GetBucketEncryption` on a bucket that has SSE-S3 by default, `InvalidPart` for a part number past the last, `DisplayName` in owners, …).
+- `rgw-specific`: the test asserts RGW's own answer where an AWS page or an observation recorded in the plans' AWS research says otherwise (`GetBucketEncryption` on a bucket that has SSE-S3 by default, `416 InvalidPartNumber` for a part number past the last, no `DisplayName` in owners, a `LocationConstraint` of `null` for `us-east-1`, …), or tests what the suite itself marks `fails_on_rgw` as a harness limit (removing `Authorization` or `Content-Length` before signing). An expectation that is only this project's unverified choice is a `bug:`, not `rgw-specific`.
 - `bug:<anchor>`: a suspected Mucket defect, with an entry `## s3-tests: <anchor>` in `docs/notes.md` (test, request, Mucket's answer, the test's expectation, what AWS documents).
 
 `cargo test -p conformance --test coverage s3_tests_expected_failures_file_is_well_formed` checks the list's form on every push: the header against the script, the tags, the sort order, each `deviation:` id against `DEVIATIONS.md` and each `bug:` anchor against `docs/notes.md`. `DEVIATIONS.md` ends with a section counting the list by tag family.
