@@ -1726,3 +1726,109 @@ async fn sigkill_during_iam_churn_leaves_consistent_tables() {
     let names: Vec<&str> = listed.users().iter().map(|u| u.user_name()).collect();
     assert_eq!(names, ["stable"]);
 }
+
+/// `(Initiator ID, Initiator DisplayName, Owner ID)` of `upload` as ListParts reports it to root.
+async fn listed_initiator(
+    root: &Clients,
+    key: &str,
+    upload: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let parts = root
+        .s3
+        .list_parts()
+        .bucket(BUCKET)
+        .key(key)
+        .upload_id(upload)
+        .send()
+        .await
+        .unwrap();
+    let initiator = parts.initiator().unwrap();
+    (
+        initiator.id().map(str::to_owned),
+        initiator.display_name().map(str::to_owned),
+        parts.owner().and_then(|o| o.id()).map(str::to_owned),
+    )
+}
+
+async fn create_upload(s3: &aws_sdk_s3::Client, key: &str) -> String {
+    s3.create_multipart_upload()
+        .bucket(BUCKET)
+        .key(key)
+        .send()
+        .await
+        .unwrap()
+        .upload_id()
+        .unwrap()
+        .to_owned()
+}
+
+/// A multipart upload's Initiator is rendered from the current account id: a user's and a
+/// session's uploads acknowledged before a SIGKILL report ARNs of the new account after a restart
+/// under another `MUCKET_ACCOUNT_ID`, and a root upload still reports the owner.
+#[tokio::test]
+async fn upload_initiators_follow_account_id_change() {
+    const OLD: &str = "111122223333";
+    const NEW: &str = "444455556666";
+    let tmp = tempfile::tempdir().unwrap();
+    let mut settings = Settings::new(tmp.path().join("data"));
+    settings.account_id = OLD;
+    let first = settings.start(tmp.path(), "first").await;
+    let root = settings.root(&first);
+    create_bucket(&root, BUCKET, &[]).await;
+    let put = allow("s3:PutObject", "iamb/*");
+    let (key, secret) = user_with_key(
+        &root,
+        "alice",
+        &format!(
+            r#"{put},{{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"{}"}}"#,
+            settings.role_arn("r")
+        ),
+    )
+    .await;
+    role(&root, "r", &settings.user_arn("alice"), &put).await;
+    let alice = clients(first.addr, &key, &secret, None);
+    let session = assume(&alice, &settings.role_arn("r"), "s1", None).await;
+    let by_session = clients(
+        first.addr,
+        &session.access_key,
+        &session.secret_key,
+        Some(&session.token),
+    );
+    let user_upload = create_upload(&alice.s3, "u").await;
+    let session_upload = create_upload(&by_session.s3, "s").await;
+    let root_upload = create_upload(&root.s3, "r").await;
+    assert_eq!(
+        listed_initiator(&root, "u", &user_upload)
+            .await
+            .0
+            .as_deref(),
+        Some("arn:aws:iam::111122223333:user/alice")
+    );
+
+    settings.account_id = NEW;
+    let second = restart(&settings, first, Signal::SIGKILL, tmp.path(), "second").await;
+    let root = settings.root(&second);
+    let owner = mucket_iam::owner_id(NEW);
+    assert_eq!(
+        listed_initiator(&root, "u", &user_upload).await,
+        (
+            Some("arn:aws:iam::444455556666:user/alice".to_owned()),
+            None,
+            Some(owner.clone())
+        )
+    );
+    assert_eq!(
+        listed_initiator(&root, "s", &session_upload).await,
+        (
+            Some("arn:aws:sts::444455556666:assumed-role/r/s1".to_owned()),
+            None,
+            Some(owner.clone())
+        )
+    );
+    assert_eq!(
+        listed_initiator(&root, "r", &root_upload).await,
+        (Some(owner.clone()), Some("mucket".to_owned()), Some(owner))
+    );
+    drop(root);
+    stop(second, Signal::SIGTERM).await;
+}

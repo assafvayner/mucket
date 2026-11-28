@@ -4,17 +4,17 @@
 
 ## Verification status
 
-- Conformance cases: 462
+- Conformance cases: 463
 - Verified against AWS S3: 0
-- Not yet verified: 462
+- Not yet verified: 463
 - Expectation from a cited source (`# source:`): 176
-- Expectation chosen while planning (`# unverified:`): 162
+- Expectation chosen while planning (`# unverified:`): 163
 - No annotation: 124
 
 ## Behaviour that differs from AWS S3
 
 - `anonymous-streaming-upload-unsupported`: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload (2 cases)
-- `bucket-encryption-sse-s3-only`: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256 or an EncryptionType other than SSE-C; AWS applies them (2 cases)
+- `bucket-encryption-sse-s3-only`: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256, an EncryptionType other than SSE-C, or a BlockedEncryptionTypes without an EncryptionType; AWS applies them (2 cases)
 - `bucket-policy-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-confirm-remove-self-bucket-access on PutBucketPolicy; AWS applies it (1 case)
 - `checksum-extra-algorithms`: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified (5 cases)
 - `complete-if-none-match-after-delete`: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted (2 cases)

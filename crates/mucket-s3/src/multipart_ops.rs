@@ -52,7 +52,7 @@ pub(crate) async fn create_multipart_upload(
     s3: &MucketS3,
     req: S3Request<CreateMultipartUploadInput>,
 ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
-    let initiator = initiator_id(s3, authz(&req)?.caller());
+    let initiator = initiator_tag(authz(&req)?.caller());
     let mut input = req.input;
     check_create_multipart_upload(&input)?;
     website_redirect(input.website_redirect_location.as_deref())?;
@@ -98,22 +98,40 @@ pub(crate) async fn create_multipart_upload(
     }))
 }
 
-/// The `Initiator` ID recorded for an upload `caller` creates: the account's canonical id for
-/// root and anonymous callers, else the caller's ARN.
-fn initiator_id(s3: &MucketS3, caller: &Caller) -> String {
-    caller
-        .arn(&s3.account_id)
-        .filter(|_| *caller != Caller::Root)
-        .unwrap_or_else(|| s3.owner_id.clone())
+const ROOT_INITIATOR: &str = "root";
+const ANONYMOUS_INITIATOR: &str = "anonymous";
+
+/// The stored, account-free form of the principal that creates an upload; `reported_initiator`
+/// renders it with the account id of the running server.
+fn initiator_tag(caller: &Caller) -> String {
+    match caller {
+        Caller::Root => ROOT_INITIATOR.to_owned(),
+        Caller::Anonymous => ANONYMOUS_INITIATOR.to_owned(),
+        Caller::User { name, .. } => format!("user/{name}"),
+        Caller::Role { role, session, .. } => format!("assumed-role/{role}/{session}"),
+    }
 }
 
-/// The account reports as the bucket owner does; an IAM principal has no display name.
-fn reported_initiator(s3: &MucketS3, id: String) -> Initiator {
-    let display_name = (id == s3.owner_id).then(|| OWNER_DISPLAY_NAME.to_owned());
-    Initiator {
+/// Root and anonymous uploads report the account as the bucket owner does; an IAM principal its
+/// ARN, without a display name. A tag of no known form is an `InternalError`.
+fn reported_initiator(s3: &MucketS3, tag: &str) -> S3Result<Initiator> {
+    let (id, display_name) = match tag {
+        ROOT_INITIATOR | ANONYMOUS_INITIATOR => {
+            (s3.owner_id.clone(), Some(OWNER_DISPLAY_NAME.to_owned()))
+        }
+        _ if tag.starts_with("user/") => (format!("arn:aws:iam::{}:{tag}", s3.account_id), None),
+        _ if tag.starts_with("assumed-role/") => {
+            (format!("arn:aws:sts::{}:{tag}", s3.account_id), None)
+        }
+        _ => {
+            tracing::error!(initiator = tag, "stored upload initiator has no known form");
+            return Err(s3_error!(InternalError));
+        }
+    };
+    Ok(Initiator {
         id: Some(id),
         display_name,
-    }
+    })
 }
 
 pub(crate) fn valid_part_number(n: i32) -> S3Result<u32> {
@@ -279,7 +297,7 @@ pub(crate) async fn list_parts(
             .checksum
             .as_ref()
             .map(|(_, kind)| ChecksumType::from_static(kind.as_str())),
-        initiator: Some(reported_initiator(s3, upload.initiator.clone())),
+        initiator: Some(reported_initiator(s3, &upload.initiator)?),
         owner: Some(owner),
         storage_class: Some(reported_storage_class(upload.meta.storage_class.as_deref())),
         parts: Some(
@@ -292,9 +310,9 @@ pub(crate) async fn list_parts(
     }))
 }
 
-fn listed_upload(s3: &MucketS3, upload: Upload, encode: bool) -> MultipartUpload {
+fn listed_upload(s3: &MucketS3, upload: Upload, encode: bool) -> S3Result<MultipartUpload> {
     let owner = bucket_owner(s3);
-    MultipartUpload {
+    Ok(MultipartUpload {
         checksum_algorithm: upload
             .checksum
             .as_ref()
@@ -304,7 +322,7 @@ fn listed_upload(s3: &MucketS3, upload: Upload, encode: bool) -> MultipartUpload
             .as_ref()
             .map(|(_, kind)| ChecksumType::from(kind.as_str().to_owned())),
         initiated: Some(whole_seconds(upload.initiated)),
-        initiator: Some(reported_initiator(s3, upload.initiator)),
+        initiator: Some(reported_initiator(s3, &upload.initiator)?),
         key: Some(if encode {
             url_encode(&upload.key)
         } else {
@@ -313,7 +331,7 @@ fn listed_upload(s3: &MucketS3, upload: Upload, encode: bool) -> MultipartUpload
         owner: Some(owner),
         storage_class: Some(reported_storage_class(upload.meta.storage_class.as_deref())),
         upload_id: Some(upload.upload_id),
-    }
+    })
 }
 
 pub(crate) async fn list_multipart_uploads(
@@ -363,7 +381,7 @@ pub(crate) async fn list_multipart_uploads(
             page.uploads
                 .into_iter()
                 .map(|u| listed_upload(s3, u, encode))
-                .collect(),
+                .collect::<S3Result<_>>()?,
         ),
         common_prefixes: Some(
             page.common_prefixes
@@ -835,6 +853,72 @@ mod tests {
     use crate::checksum::Hasher;
 
     const BODIES: [&[u8]; 2] = [b"hello", b" world"];
+
+    #[tokio::test]
+    async fn initiators_are_stored_account_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            mucket_store::Store::open(dir.path(), mucket_store::StoreOptions::default()).unwrap();
+        let s3 = |account: &str| {
+            MucketS3::new(
+                store.clone(),
+                crate::S3Settings {
+                    region: "us-east-1".to_owned(),
+                    account_id: account.to_owned(),
+                    default_public_access_block: true,
+                },
+            )
+        };
+        let user = Caller::User {
+            name: "alice".to_owned(),
+            unique_id: "AIDA".to_owned(),
+            policies: Vec::new(),
+            temporary: false,
+        };
+        let role = Caller::Role {
+            role: "r".to_owned(),
+            role_unique_id: "AROA".to_owned(),
+            session: "s".to_owned(),
+            policies: Vec::new(),
+            session_policy: None,
+        };
+        let tags: Vec<String> = [Caller::Root, Caller::Anonymous, user, role]
+            .iter()
+            .map(initiator_tag)
+            .collect();
+        assert_eq!(
+            tags,
+            ["root", "anonymous", "user/alice", "assumed-role/r/s"]
+        );
+        for account in ["111122223333", "444455556666"] {
+            let s3 = s3(account);
+            let owner = Initiator {
+                id: Some(s3.owner_id.clone()),
+                display_name: Some(OWNER_DISPLAY_NAME.to_owned()),
+            };
+            let reported: Vec<Initiator> = tags
+                .iter()
+                .map(|tag| reported_initiator(&s3, tag).unwrap())
+                .collect();
+            assert_eq!(
+                reported,
+                [
+                    owner.clone(),
+                    owner,
+                    Initiator {
+                        id: Some(format!("arn:aws:iam::{account}:user/alice")),
+                        display_name: None,
+                    },
+                    Initiator {
+                        id: Some(format!("arn:aws:sts::{account}:assumed-role/r/s")),
+                        display_name: None,
+                    },
+                ]
+            );
+            let err = reported_initiator(&s3, "arn:aws:iam::1:user/x").unwrap_err();
+            assert_eq!(err.code(), &s3s::S3ErrorCode::InternalError);
+        }
+    }
 
     fn digest(algo: Algo, bytes: &[u8]) -> String {
         let mut hasher = Hasher::new(algo);

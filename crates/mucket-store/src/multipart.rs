@@ -25,8 +25,8 @@ pub struct Upload {
     pub initiated: SystemTime,
     pub meta: ObjectMeta,
     pub checksum: Option<(String, ChecksumKind)>,
-    /// The `Initiator` ID: the canonical id of the account or the ARN of the IAM principal that
-    /// created the upload.
+    /// The principal that created the upload, account-free (`root`, `anonymous`, `user/<name>`,
+    /// `assumed-role/<role>/<session>`); rendered with the current account id when reported.
     pub initiator: String,
 }
 

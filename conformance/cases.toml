@@ -2252,17 +2252,22 @@ verified = false
 [put_bucket_encryption_applies_kms]
 ops = ["PutBucketEncryption", "GetBucketEncryption"]
 verified = false
-deviation = "bucket-encryption-sse-s3-only: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256 or an EncryptionType other than SSE-C; AWS applies them"
+deviation = "bucket-encryption-sse-s3-only: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256, an EncryptionType other than SSE-C, or a BlockedEncryptionTypes without an EncryptionType; AWS applies them"
 
-# unverified: an SSEAlgorithm other than AES256 (aws:kms, aws:kms:dsse, aws:fsx, aws:backup, unknown values) and an EncryptionType other than SSE-C answer 501 NotImplemented and store nothing
+# unverified: an SSEAlgorithm other than AES256 (aws:kms, aws:kms:dsse, aws:fsx, aws:backup, unknown values), an EncryptionType other than SSE-C and an empty BlockedEncryptionTypes answer 501 NotImplemented and store nothing
 [put_bucket_encryption_kms_current_behavior]
 ops = ["PutBucketEncryption", "GetBucketEncryption"]
 verified = false
-deviation = "bucket-encryption-sse-s3-only: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256 or an EncryptionType other than SSE-C; AWS applies them"
+deviation = "bucket-encryption-sse-s3-only: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256, an EncryptionType other than SSE-C, or a BlockedEncryptionTypes without an EncryptionType; AWS applies them"
 
 # source: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html
 [bucket_encryption_needs_permission]
 ops = ["GetBucketEncryption", "PutBucketEncryption", "DeleteBucketEncryption"]
+verified = false
+
+# unverified: a rule with only BucketKeyEnabled, and one with only BlockedEncryptionTypes SSE-C, are accepted and read back as the SSE-S3 rule (plan Put table, last row)
+[put_bucket_encryption_partial_rules]
+ops = ["PutBucketEncryption", "GetBucketEncryption"]
 verified = false
 
 # unverified: BucketKeyEnabled does not change object responses for SSE-S3

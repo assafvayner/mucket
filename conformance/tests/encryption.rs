@@ -235,6 +235,10 @@ async fn put_bucket_encryption_kms_current_behavior() {
             "<Rule><BlockedEncryptionTypes><EncryptionType>NONE</EncryptionType></BlockedEncryptionTypes></Rule>"
                 .to_owned(),
         ),
+        (
+            "empty BlockedEncryptionTypes",
+            "<Rule><BlockedEncryptionTypes/></Rule>".to_owned(),
+        ),
     ] {
         results.push((what, put_raw(&raw, &bucket, &encryption_xml(&rules)).await));
     }
@@ -311,6 +315,37 @@ async fn bucket_encryption_needs_permission() {
         "{:?}",
         allowed.body
     );
+}
+
+// unverified: a rule with only BucketKeyEnabled, and one with only BlockedEncryptionTypes SSE-C, are
+// accepted and read back as the SSE-S3 rule (plan Put table, last row)
+#[tokio::test]
+async fn put_bucket_encryption_partial_rules() {
+    let t = case("put_bucket_encryption_partial_rules").await;
+    let bucket = t.fresh_bucket().await;
+    let raw = t.raw();
+    let key_only = put_raw(
+        &raw,
+        &bucket,
+        &encryption_xml("<Rule><BucketKeyEnabled>false</BucketKeyEnabled></Rule>"),
+    )
+    .await;
+    let after_key_only = get_encryption(&t, &bucket).await;
+    let blocked = put_raw(
+        &raw,
+        &bucket,
+        &encryption_xml(
+            "<Rule><BlockedEncryptionTypes><EncryptionType>SSE-C</EncryptionType></BlockedEncryptionTypes><BucketKeyEnabled>true</BucketKeyEnabled></Rule>",
+        ),
+    )
+    .await;
+    let after_blocked = get_encryption(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(key_only.status, StatusCode::OK, "{:?}", key_only.body);
+    assert_eq!(summary(&after_key_only), sse_s3(false));
+    assert_eq!(blocked.status, StatusCode::OK, "{:?}", blocked.body);
+    assert_eq!(summary(&after_blocked), sse_s3(true));
 }
 
 // unverified: BucketKeyEnabled does not change object responses for SSE-S3
