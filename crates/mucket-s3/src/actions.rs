@@ -224,11 +224,10 @@ fn single_query<'a>(pairs: &'a [(String, String)], name: &str) -> S3Result<Optio
     Ok(first)
 }
 
-fn max_keys(value: &str) -> S3Result<String> {
-    let parsed = value
+fn max_keys(value: &str) -> S3Result<i32> {
+    value
         .parse::<i32>()
-        .map_err(|_| s3_error!(InvalidArgument, "invalid query: max-keys: {value}"))?;
-    Ok(parse_max_keys(Some(parsed))?.to_string())
+        .map_err(|_| s3_error!(InvalidArgument, "invalid query: max-keys: {value}"))
 }
 
 fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> S3Result<Option<&'a str>> {
@@ -250,7 +249,8 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> S3Result<Option<&'a 
 
 /// The S3 condition keys the request carries, each at most once. A value the operation itself
 /// would refuse (a repeated pair or header, an invalid `max-keys`) is refused here with the same
-/// error, before authorization, so that the evaluator only sees values the handler will use.
+/// error and in s3s's order, before authorization. `s3:max-keys` is the request's number, not the
+/// page size the handler clamps it to.
 pub(crate) fn condition_extras(
     op: &str,
     uri: &Uri,
@@ -259,14 +259,22 @@ pub(crate) fn condition_extras(
     let pairs = query_pairs(uri);
     let mut extras = Vec::new();
     if LIST_OPS.contains(&op) {
-        if let Some(prefix) = single_query(&pairs, "prefix")? {
+        let delimiter = single_query(&pairs, "delimiter")?;
+        let max_keys = single_query(&pairs, "max-keys")?
+            .map(max_keys)
+            .transpose()?;
+        let prefix = single_query(&pairs, "prefix")?;
+        if let Some(n) = max_keys {
+            parse_max_keys(Some(n))?;
+        }
+        if let Some(prefix) = prefix {
             extras.push((ConditionKey::S3Prefix, prefix.to_owned()));
         }
-        if let Some(delimiter) = single_query(&pairs, "delimiter")? {
+        if let Some(delimiter) = delimiter {
             extras.push((ConditionKey::S3Delimiter, delimiter.to_owned()));
         }
-        if let Some(value) = single_query(&pairs, "max-keys")? {
-            extras.push((ConditionKey::S3MaxKeys, max_keys(value)?));
+        if let Some(n) = max_keys {
+            extras.push((ConditionKey::S3MaxKeys, n.to_string()));
         }
     }
     if STORAGE_CLASS_OPS.contains(&op)
@@ -359,76 +367,110 @@ mod tests {
 
     #[test]
     fn rows_match_the_plan_table() {
-        let r = |op| rule(op).unwrap();
+        use Scope::{Bucket, Object, Service};
+        const OBJ_GET: &[&str] = &["s3:GetObject"];
+        const OBJ_GET_V: &[&str] = &["s3:GetObjectVersion"];
+        const PUT: &[&str] = &["s3:PutObject"];
+        let plan: &[(&str, Scope, &[&str], &[&str])] = &[
+            (
+                "AbortMultipartUpload",
+                Object,
+                &["s3:AbortMultipartUpload"],
+                &[],
+            ),
+            ("CompleteMultipartUpload", Object, PUT, &[]),
+            ("CopyObject", Object, PUT, &[]),
+            ("CreateBucket", Bucket, &["s3:CreateBucket"], &[]),
+            ("CreateMultipartUpload", Object, PUT, &[]),
+            ("DeleteBucket", Bucket, &["s3:DeleteBucket"], &[]),
+            ("DeleteBucketTagging", Bucket, &["s3:PutBucketTagging"], &[]),
+            (
+                "DeleteObject",
+                Object,
+                &["s3:DeleteObject"],
+                &["s3:DeleteObjectVersion"],
+            ),
+            (
+                "DeleteObjectTagging",
+                Object,
+                &["s3:DeleteObjectTagging"],
+                &["s3:DeleteObjectVersionTagging"],
+            ),
+            ("DeleteObjects", Bucket, &[], &[]),
+            ("GetBucketLocation", Bucket, &["s3:GetBucketLocation"], &[]),
+            ("GetBucketTagging", Bucket, &["s3:GetBucketTagging"], &[]),
+            (
+                "GetBucketVersioning",
+                Bucket,
+                &["s3:GetBucketVersioning"],
+                &[],
+            ),
+            ("GetObject", Object, OBJ_GET, OBJ_GET_V),
+            (
+                "GetObjectAttributes",
+                Object,
+                &["s3:GetObject", "s3:GetObjectAttributes"],
+                &["s3:GetObjectVersion", "s3:GetObjectVersionAttributes"],
+            ),
+            (
+                "GetObjectTagging",
+                Object,
+                &["s3:GetObjectTagging"],
+                &["s3:GetObjectVersionTagging"],
+            ),
+            ("HeadBucket", Bucket, &["s3:ListBucket"], &[]),
+            ("HeadObject", Object, OBJ_GET, OBJ_GET_V),
+            ("ListBuckets", Service, &["s3:ListAllMyBuckets"], &[]),
+            (
+                "ListMultipartUploads",
+                Bucket,
+                &["s3:ListBucketMultipartUploads"],
+                &[],
+            ),
+            (
+                "ListObjectVersions",
+                Bucket,
+                &["s3:ListBucketVersions"],
+                &[],
+            ),
+            ("ListObjects", Bucket, &["s3:ListBucket"], &[]),
+            ("ListObjectsV2", Bucket, &["s3:ListBucket"], &[]),
+            ("ListParts", Object, &["s3:ListMultipartUploadParts"], &[]),
+            ("PutBucketTagging", Bucket, &["s3:PutBucketTagging"], &[]),
+            (
+                "PutBucketVersioning",
+                Bucket,
+                &["s3:PutBucketVersioning"],
+                &[],
+            ),
+            ("PutObject", Object, PUT, &[]),
+            (
+                "PutObjectTagging",
+                Object,
+                &["s3:PutObjectTagging"],
+                &["s3:PutObjectVersionTagging"],
+            ),
+            ("UploadPart", Object, PUT, &[]),
+            ("UploadPartCopy", Object, PUT, &[]),
+        ];
+        let actual: Vec<(&str, Scope, &[&str], &[&str])> = ACTIONS
+            .iter()
+            .map(|r| (r.op, r.scope, r.plain, r.versioned))
+            .collect();
+        assert_eq!(actual, plan);
 
-        let head = r("HeadObject");
-        assert_eq!(head.scope, Scope::Object);
-        assert_eq!(head.plain, ["s3:GetObject"]);
-        assert_eq!(head.versioned, ["s3:GetObjectVersion"]);
-
-        assert_eq!(r("HeadBucket").scope, Scope::Bucket);
-        assert_eq!(r("HeadBucket").plain, ["s3:ListBucket"]);
-        assert_eq!(r("ListObjectVersions").plain, ["s3:ListBucketVersions"]);
-        assert_eq!(r("DeleteBucketTagging").plain, ["s3:PutBucketTagging"]);
-        for op in [
-            "UploadPart",
-            "CompleteMultipartUpload",
-            "CreateMultipartUpload",
-        ] {
-            assert_eq!(r(op).plain, ["s3:PutObject"], "{op}");
-        }
-        assert_eq!(r("ListParts").scope, Scope::Object);
-        assert_eq!(r("ListParts").plain, ["s3:ListMultipartUploadParts"]);
-        assert_eq!(r("ListMultipartUploads").scope, Scope::Bucket);
-        assert_eq!(
-            r("ListMultipartUploads").plain,
-            ["s3:ListBucketMultipartUploads"]
-        );
-
-        let attrs = r("GetObjectAttributes");
-        assert_eq!(attrs.plain, ["s3:GetObject", "s3:GetObjectAttributes"]);
-        assert_eq!(
-            attrs.versioned,
-            ["s3:GetObjectVersion", "s3:GetObjectVersionAttributes"]
-        );
-
-        assert_eq!(r("ListBuckets").scope, Scope::Service);
-        assert!(!r("ListBuckets").needs_bucket);
-        assert_eq!(r("CreateBucket").scope, Scope::Bucket);
-        assert!(!r("CreateBucket").needs_bucket);
         for row in ACTIONS {
             let exempt = matches!(row.op, "ListBuckets" | "CreateBucket");
             assert_eq!(row.needs_bucket, !exempt, "{}", row.op);
-        }
-
-        for row in ACTIONS {
             assert_eq!(row.deferred, row.op == "DeleteObjects", "{}", row.op);
+            let tagged = matches!(row.op, "PutObject" | "CopyObject" | "CreateMultipartUpload");
+            assert_eq!(
+                row.tagging,
+                tagged.then_some("s3:PutObjectTagging"),
+                "{}",
+                row.op
+            );
         }
-        assert!(r("DeleteObjects").plain.is_empty());
-
-        let tagged = ["PutObject", "CopyObject", "CreateMultipartUpload"];
-        for row in ACTIONS {
-            let expected = tagged.contains(&row.op).then_some("s3:PutObjectTagging");
-            assert_eq!(row.tagging, expected, "{}", row.op);
-        }
-
-        assert_eq!(r("CopyObject").plain, ["s3:PutObject"]);
-        assert_eq!(r("UploadPartCopy").plain, ["s3:PutObject"]);
-
-        assert_eq!(r("DeleteObject").versioned, ["s3:DeleteObjectVersion"]);
-        assert_eq!(r("GetObject").versioned, ["s3:GetObjectVersion"]);
-        assert_eq!(
-            r("GetObjectTagging").versioned,
-            ["s3:GetObjectVersionTagging"]
-        );
-        assert_eq!(
-            r("PutObjectTagging").versioned,
-            ["s3:PutObjectVersionTagging"]
-        );
-        assert_eq!(
-            r("DeleteObjectTagging").versioned,
-            ["s3:DeleteObjectVersionTagging"]
-        );
     }
 
     #[test]
@@ -574,6 +616,38 @@ mod tests {
     }
 
     #[test]
+    fn faults_are_reported_in_s3s_order() {
+        let none = HeaderMap::new();
+        let first = |u: &str| {
+            condition_extras("ListObjectsV2", &uri(u), &none)
+                .unwrap_err()
+                .message()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(
+            first("/b?prefix=a&prefix=b&max-keys=1&max-keys=2&delimiter=x&delimiter=y"),
+            "duplicate query: delimiter"
+        );
+        assert_eq!(
+            first("/b?prefix=a&prefix=b&max-keys=1&max-keys=2"),
+            "duplicate query: max-keys"
+        );
+        assert_eq!(
+            first("/b?prefix=a&prefix=b&max-keys=abc"),
+            "invalid query: max-keys: abc"
+        );
+        assert_eq!(
+            first("/b?prefix=a&prefix=b&max-keys=-1"),
+            "duplicate query: prefix"
+        );
+        assert_eq!(
+            first("/b?prefix=a&max-keys=-1"),
+            "Argument maxKeys must be an integer between 0 and 2147483647"
+        );
+    }
+
+    #[test]
     fn max_keys_is_validated_before_it_reaches_the_evaluator() {
         let none = HeaderMap::new();
         for bad in [
@@ -599,11 +673,11 @@ mod tests {
         );
         assert_eq!(
             extras("ListObjectVersions", "/b?versions&max-keys=2147483647"),
-            owned(&[(ConditionKey::S3MaxKeys, "1000")])
+            owned(&[(ConditionKey::S3MaxKeys, "2147483647")])
         );
         assert_eq!(
-            extras("ListObjectsV2", "/b?list-type=2&max-keys=1001"),
-            owned(&[(ConditionKey::S3MaxKeys, "1000")])
+            extras("ListObjectsV2", "/b?list-type=2&max-keys=5000"),
+            owned(&[(ConditionKey::S3MaxKeys, "5000")])
         );
         assert_eq!(
             extras("ListObjectsV2", "/b?list-type=2&max-keys=1000"),
