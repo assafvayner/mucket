@@ -52,6 +52,8 @@ pub struct Config {
     pub default_public_access_block: bool,
     /// Whether the `s3s` log targets may log below `info`.
     pub log_s3s_debug: bool,
+    /// The bootstrap file applied before serving; `Config::load` does not open it.
+    pub bootstrap: Option<PathBuf>,
 }
 
 impl fmt::Debug for Config {
@@ -75,6 +77,7 @@ impl fmt::Debug for Config {
                 &self.default_public_access_block,
             )
             .field("log_s3s_debug", &self.log_s3s_debug)
+            .field("bootstrap", &self.bootstrap)
             .finish()
     }
 }
@@ -116,6 +119,7 @@ pub struct Sources {
     pub trust_forwarded_proto: Source,
     pub default_public_access_block: Source,
     pub log_s3s_debug: Source,
+    pub bootstrap: Source,
 }
 
 impl Sources {
@@ -137,6 +141,7 @@ impl Sources {
             trust_forwarded_proto = self.trust_forwarded_proto.as_str(),
             default_public_access_block = self.default_public_access_block.as_str(),
             log_s3s_debug = self.log_s3s_debug.as_str(),
+            bootstrap = self.bootstrap.as_str(),
             "configuration loaded"
         );
     }
@@ -275,6 +280,12 @@ impl Config {
             resolver.get(&DEFAULT_PUBLIC_ACCESS_BLOCK, "on or off", on_off)?,
             true,
         );
+        let (bootstrap, bootstrap_src) = match resolver.get(&BOOTSTRAP, NON_EMPTY, |raw| {
+            non_empty(raw).map(PathBuf::from)
+        })? {
+            Some((path, source)) => (Some(path), source),
+            None => (None, Source::Default),
+        };
         let (root_access_key, root_access_key_src) =
             root_access_key.ok_or_else(|| ROOT_ACCESS_KEY.missing())?;
         let (root_secret_key, root_secret_key_src) =
@@ -297,6 +308,7 @@ impl Config {
                 trust_forwarded_proto,
                 default_public_access_block,
                 log_s3s_debug,
+                bootstrap,
             },
             sources: Sources {
                 file: path,
@@ -315,6 +327,7 @@ impl Config {
                 trust_forwarded_proto: trust_forwarded_proto_src,
                 default_public_access_block: default_public_access_block_src,
                 log_s3s_debug: log_s3s_debug_src,
+                bootstrap: bootstrap_src,
             },
         })
     }
@@ -356,6 +369,7 @@ struct FileValues {
     trust_forwarded_proto: Option<Value>,
     default_public_access_block: Option<Value>,
     log_s3s_debug: Option<Value>,
+    bootstrap: Option<Value>,
 }
 
 /// One setting: its environment variable, its config-file key and where the file keeps it.
@@ -444,6 +458,11 @@ const LOG_S3S_DEBUG: Setting = Setting {
     var: "MUCKET_LOG_S3S_DEBUG",
     key: "log_s3s_debug",
     in_file: |f| f.log_s3s_debug.as_ref(),
+};
+const BOOTSTRAP: Setting = Setting {
+    var: "MUCKET_BOOTSTRAP",
+    key: "bootstrap",
+    in_file: |f| f.bootstrap.as_ref(),
 };
 const DEFAULT_PUBLIC_ACCESS_BLOCK: Setting = Setting {
     var: "MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK",
@@ -660,6 +679,7 @@ mod tests {
                 trust_forwarded_proto: Source::Default,
                 default_public_access_block: Source::Default,
                 log_s3s_debug: Source::Default,
+                bootstrap: Source::Default,
             }
         );
     }
@@ -1196,6 +1216,52 @@ mod tests {
                 err,
                 ConfigError::InvalidKey {
                     key: "default_public_access_block",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_setting() {
+        let loaded = load(&KEYS, &[]).unwrap();
+        assert_eq!(loaded.config.bootstrap, None);
+        assert_eq!(loaded.sources.bootstrap, Source::Default);
+
+        let mut vars = KEYS.to_vec();
+        vars.push(("MUCKET_BOOTSTRAP", "/etc/mucket/bootstrap.toml"));
+        let loaded = load(&vars, &[]).unwrap();
+        assert_eq!(
+            loaded.config.bootstrap,
+            Some(PathBuf::from("/etc/mucket/bootstrap.toml"))
+        );
+        assert_eq!(loaded.sources.bootstrap, Source::Env);
+
+        let loaded = with_file(&KEYS, "bootstrap = \"/srv/boot.toml\"").unwrap();
+        assert_eq!(
+            loaded.config.bootstrap,
+            Some(PathBuf::from("/srv/boot.toml"))
+        );
+        assert_eq!(loaded.sources.bootstrap, Source::File);
+
+        let mut vars = KEYS.to_vec();
+        vars.push(("MUCKET_BOOTSTRAP", ""));
+        let loaded = with_file(&vars, "bootstrap = \"/srv/boot.toml\"").unwrap();
+        assert_eq!(
+            loaded.config.bootstrap,
+            Some(PathBuf::from("/srv/boot.toml"))
+        );
+        assert_eq!(loaded.sources.bootstrap, Source::File);
+        let loaded = load(&vars, &[]).unwrap();
+        assert_eq!(loaded.config.bootstrap, None);
+
+        let err = with_file(&KEYS, "bootstrap = 1").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidKey {
+                    key: "bootstrap",
                     ..
                 }
             ),

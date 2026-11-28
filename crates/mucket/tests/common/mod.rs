@@ -114,6 +114,7 @@ pub fn config(data_dir: &Path, access_key: &str, secret_key: &str) -> Config {
         trust_forwarded_proto: false,
         default_public_access_block: true,
         log_s3s_debug: false,
+        bootstrap: None,
     }
 }
 
@@ -251,6 +252,10 @@ impl Mucket {
 
     pub fn stderr(&self) -> String {
         fs::read_to_string(&self.stderr).unwrap()
+    }
+
+    pub fn stdout(&self) -> String {
+        fs::read_to_string(&self.stdout).unwrap()
     }
 
     /// The first complete (newline-terminated) log line containing `needle`, waiting up to `within`

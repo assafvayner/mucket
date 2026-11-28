@@ -34,6 +34,7 @@ cargo run --release -p mucket
 | `MUCKET_ACCOUNT_ID` | `account_id` | `000000000000` | Account id in ARNs and owner ids; a data directory keeps working under another value. Exactly 12 digits, given as a string |
 | `MUCKET_TRUST_FORWARDED_PROTO` | `trust_forwarded_proto` | `0` | `1` makes `aws:SecureTransport` follow `X-Forwarded-Proto`; set it only behind a proxy that overwrites the header. `0` or `1` (the file also accepts `true`/`false` and the integers `0`/`1`). `X-Forwarded-For` is never read: `aws:SourceIp` is always the TCP peer, so behind a reverse proxy it is the proxy's address |
 | `MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK` | `default_public_access_block` | `on` | Block Public Access flags given to new buckets: `on` sets all four, as on AWS; `off` sets none; the file also accepts `true`/`false` |
+| `MUCKET_BOOTSTRAP` | `bootstrap` | unset | TOML file declaring users, access keys, roles, policies and buckets to create at startup if they do not exist (see *Bootstrap file*). When set, the file must exist and be readable, or the server exits 2 |
 | `MUCKET_CONFIG` | | `/etc/mucket/mucket.toml` | Path of the TOML config file |
 | `RUST_LOG` | | `warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off` | Log filter; Mucket logs one `request` line per S3 request with its request id, method, path (no query string), status and duration (website requests add `listener=website`). The `s3s` targets stay at `info` or above whatever the filter says, unless `MUCKET_LOG_S3S_DEBUG=1` |
 | `MUCKET_LOG_S3S_DEBUG` | `log_s3s_debug` | `0` | `1` lets `RUST_LOG` enable `debug` and `trace` for the `s3s` targets, whose lines include the expected signature of a request that fails the signature check, so the log must then be protected like the data directory. `0` or `1` (the file also accepts `true`/`false` and the integers `0`/`1`) |
@@ -54,7 +55,7 @@ fsync = true
 
 The server speaks HTTP/1.1 only (no HTTP/2, including h2c) on both listeners; a connection that does not deliver complete request headers within 30 seconds, including an idle keep-alive connection, is closed, and at most 1024 connections are served at once. The API and website listeners share that one budget, so a flood of connections on one can starve the other. A failure to bind either address is a startup error (exit code 1), and the `listening` log line is written once per listener.
 
-`GET /-/health` answers `200 ok` (and `HEAD /-/health` a bodiless `200`) without authentication. `mucket healthcheck` loads the same configuration, sends `GET /-/health` to the configured API port (on loopback when the listen address is `0.0.0.0` or `::`), and exits 0 on a `200` within 3 seconds, 1 otherwise. Any other argument prints a usage message and exits 2. SIGTERM or SIGINT stops accepting connections on both listeners, drains in-flight requests (at most 30 seconds), checkpoints the metadata database and exits 0. A request is answered only after its write is committed, so after a clean stop, a SIGKILL or a crash (and, with `fsync` on, a power loss) a restarted server has every acknowledged object version, delete marker and versioning state, with the same version ids, and an interrupted write left either nothing or the complete new version. The same holds for users, access keys, inline policies, roles, bucket policies, Block Public Access settings, bucket CORS and website configurations and STS sessions (same names, ids, documents, tokens and expiries); the root credentials are never written to the data directory, and a data directory started under another `MUCKET_ACCOUNT_ID` keeps every entity and grant, with every ARN rendered under the new account id. Exit code 2 means invalid configuration; exit code 1 means a startup failure, such as a data directory that is in use by another process, not writable, or written by a newer version.
+`GET /-/health` answers `200 ok` (and `HEAD /-/health` a bodiless `200`) without authentication. `mucket healthcheck` loads the same configuration, sends `GET /-/health` to the configured API port (on loopback when the listen address is `0.0.0.0` or `::`), and exits 0 on a `200` within 3 seconds, 1 otherwise. Any other argument prints a usage message and exits 2. SIGTERM or SIGINT stops accepting connections on both listeners, drains in-flight requests (at most 30 seconds), checkpoints the metadata database and exits 0. A request is answered only after its write is committed, so after a clean stop, a SIGKILL or a crash (and, with `fsync` on, a power loss) a restarted server has every acknowledged object version, delete marker and versioning state, with the same version ids, and an interrupted write left either nothing or the complete new version. The same holds for users, access keys, inline policies, roles, bucket policies, Block Public Access settings, bucket CORS and website configurations and STS sessions (same names, ids, documents, tokens and expiries); the root credentials are never written to the data directory, and a data directory started under another `MUCKET_ACCOUNT_ID` keeps every entity and grant, with every ARN rendered under the new account id. Exit code 2 means invalid configuration (an invalid bootstrap file included); exit code 1 means a startup failure, such as a data directory that is in use by another process, not writable, or written by a newer version.
 
 Example with the AWS CLI:
 
@@ -73,6 +74,62 @@ Policies support `Effect`, `Principal` / `NotPrincipal`, `Action` / `NotAction`,
 XML and JSON request bodies are capped per operation before they are read: PutBucketPolicy 20,480 bytes, PutPublicAccessBlock, PutBucketVersioning, PutBucketEncryption, PutBucketAcl, PutObjectAcl and CreateBucket 4,096, PutObjectTagging 16,384, PutBucketTagging and PutBucketCors 65,536, PutBucketWebsite 131,072 and DeleteObjects 8 MiB (`400 MaxMessageLengthExceeded`); these operations need a `Content-Length` (`411 MissingContentLength` without one), and CompleteMultipartUpload is bounded at 20 MiB. An IAM or STS request body is read before authentication, at most 40 KiB within 10 seconds.
 
 **Security note.** Access-key secrets and the secrets of temporary credentials are stored unencrypted in `meta.sqlite` in the data directory, because SigV4 verification needs the secret itself; session tokens are stored only as SHA-256 hashes, and the per-data-dir key that masks version ids is in the same database (`secrets` table). Protect the data directory like a credentials file: Mucket creates `blobs/` and `tmp/` with mode 0700 and `meta.sqlite` (and its `-wal` and `-shm` files) with mode 0600, tightens them to those modes at every start, creates a missing data directory with mode 0700, and logs a warning at startup when an existing data directory is open to other users (it does not change that directory's mode or any ownership). A session stays valid until it expires, is answered `ExpiredToken` afterwards, and is forgotten 7 days after expiry (an hourly purge). A GetSessionToken session belongs to the user, not to the access key that minted it: deleting that key leaves the session valid until it expires, as on AWS; deleting the user ends it, and a `Deny` in the user's policies applies to it at once, so to cut a user's live sessions attach a `Deny` or delete the user (`aws:TokenIssueTime` is not supported). The s3s library's `debug` lines print request and response details, among them the expected signature of a request whose signature does not match (which lets a log reader confirm a guessed signature for that request); Mucket keeps them out of the log unless `MUCKET_LOG_S3S_DEBUG=1` is set, and then the log must be protected like the data directory. IAM and STS response bodies (which carry new secret keys and session tokens) are not printed even then.
+
+## Bootstrap file
+
+`MUCKET_BOOTSTRAP` names a TOML file of users (with access keys and inline policies), roles (with a trust policy and inline policies) and buckets (with versioning, Block Public Access, a bucket policy, CORS rules and a website configuration) that the server creates at startup when they do not exist. It runs after the data directory is opened and locked and before either listener serves a request, so nothing is answered until the declared state exists; the startup log line `bootstrap applied` gives the file's path and the number of entities created and already existing (never the file's content). Policies are JSON documents in TOML strings; a `'''` literal string takes a pasted document unchanged.
+
+```toml
+[[user]]
+name = "app"                                         # 1–64 of [A-Za-z0-9_+=,.@-]
+access_keys = [{ access_key = "EXAMPLEAPPKEY0000001", secret_key = "change-me-app-secret" }]   # 0–2; no AWS key shape is required
+[user.policies]                                      # policy name (1–128 of the same set) → identity policy JSON
+read-write = '''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'''
+
+[[role]]
+name = "uploader"
+trust_policy = '''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::000000000000:user/app"},"Action":"sts:AssumeRole"}]}'''
+description = "uploads only"                          # optional, ≤ 1,000 characters
+max_session_duration = 3600                           # optional, 3,600–43,200, default 3,600
+[role.policies]
+put = '''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::media/*"}]}'''
+
+[[bucket]]
+name = "media"
+versioning = "enabled"                                # "enabled" | "suspended"; absent = unversioned
+public_access_block = "off"                           # "on" | "off"; absent = MUCKET_DEFAULT_PUBLIC_ACCESS_BLOCK
+policy = '''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::media/*"}]}'''
+[[bucket.cors]]                                       # one table per rule, in order
+allowed_origins = ["https://app.example"]
+allowed_methods = ["GET", "PUT"]
+allowed_headers = ["*"]                               # optional
+expose_headers = ["ETag"]                             # optional
+max_age_seconds = 600                                 # optional
+id = "app"                                            # optional
+[bucket.website]
+index_document = "index.html"                         # or redirect_all_requests_to = { host_name = "example.com", protocol = "https" }
+error_document = "404.html"                           # optional
+```
+
+What create-if-absent means:
+
+Deleting a declared user, role or bucket at runtime and restarting with the same file creates it again, as declared.
+
+Changing or deleting a *part* of one (a key, a policy, the bucket policy, versioning) is permanent: bootstrap does not look inside an entity that exists.
+
+To rotate a declared key: delete it through IAM and remove it from the file.
+
+Rules:
+
+- Every table rejects unknown keys.
+- An unreadable, unparseable or invalid file stops the server with exit code 2 and a message naming the file and the entry (`mucket: … bootstrap file <path>: bucket "media" policy: <message>`, or the line and column of a syntax error); a TOML error never quotes the file's text.
+- The whole file, including every principal a policy names, is validated before anything is written: an invalid file writes nothing. Each user, role and bucket is then created in one transaction with everything declared for it, so a crash or `SIGKILL` during bootstrap leaves every entity either complete or absent, and the next start with the same file finishes the job without duplicates. A store failure while applying exits 1.
+- The file is at most 1 MiB (1,048,576 bytes).
+- Policies go through the same parser as PutBucketPolicy and PutUserPolicy (and PutRolePolicy and the trust policy of CreateRole), CORS rules and website settings through the validators of PutBucketCors and PutBucketWebsite. A website has no routing rules.
+- A declared user or role whose name already exists with another spelling, and a public bucket policy on a bucket with Block Public Access on, are errors (exit 2).
+- Nothing about the file is stored: a data directory started with another file, or with none, keeps everything it has.
+
+**Security note.** The file holds secret keys. Give it mode `0600`, owned by the server's user where possible; when a file that declares access keys is readable by group or others the server logs a warning (`bootstrap file contains secret keys and is readable by group or others`) and continues. Declared secrets are stored in `meta.sqlite` as IAM-created keys are (see *Identities and policies*).
 
 ## Browser-facing features
 
@@ -114,7 +171,15 @@ docker run -d --name mucket --stop-timeout 35 -p 9000:9000 -p 9001:9001 -v mucke
   -v "$PWD/mucket.toml:/etc/mucket/mucket.toml:ro" mucket:dev
 ```
 
-Environment variables still override the mounted file. A fresh named volume inherits `/data`'s ownership by uid 10001; a bind-mounted host directory must be writable by uid 10001.
+Environment variables still override the mounted file. To bootstrap users and buckets, mount a bootstrap file (readable by uid 10001) and name it:
+
+```bash
+docker run -d --name mucket --stop-timeout 35 -p 9000:9000 -p 9001:9001 -v mucket-data:/data \
+  -e MUCKET_ROOT_ACCESS_KEY=admin -e MUCKET_ROOT_SECRET_KEY=change-me \
+  -v "$PWD/bootstrap.toml:/etc/mucket/bootstrap.toml:ro" -e MUCKET_BOOTSTRAP=/etc/mucket/bootstrap.toml mucket:dev
+```
+
+A fresh named volume inherits `/data`'s ownership by uid 10001; a bind-mounted host directory must be writable by uid 10001.
 
 The image's `HEALTHCHECK` runs `mucket healthcheck`; `docker inspect --format '{{.State.Health.Status}}' mucket` reports `healthy` once the server answers. Its `--start-interval` (1-second probes while starting) needs Docker Engine 25 or newer.
 

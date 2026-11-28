@@ -1005,6 +1005,7 @@ fn start_in_process_server() -> InProcess {
         trust_forwarded_proto: false,
         default_public_access_block: true,
         log_s3s_debug: false,
+        bootstrap: None,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()

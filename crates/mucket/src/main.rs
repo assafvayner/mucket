@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
+use mucket::bootstrap::{self, BootstrapError, Settings};
 use mucket::{
     Config, ConfigError, Loaded, LogFormat, Server, healthcheck, probe_addr, purge_expired_sessions,
 };
@@ -57,9 +58,18 @@ fn serve_main() -> ExitCode {
         Err(error) => {
             tracing::error!(error = format!("{error:#}"), "mucket failed");
             eprintln!("mucket: {error:#}");
-            ExitCode::from(1)
+            ExitCode::from(exit_code(&error))
         }
     }
+}
+
+/// 2 for a bootstrap file that cannot be read, parsed or validated (invalid configuration), else 1.
+fn exit_code(error: &anyhow::Error) -> u8 {
+    let invalid_file = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<BootstrapError>())
+        .is_some_and(BootstrapError::is_invalid_file);
+    if invalid_file { 2 } else { 1 }
 }
 
 fn healthcheck_main() -> ExitCode {
@@ -128,8 +138,22 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let region = config.region.clone();
     let website_domain = config.website_domain.clone();
     let data_dir = config.data_dir.clone();
+    let bootstrap_file = config.bootstrap.clone();
+    let account_id = config.account_id.clone();
+    let root_access_key = config.root_access_key.clone();
+    let default_public_access_block = config.default_public_access_block;
     let shutdown = shutdown_signal()?;
     let server = Server::bind(config).await?;
+    if let Some(path) = &bootstrap_file {
+        let settings = Settings {
+            account_id: &account_id,
+            root_access_key: &root_access_key,
+            default_public_access_block,
+        };
+        bootstrap::run(&server.store(), path, &settings)
+            .await
+            .context("MUCKET_BOOTSTRAP (bootstrap)")?;
+    }
     tracing::info!(
         addr = %server.local_addr(),
         website_addr = %server.website_local_addr(),
@@ -199,6 +223,40 @@ mod tests {
 
     /// One test: callsite interest is cached process-wide, so `enabled!` checks under scoped
     /// subscribers that run on parallel test threads can see each other's filters.
+    #[test]
+    fn exit_codes() {
+        let path = || std::path::PathBuf::from("/etc/mucket/bootstrap.toml");
+        let errors = [
+            BootstrapError::Read {
+                path: path(),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            },
+            BootstrapError::TooLarge { path: path() },
+            BootstrapError::Parse {
+                path: path(),
+                message: "line 1, column 1: x".to_owned(),
+            },
+            BootstrapError::Invalid {
+                path: path(),
+                entry: r#"user "app""#.to_owned(),
+                message: "invalid name".to_owned(),
+            },
+            BootstrapError::Store {
+                path: path(),
+                entry: r#"user "app""#.to_owned(),
+                source: mucket_store::StoreError::EntityAlreadyExists,
+            },
+            BootstrapError::Credentials(mucket_iam::credentials::CredentialError),
+        ];
+        let codes: Vec<u8> = errors
+            .into_iter()
+            .map(|e| exit_code(&anyhow::Error::new(e).context("MUCKET_BOOTSTRAP (bootstrap)")))
+            .collect();
+        assert_eq!(codes, [2, 2, 2, 2, 1, 1]);
+        let server = mucket::ServerError::Store(mucket_store::StoreError::Locked);
+        assert_eq!(exit_code(&anyhow::Error::new(server)), 1);
+    }
+
     #[test]
     fn log_filter_rules() {
         with_filter(None, || {

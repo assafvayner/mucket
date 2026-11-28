@@ -268,7 +268,7 @@ Operation → action mapping follows AWS's service authorization reference, incl
 | `MUCKET_WEBSITE_DOMAIN` | `s3-website.localhost` | Base domain for the website endpoint; no port, stored lowercased |
 | `MUCKET_API_ADDR` | `0.0.0.0:9000` | API listener |
 | `MUCKET_WEBSITE_ADDR` | `0.0.0.0:9001` | Website listener, always on; must differ from `MUCKET_API_ADDR` |
-| `MUCKET_BOOTSTRAP` | unset | Path to a file declaring buckets, users, keys, roles and policies to create at startup if absent |
+| `MUCKET_BOOTSTRAP` | unset | Path to a TOML file declaring buckets, users, keys, roles and policies to create at startup if absent, applied after the store opens and before the listeners serve; must exist and be readable when set; an invalid file exits 2 naming the entry (README *Bootstrap file*) |
 | `MUCKET_ACCOUNT_ID` | `000000000000` | Account id in ARNs and owner ids; exactly 12 digits; a data dir keeps its grants under another value |
 | `MUCKET_FSYNC` | `on` | See §7 |
 | `MUCKET_TRUST_FORWARDED_PROTO` | `0` | See §8 |

@@ -1067,6 +1067,7 @@ mod tests {
             trust_forwarded_proto: false,
             default_public_access_block: true,
             log_s3s_debug: false,
+            bootstrap: None,
         })
         .await
         .unwrap();

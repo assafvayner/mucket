@@ -48,6 +48,7 @@ async fn start_with_drain_timeout(drain_timeout: Option<Duration>) -> Running {
         trust_forwarded_proto: false,
         default_public_access_block: true,
         log_s3s_debug: false,
+        bootstrap: None,
     })
     .await
     .unwrap();
