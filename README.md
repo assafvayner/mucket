@@ -245,6 +245,8 @@ The conformance suite in `conformance/` runs against an in-process Mucket by def
 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance
 ```
 
+Three client smoke scripts start a release build on free loopback ports with a temporary data directory and throwaway root credentials (no Docker), and remove both on exit: `scripts/boto3-smoke.sh` (boto3 1.44.13: CRC32-trailer uploads, multipart, list V1/V2, copy, presigned GET, versioning, stubbed reads, IAM and STS), `scripts/rclone-smoke.sh` (rclone 1.76.0 with ListObjects V2 and V1, plus a presigned link, a versioning toggle and a website + CORS check) and `scripts/aws-cli-smoke.sh [ENDPOINT]` (`aws` CLI v2; expected output in its header). All three are run by hand (owner-run); none is in CI.
+
 CI (GitHub Actions, Ubuntu) runs the nightly format check, clippy with `-D warnings`, the workspace build and tests, per-package isolated `cargo check`s plus a release build, and the Docker image build, smoke test and export (uploaded as a workflow artifact).
 
 Each case in `conformance/cases.toml` lists the operations it covers, whether it has been verified against AWS, and, where Mucket intentionally differs from AWS, a deviation id and explanation; `conformance/design-deviations.toml` holds the differences that no test can show.
