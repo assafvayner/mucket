@@ -77,7 +77,8 @@ async fn iam_settings_come_from_the_file_and_the_environment() {
             "data_dir = {:?}\nfsync = false\nlog_format = \"json\"\n\
              root_access_key = \"{ACCESS_KEY}\"\nroot_secret_key = \"{SECRET_KEY}\"\n\
              account_id = \"111122223333\"\ntrust_forwarded_proto = 1\n\
-             default_public_access_block = \"off\"\n",
+             default_public_access_block = \"off\"\n\
+             website_addr = \"127.0.0.1:0\"\nwebsite_domain = \"Web.Example.Test\"\n",
             tmp.path().join("data").display().to_string(),
         ),
     )
@@ -97,8 +98,19 @@ async fn iam_settings_come_from_the_file_and_the_environment() {
         r#""account_id":"env""#,
         r#""trust_forwarded_proto":"file""#,
         r#""default_public_access_block":"file""#,
+        r#""website_addr":"file""#,
+        r#""website_domain":"file""#,
     ] {
         assert!(line.contains(field), "{field}: {line}");
+    }
+    let started = server
+        .wait_for_log("mucket started", Duration::from_secs(30))
+        .await;
+    for field in [
+        r#""website_addr":"127.0.0.1:"#,
+        r#""website_domain":"web.example.test""#,
+    ] {
+        assert!(started.contains(field), "{field}: {started}");
     }
     server.wait_healthy().await;
 }

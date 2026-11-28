@@ -14,6 +14,8 @@ const DEFAULT_CONFIG_PATH: &str = "/etc/mucket/mucket.toml";
 const DEFAULT_DATA_DIR: &str = "/data";
 const DEFAULT_REGION: &str = "us-east-1";
 const DEFAULT_API_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9000);
+const DEFAULT_WEBSITE_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9001);
+const DEFAULT_WEBSITE_DOMAIN: &str = "s3-website.localhost";
 const DEFAULT_ACCOUNT_ID: &str = "000000000000";
 const DEFAULT_SOCKET_BUFFER: u32 = 256 * 1024;
 /// Below this the kernel's clamp leaves a buffer smaller than one loopback segment (64 KiB MSS).
@@ -34,9 +36,14 @@ pub struct Config {
     pub region: String,
     pub domain: Option<String>,
     pub api_addr: SocketAddr,
+    /// The website listener: plain HTTP, anonymous `GET`, `HEAD` and CORS `OPTIONS`.
+    pub website_addr: SocketAddr,
+    /// `<bucket>.<website_domain>` names a bucket on the website listener; lowercase, no port.
+    pub website_domain: String,
     pub fsync: bool,
     pub log_format: LogFormat,
-    /// `SO_RCVBUF` and `SO_SNDBUF` of API connections in bytes; 0 leaves kernel autotuning on.
+    /// `SO_RCVBUF` and `SO_SNDBUF` of API and website connections in bytes; 0 leaves kernel
+    /// autotuning on.
     pub socket_buffer: u32,
     pub account_id: String,
     /// Whether `aws:SecureTransport` follows `X-Forwarded-Proto`.
@@ -56,6 +63,8 @@ impl fmt::Debug for Config {
             .field("region", &self.region)
             .field("domain", &self.domain)
             .field("api_addr", &self.api_addr)
+            .field("website_addr", &self.website_addr)
+            .field("website_domain", &self.website_domain)
             .field("fsync", &self.fsync)
             .field("log_format", &self.log_format)
             .field("socket_buffer", &self.socket_buffer)
@@ -98,6 +107,8 @@ pub struct Sources {
     pub region: Source,
     pub domain: Source,
     pub api_addr: Source,
+    pub website_addr: Source,
+    pub website_domain: Source,
     pub fsync: Source,
     pub log_format: Source,
     pub socket_buffer: Source,
@@ -117,6 +128,8 @@ impl Sources {
             region = self.region.as_str(),
             domain = self.domain.as_str(),
             api_addr = self.api_addr.as_str(),
+            website_addr = self.website_addr.as_str(),
+            website_domain = self.website_domain.as_str(),
             fsync = self.fsync.as_str(),
             log_format = self.log_format.as_str(),
             socket_buffer = self.socket_buffer.as_str(),
@@ -208,11 +221,20 @@ impl Config {
             None => (None, Source::Default),
         };
         let (api_addr, api_addr_src) = or_default(
-            resolver.get(&API_ADDR, "an ip:port socket address", |raw| match raw {
-                Raw::Str(s) => s.parse().ok(),
-                Raw::Bool(_) | Raw::Int(_) => None,
-            })?,
+            resolver.get(&API_ADDR, SOCKET_ADDR, socket_addr)?,
             DEFAULT_API_ADDR,
+        );
+        let (website_addr, website_addr_src) = or_default(
+            resolver.get(&WEBSITE_ADDR, SOCKET_ADDR, socket_addr)?,
+            DEFAULT_WEBSITE_ADDR,
+        );
+        let (website_domain, website_domain_src) = or_default(
+            resolver.get(
+                &WEBSITE_DOMAIN,
+                "a domain name without a port",
+                website_domain,
+            )?,
+            DEFAULT_WEBSITE_DOMAIN.to_owned(),
         );
         let (fsync, fsync_src) = or_default(resolver.get(&FSYNC, "on or off", on_off)?, true);
         let (log_format, log_format_src) = or_default(
@@ -258,6 +280,8 @@ impl Config {
                 region,
                 domain,
                 api_addr,
+                website_addr,
+                website_domain,
                 fsync,
                 log_format,
                 socket_buffer,
@@ -274,6 +298,8 @@ impl Config {
                 region: region_src,
                 domain: domain_src,
                 api_addr: api_addr_src,
+                website_addr: website_addr_src,
+                website_domain: website_domain_src,
                 fsync: fsync_src,
                 log_format: log_format_src,
                 socket_buffer: socket_buffer_src,
@@ -287,6 +313,14 @@ impl Config {
 }
 
 const NON_EMPTY: &str = "a non-empty string";
+const SOCKET_ADDR: &str = "an ip:port socket address";
+
+fn socket_addr(raw: Raw<'_>) -> Option<SocketAddr> {
+    match raw {
+        Raw::Str(s) => s.parse().ok(),
+        Raw::Bool(_) | Raw::Int(_) => None,
+    }
+}
 
 fn zero_one(raw: Raw<'_>) -> Option<bool> {
     match raw {
@@ -305,6 +339,8 @@ struct FileValues {
     region: Option<Value>,
     domain: Option<Value>,
     api_addr: Option<Value>,
+    website_addr: Option<Value>,
+    website_domain: Option<Value>,
     fsync: Option<Value>,
     log_format: Option<Value>,
     socket_buffer: Option<Value>,
@@ -359,6 +395,16 @@ const API_ADDR: Setting = Setting {
     var: "MUCKET_API_ADDR",
     key: "api_addr",
     in_file: |f| f.api_addr.as_ref(),
+};
+const WEBSITE_ADDR: Setting = Setting {
+    var: "MUCKET_WEBSITE_ADDR",
+    key: "website_addr",
+    in_file: |f| f.website_addr.as_ref(),
+};
+const WEBSITE_DOMAIN: Setting = Setting {
+    var: "MUCKET_WEBSITE_DOMAIN",
+    key: "website_domain",
+    in_file: |f| f.website_domain.as_ref(),
 };
 const FSYNC: Setting = Setting {
     var: "MUCKET_FSYNC",
@@ -499,6 +545,13 @@ fn domain(raw: Raw<'_>) -> Option<String> {
     Some(s)
 }
 
+/// A `MUCKET_DOMAIN`-valid name without a port, lowercased: website hosts are matched against it
+/// after `website_host` lowercases them.
+fn website_domain(raw: Raw<'_>) -> Option<String> {
+    let s = domain(raw)?;
+    (!s.contains(':')).then(|| s.to_ascii_lowercase())
+}
+
 fn on_off(raw: Raw<'_>) -> Option<bool> {
     match raw {
         Raw::Str("on") | Raw::Bool(true) => Some(true),
@@ -590,6 +643,8 @@ mod tests {
                 region: Source::Default,
                 domain: Source::Default,
                 api_addr: Source::Default,
+                website_addr: Source::Default,
+                website_domain: Source::Default,
                 fsync: Source::Default,
                 log_format: Source::Default,
                 socket_buffer: Source::Default,
@@ -851,6 +906,73 @@ mod tests {
     }
 
     #[test]
+    fn website_settings() {
+        let loaded = load(&KEYS, &[]).unwrap();
+        assert_eq!(
+            loaded.config.website_addr,
+            "0.0.0.0:9001".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(loaded.config.website_domain, "s3-website.localhost");
+        assert_eq!(loaded.sources.website_addr, Source::Default);
+        assert_eq!(loaded.sources.website_domain, Source::Default);
+
+        let mut vars = KEYS.to_vec();
+        vars.extend([
+            ("MUCKET_WEBSITE_ADDR", "127.0.0.1:1234"),
+            ("MUCKET_WEBSITE_DOMAIN", "Sites.Example"),
+        ]);
+        let loaded = load(&vars, &[]).unwrap();
+        assert_eq!(
+            loaded.config.website_addr,
+            "127.0.0.1:1234".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(loaded.config.website_domain, "sites.example");
+        assert_eq!(loaded.sources.website_addr, Source::Env);
+        assert_eq!(loaded.sources.website_domain, Source::Env);
+
+        let loaded = with_file(
+            &KEYS,
+            "website_addr = \"[::1]:9101\"\nwebsite_domain = \"web.example.test\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.config.website_addr,
+            "[::1]:9101".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(loaded.config.website_domain, "web.example.test");
+        assert_eq!(loaded.sources.website_addr, Source::File);
+        assert_eq!(loaded.sources.website_domain, Source::File);
+
+        for (var, value) in [
+            ("MUCKET_WEBSITE_ADDR", "nowhere"),
+            ("MUCKET_WEBSITE_ADDR", "9001"),
+            ("MUCKET_WEBSITE_DOMAIN", "bad domain"),
+            ("MUCKET_WEBSITE_DOMAIN", "web.example:9001"),
+            ("MUCKET_WEBSITE_DOMAIN", "a..b"),
+        ] {
+            let mut vars = KEYS.to_vec();
+            vars.push((var, value));
+            let err = load(&vars, &[]).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Invalid { var: v, .. } if *v == var),
+                "{var}={value}: {err:?}"
+            );
+            assert!(err.to_string().contains(var), "{err}");
+        }
+        for (toml, key) in [
+            ("website_addr = 9001", "website_addr"),
+            ("website_domain = \"bad domain\"", "website_domain"),
+            ("website_domain = \"\"", "website_domain"),
+        ] {
+            let err = with_file(&KEYS, toml).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::InvalidKey { key: k, .. } if *k == key),
+                "{toml}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn account_id_setting() {
         let loaded = load(&KEYS, &[]).unwrap();
         assert_eq!(loaded.config.account_id, "000000000000");
@@ -1050,6 +1172,11 @@ mod tests {
         assert!(!loaded.config.default_public_access_block);
         assert_eq!(loaded.sources.default_public_access_block, Source::File);
         assert_eq!(loaded.config.account_id, "000000000000");
+        assert_eq!(
+            loaded.config.website_addr,
+            "0.0.0.0:9001".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(loaded.sources.website_addr, Source::File);
     }
 
     #[derive(Clone, Default)]

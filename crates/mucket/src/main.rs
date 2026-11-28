@@ -126,11 +126,14 @@ fn run(config: Config) -> anyhow::Result<()> {
 
 async fn serve(config: Config) -> anyhow::Result<()> {
     let region = config.region.clone();
+    let website_domain = config.website_domain.clone();
     let data_dir = config.data_dir.clone();
     let shutdown = shutdown_signal()?;
     let server = Server::bind(config).await?;
     tracing::info!(
         addr = %server.local_addr(),
+        website_addr = %server.website_local_addr(),
+        website_domain,
         region,
         data_dir = %data_dir.display(),
         "mucket started"

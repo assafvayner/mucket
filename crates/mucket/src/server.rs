@@ -23,10 +23,11 @@ use mucket_iam::query::{
 };
 use mucket_iam::route::QueryRoute;
 use mucket_iam::{Auth, Identities, PeerInfo};
-use mucket_s3::addressing::request_target;
+use mucket_s3::addressing::{RequestTarget, request_target};
 use mucket_s3::cors::{grant_for, preflight, preflight_response, probe};
 use mucket_s3::{
     Access, BodyDigestSlot, BodyHasher, MucketS3, PostService, S3Settings, StatusOverride,
+    WebsiteService,
 };
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
@@ -45,6 +46,7 @@ use tracing::Instrument as _;
 use crate::body_digest::DigestBody;
 use crate::config::Config;
 use crate::request_id::{rewrap_query_error, stamp_error_body};
+use crate::website_listener::WebsiteHttpService;
 
 const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
 const HEALTH_PATH: &str = "/-/health";
@@ -104,15 +106,27 @@ impl SocketBuffers {
     }
 }
 
+/// Two listeners, one accept loop: the API and the website share the hyper settings, the
+/// connection budget, the drain and the socket-buffer setting.
 pub struct Server {
     listener: TcpListener,
     local_addr: SocketAddr,
     service: HttpService,
+    website_listener: TcpListener,
+    website_local_addr: SocketAddr,
+    website_service: WebsiteHttpService,
     store: Store,
     drain_timeout: Duration,
     header_read_timeout: Duration,
     max_connections: usize,
     socket_buffers: SocketBuffers,
+    website_socket_buffers: SocketBuffers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Which {
+    Api,
+    Website,
 }
 
 impl Server {
@@ -132,6 +146,17 @@ impl Server {
             config.root_secret_key,
             config.account_id.clone(),
         ));
+        let website_service = WebsiteHttpService {
+            site: Arc::new(WebsiteService::new(
+                store.clone(),
+                &config.account_id,
+                &config.website_domain,
+            )),
+            store: store.clone(),
+            domain: Arc::from(config.website_domain.to_ascii_lowercase()),
+            peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            trust_forwarded_proto: config.trust_forwarded_proto,
+        };
         let settings = S3Settings {
             region: config.region,
             account_id: config.account_id,
@@ -172,21 +197,39 @@ impl Server {
                 source,
             })?;
         let local_addr = listener.local_addr().map_err(ServerError::LocalAddr)?;
+        let (website_listener, website_socket_buffers) =
+            bind_listener(config.website_addr, config.socket_buffer).map_err(|source| {
+                ServerError::Bind {
+                    addr: config.website_addr,
+                    source,
+                }
+            })?;
+        let website_local_addr = website_listener
+            .local_addr()
+            .map_err(ServerError::LocalAddr)?;
 
         Ok(Server {
             listener,
             local_addr,
             service,
+            website_listener,
+            website_local_addr,
+            website_service,
             store,
             drain_timeout: GRACEFUL_SHUTDOWN_TIMEOUT,
             header_read_timeout: HEADER_READ_TIMEOUT,
             max_connections: MAX_CONNECTIONS,
             socket_buffers,
+            website_socket_buffers,
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn website_local_addr(&self) -> SocketAddr {
+        self.website_local_addr
     }
 
     pub fn store(&self) -> Store {
@@ -201,11 +244,15 @@ impl Server {
             listener,
             local_addr,
             service,
+            website_listener,
+            website_local_addr,
+            website_service,
             store: _,
             drain_timeout,
             header_read_timeout,
             max_connections,
             socket_buffers,
+            website_socket_buffers,
         } = self;
         let mut http = ConnBuilder::new();
         http.timer(TokioTimer::new())
@@ -218,26 +265,33 @@ impl Server {
         let mut connections = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
 
-        tracing::info!(
-            addr = %local_addr,
-            max_connections,
-            socket_buffer = socket_buffers.requested,
-            autotuning = socket_buffers.requested == 0,
-            so_rcvbuf = socket_buffers.recv,
-            so_sndbuf = socket_buffers.send,
-            "listening"
-        );
-        if socket_buffers.clamped() {
-            tracing::warn!(
-                requested = socket_buffers.requested,
-                so_rcvbuf = socket_buffers.recv,
-                so_sndbuf = socket_buffers.send,
-                "socket buffer capped by net.core.rmem_max / wmem_max; raise them to apply socket_buffer"
+        for (listener, addr, buffers) in [
+            ("api", local_addr, socket_buffers),
+            ("website", website_local_addr, website_socket_buffers),
+        ] {
+            tracing::info!(
+                listener,
+                addr = %addr,
+                max_connections,
+                socket_buffer = buffers.requested,
+                autotuning = buffers.requested == 0,
+                so_rcvbuf = buffers.recv,
+                so_sndbuf = buffers.send,
+                "listening"
             );
+            if buffers.clamped() {
+                tracing::warn!(
+                    listener,
+                    requested = buffers.requested,
+                    so_rcvbuf = buffers.recv,
+                    so_sndbuf = buffers.send,
+                    "socket buffer capped by net.core.rmem_max / wmem_max; raise them to apply socket_buffer"
+                );
+            }
         }
         loop {
-            let (slot, accepted) = tokio::select! {
-                res = accept_with_slot(&listener, &slots) => res,
+            let (slot, which, accepted) = tokio::select! {
+                res = accept_either(&listener, &website_listener, &slots) => res,
                 Some(res) = connections.join_next(), if !connections.is_empty() => {
                     log_connection_end(res);
                     continue;
@@ -247,27 +301,37 @@ impl Server {
             let (socket, peer) = match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
-                    tracing::error!(%error, "accepting connection");
+                    tracing::error!(?which, %error, "accepting connection");
                     tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 }
             };
-            let conn = http.serve_connection(
-                TokioIo::new(socket),
-                HttpService {
-                    peer: peer.ip(),
-                    ..service.clone()
-                },
-            );
-            let conn = graceful.watch(conn);
-            connections.spawn(async move {
-                let _slot = slot;
-                if let Err(error) = conn.await {
-                    tracing::debug!(%error, "connection closed with error");
+            let io = TokioIo::new(socket);
+            match which {
+                Which::Api => {
+                    let conn = graceful.watch(http.serve_connection(
+                        io,
+                        HttpService {
+                            peer: peer.ip(),
+                            ..service.clone()
+                        },
+                    ));
+                    connections.spawn(serve_until_closed(conn, slot));
                 }
-            });
+                Which::Website => {
+                    let conn = graceful.watch(http.serve_connection(
+                        io,
+                        WebsiteHttpService {
+                            peer: peer.ip(),
+                            ..website_service.clone()
+                        },
+                    ));
+                    connections.spawn(serve_until_closed(conn, slot));
+                }
+            }
         }
         drop(listener);
+        drop(website_listener);
 
         tracing::info!(connections = connections.len(), "draining connections");
         let drained = tokio::time::timeout(drain_timeout, async {
@@ -368,23 +432,44 @@ fn s3_config(region: Region) -> S3Config {
     config
 }
 
-/// Accepts one connection once a slot is free. `TCP_NODELAY` is set on it: a response's head and
-/// body leave in separate writes, and Nagle's algorithm would hold the body until the client's
-/// delayed ACK of the head (about 40 ms per keep-alive request).
-async fn accept_with_slot(
-    listener: &TcpListener,
+/// Accepts one connection on either listener once a slot is free: both listeners draw on one
+/// connection budget. `TCP_NODELAY` is set on it: a response's head and body leave in separate
+/// writes, and Nagle's algorithm would hold the body until the client's delayed ACK of the head
+/// (about 40 ms per keep-alive request).
+async fn accept_either(
+    api: &TcpListener,
+    website: &TcpListener,
     slots: &Arc<Semaphore>,
-) -> (OwnedSemaphorePermit, io::Result<(TcpStream, SocketAddr)>) {
+) -> (
+    OwnedSemaphorePermit,
+    Which,
+    io::Result<(TcpStream, SocketAddr)>,
+) {
     let slot = Arc::clone(slots)
         .acquire_owned()
         .await
         .expect("the connection semaphore is never closed");
-    let accepted = listener.accept().await.inspect(|(socket, _)| {
+    let (which, accepted) = tokio::select! {
+        accepted = api.accept() => (Which::Api, accepted),
+        accepted = website.accept() => (Which::Website, accepted),
+    };
+    let accepted = accepted.inspect(|(socket, _)| {
         if let Err(error) = socket.set_nodelay(true) {
             tracing::warn!(%error, "setting TCP_NODELAY");
         }
     });
-    (slot, accepted)
+    (slot, which, accepted)
+}
+
+async fn serve_until_closed<C, E>(conn: C, slot: OwnedSemaphorePermit)
+where
+    C: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let _slot = slot;
+    if let Err(error) = conn.await {
+        tracing::debug!(%error, "connection closed with error");
+    }
 }
 
 fn log_connection_end(res: Result<(), JoinError>) {
@@ -406,7 +491,8 @@ struct HttpService {
     query_body_timeout: Duration,
 }
 
-type ResponseFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
+pub(crate) type ResponseFuture =
+    Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
 
 impl hyper::service::Service<Request<Incoming>> for HttpService {
     type Response = HttpResponse;
@@ -454,7 +540,8 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             let started = Instant::now();
             let result = async {
                 let mut resp = if is_preflight {
-                    answer_preflight(&store, vh_bucket.as_deref(), req).await
+                    let target = request_target(vh_bucket.as_deref(), req.uri().path());
+                    answer_preflight(&store, target, req).await
                 } else if is_post_form(req.method(), req.headers()) {
                     let (mut parts, body) = req.into_parts();
                     if let Some(target) = request_target(vh_bucket.as_deref(), parts.uri.path()) {
@@ -533,14 +620,13 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
 /// CORS preflight, answered before authentication and without reading the body: one
 /// configuration read. A request that declares a body gets `Connection: close`, so the unread
 /// bytes are never parsed as a next request.
-async fn answer_preflight(
+pub(crate) async fn answer_preflight(
     store: &Store,
-    vh_bucket: Option<&str>,
+    target: Option<RequestTarget>,
     req: Request<Incoming>,
 ) -> HttpResponse {
     let (parts, body) = req.into_parts();
     drop(body);
-    let target = request_target(vh_bucket, parts.uri.path());
     let answer = preflight(store, target.as_ref(), &parts.headers).await;
     let mut resp = preflight_response(&answer);
     if close_after_preflight(&parts.headers) {
@@ -550,8 +636,9 @@ async fn answer_preflight(
     resp
 }
 
-/// A preflight's body is never read, so a request that may carry one ends its connection.
-fn close_after_preflight(headers: &HeaderMap) -> bool {
+/// A preflight's body (and any website request's) is never read, so a request that may carry one
+/// ends its connection.
+pub(crate) fn close_after_preflight(headers: &HeaderMap) -> bool {
     !declares_no_body(headers)
 }
 
@@ -810,21 +897,25 @@ fn health() -> HttpResponse {
     resp
 }
 
-fn new_request_id() -> String {
+pub(crate) fn new_request_id() -> String {
     let mut rng = rand::rng();
     (0..16)
         .map(|_| char::from(REQUEST_ID_ALPHABET[rng.random_range(0..REQUEST_ID_ALPHABET.len())]))
         .collect()
 }
 
-fn new_id_2() -> String {
+pub(crate) fn new_id_2() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
     BASE64.encode(bytes)
 }
 
 /// `X-Forwarded-Proto` only decides `secure`, and only when trusted; the address is always the TCP peer's.
-fn peer_info(peer: IpAddr, headers: &HeaderMap, trust_forwarded_proto: bool) -> PeerInfo {
+pub(crate) fn peer_info(
+    peer: IpAddr,
+    headers: &HeaderMap,
+    trust_forwarded_proto: bool,
+) -> PeerInfo {
     let secure = trust_forwarded_proto
         && headers
             .get(X_FORWARDED_PROTO)
@@ -837,7 +928,7 @@ fn peer_info(peer: IpAddr, headers: &HeaderMap, trust_forwarded_proto: bool) -> 
     }
 }
 
-fn header_value(value: String) -> HeaderValue {
+pub(crate) fn header_value(value: String) -> HeaderValue {
     HeaderValue::try_from(value).expect("request ids are visible ASCII")
 }
 
@@ -923,14 +1014,64 @@ mod tests {
     #[tokio::test]
     async fn accepted_connections_have_nodelay() {
         let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
-        let (listener, _) = bind_listener(loopback, 0).unwrap();
-        let slots = Arc::new(Semaphore::new(1));
-        let client = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (_slot, accepted) = accept_with_slot(&listener, &slots).await;
-        assert!(accepted.unwrap().0.nodelay().unwrap());
-        drop(client);
+        let (api, _) = bind_listener(loopback, 0).unwrap();
+        let (website, _) = bind_listener(loopback, 0).unwrap();
+        let slots = Arc::new(Semaphore::new(2));
+        for (listener, expected) in [(&api, Which::Api), (&website, Which::Website)] {
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (_slot, which, accepted) = accept_either(&api, &website, &slots).await;
+            assert_eq!(which, expected);
+            assert!(accepted.unwrap().0.nodelay().unwrap());
+            drop(client);
+        }
+    }
+
+    /// Both listeners come from `bind_listener` with the same setting.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn website_socket_buffers_follow_the_setting() {
+        let requested = 128 * 1024;
+        let rmem_max = proc_u32("/proc/sys/net/core/rmem_max");
+        let wmem_max = proc_u32("/proc/sys/net/core/wmem_max");
+        if rmem_max < requested || wmem_max < requested {
+            eprintln!("skipped: rmem_max {rmem_max} or wmem_max {wmem_max} below {requested}");
+            return;
+        }
+        let data_dir = tempfile::tempdir().unwrap();
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+        let server = Server::bind(Config {
+            root_access_key: "ak".to_owned(),
+            root_secret_key: "sk".to_owned(),
+            data_dir: data_dir.path().to_path_buf(),
+            region: "us-east-1".to_owned(),
+            domain: None,
+            api_addr: loopback,
+            website_addr: loopback,
+            website_domain: "s3-website.localhost".to_owned(),
+            fsync: false,
+            log_format: crate::LogFormat::Text,
+            socket_buffer: requested,
+            account_id: "123456789012".to_owned(),
+            trust_forwarded_proto: false,
+            default_public_access_block: true,
+            log_s3s_debug: false,
+        })
+        .await
+        .unwrap();
+        let doubled = 2 * requested;
+        assert_eq!(
+            accepted_buffers(&server.website_listener).await,
+            (doubled, doubled)
+        );
+        assert_eq!(
+            (
+                server.website_socket_buffers.recv,
+                server.website_socket_buffers.send
+            ),
+            (doubled, doubled)
+        );
     }
 
     #[tokio::test]

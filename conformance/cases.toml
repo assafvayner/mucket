@@ -2101,3 +2101,85 @@ verified = false
 [post_policy_replay_across_buckets]
 ops = ["PostObject", "HeadObject"]
 verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/IndexDocumentSupport.html
+[website_serves_index_and_objects]
+ops = ["PutBucketWebsite", "PutBucketPolicy", "PutObject"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+[website_requires_configuration]
+ops = ["PutBucketPolicy", "DeleteBucketWebsite", "PutObject"]
+verified = false
+
+# unverified: 404 only with public s3:ListBucket; from third-party tests
+[website_403_vs_404]
+ops = ["PutBucketWebsite", "PutBucketPolicy"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/WebsiteAccessPermissionsReqd.html
+[website_needs_public_read]
+ops = ["PutBucketWebsite", "PutBucketPolicy", "DeleteBucketPolicy", "PutPublicAccessBlock"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/IndexDocumentSupport.html
+[website_directory_redirect]
+ops = ["PutBucketWebsite"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+[website_error_document]
+ops = ["PutBucketWebsite", "PutObject", "DeleteObject"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+[website_routing_rules]
+ops = ["PutBucketWebsite"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+[website_routing_rules_order]
+ops = ["PutBucketWebsite", "PutObject"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+[website_redirect_all]
+ops = ["PutBucketWebsite"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+[website_object_redirect]
+ops = ["PutBucketWebsite", "PutObject", "GetObject"]
+verified = false
+
+# source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+[website_methods]
+ops = ["PutBucketWebsite", "HeadObject"]
+verified = false
+
+# unverified: the website endpoint honours If-None-Match (304 with ETag) and Range (206)
+[website_conditionals_and_range]
+ops = ["PutBucketWebsite"]
+verified = false
+
+# unverified: a signed request to the website endpoint is served as an anonymous one
+[website_ignores_credentials]
+ops = ["PutBucketWebsite", "PutBucketPolicy"]
+verified = false
+
+# unverified: the website endpoint applies the bucket's CORS configuration and answers preflight
+[website_cors]
+ops = ["PutBucketWebsite", "PutBucketCors"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/CustomErrorDocSupport.html
+[website_bare_endpoint_redirects]
+ops = []
+verified = false
+deviation = "website-bare-endpoint: Mucket answers 404 NoSuchBucket for a website request whose Host is the bare website domain; AWS redirects it to its product page"
+
+# unverified: Mucket treats the bare website domain as a bucket name that does not exist
+[website_bare_endpoint_current_behavior]
+ops = []
+verified = false
+deviation = "website-bare-endpoint: Mucket answers 404 NoSuchBucket for a website request whose Host is the bare website domain; AWS redirects it to its product page"

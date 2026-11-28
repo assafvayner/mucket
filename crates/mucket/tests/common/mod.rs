@@ -105,6 +105,8 @@ pub fn config(data_dir: &Path, access_key: &str, secret_key: &str) -> Config {
         region: "us-east-1".to_owned(),
         domain: None,
         api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        website_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        website_domain: "s3-website.localhost".to_owned(),
         fsync: false,
         log_format: LogFormat::Text,
         socket_buffer: 1 << 20,
@@ -209,10 +211,23 @@ pub struct Mucket {
 }
 
 impl Mucket {
-    pub fn spawn(logs: &Path, name: &str, vars: Vec<(&'static str, String)>) -> Mucket {
+    /// Adds `MUCKET_WEBSITE_ADDR=127.0.0.1:0` unless `vars` or the config file they name set the
+    /// website address, so two servers never compete for the default port.
+    pub fn spawn(logs: &Path, name: &str, mut vars: Vec<(&'static str, String)>) -> Mucket {
         let addr = free_addr();
         let stdout = logs.join(format!("{name}.stdout"));
         let stderr = logs.join(format!("{name}.stderr"));
+        let file_sets_website_addr = vars
+            .iter()
+            .filter(|(var, _)| *var == "MUCKET_CONFIG")
+            .filter_map(|(_, path)| fs::read_to_string(path).ok())
+            .any(|text| {
+                text.lines()
+                    .any(|line| line.trim_start().starts_with("website_addr"))
+            });
+        if !file_sets_website_addr && !vars.iter().any(|(var, _)| *var == "MUCKET_WEBSITE_ADDR") {
+            vars.push(("MUCKET_WEBSITE_ADDR", "127.0.0.1:0".to_owned()));
+        }
         let child = Command::new(env!("CARGO_BIN_EXE_mucket"))
             .env_clear()
             .env("MUCKET_CONFIG", empty_config(logs))

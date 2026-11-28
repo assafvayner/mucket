@@ -42,7 +42,7 @@ COPY docker/mucket.toml /etc/mucket/mucket.toml
 
 USER 10001:10001
 VOLUME /data
-EXPOSE 9000
+EXPOSE 9000 9001
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --start-interval=1s --retries=3 \
     CMD ["/usr/local/bin/mucket", "healthcheck"]

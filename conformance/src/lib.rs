@@ -40,6 +40,18 @@ const TEST_REGION: &str = "us-east-1";
 const TEST_ACCOUNT_ID: &str = "123456789012";
 /// IAM is a global service signed for us-east-1.
 const IAM_REGION: &str = "us-east-1";
+const TEST_WEBSITE_DOMAIN: &str = "s3-website.localhost";
+/// Regions whose website endpoint is `s3-website-<region>` (dash); the others use a dot.
+const DASH_WEBSITE_REGIONS: [&str; 8] = [
+    "us-east-1",
+    "us-west-1",
+    "us-west-2",
+    "ap-southeast-1",
+    "ap-southeast-2",
+    "ap-northeast-1",
+    "eu-west-1",
+    "sa-east-1",
+];
 const AWS_IAM_ENDPOINT: &str = "https://iam.amazonaws.com";
 /// How long `Target::eventually` retries on AWS, and how often.
 const PROPAGATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -294,11 +306,17 @@ pub struct Target {
     session_token: Option<String>,
     /// The AWS SDK configuration; `None` on Mucket.
     shared: Option<SdkConfig>,
+    /// The website domain: `<bucket>.<website_domain>` names a bucket.
+    website_domain: String,
+    /// Mucket's website listener, reached with a `Host` override; `None` on AWS, whose website
+    /// endpoints are reached by name.
+    website_addr: Option<SocketAddr>,
 }
 
 impl Target {
     fn mucket() -> Target {
-        let endpoint = format!("http://{}", in_process_server());
+        let server = IN_PROCESS.get_or_init(start_in_process_server);
+        let endpoint = format!("http://{}", server.addr);
         let root = Creds {
             access_key: TEST_ACCESS_KEY.to_owned(),
             secret_key: TEST_SECRET_KEY.to_owned(),
@@ -316,6 +334,8 @@ impl Target {
             account_id: TEST_ACCOUNT_ID.to_owned(),
             session_token: None,
             shared: None,
+            website_domain: TEST_WEBSITE_DOMAIN.to_owned(),
+            website_addr: Some(server.website_addr),
         }
     }
 
@@ -339,6 +359,10 @@ impl Target {
             .account()
             .expect("GetCallerIdentity without an account")
             .to_owned();
+        let website_domain = std::env::var("CONFORMANCE_WEBSITE_SUFFIX")
+            .ok()
+            .filter(|suffix| !suffix.is_empty())
+            .unwrap_or_else(|| aws_website_suffix(&region));
         Target {
             client: aws_sdk_s3::Client::new(&shared),
             iam: aws_sdk_iam::Client::new(&shared),
@@ -351,6 +375,8 @@ impl Target {
             account_id,
             session_token: credentials.session_token().map(str::to_owned),
             shared: Some(shared),
+            website_domain,
+            website_addr: None,
         }
     }
 
@@ -776,6 +802,49 @@ impl Target {
             .unwrap_or_else(|e| panic!("deleting public access block of {bucket}: {e:?}"));
     }
 
+    /// Lets anyone (`"Principal": "*"`) perform `actions` on the bucket and its objects:
+    /// `allow_public_policies`, then PutBucketPolicy, through `eventually`.
+    pub async fn public_read(&self, bucket: &str, actions: &[&str]) {
+        self.allow_public_policies(bucket).await;
+        let actions = serde_json::to_string(actions).expect("encoding actions");
+        let policy = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":{actions},"Resource":["arn:aws:s3:::{bucket}","arn:aws:s3:::{bucket}/*"]}}]}}"#
+        );
+        self.eventually("PutBucketPolicy", || {
+            self.client
+                .put_bucket_policy()
+                .bucket(bucket)
+                .policy(policy.clone())
+                .send()
+        })
+        .await;
+    }
+
+    /// The bucket's website endpoint: on Mucket the in-process website listener with
+    /// `Host: <bucket>.s3-website.localhost`, on AWS `http://<bucket>.<website suffix>`.
+    /// Redirects are not followed.
+    pub fn website(&self, bucket: &str) -> WebsiteClient {
+        self.website_for(&format!("{bucket}.{}", self.website_domain))
+    }
+
+    /// The website endpoint without a bucket label.
+    pub fn website_bare(&self) -> WebsiteClient {
+        self.website_for(&self.website_domain)
+    }
+
+    fn website_for(&self, host: &str) -> WebsiteClient {
+        let raw = match self.website_addr {
+            Some(addr) => {
+                let mut raw =
+                    RawClient::new(&format!("http://{addr}"), &self.region, "s3", &self.creds());
+                raw.host = Some(host.to_owned());
+                raw
+            }
+            None => RawClient::new(&format!("http://{host}"), &self.region, "s3", &self.creds()),
+        };
+        WebsiteClient { raw }
+    }
+
     /// A browser-style form upload to `POST {endpoint}/{bucket}`, unsigned until `signed*`.
     pub fn post_form(&self, bucket: &str) -> PostFormBuilder {
         PostFormBuilder {
@@ -902,15 +971,12 @@ fn sts_client(
 
 struct InProcess {
     addr: SocketAddr,
+    website_addr: SocketAddr,
     store: Store,
     _data_dir: TempDir,
 }
 
 static IN_PROCESS: OnceLock<InProcess> = OnceLock::new();
-
-fn in_process_server() -> SocketAddr {
-    IN_PROCESS.get_or_init(start_in_process_server).addr
-}
 
 fn in_process_store() -> Store {
     IN_PROCESS
@@ -928,6 +994,8 @@ fn start_in_process_server() -> InProcess {
         region: TEST_REGION.to_owned(),
         domain: None,
         api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        website_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        website_domain: "s3-website.localhost".to_owned(),
         fsync: false,
         log_format: LogFormat::Text,
         socket_buffer: 1 << 20,
@@ -946,15 +1014,20 @@ fn start_in_process_server() -> InProcess {
                 .expect("building server runtime");
             runtime.block_on(async move {
                 let server = Server::bind(config).await.expect("binding server");
-                tx.send((server.local_addr(), server.store()))
-                    .expect("test thread waits for the address");
+                tx.send((
+                    server.local_addr(),
+                    server.website_local_addr(),
+                    server.store(),
+                ))
+                .expect("test thread waits for the address");
                 server.serve(std::future::pending()).await.expect("serving");
             });
         })
         .expect("spawning server thread");
-    let (addr, store) = rx.recv().expect("server thread failed to start");
+    let (addr, website_addr, store) = rx.recv().expect("server thread failed to start");
     InProcess {
         addr,
+        website_addr,
         store,
         _data_dir: data_dir,
     }
@@ -964,6 +1037,8 @@ fn start_in_process_server() -> InProcess {
 pub struct RawClient {
     http: reqwest::Client,
     endpoint: String,
+    /// Sent as `Host` instead of the endpoint's authority.
+    host: Option<String>,
     region: String,
     /// The SigV4 signing name: `s3`, `iam` or `sts`.
     service: String,
@@ -999,6 +1074,7 @@ impl RawClient {
         RawClient {
             http: no_redirects(),
             endpoint: endpoint.to_owned(),
+            host: None,
             region: region.to_owned(),
             service: service.to_owned(),
             access_key: creds.access_key.clone(),
@@ -1090,14 +1166,14 @@ impl RawRequest {
             .uri(&url)
             .body(self.body.clone())
             .expect("building request");
-        let host = {
+        let host = self.client.host.clone().unwrap_or_else(|| {
             let uri = req.uri();
             let host = uri.host().expect("endpoint has a host");
             match uri.port_u16() {
                 Some(port) => format!("{host}:{port}"),
                 None => host.to_owned(),
             }
-        };
+        });
         let headers = req.headers_mut();
         headers.insert(http::header::HOST, header_value(&host));
         for (name, value) in &self.headers {
@@ -1206,6 +1282,57 @@ impl RawRequest {
         .expect("signable request");
         let (instructions, _signature) = sign(signable, &params).expect("signing").into_parts();
         instructions.apply_to_request_http1x(req);
+    }
+}
+
+/// `s3-website-<region>.amazonaws.com` for the older regions, `s3-website.<region>.amazonaws.com`
+/// for the others.
+fn aws_website_suffix(region: &str) -> String {
+    if DASH_WEBSITE_REGIONS.contains(&region) {
+        format!("s3-website-{region}.amazonaws.com")
+    } else {
+        format!("s3-website.{region}.amazonaws.com")
+    }
+}
+
+/// A bucket website endpoint (`Target::website`); requests are unsigned unless `signed`.
+#[derive(Clone)]
+pub struct WebsiteClient {
+    raw: RawClient,
+}
+
+pub struct WebsiteRequest {
+    raw: RawRequest,
+}
+
+impl WebsiteClient {
+    pub fn request(&self, method: Method, path_and_query: &str) -> WebsiteRequest {
+        WebsiteRequest {
+            raw: self.raw.request(method, path_and_query).unsigned(),
+        }
+    }
+
+    pub async fn get(&self, path: &str) -> RawResponse {
+        self.request(Method::GET, path).send().await
+    }
+}
+
+impl WebsiteRequest {
+    pub fn header(self, name: &str, value: &str) -> Self {
+        WebsiteRequest {
+            raw: self.raw.header(name, value),
+        }
+    }
+
+    /// Signs with the target's credentials (`Authorization` header), as a REST request would be.
+    pub fn signed(self) -> Self {
+        let mut raw = self.raw;
+        raw.signing = Signing::Target;
+        WebsiteRequest { raw }
+    }
+
+    pub async fn send(self) -> RawResponse {
+        self.raw.send().await
     }
 }
 
@@ -1507,6 +1634,22 @@ impl RawResponse {
                 .map(|n| n.text().unwrap_or_default().to_owned())
         };
         Some((field("Code")?, field("Message").unwrap_or_default()))
+    }
+
+    /// The text of the first `<li>{name}: …</li>` of an HTML error page, HTML-unescaped.
+    pub fn html_field(&self, name: &str) -> Option<String> {
+        let text = std::str::from_utf8(&self.body).ok()?;
+        let start = format!("<li>{name}: ");
+        let (_, rest) = text.split_once(&start)?;
+        let (value, _) = rest.split_once("</li>")?;
+        Some(
+            value
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&amp;", "&"),
+        )
     }
 
     pub fn error_field(&self, name: &str) -> Option<String> {
