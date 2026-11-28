@@ -42,9 +42,21 @@ pub fn s3_error_response(err: &S3Error) -> http::Response<Body> {
     )
 }
 
+/// XML text escaping that keeps the document well-formed XML 1.0 for any input: tab, LF and CR
+/// become character references; the characters XML 1.0 cannot hold at all (other C0 controls,
+/// U+FFFE, U+FFFF) are percent-encoded as UTF-8 bytes (unverified: what S3 does with them).
 pub(crate) fn escape_into(out: &mut String, text: &str) {
     for c in text.chars() {
         match c {
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),

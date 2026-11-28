@@ -138,6 +138,9 @@ impl PostService {
                 "The specified method is not allowed against this resource."
             ));
         };
+        if !s3s::path::check_bucket_name(&target.bucket) {
+            return Err(s3_error!(InvalidBucketName));
+        }
         check_no_request_auth(&parts.headers, &parts.uri)?;
         let boundary = boundary(&parts.headers).map_err(FormError::into_s3)?;
         let mut form = tokio::time::timeout(self.form_timeout, read_form(body, &boundary))
@@ -189,28 +192,12 @@ impl PostService {
             )
             .await?;
 
-        let range = range.unwrap_or(SizeRange {
-            min: 0,
-            max: MAX_POST_OBJECT_SIZE,
-        });
-        let PostForm {
-            fields,
-            file_content_type,
-            file,
-            ..
-        } = form;
-        let (guard, verdict) = SizeGuard::new(
-            file,
-            SizeRange {
-                min: range.min,
-                max: range.max.min(MAX_POST_OBJECT_SIZE),
-            },
-        );
+        let PostForm { fields, file, .. } = form;
+        let (guard, verdict) = SizeGuard::new(file, file_range(range, MAX_POST_OBJECT_SIZE));
         let input = put_input(
             &fields,
             &target.bucket,
             &key,
-            file_content_type,
             tagging,
             StreamingBlob::wrap(guard),
         );
@@ -287,8 +274,7 @@ impl PostService {
             .await?;
         let expected =
             calculate_signature(policy, secret.expose(), &amz_date, &self.s3.region, "s3");
-        let presented = signature.to_ascii_lowercase();
-        if !bool::from(expected.as_bytes().ct_eq(presented.as_bytes())) {
+        if !bool::from(expected.as_bytes().ct_eq(signature.as_bytes())) {
             return Err(s3_error!(SignatureDoesNotMatch));
         }
         let credentials = Credentials {
@@ -388,6 +374,15 @@ fn header_view(headers: &HeaderMap, form: &PostForm, tagging: Option<&str>) -> S
     Ok(view)
 }
 
+/// The size range the file must fall in: the policy's `content-length-range`, capped at `limit`.
+fn file_range(policy: Option<SizeRange>, limit: u64) -> SizeRange {
+    let range = policy.unwrap_or(SizeRange { min: 0, max: limit });
+    SizeRange {
+        min: range.min,
+        max: range.max.min(limit),
+    }
+}
+
 /// Fields stored as object headers must be renderable as response headers, as a request header
 /// carrying them would have had to be: system headers visible ASCII (space and tab allowed),
 /// `x-amz-meta-<name>` a header name with a non-empty `<name>` and a value that is a header value
@@ -415,7 +410,6 @@ fn put_input(
     fields: &[(String, String)],
     bucket: &str,
     key: &str,
-    file_content_type: Option<String>,
     tagging: Option<String>,
     body: StreamingBlob,
 ) -> PutObjectInput {
@@ -437,7 +431,7 @@ fn put_input(
         bucket: bucket.to_owned(),
         key: key.to_owned(),
         body: Some(body),
-        content_type: get("content-type").or(file_content_type),
+        content_type: get("content-type"),
         cache_control: get("cache-control"),
         content_disposition: get("content-disposition"),
         content_encoding: get("content-encoding"),
@@ -496,9 +490,10 @@ fn success(
         .and_then(|e| e.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let redirect = get("success_action_redirect")
-        .or_else(|| get("redirect"))
-        .and_then(|url| success_redirect(url, bucket, key, &etag_text));
+    let redirect = ["success_action_redirect", "redirect"]
+        .into_iter()
+        .filter_map(get)
+        .find_map(|url| success_redirect(url, bucket, key, &etag_text));
     let (status, body, location) = match (redirect, get("success_action_status")) {
         (Some(url), _) => (StatusCode::SEE_OTHER, None, url),
         (None, Some("200")) => (StatusCode::OK, None, location),
@@ -762,6 +757,25 @@ mod tests {
         assert_eq!(verdict, 0);
     }
 
+    #[tokio::test]
+    async fn default_cap_applies_without_a_range() {
+        assert_eq!(file_range(None, 10), SizeRange { min: 0, max: 10 });
+        assert_eq!(
+            file_range(Some(SizeRange { min: 5, max: 100 }), 10),
+            SizeRange { min: 5, max: 10 }
+        );
+        assert_eq!(
+            file_range(Some(SizeRange { min: 1, max: 3 }), 10),
+            SizeRange { min: 1, max: 3 }
+        );
+        let range = file_range(None, 4);
+        let (out, verdict) = run(vec![Ok(b"abc"), Ok(b"de")], range.min, range.max).await;
+        assert_eq!(out[0], ok(b"abc"));
+        assert!(out[1].is_err());
+        assert_eq!(verdict, SIZE_TOO_LARGE);
+        assert_eq!(file_range(None, MAX_POST_OBJECT_SIZE).max, 5 << 30);
+    }
+
     #[test]
     fn redirects() {
         let r = |url| success_redirect(url, "b", "a b/c", "\"abc\"");
@@ -821,5 +835,13 @@ mod tests {
             .find(|n| n.tag_name().name() == "Key")
             .unwrap();
         assert_eq!(key.text(), Some("<a&b>"));
+        let xml = post_response_xml("l", "b", "a\u{1}\t\r\n\u{ffff}z", "e");
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let key = doc
+            .root_element()
+            .children()
+            .find(|n| n.tag_name().name() == "Key")
+            .unwrap();
+        assert_eq!(key.text(), Some("a%01\t\r\n%EF%BF%BFz"));
     }
 }

@@ -45,7 +45,6 @@ pub(crate) struct PostForm {
     pub fields: Vec<(String, String)>,
     /// The file part's `filename` after its last `/` or `\`; empty when absent.
     pub file_name: String,
-    pub file_content_type: Option<String>,
     /// Ends at the delimiter after the file; ends with an error when the body ends before it.
     pub file: FileStream,
 }
@@ -229,7 +228,6 @@ fn body_error(e: MultipartError) -> BodyError {
 struct PartHead {
     name: String,
     file_name: Option<String>,
-    content_type: Option<String>,
 }
 
 fn utf8(bytes: &[u8]) -> Result<String, FormError> {
@@ -239,13 +237,14 @@ fn utf8(bytes: &[u8]) -> Result<String, FormError> {
 }
 
 /// `Content-Disposition` (`form-data`, a non-empty `name`, `filename`; quoted values verbatim,
-/// `filename*` not read) and `Content-Type`, each at most once; other headers are skipped.
+/// `filename*` not read) and `Content-Type` (UTF-8, not used: the object's type comes from the
+/// `Content-Type` field), each at most once; other headers are skipped.
 async fn read_head<S>(part: &mut Part<'_, S>) -> Result<PartHead, FormError>
 where
     S: Stream<Item = Result<Bytes, MultipartError>> + Send + Unpin,
 {
     let mut disposition = None;
-    let mut content_type = None;
+    let mut content_type = false;
     while let Some(header) = part.next_header().await.map_err(|e| form_error(&e))? {
         if header.name.eq_ignore_ascii_case("content-disposition") {
             let cd = parse_content_disposition(header.value).ok_or(FormError::Malformed)?;
@@ -254,18 +253,15 @@ where
             if name.is_empty() || disposition.replace((name, file_name)).is_some() {
                 return Err(FormError::Malformed);
             }
-        } else if header.name.eq_ignore_ascii_case("content-type")
-            && content_type.replace(utf8(header.value)?).is_some()
-        {
-            return Err(FormError::Malformed);
+        } else if header.name.eq_ignore_ascii_case("content-type") {
+            utf8(header.value)?;
+            if std::mem::replace(&mut content_type, true) {
+                return Err(FormError::Malformed);
+            }
         }
     }
     let (name, file_name) = disposition.ok_or(FormError::Malformed)?;
-    Ok(PartHead {
-        name,
-        file_name,
-        content_type,
-    })
+    Ok(PartHead { name, file_name })
 }
 
 fn add_field_bytes(total: &mut u64, n: usize) -> Result<(), FormError> {
@@ -315,7 +311,6 @@ where
             return Ok(PostForm {
                 fields,
                 file_name,
-                file_content_type: head.content_type,
                 file: Box::pin(data.map(|chunk| chunk.map_err(body_error))),
             });
         }
@@ -604,7 +599,6 @@ mod tests {
         assert_eq!(f.get("key"), Some("k"));
         assert_eq!(f.get("nope"), None);
         assert_eq!(f.file_name, "photo.jpg");
-        assert_eq!(f.file_content_type.as_deref(), Some("image/jpeg"));
         assert_eq!(drain(f.file).await.unwrap(), b"DATA");
 
         let f = read(&form(&[(
@@ -615,7 +609,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(f.file_name, "c.txt");
-        assert_eq!(f.file_content_type, None);
 
         let f = read(&form(&[("name=\"file\"", None, b"x")])).await.unwrap();
         assert_eq!(f.file_name, "");
@@ -1080,7 +1073,6 @@ mod tests {
                 ("x-amz-meta-t", "t=${filename}"),
             ]),
             file_name: "p.jpg".to_owned(),
-            file_content_type: None,
             file: Box::pin(stream::empty()),
         };
         f.expand_filename();
@@ -1096,7 +1088,6 @@ mod tests {
         let mut f = PostForm {
             fields: fields(&[("key", "${filename}/${filename}")]),
             file_name: "p.jpg".to_owned(),
-            file_content_type: None,
             file: Box::pin(stream::empty()),
         };
         f.expand_filename();
@@ -1104,7 +1095,6 @@ mod tests {
         let mut f = PostForm {
             fields: fields(&[("key", "a/${filename}")]),
             file_name: String::new(),
-            file_content_type: None,
             file: Box::pin(stream::empty()),
         };
         f.expand_filename();
