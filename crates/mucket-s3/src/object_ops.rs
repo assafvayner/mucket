@@ -33,8 +33,9 @@ use crate::checksum::{
 use crate::error::to_s3_error;
 use crate::multipart_ops::valid_part_number;
 use crate::object_headers::{
-    Conditionals, ObjectHeaders, Precondition, ResponseOverrides, header_list, last_modified,
-    not_modified, precondition_failed, resolve_range, website_redirect, write_condition,
+    Conditionals, ObjectHeaders, Precondition, ResponseOverrides, check_renderable, header_list,
+    last_modified, not_modified, precondition_failed, resolve_range, website_redirect,
+    write_condition,
 };
 use crate::storage_class::stored_storage_class;
 use crate::tagging::{TagSource, parse_tagging_header, tag_set, validate_tags};
@@ -249,6 +250,8 @@ pub(crate) async fn put_object(
         return Err(s3_error!(KeyTooLongError));
     }
     let requested = checksum::requested(&HeaderChecksums::from(&input), &req.headers)?;
+    let mut meta = object_meta!(input, storage_class, tags);
+    check_renderable(&meta)?;
     let Ingested {
         blob,
         checksum,
@@ -265,7 +268,6 @@ pub(crate) async fn put_object(
     .await?;
     let (algo, computed) = checksum.unwrap_or((Algo::Crc64Nvme, crc64nvme));
 
-    let mut meta = object_meta!(input, storage_class, tags);
     meta.checksum = Some(StoredChecksum {
         algo: algo.s3_name().to_owned(),
         value: computed.clone(),

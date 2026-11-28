@@ -29,6 +29,7 @@ use subtle::ConstantTimeEq as _;
 
 use crate::addressing::{RequestTarget, encode_key_path};
 use crate::http_error::{escape_into, s3_error_response};
+use crate::object_headers::is_header_text;
 use crate::post_form::{
     BodyError, FieldClass, FormError, PostForm, boundary, classify_field, read_form,
 };
@@ -50,6 +51,19 @@ const SIGNING_FIELDS: [&str; 6] = [
     "x-amz-security-token",
 ];
 const MAX_REDIRECT_LEN: usize = 2048;
+/// Fields stored as object headers or read as request headers whose value must be header text.
+const STORED_TEXT_FIELDS: [&str; 10] = [
+    "content-type",
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "expires",
+    "content-md5",
+    "x-amz-storage-class",
+    "x-amz-website-redirect-location",
+    "x-amz-server-side-encryption",
+    "acl",
+];
 const EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
 const SECURITY_TOKEN: &str = "x-amz-security-token";
 /// Query parameters of presigned (query-string) authentication, compared ASCII-case-insensitively.
@@ -161,6 +175,7 @@ impl PostService {
             }
             _ => None,
         };
+        check_stored_fields(&form.fields)?;
         let tagging = form.get("tagging").map(form_tagging).transpose()?;
         let view = header_view(&parts.headers, &form, tagging.as_deref())?;
         self.access
@@ -371,6 +386,29 @@ fn header_view(headers: &HeaderMap, form: &PostForm, tagging: Option<&str>) -> S
         view.insert("x-amz-tagging", field_header("tagging", tagging)?);
     }
     Ok(view)
+}
+
+/// Fields stored as object headers must be renderable as response headers, as a request header
+/// carrying them would have had to be: system headers visible ASCII (space and tab allowed),
+/// `x-amz-meta-<name>` a header name with a non-empty `<name>` and a value that is a header value
+/// (non-ASCII is RFC 2047-encoded on the way out). The value is never echoed.
+fn check_stored_fields(fields: &[(String, String)]) -> S3Result<()> {
+    for (name, value) in fields {
+        let ok = if let Some(meta) = name.strip_prefix("x-amz-meta-") {
+            !meta.is_empty()
+                && HeaderName::from_bytes(name.as_bytes()).is_ok()
+                && HeaderValue::from_str(value).is_ok()
+        } else if STORED_TEXT_FIELDS.contains(&name.as_str()) || name.starts_with("x-amz-checksum-")
+        {
+            is_header_text(value)
+        } else {
+            true
+        };
+        if !ok {
+            return Err(invalid_field(name));
+        }
+    }
+    Ok(())
 }
 
 fn put_input(

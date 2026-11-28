@@ -2,7 +2,7 @@ use std::ops;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
-use mucket_store::{ChecksumKind, ObjectVersion, WriteCondition};
+use mucket_store::{ChecksumKind, ObjectMeta, ObjectVersion, WriteCondition};
 use s3s::dto::{
     ChecksumMode, ETag, ETagCondition, GetObjectInput, GetObjectOutput, HeadObjectInput,
     HeadObjectOutput, Metadata, Range, ServerSideEncryption, StorageClass, StreamingBlob,
@@ -21,6 +21,8 @@ pub(crate) const EXPIRES: &str = "expires";
 pub(crate) const WEBSITE_REDIRECT_LOCATION: &str = "x-amz-website-redirect-location";
 pub(crate) const MAX_REDIRECT_LOCATION_LEN: usize = 2048;
 
+/// The longest user metadata value s3s's RFC 2047 encoder renders.
+const MAX_RENDERED_META_VALUE: usize = 1024 * 1024;
 const AWS_CHUNKED: &str = "aws-chunked";
 const VERSION_ID: &str = "x-amz-version-id";
 
@@ -480,11 +482,75 @@ impl ObjectHeaders {
     }
 }
 
+/// What `HeaderValue::to_str` accepts, and so what s3s reads from a request header: visible ASCII,
+/// space and tab.
+pub(crate) fn is_header_text(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+}
+
+/// Whether every header `meta` would be served with can be rendered: system header values and the
+/// content type are header text, user metadata names are header names with a non-empty suffix and
+/// their values fit s3s's RFC 2047 encoder. Checked before a write is committed, so that no stored
+/// object answers every read with a 500.
+pub(crate) fn check_renderable(meta: &ObjectMeta) -> S3Result<()> {
+    let text_ok = meta
+        .content_type
+        .iter()
+        .chain(meta.headers.values())
+        .all(|value| is_header_text(value));
+    let meta_ok = meta.user_meta.iter().all(|(name, value)| {
+        !name.is_empty()
+            && HeaderName::from_bytes(format!("x-amz-meta-{name}").as_bytes()).is_ok()
+            && value.len() <= MAX_RENDERED_META_VALUE
+    });
+    if text_ok && meta_ok {
+        Ok(())
+    } else {
+        Err(s3_error!(
+            InvalidArgument,
+            "An object header value cannot be returned in a response header"
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn unrenderable_meta_is_refused() {
+        let meta = |edit: fn(&mut ObjectMeta)| {
+            let mut meta = ObjectMeta {
+                content_type: Some("text/plain".to_owned()),
+                headers: [(CACHE_CONTROL.to_owned(), "max-age=1".to_owned())].into(),
+                user_meta: [("color".to_owned(), "bl\u{e9}u\r\n".to_owned())].into(),
+                checksum: None,
+                storage_class: None,
+                tags: Default::default(),
+            };
+            edit(&mut meta);
+            check_renderable(&meta).is_ok()
+        };
+        assert!(meta(|_| {}));
+        assert!(!meta(|m| m.content_type = Some("a\r\nb".to_owned())));
+        assert!(!meta(|m| {
+            m.headers.insert(EXPIRES.to_owned(), "\u{e9}".to_owned());
+        }));
+        assert!(!meta(|m| {
+            m.user_meta.insert("a b".to_owned(), "v".to_owned());
+        }));
+        assert!(!meta(|m| {
+            m.user_meta.insert(String::new(), "v".to_owned());
+        }));
+        assert!(!meta(|m| {
+            m.user_meta
+                .insert("big".to_owned(), "x".repeat(MAX_RENDERED_META_VALUE + 1));
+        }));
+    }
 
     const ETAG: &str = "5eb63bbbe01eeed093cb22bb8f5acdc3";
 
