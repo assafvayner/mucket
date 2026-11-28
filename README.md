@@ -152,11 +152,14 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - CreateBucket
 - CreateMultipartUpload
 - DeleteBucket
+- DeleteBucketPolicy
 - DeleteBucketTagging
 - DeleteObject
 - DeleteObjectTagging
 - DeleteObjects
 - GetBucketLocation
+- GetBucketPolicy
+- GetBucketPolicyStatus
 - GetBucketTagging
 - GetBucketVersioning
 - GetObject
@@ -170,6 +173,7 @@ Implemented operations (from `OP_TABLE` in `crates/mucket-s3/src/op_table.rs`):
 - ListObjects
 - ListObjectsV2
 - ListParts
+- PutBucketPolicy
 - PutBucketTagging
 - PutBucketVersioning
 - PutObject
@@ -208,3 +212,6 @@ Known deviations so far (from the `deviation` entries in `conformance/cases.toml
 - `composite-checksum-nonconsecutive-parts`: Mucket completes a composite-checksum multipart upload whose part numbers are not consecutive from 1; S3 fails it with HTTP 500
 - `object-attributes-unsupported-inputs`: Mucket answers 501 NotImplemented for SSE-C, x-amz-request-payer and x-amz-expected-bucket-owner on GetObjectAttributes; AWS applies them
 - `copy-unsupported-inputs`: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C and copy-source SSE-C, x-amz-expected-bucket-owner, x-amz-source-expected-bucket-owner and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, non-private ACL and grant, x-amz-website-redirect-location, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them
+- `policy-reduced-language`: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, or NotPrincipal with Allow; it matches principals by name and does not check action names against the S3 action list; AWS accepts and evaluates all of these
+- `bucket-policy-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-confirm-remove-self-bucket-access on PutBucketPolicy; AWS applies it
+- `policy-canonical-form`: Mucket returns bucket, user, role and trust policies re-serialized in a canonical compact form with principals as ARNs, not the bytes that were put; AWS's exact normalization is unverified

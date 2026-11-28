@@ -1256,3 +1256,52 @@ verified = false
 [complete_if_none_match_with_delete_marker_latest]
 ops = ["CompleteMultipartUpload", "CreateMultipartUpload", "UploadPart", "PutObject", "DeleteObject", "PutBucketVersioning", "ListMultipartUploads", "ListObjectVersions"]
 verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketPolicy.html
+[put_get_delete_bucket_policy]
+ops = ["PutBucketPolicy", "GetBucketPolicy", "DeleteBucketPolicy"]
+verified = false
+
+# unverified: MalformedPolicy for each listed document
+[put_bucket_policy_rejects_malformed]
+ops = ["PutBucketPolicy", "GetBucketPolicy"]
+verified = false
+
+# unverified: Mucket rejects these documents at write; AWS accepts them
+[put_bucket_policy_rejects_unsupported]
+ops = ["PutBucketPolicy", "GetBucketPolicy"]
+verified = false
+deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, or NotPrincipal with Allow; it matches principals by name and does not check action names against the S3 action list; AWS accepts and evaluates all of these"
+
+# unverified: MaxMessageLengthExceeded above 20,480 bytes
+[bucket_policy_size_limit]
+ops = ["PutBucketPolicy"]
+verified = false
+
+# unverified: Content-MD5 is optional on PutBucketPolicy and checked when sent (400 BadDigest)
+[bucket_policy_content_md5]
+ops = ["PutBucketPolicy", "GetBucketPolicy"]
+verified = false
+
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+# unverified: 404 NoSuchBucketPolicy from GetBucketPolicyStatus on a bucket without a policy
+[bucket_policy_status]
+ops = ["GetBucketPolicyStatus", "PutBucketPolicy"]
+verified = false
+
+# unverified: 404 NoSuchBucket from every bucket-policy operation on a missing bucket
+[bucket_policy_missing_bucket]
+ops = ["PutBucketPolicy", "GetBucketPolicy", "DeleteBucketPolicy", "GetBucketPolicyStatus"]
+verified = false
+
+# unverified: Mucket answers 501 NotImplemented
+[bucket_policy_unsupported_inputs_are_501]
+ops = ["PutBucketPolicy", "GetBucketPolicy"]
+verified = false
+deviation = "bucket-policy-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-confirm-remove-self-bucket-access on PutBucketPolicy; AWS applies it"
+
+# unverified: Mucket's canonical text; AWS's normalization is unknown
+[bucket_policy_is_canonical_current_behavior]
+ops = ["PutBucketPolicy", "GetBucketPolicy"]
+verified = false
+deviation = "policy-canonical-form: Mucket returns bucket, user, role and trust policies re-serialized in a canonical compact form with principals as ARNs, not the bytes that were put; AWS's exact normalization is unverified"

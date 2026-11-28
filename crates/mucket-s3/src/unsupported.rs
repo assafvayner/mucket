@@ -5,9 +5,9 @@ use s3s::dto::{
     DeleteObjectTaggingInput, DeleteObjectsInput, GetBucketTaggingInput, GetBucketVersioningInput,
     GetObjectAttributesInput, GetObjectInput, GetObjectTaggingInput, HeadObjectInput,
     ListMultipartUploadsInput, ListObjectVersionsInput, ListObjectsInput, ListObjectsV2Input,
-    ListPartsInput, ObjectCannedACL, PutBucketTaggingInput, PutBucketVersioningInput,
-    PutObjectInput, PutObjectTaggingInput, ServerSideEncryption, UploadPartCopyInput,
-    UploadPartInput,
+    ListPartsInput, ObjectCannedACL, PutBucketPolicyInput, PutBucketTaggingInput,
+    PutBucketVersioningInput, PutObjectInput, PutObjectTaggingInput, ServerSideEncryption,
+    UploadPartCopyInput, UploadPartInput,
 };
 use s3s::{S3Result, s3_error};
 
@@ -356,4 +356,11 @@ pub fn check_put_bucket_versioning(input: &PutBucketVersioningInput) -> S3Result
 
 pub fn check_get_bucket_versioning(input: &GetBucketVersioningInput) -> S3Result<()> {
     reject_expected_owner(input.expected_bucket_owner.as_ref())
+}
+
+pub fn check_put_bucket_policy(input: &PutBucketPolicyInput) -> S3Result<()> {
+    reject(
+        input.confirm_remove_self_bucket_access.is_some(),
+        "x-amz-confirm-remove-self-bucket-access",
+    )
 }

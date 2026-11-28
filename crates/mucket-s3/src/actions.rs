@@ -67,6 +67,11 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     tagged("CreateMultipartUpload"),
     row("DeleteBucket", Scope::Bucket, &["s3:DeleteBucket"]),
     row(
+        "DeleteBucketPolicy",
+        Scope::Bucket,
+        &["s3:DeleteBucketPolicy"],
+    ),
+    row(
         "DeleteBucketTagging",
         Scope::Bucket,
         &["s3:PutBucketTagging"],
@@ -89,6 +94,12 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
         "GetBucketLocation",
         Scope::Bucket,
         &["s3:GetBucketLocation"],
+    ),
+    row("GetBucketPolicy", Scope::Bucket, &["s3:GetBucketPolicy"]),
+    row(
+        "GetBucketPolicyStatus",
+        Scope::Bucket,
+        &["s3:GetBucketPolicyStatus"],
     ),
     row("GetBucketTagging", Scope::Bucket, &["s3:GetBucketTagging"]),
     row(
@@ -126,6 +137,7 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     row("ListObjects", Scope::Bucket, &["s3:ListBucket"]),
     row("ListObjectsV2", Scope::Bucket, &["s3:ListBucket"]),
     row("ListParts", Scope::Object, &["s3:ListMultipartUploadParts"]),
+    row("PutBucketPolicy", Scope::Bucket, &["s3:PutBucketPolicy"]),
     row("PutBucketTagging", Scope::Bucket, &["s3:PutBucketTagging"]),
     row(
         "PutBucketVersioning",
@@ -383,6 +395,12 @@ mod tests {
             ("CreateBucket", Bucket, &["s3:CreateBucket"], &[]),
             ("CreateMultipartUpload", Object, PUT, &[]),
             ("DeleteBucket", Bucket, &["s3:DeleteBucket"], &[]),
+            (
+                "DeleteBucketPolicy",
+                Bucket,
+                &["s3:DeleteBucketPolicy"],
+                &[],
+            ),
             ("DeleteBucketTagging", Bucket, &["s3:PutBucketTagging"], &[]),
             (
                 "DeleteObject",
@@ -398,6 +416,13 @@ mod tests {
             ),
             ("DeleteObjects", Bucket, &[], &[]),
             ("GetBucketLocation", Bucket, &["s3:GetBucketLocation"], &[]),
+            ("GetBucketPolicy", Bucket, &["s3:GetBucketPolicy"], &[]),
+            (
+                "GetBucketPolicyStatus",
+                Bucket,
+                &["s3:GetBucketPolicyStatus"],
+                &[],
+            ),
             ("GetBucketTagging", Bucket, &["s3:GetBucketTagging"], &[]),
             (
                 "GetBucketVersioning",
@@ -436,6 +461,7 @@ mod tests {
             ("ListObjects", Bucket, &["s3:ListBucket"], &[]),
             ("ListObjectsV2", Bucket, &["s3:ListBucket"], &[]),
             ("ListParts", Object, &["s3:ListMultipartUploadParts"], &[]),
+            ("PutBucketPolicy", Bucket, &["s3:PutBucketPolicy"], &[]),
             ("PutBucketTagging", Bucket, &["s3:PutBucketTagging"], &[]),
             (
                 "PutBucketVersioning",

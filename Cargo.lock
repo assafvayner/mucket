@@ -819,6 +819,7 @@ dependencies = [
  "reqwest",
  "roxmltree",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
