@@ -364,10 +364,16 @@ async fn website_bind_failure_is_a_startup_error() {
     );
     let status = server.wait_exit(Duration::from_secs(30)).await;
     assert_eq!(status.code(), Some(1), "{}", server.stderr());
+    let line = server
+        .stderr()
+        .lines()
+        .find(|line| line.starts_with("mucket: "))
+        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("{}", server.stderr()));
     assert!(
-        server.stderr().contains(&format!("binding {addr}")),
-        "{}",
-        server.stderr()
+        line.starts_with(&format!("mucket: binding {addr}: ")),
+        "{line}"
     );
+    assert_eq!(line.matches("in use").count(), 1, "{line}");
     drop(taken);
 }

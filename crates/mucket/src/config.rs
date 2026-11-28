@@ -171,6 +171,11 @@ pub enum ConfigError {
         key: &'static str,
         expected: &'static str,
     },
+    #[error(
+        "MUCKET_API_ADDR (api_addr) and MUCKET_WEBSITE_ADDR (website_addr) are both {addr}: the \
+         two listeners need different addresses"
+    )]
+    SameAddress { addr: SocketAddr },
 }
 
 impl Config {
@@ -228,6 +233,9 @@ impl Config {
             resolver.get(&WEBSITE_ADDR, SOCKET_ADDR, socket_addr)?,
             DEFAULT_WEBSITE_ADDR,
         );
+        if api_addr == website_addr && api_addr.port() != 0 {
+            return Err(ConfigError::SameAddress { addr: api_addr });
+        }
         let (website_domain, website_domain_src) = or_default(
             resolver.get(
                 &WEBSITE_DOMAIN,
@@ -959,6 +967,35 @@ mod tests {
             );
             assert!(err.to_string().contains(var), "{err}");
         }
+        for vars in [
+            &[
+                ("MUCKET_API_ADDR", "127.0.0.1:9100"),
+                ("MUCKET_WEBSITE_ADDR", "127.0.0.1:9100"),
+            ][..],
+            &[("MUCKET_API_ADDR", "0.0.0.0:9001")],
+        ] {
+            let mut all = KEYS.to_vec();
+            all.extend_from_slice(vars);
+            let err = load(&all, &[]).unwrap_err();
+            assert!(matches!(err, ConfigError::SameAddress { .. }), "{err:?}");
+            let text = err.to_string();
+            assert!(
+                text.contains("MUCKET_API_ADDR") && text.contains("MUCKET_WEBSITE_ADDR"),
+                "{text}"
+            );
+        }
+        let err = with_file(
+            &KEYS,
+            "api_addr = \"[::1]:9100\"\nwebsite_addr = \"[::1]:9100\"\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::SameAddress { .. }), "{err:?}");
+        let mut vars = KEYS.to_vec();
+        vars.extend([
+            ("MUCKET_API_ADDR", "127.0.0.1:0"),
+            ("MUCKET_WEBSITE_ADDR", "127.0.0.1:0"),
+        ]);
+        assert!(load(&vars, &[]).is_ok());
         for (toml, key) in [
             ("website_addr = 9001", "website_addr"),
             ("website_domain = \"bad domain\"", "website_domain"),

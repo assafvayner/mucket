@@ -83,7 +83,7 @@ pub enum ServerError {
     Region(#[from] InvalidRegion),
     #[error("invalid MUCKET_DOMAIN: {0}")]
     Domain(#[from] DomainError),
-    #[error("binding {addr}: {source}")]
+    #[error("binding {addr}")]
     Bind { addr: SocketAddr, source: io::Error },
     #[error("reading local address: {0}")]
     LocalAddr(io::Error),
