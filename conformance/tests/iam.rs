@@ -413,6 +413,18 @@ async fn iam_subset_current_behavior() {
     )
     .send()
     .await;
+    let update_key = call(
+        &raw,
+        &[
+            ("Action", "UpdateAccessKey"),
+            ("Version", VERSION),
+            ("UserName", &name),
+            ("AccessKeyId", "AKIAIOSFODNN7EXAMPLE"),
+            ("Status", "Inactive"),
+        ],
+    )
+    .send()
+    .await;
     let with_path = call(
         &raw,
         &[
@@ -482,6 +494,7 @@ async fn iam_subset_current_behavior() {
 
     for (resp, what) in [
         (&group, "CreateGroup"),
+        (&update_key, "UpdateAccessKey"),
         (&with_path, "Path"),
         (&with_tags, "Tags"),
         (&role_with_path, "CreateRole Path"),
@@ -542,6 +555,13 @@ fn error_of<T, E: ProvideErrorMetadata>(
         Ok(_) => panic!("{what} succeeded"),
         Err(e) => sdk_error(&e),
     }
+}
+
+/// Code and status of a failed call; `None` when it succeeded.
+fn failure_of<T, E: ProvideErrorMetadata>(
+    r: &Result<T, SdkError<E, aws_sdk_iam::config::http::HttpResponse>>,
+) -> Option<(Option<String>, Option<u16>)> {
+    r.as_ref().err().map(sdk_error)
 }
 
 fn s3_object_policy(action: &str, resource: &str) -> String {
@@ -1026,6 +1046,58 @@ async fn delete_user_with_keys_or_policies_conflicts() {
     deleted.expect("DeleteUser");
 }
 
+// unverified: DeleteAccessKey naming another user's key id answers 404 NoSuchEntity and deletes nothing
+#[tokio::test]
+async fn delete_access_key_of_another_user() {
+    let t = case("delete_access_key_of_another_user").await;
+    let owner = t.fresh_user().await;
+    let other = t.fresh_user().await;
+    let raw = t.raw_as(&owner.creds);
+    let list_buckets = || async {
+        let resp = raw.request(Method::GET, "/").send().await;
+        if resp.error_code().as_deref() == Some("AccessDenied") {
+            Ok(resp)
+        } else {
+            Err(resp)
+        }
+    };
+    let before = t.settle(list_buckets).await;
+    let deleted = t
+        .iam
+        .delete_access_key()
+        .user_name(&other.name)
+        .access_key_id(&owner.creds.access_key)
+        .send()
+        .await;
+    let after = raw.request(Method::GET, "/").send().await;
+    let keys = t.iam.list_access_keys().user_name(&owner.name).send().await;
+    t.destroy_user(&owner.name).await;
+    t.destroy_user(&other.name).await;
+
+    assert_eq!(
+        failure_of(&deleted),
+        Some((Some("NoSuchEntity".to_owned()), Some(404)))
+    );
+    for (what, resp) in [
+        ("before", before.as_ref().unwrap_or_else(|r| r)),
+        ("after", &after),
+    ] {
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("AccessDenied"),
+            "{what}: the key works and its user has no policy: {:?}",
+            resp.body
+        );
+    }
+    let keys = keys.expect("ListAccessKeys");
+    let ids: Vec<&str> = keys
+        .access_key_metadata()
+        .iter()
+        .filter_map(|k| k.access_key_id())
+        .collect();
+    assert_eq!(ids, [owner.creds.access_key.as_str()]);
+}
+
 // unverified: AccessDenied 403 for a user without IAM permissions
 #[tokio::test]
 async fn iam_is_root_only() {
@@ -1033,29 +1105,20 @@ async fn iam_is_root_only() {
     let user = t.fresh_user().await;
     let iam = t.iam_as(&user.creds);
     let other = random_user_name();
-    let denied = |r: (Option<String>, Option<u16>)| {
-        if r.0.as_deref() == Some("AccessDenied") {
-            Ok(r)
-        } else {
-            Err(r)
-        }
-    };
     let list = t
-        .eventually("ListUsers as a user answering AccessDenied", || async {
-            denied(error_of(
-                iam.list_users().send().await,
-                "ListUsers as a user",
-            ))
+        .settle(|| async {
+            let failure = failure_of(&iam.list_users().send().await);
+            match &failure {
+                Some((Some(code), _)) if code == "AccessDenied" => Ok(failure),
+                _ => Err(failure),
+            }
         })
         .await;
-    let create = error_of(
-        iam.create_user().user_name(&other).send().await,
-        "CreateUser as a user",
-    );
-    let own_key = error_of(
-        iam.create_access_key().user_name(&user.name).send().await,
-        "CreateAccessKey for itself",
-    );
+    let list = match list {
+        Ok(f) | Err(f) => f,
+    };
+    let create = failure_of(&iam.create_user().user_name(&other).send().await);
+    let own_key = failure_of(&iam.create_access_key().user_name(&user.name).send().await);
     let raw = t
         .raw_iam()
         .request(Method::POST, "/")
@@ -1068,7 +1131,7 @@ async fn iam_is_root_only() {
     t.destroy_user(&user.name).await;
     t.destroy_user(&other).await;
 
-    let expected = (Some("AccessDenied".to_owned()), Some(403));
+    let expected = Some((Some("AccessDenied".to_owned()), Some(403)));
     assert_eq!(list, expected, "ListUsers");
     assert_eq!(create, expected, "CreateUser");
     assert_eq!(own_key, expected, "CreateAccessKey");

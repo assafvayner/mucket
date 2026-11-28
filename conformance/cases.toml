@@ -1436,7 +1436,7 @@ verified = false
 [iam_subset_current_behavior]
 ops = []
 verified = false
-deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request"
+deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request"
 
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateAccessKey.html
 [access_key_lifecycle]
@@ -1472,6 +1472,11 @@ verified = false
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_DeleteUser.html
 [delete_user_with_keys_or_policies_conflicts]
 ops = []
+verified = false
+
+# unverified: DeleteAccessKey naming another user's key id answers 404 NoSuchEntity and deletes nothing
+[delete_access_key_of_another_user]
+ops = ["ListBuckets"]
 verified = false
 
 # unverified: AccessDenied 403 for a user without IAM permissions
@@ -1597,6 +1602,7 @@ verified = false
 ops = ["GetObject", "DeleteObject", "GetObjectTagging", "PutObjectTagging"]
 verified = false
 
+# unverified: GET omits x-amz-tagging-count when the caller may not s3:GetObjectTagging (Decision 13)
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 [write_sub_permissions]
 ops = ["PutObject", "CreateMultipartUpload", "GetObject"]

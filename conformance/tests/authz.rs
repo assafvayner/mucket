@@ -36,52 +36,51 @@ fn bucket_policy(effect: &str, principal: &str, action: &str, resource: &str) ->
 
 /// Puts the bucket policy as the target's credentials, retried while a newly created principal
 /// is not yet known.
-async fn put_bucket_policy(t: &Target, bucket: &str, document: &str) {
+async fn put_bucket_policy(t: &Target, bucket: &str, document: &str) -> RawResponse {
     until(
         t,
-        &format!("PutBucketPolicy on {bucket}"),
         || {
             t.raw()
                 .request(Method::PUT, &format!("/{bucket}?policy"))
                 .body(document.to_owned())
         },
-        |r| r.status == StatusCode::NO_CONTENT,
+        is(StatusCode::NO_CONTENT),
     )
-    .await;
+    .await
 }
 
-async fn delete_bucket_policy(t: &Target, bucket: &str) {
-    let resp = t
-        .raw()
+async fn delete_bucket_policy(t: &Target, bucket: &str) -> RawResponse {
+    t.raw()
         .request(Method::DELETE, &format!("/{bucket}?policy"))
         .send()
-        .await;
-    assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
+        .await
 }
 
-/// Sends a fresh `make()` through `Target::eventually` until `ok` holds and returns that response.
+/// Sends a fresh `make()` through `Target::settle` until `ok` holds; the last response either
+/// way, for the caller to assert on after cleaning up.
 async fn until(
     t: &Target,
-    what: &str,
     make: impl Fn() -> RawRequest,
     ok: impl Fn(&RawResponse) -> bool,
 ) -> RawResponse {
-    t.eventually(what, || {
-        let req = make();
-        let ok = &ok;
-        async move {
-            let resp = req.send().await;
-            if ok(&resp) {
-                Ok(resp)
-            } else {
-                Err((
-                    resp.status,
-                    String::from_utf8_lossy(&resp.body).into_owned(),
-                ))
+    let settled = t
+        .settle(|| {
+            let req = make();
+            let ok = &ok;
+            async move {
+                let resp = req.send().await;
+                if ok(&resp) { Ok(resp) } else { Err(resp) }
             }
-        }
-    })
-    .await
+        })
+        .await;
+    match settled {
+        Ok(resp) | Err(resp) => resp,
+    }
+}
+
+/// A root GET, for checking what a denied request left behind.
+async fn root_get(t: &Target, path: &str) -> RawResponse {
+    t.raw().request(Method::GET, path).send().await
 }
 
 fn is(status: StatusCode) -> impl Fn(&RawResponse) -> bool {
@@ -94,7 +93,7 @@ fn denied(r: &RawResponse) -> bool {
         && (r.body.is_empty() || r.error_code().as_deref() == Some("AccessDenied"))
 }
 
-/// `method path` as `raw` answering `status` (`FORBIDDEN` means `denied`), through `until`.
+/// `method path` as `raw` until it answers `status` (`FORBIDDEN` means `denied`).
 async fn expect(
     t: &Target,
     raw: &RawClient,
@@ -102,12 +101,11 @@ async fn expect(
     path: &str,
     status: StatusCode,
 ) -> RawResponse {
-    let what = format!("{method} {path} answering {status}");
     let make = || raw.request(method.clone(), path);
     if status == StatusCode::FORBIDDEN {
-        until(t, &what, make, denied).await
+        until(t, make, denied).await
     } else {
-        until(t, &what, make, is(status)).await
+        until(t, make, is(status)).await
     }
 }
 
@@ -122,18 +120,6 @@ fn s3_outcome<T, E: ProvideErrorMetadata>(
                 .map(str::to_owned),
         )
     })
-}
-
-fn assert_sdk_denied<T: std::fmt::Debug>(r: Result<T, (Option<u16>, Option<String>)>, what: &str) {
-    match r {
-        Ok(v) => panic!("{what} succeeded: {v:?}"),
-        Err((status, code)) => {
-            assert_eq!(status, Some(403), "{what}: {code:?}");
-            if let Some(code) = code {
-                assert_eq!(code, "AccessDenied", "{what}");
-            }
-        }
-    }
 }
 
 // unverified: an IAM user without policies is denied every S3 operation, ListBuckets included
@@ -160,7 +146,7 @@ async fn user_without_policy_is_denied() {
         .request(Method::HEAD, &format!("/{bucket}"))
         .send()
         .await;
-    let body = conformance::get_body(&t, &bucket, "k").await;
+    let stored = root_get(&t, &object).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
 
@@ -174,7 +160,7 @@ async fn user_without_policy_is_denied() {
         assert!(denied(resp), "{what}: {} {:?}", resp.status, resp.body);
     }
     assert_eq!(get.error_code().as_deref(), Some("AccessDenied"));
-    assert_eq!(body, b"data");
+    assert_eq!(&stored.body[..], b"data");
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
@@ -220,15 +206,17 @@ async fn user_identity_policy_grants() {
         .request(Method::GET, &format!("/{bucket}?list-type=2"))
         .send()
         .await;
-    let written = conformance::get_body(&t, &bucket, "write/b").await;
-    let kept = conformance::get_body(&t, &bucket, "read/a").await;
+    let written = root_get(&t, &at("write/b")).await;
+    let kept = root_get(&t, &at("read/a")).await;
+    let not_written = root_get(&t, &at("read/b")).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
 
+    assert_eq!(get.status, StatusCode::OK, "{:?}", get.body);
     assert_eq!(&get.body[..], b"readable");
     assert_eq!(head.status, StatusCode::OK);
     assert_eq!(put_write.status, StatusCode::OK, "{:?}", put_write.body);
-    assert_eq!(written, b"b");
+    assert_eq!(&written.body[..], b"b");
     for (what, resp) in [
         ("GET write/a", &get_write),
         ("PUT read/b", &put_read),
@@ -237,7 +225,14 @@ async fn user_identity_policy_grants() {
     ] {
         assert!(denied(resp), "{what}: {} {:?}", resp.status, resp.body);
     }
-    assert_eq!(kept, b"readable");
+    assert_eq!(&kept.body[..], b"readable");
+    assert_eq!(
+        not_written.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        not_written.body
+    );
+    assert_eq!(not_written.error_code().as_deref(), Some("NoSuchKey"));
 }
 
 // unverified: DeleteUserPolicy revokes what the policy granted (on AWS after propagation)
@@ -255,18 +250,21 @@ async fn deleted_user_policy_revokes() {
     let raw = t.raw_as(&user.creds);
     let object = format!("/{bucket}/k");
     let before = expect(&t, &raw, Method::GET, &object, StatusCode::OK).await;
-    t.iam
+    let deleted = t
+        .iam
         .delete_user_policy()
         .user_name(&user.name)
         .policy_name("p")
         .send()
-        .await
-        .expect("DeleteUserPolicy");
+        .await;
     let after = expect(&t, &raw, Method::GET, &object, StatusCode::FORBIDDEN).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
 
+    assert_eq!(before.status, StatusCode::OK, "{:?}", before.body);
     assert_eq!(&before.body[..], b"data");
+    deleted.expect("DeleteUserPolicy");
+    assert!(denied(&after), "{} {:?}", after.status, after.body);
     assert_eq!(after.error_code().as_deref(), Some("AccessDenied"));
 }
 
@@ -378,7 +376,6 @@ async fn user_home_prefix_policy() {
     let own = format!("/{bucket}/home/{}/f", user.name);
     let put_own = until(
         &t,
-        &format!("PUT {own}"),
         || raw.request(Method::PUT, &own).body("mine"),
         is(StatusCode::OK),
     )
@@ -464,7 +461,7 @@ async fn user_bucket_policy_grant_needs_no_identity_policy() {
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"data").await;
     let user = t.fresh_user().await;
-    put_bucket_policy(
+    let policy = put_bucket_policy(
         &t,
         &bucket,
         &bucket_policy(
@@ -478,12 +475,14 @@ async fn user_bucket_policy_grant_needs_no_identity_policy() {
     let raw = t.raw_as(&user.creds);
     let object = format!("/{bucket}/k");
     let granted = expect(&t, &raw, Method::GET, &object, StatusCode::OK).await;
-    delete_bucket_policy(&t, &bucket).await;
+    let deleted = delete_bucket_policy(&t, &bucket).await;
     let revoked = expect(&t, &raw, Method::GET, &object, StatusCode::FORBIDDEN).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
 
+    assert_eq!(policy.status, StatusCode::NO_CONTENT, "{:?}", policy.body);
     assert_eq!(&granted.body[..], b"data");
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{:?}", deleted.body);
     assert_eq!(revoked.error_code().as_deref(), Some("AccessDenied"));
 }
 
@@ -494,7 +493,7 @@ async fn user_account_principal_only_delegates() {
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"data").await;
     let user = t.fresh_user().await;
-    put_bucket_policy(
+    let policy = put_bucket_policy(
         &t,
         &bucket,
         &bucket_policy(
@@ -517,6 +516,7 @@ async fn user_account_principal_only_delegates() {
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
 
+    assert_eq!(policy.status, StatusCode::NO_CONTENT, "{:?}", policy.body);
     assert_eq!(account_only.error_code().as_deref(), Some("AccessDenied"));
     assert_eq!(&with_identity.body[..], b"data");
 }
@@ -532,7 +532,7 @@ async fn explicit_deny_overrides_for_user() {
     let arn = format!(r#"{{"AWS":"{}"}}"#, user_arn(&t, &user.name));
     t.put_user_policy(&user.name, &allow(r#""s3:*""#, "*"))
         .await;
-    put_bucket_policy(
+    let deny_policy = put_bucket_policy(
         &t,
         &bucket,
         &bucket_policy(
@@ -560,7 +560,7 @@ async fn explicit_deny_overrides_for_user() {
         StatusCode::FORBIDDEN,
     )
     .await;
-    put_bucket_policy(
+    let allow_policy = put_bucket_policy(
         &t,
         &bucket,
         &bucket_policy(
@@ -592,6 +592,18 @@ async fn explicit_deny_overrides_for_user() {
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
 
+    assert_eq!(
+        deny_policy.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        deny_policy.body
+    );
+    assert_eq!(
+        allow_policy.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        allow_policy.body
+    );
     assert_eq!(&open.body[..], b"open");
     assert_eq!(secret.error_code().as_deref(), Some("AccessDenied"));
     assert_eq!(identity_deny.error_code().as_deref(), Some("AccessDenied"));
@@ -626,7 +638,7 @@ async fn user_missing_key_404_needs_list_bucket() {
             ),
         ]
     };
-    expect(
+    let ready = expect(
         &t,
         &raw,
         Method::GET,
@@ -647,7 +659,7 @@ async fn user_missing_key_404_needs_list_bucket() {
         .join(","),
     )
     .await;
-    expect(&t, &raw, Method::GET, &nope, StatusCode::NOT_FOUND).await;
+    let listable = expect(&t, &raw, Method::GET, &nope, StatusCode::NOT_FOUND).await;
     let mut shown = Vec::new();
     for (what, req) in reads_of(&raw) {
         shown.push((what, req.send().await));
@@ -655,6 +667,13 @@ async fn user_missing_key_404_needs_list_bucket() {
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
 
+    assert_eq!(ready.status, StatusCode::OK, "{:?}", ready.body);
+    assert_eq!(
+        listable.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        listable.body
+    );
     for (what, resp) in &hidden {
         assert!(denied(resp), "{what}: {} {:?}", resp.status, resp.body);
     }
@@ -766,7 +785,6 @@ async fn write_sub_permissions() {
     let raw = t.raw_as(&user.creds);
     let plain = until(
         &t,
-        "plain PUT",
         || {
             raw.request(Method::PUT, &format!("/{bucket}/plain"))
                 .body("p")
@@ -787,7 +805,7 @@ async fn write_sub_permissions() {
     let upload_without = tagged_upload().send().await;
     let with_tagging = [base.clone(), allow(r#""s3:PutObjectTagging""#, &objects)].join(",");
     t.put_user_policy(&user.name, &with_tagging).await;
-    let tagged_with = until(&t, "tagged PUT", tagged_put, is(StatusCode::OK)).await;
+    let tagged_with = until(&t, tagged_put, is(StatusCode::OK)).await;
     let upload_with = tagged_upload().send().await;
     let count_hidden = raw
         .request(Method::GET, &format!("/{bucket}/tagged"))
@@ -800,7 +818,6 @@ async fn write_sub_permissions() {
     .await;
     let count_shown = until(
         &t,
-        "GET with tag read",
         || raw.request(Method::GET, &format!("/{bucket}/tagged")),
         |r| r.header("x-amz-tagging-count").is_some(),
     )
@@ -824,15 +841,9 @@ async fn write_sub_permissions() {
             None => req,
         }
     };
-    let standard_ia = until(
-        &t,
-        "PUT STANDARD_IA",
-        || classed(Some("STANDARD_IA")),
-        is(StatusCode::OK),
-    )
-    .await;
-    let glacier = classed(Some("GLACIER")).send().await;
+    let glacier = until(&t, || classed(Some("GLACIER")), denied).await;
     let no_class = classed(None).send().await;
+    let standard_ia = classed(Some("STANDARD_IA")).send().await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
 
@@ -844,9 +855,19 @@ async fn write_sub_permissions() {
     assert_eq!(count_hidden.status, StatusCode::OK);
     assert_eq!(count_hidden.header("x-amz-tagging-count"), None);
     assert_eq!(count_shown.header("x-amz-tagging-count"), Some("1"));
-    assert_eq!(standard_ia.status, StatusCode::OK);
+    assert_eq!(standard_ia.status, StatusCode::OK, "{:?}", standard_ia.body);
     assert!(denied(&glacier), "GLACIER: {:?}", glacier.body);
     assert!(denied(&no_class), "no class: {:?}", no_class.body);
+}
+
+type Outcome = Result<(), (Option<u16>, Option<String>)>;
+
+fn done<T>(r: Result<T, (Option<u16>, Option<String>)>) -> Outcome {
+    r.map(|_| ())
+}
+
+fn sdk_denied(o: &Outcome) -> bool {
+    matches!(o, Err((Some(403), code)) if code.as_deref().is_none_or(|c| c == "AccessDenied"))
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
@@ -854,18 +875,20 @@ async fn write_sub_permissions() {
 async fn bucket_level_actions_for_user() {
     let t = case("bucket_level_actions_for_user").await;
     let bucket = t.fresh_bucket().await;
-    t.client
-        .put_bucket_tagging()
-        .bucket(&bucket)
-        .tagging(
-            Tagging::builder()
-                .tag_set(Tag::builder().key("k").value("v").build().unwrap())
-                .build()
-                .unwrap(),
-        )
-        .send()
-        .await
-        .expect("root PutBucketTagging");
+    let tag_set = |value: &str| {
+        Tagging::builder()
+            .tag_set(Tag::builder().key("k").value(value).build().unwrap())
+            .build()
+            .unwrap()
+    };
+    let root_tags = done(s3_outcome(
+        t.client
+            .put_bucket_tagging()
+            .bucket(&bucket)
+            .tagging(tag_set("v"))
+            .send()
+            .await,
+    ));
     let user = t.fresh_user().await;
     let s3 = t.s3_as(&user.creds);
     let (s3, b) = (&s3, bucket.as_str());
@@ -876,192 +899,220 @@ async fn bucket_level_actions_for_user() {
         statements.push(allow(&format!(r#""{action}""#), resource));
         t.put_user_policy(&user.name, &statements.join(",")).await;
     };
-    let tags = || {
-        Tagging::builder()
-            .tag_set(Tag::builder().key("k").value("w").build().unwrap())
-            .build()
-            .unwrap()
-    };
+    let mut before: Vec<(&str, Outcome)> = Vec::new();
+    let mut after: Vec<(&str, Outcome)> = Vec::new();
 
-    let before = s3_outcome(s3.list_buckets().send().await);
-    assert_sdk_denied(before, "ListBuckets before");
-    grant("s3:ListAllMyBuckets", "*").await;
-    t.eventually("ListBuckets", || async {
-        s3_outcome(s3.list_buckets().send().await)
-    })
-    .await;
-
-    assert_sdk_denied(
-        s3_outcome(s3.get_bucket_location().bucket(b).send().await),
-        "GetBucketLocation before",
-    );
-    grant("s3:GetBucketLocation", &bucket_arn).await;
-    t.eventually("GetBucketLocation", || async {
-        s3_outcome(s3.get_bucket_location().bucket(b).send().await)
-    })
-    .await;
-
-    assert_sdk_denied(
-        s3_outcome(s3.get_bucket_versioning().bucket(b).send().await),
-        "GetBucketVersioning before",
-    );
-    grant("s3:GetBucketVersioning", &bucket_arn).await;
-    t.eventually("GetBucketVersioning", || async {
-        s3_outcome(s3.get_bucket_versioning().bucket(b).send().await)
-    })
-    .await;
-
-    let enable = || {
-        s3.put_bucket_versioning()
-            .bucket(b)
-            .versioning_configuration(
-                VersioningConfiguration::builder()
-                    .status(BucketVersioningStatus::Enabled)
-                    .build(),
-            )
-            .send()
-    };
-    assert_sdk_denied(s3_outcome(enable().await), "PutBucketVersioning before");
-    grant("s3:PutBucketVersioning", &bucket_arn).await;
-    t.eventually("PutBucketVersioning", || async {
-        s3_outcome(enable().await)
-    })
-    .await;
-
-    assert_sdk_denied(
-        s3_outcome(s3.get_bucket_tagging().bucket(b).send().await),
-        "GetBucketTagging before",
-    );
-    grant("s3:GetBucketTagging", &bucket_arn).await;
-    t.eventually("GetBucketTagging", || async {
-        s3_outcome(s3.get_bucket_tagging().bucket(b).send().await)
-    })
-    .await;
-
-    let put_tags = || s3.put_bucket_tagging().bucket(b).tagging(tags()).send();
-    assert_sdk_denied(s3_outcome(put_tags().await), "PutBucketTagging before");
-    assert_sdk_denied(
-        s3_outcome(s3.delete_bucket_tagging().bucket(b).send().await),
-        "DeleteBucketTagging before",
-    );
-    grant("s3:PutBucketTagging", &bucket_arn).await;
-    t.eventually("PutBucketTagging", || async {
-        s3_outcome(put_tags().await)
-    })
-    .await;
-    s3_outcome(s3.delete_bucket_tagging().bucket(b).send().await).expect("DeleteBucketTagging");
-
-    assert_sdk_denied(
-        s3_outcome(s3.list_multipart_uploads().bucket(b).send().await),
-        "ListMultipartUploads before",
-    );
-    grant("s3:ListBucketMultipartUploads", &bucket_arn).await;
-    t.eventually("ListMultipartUploads", || async {
-        s3_outcome(s3.list_multipart_uploads().bucket(b).send().await)
-    })
-    .await;
-
-    let create = |key: &'static str| s3.create_multipart_upload().bucket(b).key(key).send();
-    assert_sdk_denied(
-        s3_outcome(create("m").await),
-        "CreateMultipartUpload before",
-    );
-    grant("s3:PutObject", &objects).await;
-    let upload = t
-        .eventually("CreateMultipartUpload", || async {
-            s3_outcome(create("m").await)
+    let first = t
+        .settle(|| async {
+            let outcome = done(s3_outcome(s3.list_buckets().send().await));
+            match &outcome {
+                Err((_, Some(code))) if code == "AccessDenied" => Ok(outcome),
+                _ => Err(outcome),
+            }
         })
         .await;
-    let upload_id = upload.upload_id().expect("upload id").to_owned();
-    let part = s3_outcome(
-        s3.upload_part()
-            .bucket(b)
-            .key("m")
-            .upload_id(&upload_id)
-            .part_number(1)
-            .body(ByteStream::from_static(b"part"))
-            .send()
+    before.push((
+        "ListBuckets",
+        match first {
+            Ok(o) | Err(o) => o,
+        },
+    ));
+    grant("s3:ListAllMyBuckets", "*").await;
+    after.push((
+        "ListBuckets",
+        t.settle(|| async { done(s3_outcome(s3.list_buckets().send().await)) })
             .await,
-    )
-    .expect("UploadPart");
-    s3_outcome(
-        s3.complete_multipart_upload()
-            .bucket(b)
-            .key("m")
-            .upload_id(&upload_id)
-            .multipart_upload(
-                CompletedMultipartUpload::builder()
-                    .parts(
-                        CompletedPart::builder()
-                            .part_number(1)
-                            .e_tag(part.e_tag().expect("part etag"))
-                            .build(),
-                    )
-                    .build(),
-            )
-            .send()
-            .await,
-    )
-    .expect("CompleteMultipartUpload");
+    ));
 
-    let open_id = s3_outcome(create("open").await)
-        .expect("second CreateMultipartUpload")
-        .upload_id()
-        .expect("upload id")
-        .to_owned();
-    let list_parts = || {
-        s3.list_parts()
-            .bucket(b)
-            .key("open")
-            .upload_id(&open_id)
-            .send()
+    before.push((
+        "GetBucketLocation",
+        done(s3_outcome(s3.get_bucket_location().bucket(b).send().await)),
+    ));
+    grant("s3:GetBucketLocation", &bucket_arn).await;
+    after.push((
+        "GetBucketLocation",
+        t.settle(|| async { done(s3_outcome(s3.get_bucket_location().bucket(b).send().await)) })
+            .await,
+    ));
+
+    before.push((
+        "GetBucketVersioning",
+        done(s3_outcome(
+            s3.get_bucket_versioning().bucket(b).send().await,
+        )),
+    ));
+    grant("s3:GetBucketVersioning", &bucket_arn).await;
+    after.push((
+        "GetBucketVersioning",
+        t.settle(|| async {
+            done(s3_outcome(
+                s3.get_bucket_versioning().bucket(b).send().await,
+            ))
+        })
+        .await,
+    ));
+
+    let enable = || async {
+        done(s3_outcome(
+            s3.put_bucket_versioning()
+                .bucket(b)
+                .versioning_configuration(
+                    VersioningConfiguration::builder()
+                        .status(BucketVersioningStatus::Enabled)
+                        .build(),
+                )
+                .send()
+                .await,
+        ))
     };
-    assert_sdk_denied(s3_outcome(list_parts().await), "ListParts before");
+    before.push(("PutBucketVersioning", enable().await));
+    grant("s3:PutBucketVersioning", &bucket_arn).await;
+    after.push(("PutBucketVersioning", t.settle(enable).await));
+
+    before.push((
+        "GetBucketTagging",
+        done(s3_outcome(s3.get_bucket_tagging().bucket(b).send().await)),
+    ));
+    grant("s3:GetBucketTagging", &bucket_arn).await;
+    after.push((
+        "GetBucketTagging",
+        t.settle(|| async { done(s3_outcome(s3.get_bucket_tagging().bucket(b).send().await)) })
+            .await,
+    ));
+
+    let put_tags = || async {
+        done(s3_outcome(
+            s3.put_bucket_tagging()
+                .bucket(b)
+                .tagging(tag_set("w"))
+                .send()
+                .await,
+        ))
+    };
+    let delete_tags = || async {
+        done(s3_outcome(
+            s3.delete_bucket_tagging().bucket(b).send().await,
+        ))
+    };
+    before.push(("PutBucketTagging", put_tags().await));
+    before.push(("DeleteBucketTagging", delete_tags().await));
+    grant("s3:PutBucketTagging", &bucket_arn).await;
+    after.push(("PutBucketTagging", t.settle(put_tags).await));
+    after.push(("DeleteBucketTagging", delete_tags().await));
+
+    let list_uploads = || async {
+        done(s3_outcome(
+            s3.list_multipart_uploads().bucket(b).send().await,
+        ))
+    };
+    before.push(("ListMultipartUploads", list_uploads().await));
+    grant("s3:ListBucketMultipartUploads", &bucket_arn).await;
+    after.push(("ListMultipartUploads", t.settle(list_uploads).await));
+
+    let create = |key: &'static str| async move {
+        s3_outcome(s3.create_multipart_upload().bucket(b).key(key).send().await)
+            .map(|out| out.upload_id().unwrap_or_default().to_owned())
+    };
+    before.push(("CreateMultipartUpload", done(create("m").await)));
+    grant("s3:PutObject", &objects).await;
+    let upload_id = t.settle(|| create("m")).await;
+    let part = match &upload_id {
+        Ok(id) => s3_outcome(
+            s3.upload_part()
+                .bucket(b)
+                .key("m")
+                .upload_id(id)
+                .part_number(1)
+                .body(ByteStream::from_static(b"part"))
+                .send()
+                .await,
+        )
+        .map(|out| out.e_tag().unwrap_or_default().to_owned()),
+        Err(e) => Err(e.clone()),
+    };
+    let completed = match (&upload_id, &part) {
+        (Ok(id), Ok(etag)) => done(s3_outcome(
+            s3.complete_multipart_upload()
+                .bucket(b)
+                .key("m")
+                .upload_id(id)
+                .multipart_upload(
+                    CompletedMultipartUpload::builder()
+                        .parts(CompletedPart::builder().part_number(1).e_tag(etag).build())
+                        .build(),
+                )
+                .send()
+                .await,
+        )),
+        (Err(e), _) | (_, Err(e)) => Err(e.clone()),
+    };
+    after.push(("CreateMultipartUpload", done(upload_id)));
+    after.push(("UploadPart", done(part)));
+    after.push(("CompleteMultipartUpload", completed));
+
+    let open_id = create("open").await;
+    let open = open_id.as_deref().unwrap_or_default();
+    let list_parts = || async {
+        done(s3_outcome(
+            s3.list_parts()
+                .bucket(b)
+                .key("open")
+                .upload_id(open)
+                .send()
+                .await,
+        ))
+    };
+    let abort = || async {
+        done(s3_outcome(
+            s3.abort_multipart_upload()
+                .bucket(b)
+                .key("open")
+                .upload_id(open)
+                .send()
+                .await,
+        ))
+    };
+    before.push(("ListParts", list_parts().await));
     grant("s3:ListMultipartUploadParts", &objects).await;
-    t.eventually("ListParts", || async { s3_outcome(list_parts().await) })
+    after.push(("ListParts", t.settle(list_parts).await));
+    before.push(("AbortMultipartUpload", abort().await));
+    grant("s3:AbortMultipartUpload", &objects).await;
+    after.push(("AbortMultipartUpload", t.settle(abort).await));
+
+    let get_policy = || async { done(s3_outcome(s3.get_bucket_policy().bucket(b).send().await)) };
+    before.push(("GetBucketPolicy", get_policy().await));
+    grant("s3:GetBucketPolicy", &bucket_arn).await;
+    let no_policy = t
+        .settle(|| async {
+            match get_policy().await {
+                Err((Some(404), Some(code))) if code == "NoSuchBucketPolicy" => Ok(()),
+                other => Err(other),
+            }
+        })
         .await;
 
-    let abort = || {
-        s3.abort_multipart_upload()
-            .bucket(b)
-            .key("open")
-            .upload_id(&open_id)
-            .send()
+    let get_pab = || async {
+        done(s3_outcome(
+            s3.get_public_access_block().bucket(b).send().await,
+        ))
     };
-    assert_sdk_denied(s3_outcome(abort().await), "AbortMultipartUpload before");
-    grant("s3:AbortMultipartUpload", &objects).await;
-    t.eventually("AbortMultipartUpload", || async {
-        s3_outcome(abort().await)
-    })
-    .await;
-
-    assert_sdk_denied(
-        s3_outcome(s3.get_bucket_policy().bucket(b).send().await),
-        "GetBucketPolicy before",
-    );
-    grant("s3:GetBucketPolicy", &bucket_arn).await;
-    t.eventually("GetBucketPolicy answering NoSuchBucketPolicy", || async {
-        match s3_outcome(s3.get_bucket_policy().bucket(b).send().await) {
-            Err((Some(404), Some(code))) if code == "NoSuchBucketPolicy" => Ok(()),
-            other => Err(format!("{other:?}")),
-        }
-    })
-    .await;
-
-    assert_sdk_denied(
-        s3_outcome(s3.get_public_access_block().bucket(b).send().await),
-        "GetPublicAccessBlock before",
-    );
+    before.push(("GetPublicAccessBlock", get_pab().await));
     grant("s3:GetBucketPublicAccessBlock", &bucket_arn).await;
-    t.eventually("GetPublicAccessBlock", || async {
-        s3_outcome(s3.get_public_access_block().bucket(b).send().await)
-    })
-    .await;
+    after.push(("GetPublicAccessBlock", t.settle(get_pab).await));
 
     let versioning = s3_outcome(t.client.get_bucket_versioning().bucket(b).send().await);
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
 
+    root_tags.expect("root PutBucketTagging");
+    for (what, outcome) in &before {
+        assert!(sdk_denied(outcome), "{what} before its grant: {outcome:?}");
+    }
+    for (what, outcome) in &after {
+        assert!(outcome.is_ok(), "{what} after its grant: {outcome:?}");
+    }
+    open_id.expect("second CreateMultipartUpload");
+    no_policy.expect("GetBucketPolicy answering NoSuchBucketPolicy");
     assert_eq!(
         versioning.expect("root GetBucketVersioning").status(),
         Some(&BucketVersioningStatus::Enabled)
@@ -1077,22 +1128,23 @@ async fn deleted_access_key_stops_working() {
         .await;
     let raw = t.raw_as(&user.creds);
     let before = expect(&t, &raw, Method::GET, "/", StatusCode::OK).await;
-    t.iam
+    let deleted = t
+        .iam
         .delete_access_key()
         .user_name(&user.name)
         .access_key_id(&user.creds.access_key)
         .send()
-        .await
-        .expect("DeleteAccessKey");
+        .await;
     let after = until(
         &t,
-        "ListBuckets with a deleted key",
         || raw.request(Method::GET, "/"),
         |r| r.error_code().as_deref() == Some("InvalidAccessKeyId"),
     )
     .await;
     t.destroy_user(&user.name).await;
 
-    assert_eq!(before.status, StatusCode::OK);
+    assert_eq!(before.status, StatusCode::OK, "{:?}", before.body);
+    deleted.expect("DeleteAccessKey");
     assert_eq!(after.status, StatusCode::FORBIDDEN, "{:?}", after.body);
+    assert_eq!(after.error_code().as_deref(), Some("InvalidAccessKeyId"));
 }
