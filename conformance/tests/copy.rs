@@ -762,11 +762,6 @@ async fn copy_unsupported_inputs_are_501() {
             one("x-amz-object-lock-legal-hold", "ON"),
         ),
         ("x-amz-acl", None, one("x-amz-acl", "public-read")),
-        (
-            "website redirect",
-            None,
-            one("x-amz-website-redirect-location", "/other"),
-        ),
         ("If-Match", None, one("If-Match", "\"0123\"")),
         ("If-None-Match", None, one("If-None-Match", "*")),
         (

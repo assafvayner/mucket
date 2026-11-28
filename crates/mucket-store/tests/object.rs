@@ -242,6 +242,10 @@ async fn meta_round_trips() {
         headers: BTreeMap::from([
             ("cache-control".into(), "no-cache".into()),
             ("content-disposition".into(), "inline".into()),
+            (
+                "x-amz-website-redirect-location".into(),
+                "/other.html".into(),
+            ),
         ]),
         user_meta: BTreeMap::from([
             ("color".into(), "blue".into()),

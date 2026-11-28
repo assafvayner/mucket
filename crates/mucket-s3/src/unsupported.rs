@@ -90,10 +90,6 @@ macro_rules! check_object_write_input {
             input.object_lock_legal_hold_status.is_some(),
             "x-amz-object-lock-legal-hold",
         )?;
-        reject(
-            input.website_redirect_location.is_some(),
-            "x-amz-website-redirect-location",
-        )?;
         reject(input.request_payer.is_some(), "x-amz-request-payer")?;
         Ok::<(), s3s::S3Error>(())
     }};

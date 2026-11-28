@@ -19,7 +19,8 @@ use crate::checksum::{Algo, requested_algorithm, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::multipart_ops::{upload_algorithm, valid_part_number};
 use crate::object_headers::{
-    Conditionals, ObjectHeaders, Precondition, known_algo, last_modified, whole_seconds,
+    Conditionals, ObjectHeaders, Precondition, WEBSITE_REDIRECT_LOCATION, known_algo,
+    last_modified, website_redirect, whole_seconds,
 };
 use crate::object_ops::{
     Ingested, MAX_KEY_LEN, READ_CHUNK, header_tags, ingest_stream, may_read_tags, object_meta,
@@ -310,6 +311,7 @@ pub(crate) async fn copy_object(
     let authz = authz(&req)?.clone();
     let mut input = req.input;
     check_copy_object(&input)?;
+    website_redirect(input.website_redirect_location.as_deref())?;
     check_copy_source(&input.copy_source)?;
     let metadata = directive(
         input
@@ -379,7 +381,8 @@ pub(crate) async fn copy_object(
     let unchanged = metadata == Directive::Copy
         && input.storage_class.is_none()
         && input.server_side_encryption.is_none()
-        && input.checksum_algorithm.is_none();
+        && input.checksum_algorithm.is_none()
+        && input.website_redirect_location.is_none();
     if unchanged
         && !source.explicit
         && source.bucket.id == bucket.id
@@ -405,14 +408,21 @@ pub(crate) async fn copy_object(
     let tags = replaced_tags.unwrap_or_else(|| source.version.meta.tags.clone());
     let mut meta = match metadata {
         Directive::Replace => object_meta!(input, storage_class, tags),
-        Directive::Copy => ObjectMeta {
-            content_type: source.version.meta.content_type.clone(),
-            headers: source.version.meta.headers.clone(),
-            user_meta: source.version.meta.user_meta.clone(),
-            checksum: None,
-            storage_class,
-            tags,
-        },
+        Directive::Copy => {
+            let mut headers = source.version.meta.headers.clone();
+            headers.remove(WEBSITE_REDIRECT_LOCATION);
+            if let Some(location) = input.website_redirect_location.take() {
+                headers.insert(WEBSITE_REDIRECT_LOCATION.to_owned(), location);
+            }
+            ObjectMeta {
+                content_type: source.version.meta.content_type.clone(),
+                headers,
+                user_meta: source.version.meta.user_meta.clone(),
+                checksum: None,
+                storage_class,
+                tags,
+            }
+        }
     };
     let size = source.version.size;
     let Ingested { blob, checksum, .. } =

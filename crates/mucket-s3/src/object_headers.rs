@@ -8,7 +8,7 @@ use s3s::dto::{
     HeadObjectOutput, Metadata, Range, ServerSideEncryption, StorageClass, StreamingBlob,
     Timestamp, TimestampFormat,
 };
-use s3s::{S3Error, S3Result, s3_error};
+use s3s::{S3Error, S3ErrorCode, S3Result, s3_error};
 
 use crate::checksum::{Algo, set_output_checksum};
 
@@ -18,6 +18,8 @@ pub(crate) const CONTENT_DISPOSITION: &str = "content-disposition";
 pub(crate) const CONTENT_ENCODING: &str = "content-encoding";
 pub(crate) const CONTENT_LANGUAGE: &str = "content-language";
 pub(crate) const EXPIRES: &str = "expires";
+pub(crate) const WEBSITE_REDIRECT_LOCATION: &str = "x-amz-website-redirect-location";
+pub(crate) const MAX_REDIRECT_LOCATION_LEN: usize = 2048;
 
 const AWS_CHUNKED: &str = "aws-chunked";
 const VERSION_ID: &str = "x-amz-version-id";
@@ -30,6 +32,44 @@ pub(crate) fn stored_content_encoding(value: &str) -> Option<String> {
         .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(AWS_CHUNKED))
         .collect();
     (!kept.is_empty()).then(|| kept.join(","))
+}
+
+fn invalid_redirect_location(message: &'static str) -> S3Error {
+    let mut err = S3Error::with_message(
+        S3ErrorCode::Custom("InvalidRedirectLocation".into()),
+        message,
+    );
+    err.set_status_code(http::StatusCode::BAD_REQUEST);
+    err
+}
+
+/// Validates an `x-amz-website-redirect-location` request value.
+pub(crate) fn website_redirect(value: Option<&str>) -> S3Result<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if value.len() > MAX_REDIRECT_LOCATION_LEN {
+        return Err(invalid_redirect_location(
+            "The length of website redirect location cannot exceed 2,048 characters.",
+        ));
+    }
+    let prefixed = ["/", "http://", "https://"]
+        .iter()
+        .any(|p| value.starts_with(p));
+    if !prefixed || value.chars().any(char::is_control) {
+        return Err(invalid_redirect_location(
+            "The website redirect location must have a prefix of 'http://' or 'https://' or '/'.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn stored_redirect(version: &ObjectVersion) -> Option<&str> {
+    version
+        .meta
+        .headers
+        .get(WEBSITE_REDIRECT_LOCATION)
+        .map(String::as_str)
 }
 
 pub(crate) struct Conditionals<'a> {
@@ -241,6 +281,7 @@ pub(crate) struct ObjectHeaders {
     storage_class: Option<String>,
     tag_count: usize,
     version_id: Option<String>,
+    website_redirect_location: Option<String>,
 }
 
 fn checksum_enabled(mode: Option<&ChecksumMode>) -> bool {
@@ -343,6 +384,7 @@ impl ObjectHeaders {
             storage_class: version.meta.storage_class.clone(),
             tag_count: version.meta.tags.len(),
             version_id: None,
+            website_redirect_location: stored_redirect(version).map(str::to_owned),
         })
     }
 
@@ -401,6 +443,7 @@ impl ObjectHeaders {
             tag_count: i32::try_from(self.tag_count).ok().filter(|n| *n > 0),
             parts_count: self.parts_count,
             version_id: self.version_id,
+            website_redirect_location: self.website_redirect_location,
             ..Default::default()
         };
         if let Some((algo, value, kind)) = self.checksum {
@@ -427,6 +470,7 @@ impl ObjectHeaders {
             storage_class: self.storage_class.map(StorageClass::from),
             parts_count: self.parts_count,
             version_id: self.version_id,
+            website_redirect_location: self.website_redirect_location,
             ..Default::default()
         };
         if let Some((algo, value, kind)) = self.checksum {
@@ -624,6 +668,41 @@ mod tests {
         ] {
             let err = write_condition(m, n).unwrap_err();
             assert_eq!(*err.code(), s3s::S3ErrorCode::NotImplemented);
+        }
+    }
+
+    #[test]
+    fn website_redirect_validation() {
+        let longest = format!("/{}", "a".repeat(MAX_REDIRECT_LOCATION_LEN - 1));
+        for ok in [
+            None,
+            Some("/a"),
+            Some("/"),
+            Some("http://x"),
+            Some("https://x/y?z"),
+        ]
+        .into_iter()
+        .chain([Some(longest.as_str())])
+        {
+            assert!(website_redirect(ok).is_ok(), "{ok:?}");
+        }
+        let too_long = format!("/{}", "a".repeat(MAX_REDIRECT_LOCATION_LEN));
+        for bad in [
+            "a",
+            "ftp://x",
+            "HTTP://x",
+            "",
+            too_long.as_str(),
+            "/a\r\nx: y",
+        ] {
+            let err = website_redirect(Some(bad)).unwrap_err();
+            assert_eq!(
+                err.code().as_str(),
+                "InvalidRedirectLocation",
+                "{}",
+                &bad[..bad.len().min(16)]
+            );
+            assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
         }
     }
 

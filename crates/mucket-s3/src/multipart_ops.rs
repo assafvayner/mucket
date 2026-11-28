@@ -21,7 +21,9 @@ use crate::MucketS3;
 use crate::checksum::{self, Algo, HeaderChecksums, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::list_ops::{bucket_owner, parse_encoding, url_encode};
-use crate::object_headers::{ObjectHeaders, known_algo, whole_seconds, write_condition};
+use crate::object_headers::{
+    ObjectHeaders, known_algo, website_redirect, whole_seconds, write_condition,
+};
 use crate::object_ops::{Ingested, MAX_KEY_LEN, header_tags, ingest_body, object_meta};
 use crate::storage_class::{reported_storage_class, stored_storage_class};
 use crate::unsupported::{
@@ -50,6 +52,7 @@ pub(crate) async fn create_multipart_upload(
 ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
     let mut input = req.input;
     check_create_multipart_upload(&input)?;
+    website_redirect(input.website_redirect_location.as_deref())?;
     let storage_class = stored_storage_class(input.storage_class.as_ref())?;
     let tags = header_tags(input.tagging.as_deref())?;
     let checksum = checksum::multipart_checksum(

@@ -34,7 +34,7 @@ use crate::error::to_s3_error;
 use crate::multipart_ops::valid_part_number;
 use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, ResponseOverrides, header_list, last_modified,
-    not_modified, precondition_failed, resolve_range, write_condition,
+    not_modified, precondition_failed, resolve_range, website_redirect, write_condition,
 };
 use crate::storage_class::stored_storage_class;
 use crate::tagging::{TagSource, parse_tagging_header, tag_set, validate_tags};
@@ -109,6 +109,10 @@ macro_rules! object_meta {
             input.content_language.take(),
         );
         keep($crate::object_headers::EXPIRES, input.expires.take());
+        keep(
+            $crate::object_headers::WEBSITE_REDIRECT_LOCATION,
+            input.website_redirect_location.take(),
+        );
         ::mucket_store::ObjectMeta {
             content_type: input.content_type.take(),
             headers,
@@ -232,6 +236,7 @@ pub(crate) async fn put_object(
 ) -> S3Result<S3Response<PutObjectOutput>> {
     let mut input = req.input;
     check_put_object(&input)?;
+    website_redirect(input.website_redirect_location.as_deref())?;
     let condition = write_condition(input.if_match.as_ref(), input.if_none_match.as_ref())?;
     let storage_class = stored_storage_class(input.storage_class.as_ref())?;
     let tags = header_tags(input.tagging.as_deref())?;
