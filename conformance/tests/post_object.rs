@@ -1535,3 +1535,47 @@ async fn post_policy_replay_across_buckets() {
     );
     assert_eq!(stored, (false, true));
 }
+
+#[tokio::test]
+async fn user_metadata_is_limited_to_2_kb() {
+    let t = case("user_metadata_is_limited_to_2_kb").await;
+    let bucket = t.fresh_bucket().await;
+    let (a, under, over) = ("a".repeat(1000), "b".repeat(1045), "b".repeat(1046));
+    let put = |key: &'static str, bb: &str| {
+        t.raw()
+            .request(Method::PUT, &format!("/{bucket}/{key}"))
+            .header("x-amz-meta-a", &a)
+            .header("x-amz-meta-bb", bb)
+            .body("x")
+            .send()
+    };
+    let put_under = put("put/under", &under).await;
+    let put_over = put("put/over", &over).await;
+    let post = |key: &str, bb: &str| {
+        covered(
+            &t,
+            &bucket,
+            key,
+            &[("x-amz-meta-a", &a), ("x-amz-meta-bb", bb)],
+        )
+        .send()
+    };
+    let post_under = post("post/under", &under).await;
+    let post_over = post("post/over", &over).await;
+    let stored = (
+        exists(&t, &bucket, "put/over").await,
+        exists(&t, &bucket, "post/over").await,
+    );
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(put_under.status, StatusCode::OK, "{:?}", put_under.body);
+    assert_eq!(status_and_code(&put_over), bad("MetadataTooLarge"));
+    assert_eq!(
+        post_under.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        post_under.body
+    );
+    assert_eq!(status_and_code(&post_over), bad("MetadataTooLarge"));
+    assert_eq!(stored, (false, false));
+}

@@ -2102,6 +2102,12 @@ verified = false
 ops = ["PostObject", "HeadObject"]
 verified = false
 
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html
+# unverified: the documented 2 KB limit is the sum of the UTF-8 bytes of every user-defined metadata key and value; Mucket counts each key without its x-amz-meta- prefix, so 2,048 bytes are accepted and 2,049 answer 400 MetadataTooLarge on PutObject, CreateMultipartUpload, CopyObject (REPLACE) and POST
+[user_metadata_is_limited_to_2_kb]
+ops = ["PutObject", "PostObject", "HeadObject"]
+verified = false
+
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/IndexDocumentSupport.html
 [website_serves_index_and_objects]
 ops = ["PutBucketWebsite", "PutBucketPolicy", "PutObject"]

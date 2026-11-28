@@ -21,8 +21,9 @@ pub(crate) const EXPIRES: &str = "expires";
 pub(crate) const WEBSITE_REDIRECT_LOCATION: &str = "x-amz-website-redirect-location";
 pub(crate) const MAX_REDIRECT_LOCATION_LEN: usize = 2048;
 
-/// The longest user metadata value s3s's RFC 2047 encoder renders.
-const MAX_RENDERED_META_VALUE: usize = 1024 * 1024;
+/// S3's limit on user-defined metadata: the UTF-8 bytes of every name (without `x-amz-meta-`)
+/// and value, summed.
+const MAX_USER_METADATA_SIZE: usize = 2048;
 const AWS_CHUNKED: &str = "aws-chunked";
 const VERSION_ID: &str = "x-amz-version-id";
 
@@ -535,18 +536,28 @@ pub(crate) fn is_header_text(value: &str) -> bool {
 
 /// Whether every header `meta` would be served with can be rendered: system header values and the
 /// content type are header text, user metadata names are header names with a non-empty suffix and
-/// their values fit s3s's RFC 2047 encoder. Checked before a write is committed, so that no stored
+/// all of it fits [`MAX_USER_METADATA_SIZE`] (`MetadataTooLarge` otherwise; far below the 1 MiB
+/// value s3s's RFC 2047 encoder renders). Checked before a write is committed, so that no stored
 /// object answers every read with a 500.
 pub(crate) fn check_renderable(meta: &ObjectMeta) -> S3Result<()> {
+    let meta_size: usize = meta
+        .user_meta
+        .iter()
+        .map(|(name, value)| name.len() + value.len())
+        .sum();
+    if meta_size > MAX_USER_METADATA_SIZE {
+        return Err(s3_error!(
+            MetadataTooLarge,
+            "Your metadata headers exceed the maximum allowed metadata size."
+        ));
+    }
     let text_ok = meta
         .content_type
         .iter()
         .chain(meta.headers.values())
         .all(|value| is_header_text(value));
-    let meta_ok = meta.user_meta.iter().all(|(name, value)| {
-        !name.is_empty()
-            && HeaderName::from_bytes(format!("x-amz-meta-{name}").as_bytes()).is_ok()
-            && value.len() <= MAX_RENDERED_META_VALUE
+    let meta_ok = meta.user_meta.keys().all(|name| {
+        !name.is_empty() && HeaderName::from_bytes(format!("x-amz-meta-{name}").as_bytes()).is_ok()
     });
     if text_ok && meta_ok {
         Ok(())
@@ -589,10 +600,42 @@ mod tests {
         assert!(!meta(|m| {
             m.user_meta.insert(String::new(), "v".to_owned());
         }));
-        assert!(!meta(|m| {
-            m.user_meta
-                .insert("big".to_owned(), "x".repeat(MAX_RENDERED_META_VALUE + 1));
-        }));
+    }
+
+    #[test]
+    fn user_metadata_is_limited_to_2_kb() {
+        let check = |user_meta: &[(&str, String)]| {
+            check_renderable(&ObjectMeta {
+                content_type: None,
+                headers: Default::default(),
+                user_meta: user_meta
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                    .collect(),
+                checksum: None,
+                storage_class: None,
+                tags: Default::default(),
+            })
+            .map_err(|err| err.code().clone())
+        };
+        let at_limit = [("ab", "x".repeat(1000)), ("cd", "\u{e9}".repeat(522))];
+        assert_eq!(check(&at_limit), Ok(()));
+        let over = [("ab", "x".repeat(1000)), ("cde", "\u{e9}".repeat(522))];
+        assert_eq!(check(&over), Err(S3ErrorCode::MetadataTooLarge));
+        let err = check_renderable(&ObjectMeta {
+            content_type: None,
+            headers: Default::default(),
+            user_meta: [("k".to_owned(), "v".repeat(2048))].into(),
+            checksum: None,
+            storage_class: None,
+            tags: Default::default(),
+        })
+        .unwrap_err();
+        assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
+        assert_eq!(
+            err.message(),
+            Some("Your metadata headers exceed the maximum allowed metadata size.")
+        );
     }
 
     const ETAG: &str = "5eb63bbbe01eeed093cb22bb8f5acdc3";
