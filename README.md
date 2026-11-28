@@ -164,7 +164,7 @@ A bucket becomes a website with `aws s3api put-bucket-website` and a bucket poli
 
 ## Docker
 
-The image is a statically linked (musl) `mucket` binary on `scratch`, running as uid/gid `10001:10001`, listening on port 9000 (API) and port 9001 (static websites), with its data in the `/data` volume. Build it for the host platform and load it into the local daemon:
+The image is a statically linked (musl) `mucket` binary on `scratch`, running as uid/gid `10001:10001`, listening on port 9000 (API) and port 9001 (static websites), with its data in the `/data` volume. It is built with the Rust version of `rust-toolchain.toml`, from a `rust` build image pinned by digest. Publish port 9001 (`-p 9001:9001`) to serve static websites. Build it for the host platform and load it into the local daemon:
 
 ```bash
 scripts/docker-build.sh            # tag mucket:dev; pass another tag as the first argument
@@ -214,7 +214,7 @@ scripts/docker-export.sh           # writes dist/mucket-image.tar; args: [TAG] [
 docker load -i dist/mucket-image.tar
 ```
 
-`scripts/docker-smoke.sh [TAG]` runs the image against the smoke client in `conformance/examples/smoke.rs`: put/get/list/delete, data surviving a restart, a second container reading the volume with credentials from a mounted config file, the no-credentials failure, and the uid. It removes every container and volume it creates.
+`scripts/docker-smoke.sh [TAG]` runs the image against the smoke client in `conformance/examples/smoke.rs`: put/get/list/delete, data surviving a restart, new buckets without Block Public Access, a bootstrap file with a user and a public website bucket, applied once and skipped on restart, a second container reading the volume with credentials from a mounted config file, the no-credentials failure, and the uid. It removes every container and volume it creates, and stops within `MAX_MINUTES` (default 30).
 
 ### Sizing
 
@@ -247,7 +247,7 @@ CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance
 
 Three client smoke scripts start a release build on free loopback ports with a temporary data directory and throwaway root credentials (no Docker), and remove both on exit: `scripts/boto3-smoke.sh` (boto3 1.44.13: CRC32-trailer uploads, multipart, list V1/V2, copy, presigned GET, versioning, stubbed reads, IAM and STS), `scripts/rclone-smoke.sh` (rclone 1.76.0 with ListObjects V2 and V1, plus a presigned link, a versioning toggle and a website + CORS check) and `scripts/aws-cli-smoke.sh [ENDPOINT]` (`aws` CLI v2; expected output in its header). All three are run by hand (owner-run); none is in CI.
 
-CI (GitHub Actions, Ubuntu) runs the nightly format check, clippy with `-D warnings`, the workspace build and tests, per-package isolated `cargo check`s plus a release build, and the Docker image build, smoke test and export (uploaded as a workflow artifact).
+CI (GitHub Actions, Ubuntu) runs the nightly format check and, with the toolchain pinned in `rust-toolchain.toml`, clippy with `-D warnings`, the workspace build and tests, per-package isolated `cargo check`s plus a release build, and the Docker image build, smoke test and export (uploaded as a workflow artifact).
 
 Each case in `conformance/cases.toml` lists the operations it covers, whether it has been verified against AWS, and, where Mucket intentionally differs from AWS, a deviation id and explanation; `conformance/design-deviations.toml` holds the differences that no test can show.
 

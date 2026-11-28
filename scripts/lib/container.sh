@@ -4,11 +4,13 @@
 #   TAG                      image to run
 #   PREFIX                   unique name prefix of every container and volume the script creates
 #   ACCESS_KEY, SECRET_KEY   root credentials passed to the container
-# It defines CONTAINERS, VOLUMES and SAMPLER_PID and installs an EXIT trap that stops the sampler and
-# removes every container and volume registered in them (and nothing else).
+# It defines CONTAINERS, VOLUMES, NETWORKS and SAMPLER_PID and installs an EXIT trap that stops the
+# sampler and removes every container, volume and network registered in them (and nothing else; it
+# never prunes).
 
 CONTAINERS=()
 VOLUMES=()
+NETWORKS=()
 SAMPLER_PID=""
 
 cleanup() {
@@ -19,6 +21,9 @@ cleanup() {
     done
     for vol in ${VOLUMES[@]+"${VOLUMES[@]}"}; do
         docker volume rm "${vol}" >/dev/null 2>&1 || true
+    done
+    for net in ${NETWORKS[@]+"${NETWORKS[@]}"}; do
+        docker network rm "${net}" >/dev/null 2>&1 || true
     done
     echo "cleaned up ${PREFIX}"
     exit "${status}"
@@ -86,6 +91,12 @@ start_container() {
         --publish 127.0.0.1::9000 --volume "${vol}:/data" \
         --env MUCKET_ROOT_ACCESS_KEY="${ACCESS_KEY}" --env MUCKET_ROOT_SECRET_KEY="${SECRET_KEY}" \
         "$@" "${TAG}" >/dev/null
+}
+
+# create_network NAME : creates a bridge network and registers it for removal on exit.
+create_network() {
+    NETWORKS+=("$1")
+    docker network create "$1" >/dev/null
 }
 
 remove_container() {

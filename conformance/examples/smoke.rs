@@ -10,19 +10,28 @@
 //!                                   `upload-id <id>`
 //!   mp-finish BUCKET KEY ID ETAG    check ListParts shows exactly part 1 with ETAG and 5 MiB,
 //!                                   upload part 2 (1 MiB), complete, compare the object
+//!   bootstrap-check BUCKET          check the state a bootstrap file declared: the bucket exists,
+//!                                   versioning Enabled, encryption AES256, one FULL_CONTROL ACL
+//!                                   grant, no lifecycle configuration; put and get `bootstrap-probe`
+//!   website URL HOST                GET URL with `Host: HOST`; expects 200 and `smoke-index`
+//!   no-pab BUCKET                   create BUCKET; expects no Block Public Access configuration
+//!   put-text BUCKET KEY TEXT        store TEXT under KEY as text/html
 
 use std::error::Error;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
-    BucketLocationConstraint, CompletedMultipartUpload, CompletedPart, CreateBucketConfiguration,
+    BucketLocationConstraint, BucketVersioningStatus, CompletedMultipartUpload, CompletedPart,
+    CreateBucketConfiguration, Permission, ServerSideEncryption,
 };
 
 const DEFAULT_REGION: &str = "us-east-1";
 const OBJECT_LEN: usize = 1 << 20;
 const PART_1_LEN: usize = 5 << 20;
+const WEBSITE_INDEX: &str = "smoke-index";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -36,6 +45,21 @@ fn pattern(len: usize) -> Vec<u8> {
 
 fn body() -> Vec<u8> {
     pattern(OBJECT_LEN)
+}
+
+fn expect_error_code<T, E: ProvideErrorMetadata>(
+    what: &str,
+    result: std::result::Result<T, E>,
+    code: &str,
+) -> Result<()> {
+    match result {
+        Ok(_) => Err(format!("{what} succeeded, expected {code}").into()),
+        Err(e) if e.code() == Some(code) => {
+            println!("{what}: {code}");
+            Ok(())
+        }
+        Err(e) => Err(format!("{what}: code {:?}, expected {code}", e.code()).into()),
+    }
 }
 
 struct Smoke {
@@ -219,6 +243,89 @@ impl Smoke {
         Ok(())
     }
 
+    async fn bootstrap_check(&self, bucket: &str) -> Result<()> {
+        self.client.head_bucket().bucket(bucket).send().await?;
+        println!("bucket {bucket} exists");
+        let versioning = self
+            .client
+            .get_bucket_versioning()
+            .bucket(bucket)
+            .send()
+            .await?;
+        if versioning.status() != Some(&BucketVersioningStatus::Enabled) {
+            return Err(format!("{bucket}: versioning {:?}", versioning.status()).into());
+        }
+        println!("{bucket}: versioning Enabled");
+        let encryption = self
+            .client
+            .get_bucket_encryption()
+            .bucket(bucket)
+            .send()
+            .await?;
+        let algorithms: Vec<Option<&ServerSideEncryption>> = encryption
+            .server_side_encryption_configuration()
+            .map(|c| c.rules())
+            .unwrap_or_default()
+            .iter()
+            .map(|r| {
+                r.apply_server_side_encryption_by_default()
+                    .map(|d| d.sse_algorithm())
+            })
+            .collect();
+        if algorithms != [Some(&ServerSideEncryption::Aes256)] {
+            return Err(format!("{bucket}: encryption {algorithms:?}").into());
+        }
+        println!("{bucket}: encryption AES256");
+        let acl = self.client.get_bucket_acl().bucket(bucket).send().await?;
+        let permissions: Vec<Option<&Permission>> =
+            acl.grants().iter().map(|g| g.permission()).collect();
+        if permissions != [Some(&Permission::FullControl)] {
+            return Err(format!("{bucket}: ACL grants {permissions:?}").into());
+        }
+        println!("{bucket}: one FULL_CONTROL grant");
+        expect_error_code(
+            &format!("{bucket}: GetBucketLifecycleConfiguration"),
+            self.client
+                .get_bucket_lifecycle_configuration()
+                .bucket(bucket)
+                .send()
+                .await,
+            "NoSuchLifecycleConfiguration",
+        )?;
+        self.put(bucket, "bootstrap-probe").await?;
+        self.check(bucket, "bootstrap-probe").await?;
+        println!("ok bootstrap-check");
+        Ok(())
+    }
+
+    async fn no_pab(&self, bucket: &str) -> Result<()> {
+        self.create_bucket(bucket).await?;
+        expect_error_code(
+            &format!("{bucket}: GetPublicAccessBlock"),
+            self.client
+                .get_public_access_block()
+                .bucket(bucket)
+                .send()
+                .await,
+            "NoSuchPublicAccessBlockConfiguration",
+        )?;
+        println!("ok no-pab");
+        Ok(())
+    }
+
+    async fn put_text(&self, bucket: &str, key: &str, text: &str) -> Result<()> {
+        self.client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .content_type("text/html")
+            .body(ByteStream::from(text.as_bytes().to_vec()))
+            .send()
+            .await?;
+        println!("ok put-text");
+        Ok(())
+    }
+
     async fn roundtrip(&self) -> Result<()> {
         let bucket = conformance::random_bucket_name();
         let key = "smoke/object.bin";
@@ -254,6 +361,22 @@ impl Smoke {
     }
 }
 
+async fn website(url: &str, host: &str) -> Result<()> {
+    let response = reqwest::Client::new()
+        .get(url)
+        .header(reqwest::header::HOST, host)
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    if status != reqwest::StatusCode::OK || text != WEBSITE_INDEX {
+        return Err(format!("GET {url} (Host: {host}): {status} {text:?}").into());
+    }
+    println!("GET {url} (Host: {host}): 200 {text:?}");
+    println!("ok website");
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -267,6 +390,10 @@ async fn main() -> Result<()> {
         ["check", bucket, key] => smoke.check(bucket, key).await,
         ["mp-begin", bucket, key] => smoke.mp_begin(bucket, key).await,
         ["mp-finish", bucket, key, id, etag] => smoke.mp_finish(bucket, key, id, etag).await,
-        _ => Err("usage: smoke roundtrip | put BUCKET KEY | check BUCKET KEY | mp-begin BUCKET KEY | mp-finish BUCKET KEY UPLOAD_ID ETAG".into()),
+        ["website", url, host] => website(url, host).await,
+        ["bootstrap-check", bucket] => smoke.bootstrap_check(bucket).await,
+        ["no-pab", bucket] => smoke.no_pab(bucket).await,
+        ["put-text", bucket, key, text] => smoke.put_text(bucket, key, text).await,
+        _ => Err("usage: smoke roundtrip | put BUCKET KEY | check BUCKET KEY | mp-begin BUCKET KEY | mp-finish BUCKET KEY UPLOAD_ID ETAG | bootstrap-check BUCKET | website URL HOST | no-pab BUCKET | put-text BUCKET KEY TEXT".into()),
     }
 }

@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # Smoke-tests a Mucket image: runs it with a temporary named volume, exercises it with the
-# smoke client (conformance/examples/smoke.rs), restarts it, reopens the volume with
-# credentials from a mounted config file, checks the no-credentials failure and the uid.
-# Every container and volume it creates is named mucket-smoke-<random> and removed on exit.
+# smoke client (conformance/examples/smoke.rs), restarts it, checks the image's Block Public
+# Access default, applies a bootstrap file (a user and a public website bucket served on port
+# 9001) once and skips it on restart, reopens the volume with credentials from a mounted config
+# file, checks the no-credentials failure and the uid.
+# Every container and volume it creates is named mucket-smoke-<random> and removed on exit; it
+# creates no networks and prunes nothing.
+# Time box: the whole run ends within MAX_MINUTES (default 30); a step still running at the
+# deadline is killed and the run fails.
 set -euo pipefail
 
 command -v docker >/dev/null || { echo "docker not found in PATH" >&2; exit 1; }
 
 TAG="${1:-mucket:dev}"
+MAX_MINUTES="${MAX_MINUTES:-30}"
+DEADLINE_S=$(($(date +%s) + MAX_MINUTES * 60))
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="mucket-smoke-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 VOLUME="${PREFIX}-data"
@@ -31,10 +38,27 @@ fail() {
     exit 1
 }
 
+# step_timeout [CAP] : seconds the next step may run, at most CAP and never past the deadline
+# (at least 1).
+step_timeout() {
+    local r=$((DEADLINE_S - $(date +%s)))
+    [[ -z "${1:-}" ]] || ((r < $1)) || r="$1"
+    ((r > 1)) || r=1
+    echo "${r}"
+}
+
+# boxed CMD... : runs CMD, killed at the deadline; a step cut off by the deadline fails the run.
+boxed() {
+    local rc=0
+    timeout "$(step_timeout)" "$@" || rc=$?
+    ((rc != 124)) || fail "time box of ${MAX_MINUTES} minutes reached during: $*"
+    return "${rc}"
+}
+
 # stop NAME : stops the container and requires a clean exit (137 would mean SIGTERM was ignored).
 stop() {
     local name="${PREFIX}-$1" code
-    docker stop --time 35 "${name}" >/dev/null
+    boxed docker stop --time 35 "${name}" >/dev/null
     code="$(docker inspect --format '{{.State.ExitCode}}' "${name}")"
     [[ "${code}" == 0 ]] || fail "${name} exited ${code} on stop"
     echo "stopped ${name} (exit 0)"
@@ -53,6 +77,7 @@ start() {
 wait_healthy() {
     local name="${PREFIX}-$1" status
     for _ in $(seq 1 60); do
+        (($(date +%s) < DEADLINE_S)) || fail "time box of ${MAX_MINUTES} minutes reached waiting for ${name}"
         status="$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "${name}")"
         case "${status}" in
             "running healthy") echo "${name} is healthy"; return 0 ;;
@@ -74,11 +99,12 @@ smoke() {
     echo "smoke $* against ${PREFIX}-${name}"
     SMOKE_ENDPOINT="$(endpoint "${name}")" SMOKE_ACCESS_KEY="${access_key}" \
         SMOKE_SECRET_KEY="${secret_key}" SMOKE_REGION=us-east-1 \
-        "${SMOKE_BIN}" "$@"
+        boxed "${SMOKE_BIN}" "$@"
 }
 
+echo "time box: ${MAX_MINUTES} minutes"
 echo "building smoke client"
-cargo build --quiet --manifest-path "${ROOT}/Cargo.toml" -p conformance --example smoke
+boxed cargo build --quiet --manifest-path "${ROOT}/Cargo.toml" -p conformance --example smoke
 SMOKE_BIN="${ROOT}/target/debug/examples/smoke"
 
 docker volume create "${VOLUME}" >/dev/null
@@ -108,7 +134,54 @@ echo "restarted ${PREFIX}-a"
 wait_healthy a
 smoke a smokekey smokesecret check keep object.bin
 smoke a smokekey smokesecret mp-finish keep mp.bin "${upload_id}" "${part_etag}"
+
+echo "== image relaxation"
+smoke a smokekey smokesecret no-pab relaxed
 stop a
+
+echo "== bootstrap"
+cat >"${TMP}/bootstrap.toml" <<'TOML'
+[[user]]
+name = "smoke-app"
+access_keys = [{ access_key = "SMOKEAPPKEY000000001", secret_key = "smoke-app-secret-0001" }]
+[user.policies]
+all = '''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'''
+
+[[bucket]]
+name = "smoke-site"
+versioning = "enabled"
+public_access_block = "off"
+policy = '''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::smoke-site/*"}]}'''
+[bucket.website]
+index_document = "index.html"
+TOML
+chmod 0644 "${TMP}/bootstrap.toml"
+start c --publish 127.0.0.1::9001 \
+    --env MUCKET_ROOT_ACCESS_KEY=smokekey --env MUCKET_ROOT_SECRET_KEY=smokesecret \
+    --env MUCKET_BOOTSTRAP=/etc/mucket/bootstrap.toml \
+    --volume "${TMP}/bootstrap.toml:/etc/mucket/bootstrap.toml:ro"
+wait_healthy c
+smoke c SMOKEAPPKEY000000001 smoke-app-secret-0001 bootstrap-check smoke-site
+smoke c SMOKEAPPKEY000000001 smoke-app-secret-0001 put-text smoke-site index.html smoke-index
+smoke c SMOKEAPPKEY000000001 smoke-app-secret-0001 website \
+    "http://$(docker port "${PREFIX}-c" 9001/tcp | head -n 1)/" smoke-site.s3-website.localhost
+logs="$(docker logs "${PREFIX}-c" 2>&1)"
+applied="$(grep 'bootstrap applied' <<<"${logs}" | tail -n 1)" || true
+echo "${applied}"
+[[ "${applied}" == *"created=2"* ]] || fail "${PREFIX}-c did not report created=2"
+[[ "${logs}" == *"bootstrap file contains secret keys and is readable by group or others"* ]] \
+    || fail "${PREFIX}-c logs lack the bootstrap file permission warning"
+[[ "${logs}" != *"smoke-app-secret-0001"* ]] || fail "${PREFIX}-c logged the bootstrap secret"
+stop c
+docker start "${PREFIX}-c" >/dev/null
+echo "restarted ${PREFIX}-c"
+wait_healthy c
+applied="$(docker logs "${PREFIX}-c" 2>&1 | grep 'bootstrap applied' | tail -n 1)" || true
+echo "${applied}"
+[[ "${applied}" == *"created=0"* && "${applied}" == *"existing=2"* ]] \
+    || fail "${PREFIX}-c did not skip the bootstrap file on restart"
+smoke c SMOKEAPPKEY000000001 smoke-app-secret-0001 bootstrap-check smoke-site
+stop c
 
 echo "== credentials from a mounted config file"
 cat >"${TMP}/mucket.toml" <<'EOF'
@@ -132,7 +205,7 @@ name="${PREFIX}-nocreds"
 CONTAINERS+=("${name}")
 docker run --detach --name "${name}" "${TAG}" >/dev/null
 echo "started ${name}"
-code="$(timeout 30 docker wait "${name}")" || fail "${name} did not exit"
+code="$(timeout "$(step_timeout 30)" docker wait "${name}")" || fail "${name} did not exit"
 logs="$(docker logs "${name}" 2>&1)"
 echo "${name} exited ${code}: ${logs}"
 [[ "${code}" != 0 ]] || fail "${name} exited 0"
