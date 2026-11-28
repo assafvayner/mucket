@@ -4,6 +4,8 @@
 //! `HostName` is visible ASCII; keys, prefixes and the index suffix are any text without a
 //! control character (the endpoint percent-encodes them).
 
+use std::net::Ipv6Addr;
+
 use s3s::dto::{
     Condition, ErrorDocument, GetBucketWebsiteOutput, IndexDocument, Redirect,
     RedirectAllRequestsTo, RoutingRule as DtoRule, WebsiteConfiguration,
@@ -422,9 +424,9 @@ fn bounded_text(text: &str) -> bool {
 }
 
 /// At most `MAX_HOST_NAME_LEN` bytes: dot-separated non-empty labels of `[A-Za-z0-9_-]`, or a
-/// bracketed IPv6 literal, each with an optional `:<port>` (1–5 digits, at most 65535). Nothing
+/// bracketed IPv6 address, each with an optional `:<port>` (1–5 digits, at most 65535). Nothing
 /// that could change the authority or path of a `Location` built from it.
-fn valid_host_name(host: &str) -> bool {
+pub(crate) fn valid_host_name(host: &str) -> bool {
     if host.is_empty() || host.len() > MAX_HOST_NAME_LEN {
         return false;
     }
@@ -432,10 +434,7 @@ fn valid_host_name(host: &str) -> bool {
         let Some((literal, after)) = rest.split_once(']') else {
             return false;
         };
-        let literal_ok = !literal.is_empty()
-            && literal
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
+        let literal_ok = literal.parse::<Ipv6Addr>().is_ok();
         let port = match after {
             "" => None,
             _ => match after.strip_prefix(':') {
@@ -632,6 +631,9 @@ mod tests {
             "[::1",
             "[::1]x",
             "[::g]",
+            "[:::]",
+            "[.]",
+            "[1.2.3.4]",
         ] {
             refused(
                 &WebsiteConfiguration {

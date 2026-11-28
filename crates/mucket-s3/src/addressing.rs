@@ -50,18 +50,28 @@ pub fn encode_key_path(key: &str) -> String {
     utf8_percent_encode(key, KEY_PATH).to_string()
 }
 
-/// The bucket a website request names: `<label>.<website_domain>` (case-insensitive, port
-/// ignored) → the label; any other host → the host itself without its port (S3's CNAME rule).
-/// Both lowercased.
+/// A website request's `Host` normalised: lowercased, one trailing dot of the name removed
+/// (FQDN form), port kept. Pass the result to both [`website_bucket`] and `Via::new`.
+pub fn website_host(host: &str) -> String {
+    let name = strip_port(host);
+    let port = &host[name.len()..];
+    let name = name.strip_suffix('.').unwrap_or(name);
+    format!("{}{port}", name.to_ascii_lowercase())
+}
+
+/// The bucket a website request names: `<label>.<website_domain>` (case-insensitive, port and one
+/// trailing dot ignored) → the label; any other host → the normalised host without its port (S3's
+/// CNAME rule).
 pub fn website_bucket(website_domain: &str, host: &str) -> String {
-    let host = strip_port(host).to_ascii_lowercase();
+    let host = website_host(host);
+    let host = strip_port(&host);
     let domain = website_domain.to_ascii_lowercase();
     match host
         .strip_suffix(domain.as_str())
         .and_then(|label| label.strip_suffix('.'))
     {
         Some(label) if !label.is_empty() => label.to_owned(),
-        _ => host,
+        _ => host.to_owned(),
     }
 }
 
@@ -131,6 +141,32 @@ mod tests {
             assert_eq!(website_bucket(domain, host), bucket, "{host:?}");
         }
         assert_eq!(website_bucket("Web.Example", "b.web.example"), "b");
+        assert_eq!(website_bucket(domain, "b.s3-website.localhost."), "b");
+        assert_eq!(website_bucket(domain, "B.s3-website.localhost.:9001"), "b");
+        assert_eq!(
+            website_bucket(domain, "www.example.com."),
+            "www.example.com"
+        );
+        assert_eq!(
+            website_bucket(domain, "www.example.com.."),
+            "www.example.com."
+        );
+    }
+
+    #[test]
+    fn website_hosts() {
+        let cases = [
+            ("Site.Example:9001", "site.example:9001"),
+            ("site.example.", "site.example"),
+            ("site.example.:9001", "site.example:9001"),
+            ("site.example..", "site.example."),
+            ("[::1]:9001", "[::1]:9001"),
+            ("h:x", "h:x"),
+            ("", ""),
+        ];
+        for (host, normalised) in cases {
+            assert_eq!(website_host(host), normalised, "{host:?}");
+        }
     }
 
     #[test]

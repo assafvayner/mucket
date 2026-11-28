@@ -2,15 +2,15 @@
 //! the website endpoint answers. Pure; the handler does the lookups.
 //!
 //! A `Location` is built only from validated parts: the protocol (an enum or the connection's
-//! scheme), a host that passed [`Via::new`] or a stored `HostName` (visible ASCII, checked by
-//! PutBucketWebsite), and a path in which every byte of a key outside the unreserved characters
+//! scheme), a host that passed [`Via::new`] or a stored `HostName` (both the website model's
+//! `valid_host_name` grammar), and a path in which every byte of a key outside the unreserved characters
 //! and `/` is percent-encoded. A key can therefore never add a query, a fragment, an authority or
 //! a header line.
 
 use http::StatusCode;
 
 use crate::addressing::encode_key_path;
-use crate::website::{RedirectAll, RoutingRule};
+use crate::website::{RedirectAll, RoutingRule, valid_host_name};
 
 /// How the request reached the website listener.
 #[derive(Clone, Copy, Debug)]
@@ -20,11 +20,13 @@ pub(crate) struct Via<'a> {
 }
 
 impl<'a> Via<'a> {
-    /// `host` is the `Host` header as sent, port included. It must be a registered name of
-    /// unreserved characters or a bracketed IP literal, optionally followed by `:` and 1–5
-    /// digits; anything else (userinfo, a path, spaces, non-ASCII) is refused.
+    /// `host` is the request's `Host` normalised by `addressing::website_host` (the string the
+    /// bucket was taken from), port included. It must match the stored `HostName` grammar
+    /// (`website::valid_host_name`) and be lowercase; anything else (userinfo, a path, spaces,
+    /// non-ASCII, a port above 65535, a non-normalised host) is refused.
     pub(crate) fn new(secure: bool, host: &'a str) -> Option<Via<'a>> {
-        valid_host(host).then_some(Via { secure, host })
+        (valid_host_name(host) && !host.bytes().any(|b| b.is_ascii_uppercase()))
+            .then_some(Via { secure, host })
     }
 
     fn scheme(&self) -> &'static str {
@@ -99,9 +101,15 @@ pub(crate) fn redirect_all(target: &RedirectAll, raw_path: &str, via: &Via<'_>) 
     }
 }
 
-/// `/<key>/`, relative. A leading `/` of the key is encoded so the value never starts with `//`
-/// (a protocol-relative URL naming another host).
+/// `/<key>/`, relative (`/` for the empty key). A leading `/` of the key is encoded so the value
+/// never starts with `//` (a protocol-relative URL naming another host).
 pub(crate) fn directory_redirect(key: &str) -> Redirection {
+    if key.is_empty() {
+        return Redirection {
+            status: StatusCode::FOUND,
+            location: "/".to_owned(),
+        };
+    }
     let encoded = encode_key_path(key);
     let encoded = match encoded.strip_prefix('/') {
         Some(rest) => format!("%2F{rest}"),
@@ -123,41 +131,6 @@ pub(crate) fn object_redirect(location: &str) -> Redirection {
 
 pub(crate) fn index_key(key: &str, suffix: &str) -> Option<String> {
     (key.is_empty() || key.ends_with('/')).then(|| format!("{key}{suffix}"))
-}
-
-fn valid_host(host: &str) -> bool {
-    let (name, port) = match host.strip_prefix('[') {
-        Some(rest) => match rest.split_once(']') {
-            Some((literal, after)) => {
-                let literal_ok = !literal.is_empty()
-                    && literal
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
-                if !literal_ok {
-                    return false;
-                }
-                ("[]", after)
-            }
-            None => return false,
-        },
-        None => match host.find(':') {
-            Some(at) => (&host[..at], &host[at..]),
-            None => (host, ""),
-        },
-    };
-    let name_ok = name == "[]"
-        || (!name.is_empty()
-            && name.len() <= 255
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')));
-    let port_ok = match port.strip_prefix(':') {
-        Some(digits) => {
-            (1..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
-        }
-        None => port.is_empty(),
-    };
-    name_ok && port_ok
 }
 
 /// Keeps `/`, unreserved characters, the other path characters of RFC 3986 (`!$&'()*+,;=:@`)
@@ -504,7 +477,7 @@ mod tests {
         for (raw, expected) in hostile {
             let got = redirect_all(&http, raw, &plain);
             assert_eq!(got, redirection(301, expected), "{raw:?}");
-            assert_header_safe(&got.location);
+            assert_redirect_all_path(&got, "http://example.com/", raw);
         }
     }
 
@@ -535,6 +508,7 @@ mod tests {
             directory_redirect("\\evil.com"),
             redirection(302, "/%5Cevil.com/")
         );
+        assert_eq!(directory_redirect(""), redirection(302, "/"));
         assert_eq!(object_redirect("/x"), redirection(301, "/x"));
         assert_eq!(
             object_redirect("https://example.com/a"),
@@ -568,8 +542,12 @@ mod tests {
             "127.0.0.1:9001",
             "[::1]",
             "[::1]:9001",
-            "a_b~c",
-            "UPPER.example:65535",
+            "[2001:db8::1]:443",
+            "[::ffff:1.2.3.4]",
+            "a_b-c.example",
+            "h:0",
+            "h:65535",
+            "[::1]:65535",
         ] {
             assert!(Via::new(false, ok).is_some(), "{ok:?}");
         }
@@ -595,6 +573,22 @@ mod tests {
             "[::1]:",
             "[v1.x]",
             "h%2f",
+            "h:65536",
+            "h:99999",
+            "[::1]:65536",
+            "[:::]",
+            "[.]",
+            "[1.2.3.4]",
+            "[::1]:9001]",
+            "..",
+            ".h",
+            "h.",
+            "h.:9001",
+            "a..b",
+            "a~b",
+            "Site.example",
+            "UPPER.example:65535",
+            "[::A]",
         ] {
             assert!(Via::new(false, bad).is_none(), "{bad:?}");
         }
@@ -666,6 +660,22 @@ mod tests {
         (0..len).map(|_| PIECES[rng.below(PIECES.len())]).collect()
     }
 
+    /// Exact scheme and authority; the path decodes to the bytes the raw path decodes to.
+    fn assert_redirect_all_path(redirection: &Redirection, base: &str, raw: &str) {
+        assert_header_safe(&redirection.location);
+        let path = redirection
+            .location
+            .strip_prefix(base)
+            .expect(&redirection.location);
+        assert!(!path.contains(['?', '#', '\\']), "{raw:?}");
+        let raw = raw.strip_prefix('/').unwrap_or(raw);
+        assert_eq!(
+            percent_decode_str(path).collect::<Vec<u8>>(),
+            percent_decode_str(raw).collect::<Vec<u8>>(),
+            "{raw:?}"
+        );
+    }
+
     fn decoded(path: &str) -> String {
         percent_decode_str(path).decode_utf8().unwrap().into_owned()
     }
@@ -724,12 +734,14 @@ mod tests {
                 .expect(&prefixed.location);
             assert_eq!(decoded(path), format!("{replacement}{key}"));
 
-            if !key.is_empty() {
-                let directory = directory_redirect(&key);
-                assert_header_safe(&directory.location);
-                assert!(directory.location.starts_with('/'));
-                assert!(!directory.location.starts_with("//"));
-                assert!(!directory.location.contains(['?', '#', '\\']));
+            let directory = directory_redirect(&key);
+            assert_header_safe(&directory.location);
+            assert!(directory.location.starts_with('/'));
+            assert!(!directory.location.starts_with("//"));
+            assert!(!directory.location.contains(['?', '#', '\\']));
+            if key.is_empty() {
+                assert_eq!(directory.location, "/");
+            } else {
                 let inner = &directory.location[1..directory.location.len() - 1];
                 assert_eq!(decoded(inner), key);
             }
@@ -742,12 +754,7 @@ mod tests {
                 &key,
                 &plain,
             );
-            assert_header_safe(&all.location);
-            let path = all
-                .location
-                .strip_prefix("http://example.com/")
-                .expect(&all.location);
-            assert!(!path.contains(['?', '#', '\\']), "{key:?}");
+            assert_redirect_all_path(&all, "http://example.com/", &key);
         }
     }
 }
