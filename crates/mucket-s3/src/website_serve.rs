@@ -754,6 +754,17 @@ mod tests {
             path: &str,
             headers: &[(&str, &str)],
         ) -> Answer {
+            self.req_from(peer(), method, host, path, headers).await
+        }
+
+        async fn req_from(
+            &self,
+            peer: PeerInfo,
+            method: Method,
+            host: Option<&str>,
+            path: &str,
+            headers: &[(&str, &str)],
+        ) -> Answer {
             let mut map = HeaderMap::new();
             if let Some(host) = host {
                 map.insert(HOST, HeaderValue::from_str(host).unwrap());
@@ -770,7 +781,7 @@ mod tests {
                     method,
                     uri: path.parse().unwrap(),
                     headers: map,
-                    peer: peer(),
+                    peer,
                     request_id: "RID".to_owned(),
                     host_id: "HID".to_owned(),
                 })
@@ -1462,5 +1473,223 @@ mod tests {
         );
         let too_long = format!("/{}", "%41".repeat(MAX_KEY_LEN + 1));
         assert_page(&site.get(&too_long).await, &PageError::key_too_long());
+        let encoded_longest = format!("/{}", "%41".repeat(MAX_KEY_LEN));
+        assert_eq!(
+            site.get(&encoded_longest).await.status,
+            StatusCode::MOVED_PERMANENTLY
+        );
+        let raw_too_long = format!("/{}", "a".repeat(MAX_KEY_LEN + 1));
+        assert_page(&site.get(&raw_too_long).await, &PageError::key_too_long());
+    }
+
+    #[tokio::test]
+    async fn explicit_deny_matches_the_peer_address() {
+        let site = w().await;
+        let deny_from = |cidr: &str| {
+            format!(
+                r#"{{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::w/*","Condition":{{"IpAddress":{{"aws:SourceIp":"{cidr}"}}}}}}"#
+            )
+        };
+        let allow_all = allow(&["s3:GetObject"], &["arn:aws:s3:::w/*"]);
+        site.policy("w", &[allow_all.clone(), deny_from("203.0.113.7/32")])
+            .await;
+        assert_page(&site.get("/a.txt").await, &PageError::access_denied());
+        assert_page(&site.get("/").await, &PageError::access_denied());
+        site.policy("w", &[allow_all, deny_from("10.0.0.0/8")])
+            .await;
+        assert_body(&site.get("/a.txt").await, StatusCode::OK, "hello");
+    }
+
+    #[tokio::test]
+    async fn two_host_headers_are_a_bad_request() {
+        let site = w().await;
+        let host = format!("w.{DOMAIN}");
+        let answer = site
+            .req(Method::GET, Some(&host), "/a.txt", &[("host", &host)])
+            .await;
+        assert_page(&answer, &PageError::invalid_uri());
+    }
+
+    #[tokio::test]
+    async fn secure_requests_redirect_to_https() {
+        let site = w().await;
+        site.website(
+            "w",
+            WebsiteConfig {
+                rules: vec![rule(Some("old/"), None, to_key("new.html"))],
+                ..index_config()
+            },
+        )
+        .await;
+        let secure = PeerInfo {
+            secure: true,
+            ..peer()
+        };
+        let host = format!("w.{DOMAIN}");
+        let answer = site
+            .req_from(secure, Method::GET, Some(&host), "/old/x", &[])
+            .await;
+        assert_body(&answer, StatusCode::MOVED_PERMANENTLY, "");
+        assert_eq!(
+            answer.header("location"),
+            format!("https://{host}/new.html")
+        );
+        let plain = site.get("/old/x").await;
+        assert_eq!(plain.header("location"), format!("http://{host}/new.html"));
+    }
+
+    #[tokio::test]
+    async fn routing_rule_on_access_denied() {
+        let site = w().await;
+        site.website(
+            "w",
+            WebsiteConfig {
+                rules: vec![rule(None, Some(403), to_key("denied.html"))],
+                ..index_config()
+            },
+        )
+        .await;
+        let missing = site.get("/missing").await;
+        assert_body(&missing, StatusCode::MOVED_PERMANENTLY, "");
+        assert_eq!(
+            missing.header("location"),
+            format!("http://w.{DOMAIN}/denied.html")
+        );
+        assert_body(&site.get("/a.txt").await, StatusCode::OK, "hello");
+        site.public("w", &["s3:GetObject", "s3:ListBucket"]).await;
+        assert_page(
+            &site.get("/missing").await,
+            &PageError::no_such_key("missing"),
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_delete_marker_is_absent_everywhere() {
+        let site = w().await;
+        site.website(
+            "w",
+            WebsiteConfig {
+                error_key: Some("err.html".to_owned()),
+                ..index_config()
+            },
+        )
+        .await;
+        site.put("w", "err.html", b"custom", None, None).await;
+        site.public("w", &["s3:GetObject", "s3:ListBucket"]).await;
+        let bucket = site.bucket("w").await;
+        site.store
+            .set_bucket_versioning(&bucket, true)
+            .await
+            .unwrap();
+        let bucket = site.bucket("w").await;
+        for key in ["a.txt", "docs/index.html"] {
+            site.store
+                .delete_object(&bucket, key, &VersionSelector::Latest)
+                .await
+                .unwrap();
+        }
+        assert_body(&site.get("/a.txt").await, StatusCode::NOT_FOUND, "custom");
+        let head = site.with(Method::HEAD, "/a.txt", &[]).await;
+        assert_body(&head, StatusCode::NOT_FOUND, "");
+        assert_eq!(head.header("x-amz-error-code"), "NoSuchKey");
+        let docs = site.get("/docs").await;
+        assert_body(&docs, StatusCode::NOT_FOUND, "custom");
+        assert_eq!(docs.header("x-amz-error-detail-key"), "docs");
+        assert!(docs.headers.get("location").is_none());
+
+        site.store
+            .delete_object(&bucket, "err.html", &VersionSelector::Latest)
+            .await
+            .unwrap();
+        assert_page(
+            &site.get("/a.txt").await,
+            &PageError::no_such_key("a.txt")
+                .with_document_error(PageError::no_such_key("err.html")),
+        );
+    }
+
+    #[tokio::test]
+    async fn error_document_denied_or_missing_look_alike_without_list_bucket() {
+        let site = w().await;
+        site.website(
+            "w",
+            WebsiteConfig {
+                error_key: Some("err.html".to_owned()),
+                ..index_config()
+            },
+        )
+        .await;
+        site.put("w", "err.html", b"custom", None, None).await;
+        site.policy(
+            "w",
+            &[
+                allow(&["s3:GetObject"], &["arn:aws:s3:::w/*"]),
+                statement("Deny", &["s3:GetObject"], &["arn:aws:s3:::w/err.html"]),
+            ],
+        )
+        .await;
+        let denied = site.get("/missing").await;
+        let bucket = site.bucket("w").await;
+        site.store
+            .delete_object(&bucket, "err.html", &VersionSelector::Latest)
+            .await
+            .unwrap();
+        site.public("w", &["s3:GetObject"]).await;
+        let missing = site.get("/missing").await;
+        let expected = PageError::access_denied().with_document_error(PageError::access_denied());
+        assert_page(&denied, &expected);
+        assert_page(&missing, &expected);
+        assert_eq!(denied.headers, missing.headers);
+    }
+
+    #[tokio::test]
+    async fn denied_key_does_not_probe_a_public_index() {
+        let site = w().await;
+        site.policy(
+            "w",
+            &[allow(
+                &["s3:GetObject"],
+                &["arn:aws:s3:::w/docs/index.html"],
+            )],
+        )
+        .await;
+        assert_body(&site.get("/docs/").await, StatusCode::OK, "docs");
+        let docs = site.get("/docs").await;
+        assert_page(&docs, &PageError::access_denied());
+        assert!(docs.headers.get("location").is_none());
+    }
+
+    #[tokio::test]
+    async fn head_conditionals() {
+        let site = w().await;
+        let not_modified = site
+            .with(Method::HEAD, "/a.txt", &[("if-none-match", HELLO_ETAG)])
+            .await;
+        assert_body(&not_modified, StatusCode::NOT_MODIFIED, "");
+        assert_eq!(not_modified.header("etag"), HELLO_ETAG);
+        let failed = site
+            .with(Method::HEAD, "/a.txt", &[("if-match", "\"other\"")])
+            .await;
+        assert_body(&failed, StatusCode::PRECONDITION_FAILED, "");
+        assert_eq!(failed.header("x-amz-error-code"), "PreconditionFailed");
+        assert_eq!(
+            failed.header("content-length"),
+            page(&PageError::precondition_failed()).len().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn store_error_is_internal_error() {
+        let site = w().await;
+        rusqlite::Connection::open(site._dir.path().join("meta.sqlite"))
+            .unwrap()
+            .execute("UPDATE buckets SET website = X'00' WHERE name = 'w'", [])
+            .unwrap();
+        let bucket = site.bucket("w").await;
+        assert!(site.store.bucket_website(&bucket).await.is_err());
+        assert_page(&site.get("/a.txt").await, &PageError::internal_error());
+        let head = site.with(Method::HEAD, "/a.txt", &[]).await;
+        assert_body(&head, StatusCode::INTERNAL_SERVER_ERROR, "");
+        assert_eq!(head.header("x-amz-error-code"), "InternalError");
     }
 }
