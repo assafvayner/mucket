@@ -1226,6 +1226,10 @@ async fn post_unrenderable_fields_are_refused() {
         ("content-encoding", "\u{1}"),
         ("content-language", "e\u{7f}n"),
         ("expires", "zz\n"),
+        ("x-amz-storage-class", "STANDARD\u{1}"),
+        ("x-amz-checksum-crc32", "AAAA\r\n"),
+        ("content-md5", "\u{e9}"),
+        ("x-amz-website-redirect-location", "/a\u{0}"),
     ]
     .into_iter()
     .enumerate()
