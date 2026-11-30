@@ -582,8 +582,9 @@ deviation = "tagging-unsupported-inputs: Mucket answers 501 NotImplemented for x
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning", "GetObject", "ListObjectVersions"]
 verified = true
 
-# unverified: that 405's code and headers; 404 NoSuchKey for PutObjectTagging and DeleteObjectTagging without versionId; 405 MethodNotAllowed with a marker's versionId
+# unverified: the PutObjectTagging 405's code and headers; 404 NoSuchKey for DeleteObjectTagging without versionId; 405 MethodNotAllowed for PutObjectTagging and DeleteObjectTagging with a marker's versionId
 # source: observed on AWS 2026-11-30 run 2 (405: GetObjectTagging without versionId when the latest is a delete marker)
+# source: observed on AWS 2026-11-30 run 3 (405: PutObjectTagging without versionId when the latest is a delete marker; GET's rows passed)
 [tagging_on_delete_marker]
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning", "DeleteObject"]
 verified = false
@@ -1978,6 +1979,11 @@ verified = true
 [delete_marker_tagging_needs_list_bucket]
 ops = ["GetObjectTagging", "PutBucketVersioning", "PutObject", "DeleteObject"]
 verified = true
+
+# unverified: a caller without s3:ListBucket gets 403 AccessDenied without delete-marker headers; with it, 405 as AWS run 3 showed the bucket owner
+[delete_marker_put_tagging_needs_list_bucket]
+ops = ["PutObjectTagging", "PutBucketVersioning", "PutObject", "DeleteObject"]
+verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 # verified: aws 2026-11-30 run2

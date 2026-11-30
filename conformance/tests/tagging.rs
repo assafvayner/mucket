@@ -504,7 +504,8 @@ async fn tagging_addresses_a_version() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (405: GetObjectTagging without versionId when the latest is a delete marker)
-// unverified: that 405's code and headers; 404 NoSuchKey for PutObjectTagging and DeleteObjectTagging without versionId; 405 MethodNotAllowed with a marker's versionId
+// source: observed on AWS 2026-11-30 run 3 (405: PutObjectTagging without versionId when the latest is a delete marker; GET's rows passed)
+// unverified: the PUT 405's code and headers; 404 NoSuchKey for DeleteObjectTagging without versionId; 405 MethodNotAllowed for PUT and DELETE with a marker's versionId
 #[tokio::test]
 async fn tagging_on_delete_marker() {
     let t = case("tagging_on_delete_marker").await;
@@ -530,10 +531,10 @@ async fn tagging_on_delete_marker() {
 
     assert!(!marker.is_empty());
     for (method, latest, by_id) in results {
-        let (status, code) = if method == Method::GET {
-            (StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed")
-        } else {
+        let (status, code) = if method == Method::DELETE {
             (StatusCode::NOT_FOUND, "NoSuchKey")
+        } else {
+            (StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed")
         };
         assert_eq!(latest.status, status, "{method}");
         assert_eq!(latest.error_code().as_deref(), Some(code), "{method}");

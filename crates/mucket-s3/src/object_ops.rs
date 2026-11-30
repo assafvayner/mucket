@@ -712,9 +712,9 @@ fn authorize_entries(
         .collect())
 }
 
-/// S3 answers GetObjectTagging on a key whose latest version is a delete marker with 405, as if
-/// the marker's version id had been named, but only to a caller who may learn the key is missing:
-/// `hide_missing_key` decides on the plain not-found first.
+/// S3 answers GetObjectTagging and PutObjectTagging on a key whose latest version is a delete
+/// marker with 405, as if the marker's version id had been named, but only to a caller who may
+/// learn the key is missing: `hide_missing_key` decides on the plain not-found first.
 fn tagging_read_error(authz: &Authz, bucket: &Bucket, e: StoreError) -> S3Error {
     match e {
         StoreError::DeleteMarker {
@@ -781,7 +781,7 @@ pub(crate) async fn put_object_tagging(
         .store
         .set_object_tags(&bucket, &req.input.key, &sel, tags)
         .await
-        .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
+        .map_err(|e| tagging_read_error(&authz, &bucket, e))?;
     Ok(S3Response::new(PutObjectTaggingOutput {
         // ?versionId=null of an unversioned bucket omits x-amz-version-id (observed).
         version_id: version_header(bucket.versioning, &version.version_id, false),

@@ -836,6 +836,71 @@ async fn delete_marker_tagging_needs_list_bucket() {
     }
 }
 
+// unverified: PutObjectTagging of a key whose latest version is a delete marker is 403 AccessDenied, with no delete-marker headers, for a caller without s3:ListBucket; with s3:ListBucket it is the 405 AWS run 3 showed to the bucket owner
+#[tokio::test]
+async fn delete_marker_put_tagging_needs_list_bucket() {
+    let t = case("delete_marker_put_tagging_needs_list_bucket").await;
+    let bucket = versioned_bucket(&t).await;
+    put(&t, &bucket, "k", b"data").await;
+    put(&t, &bucket, "live", b"data").await;
+    t.raw()
+        .request(Method::DELETE, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    let writes = allow(
+        r#"["s3:PutObject","s3:PutObjectTagging"]"#,
+        &format!("arn:aws:s3:::{bucket}/*"),
+    );
+    let user = t.user_with_policy(Some(&writes)).await;
+    let lister = t
+        .user_with_policy(Some(
+            &[
+                writes.clone(),
+                allow(r#""s3:ListBucket""#, &format!("arn:aws:s3:::{bucket}")),
+            ]
+            .join(","),
+        ))
+        .await;
+    let body = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";
+    let md5 = BASE64.encode(digest_body(&HeaderMap::new(), body.as_bytes()).md5);
+    let put_tagging = |raw: &RawClient, key: &str| {
+        raw.request(Method::PUT, &format!("/{bucket}/{key}?tagging"))
+            .header("content-md5", &md5)
+            .body(body)
+    };
+    let lister_raw = t.raw_as(&lister.creds);
+    let shown = until(
+        &t,
+        || put_tagging(&lister_raw, "k"),
+        |r| r.status == StatusCode::METHOD_NOT_ALLOWED,
+    )
+    .await;
+    let raw = t.raw_as(&user.creds);
+    let ready = until(
+        &t,
+        || put_tagging(&raw, "live"),
+        |r| r.status == StatusCode::OK,
+    )
+    .await;
+    let hidden = put_tagging(&raw, "k").send().await;
+    t.destroy_bucket(&bucket).await;
+    t.destroy_user(&user.name).await;
+    t.destroy_user(&lister.name).await;
+
+    assert_eq!(ready.status, StatusCode::OK, "{:?}", ready.body);
+    assert_eq!(
+        shown.status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "{:?}",
+        shown.body
+    );
+    assert_eq!(shown.header("x-amz-delete-marker"), Some("true"));
+    assert!(denied(&hidden), "{} {:?}", hidden.status, hidden.body);
+    for name in ["x-amz-delete-marker", "x-amz-version-id", "last-modified"] {
+        assert_eq!(hidden.header(name), None, "{name}");
+    }
+}
+
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 #[tokio::test]
 async fn version_actions_are_separate() {
