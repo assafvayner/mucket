@@ -76,6 +76,28 @@ async fn get_encryption(t: &Target, bucket: &str) -> GetBucketEncryptionOutput {
     .await
 }
 
+/// `get_encryption` read again until its `summary` is `expected` (AWS can answer with the
+/// configuration a put replaced for a while); the last read either way. One read on Mucket.
+async fn get_encryption_until(
+    t: &Target,
+    bucket: &str,
+    expected: &[(String, Option<String>, Option<bool>)],
+) -> GetBucketEncryptionOutput {
+    let read = t
+        .settle(|| async {
+            let out = get_encryption(t, bucket).await;
+            if summary(&out) == expected {
+                Ok(out)
+            } else {
+                Err(out)
+            }
+        })
+        .await;
+    match read {
+        Ok(out) | Err(out) => out,
+    }
+}
+
 /// `(SSEAlgorithm, KMSMasterKeyID, BucketKeyEnabled)` of each rule.
 fn summary(out: &GetBucketEncryptionOutput) -> Vec<(String, Option<String>, Option<bool>)> {
     out.server_side_encryption_configuration()
@@ -257,28 +279,25 @@ async fn bucket_encryption_needs_permission() {
     let t = case("bucket_encryption_needs_permission").await;
     let bucket = t.fresh_bucket().await;
     let user = t.fresh_user().await;
-    let raw = t.raw_as(&user.creds);
+    let reader = t
+        .user_with_policy(Some(&format!(
+            r#"{{"Effect":"Allow","Action":"s3:GetEncryptionConfiguration","Resource":"arn:aws:s3:::{bucket}"}}"#
+        )))
+        .await;
+    let (raw, reader_raw) = (t.raw_as(&user.creds), t.raw_as(&reader.creds));
     let body = encryption_xml(&rule_xml("AES256", ""));
-    let get = || async {
+    let get = |raw: &RawClient| {
         raw.request(Method::GET, &format!("/{bucket}?encryption"))
             .send()
-            .await
     };
     let before = (
-        get().await,
+        get(&raw).await,
         put_raw(&raw, &bucket, &body).await,
         delete_raw(&raw, &bucket).await,
     );
-    t.put_user_policy(
-        &user.name,
-        &format!(
-            r#"{{"Effect":"Allow","Action":"s3:GetEncryptionConfiguration","Resource":"arn:aws:s3:::{bucket}"}}"#
-        ),
-    )
-    .await;
     let allowed = t
         .settle(|| async {
-            let resp = get().await;
+            let resp = get(&reader_raw).await;
             if resp.status == StatusCode::OK {
                 Ok(resp)
             } else {
@@ -287,8 +306,8 @@ async fn bucket_encryption_needs_permission() {
         })
         .await;
     let after = (
-        put_raw(&raw, &bucket, &body).await,
-        delete_raw(&raw, &bucket).await,
+        put_raw(&reader_raw, &bucket, &body).await,
+        delete_raw(&reader_raw, &bucket).await,
     );
     let unsigned = t
         .raw()
@@ -298,6 +317,7 @@ async fn bucket_encryption_needs_permission() {
         .await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
+    t.destroy_user(&reader.name).await;
 
     for (what, resp) in [
         ("get without a policy", &before.0),
@@ -330,7 +350,7 @@ async fn put_bucket_encryption_partial_rules() {
         &encryption_xml("<Rule><BucketKeyEnabled>false</BucketKeyEnabled></Rule>"),
     )
     .await;
-    let after_key_only = get_encryption(&t, &bucket).await;
+    let after_key_only = get_encryption_until(&t, &bucket, &sse_s3(false)).await;
     let blocked = put_raw(
         &raw,
         &bucket,
@@ -339,7 +359,7 @@ async fn put_bucket_encryption_partial_rules() {
         ),
     )
     .await;
-    let after_blocked = get_encryption(&t, &bucket).await;
+    let after_blocked = get_encryption_until(&t, &bucket, &sse_s3(true)).await;
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(key_only.status, StatusCode::OK, "{:?}", key_only.body);

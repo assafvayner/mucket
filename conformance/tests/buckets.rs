@@ -10,6 +10,7 @@ use http::{Method, StatusCode};
 async fn create_head_delete() {
     let t = case("create_head_delete").await;
     let name = random_bucket_name();
+    t.track_bucket(&name);
     let mut req = t.client.create_bucket().bucket(&name);
     if t.region != "us-east-1" {
         req = req.create_bucket_configuration(
@@ -21,6 +22,7 @@ async fn create_head_delete() {
     let created = req.send().await.unwrap();
     let head = t.client.head_bucket().bucket(&name).send().await;
     t.client.delete_bucket().bucket(&name).send().await.unwrap();
+    t.forget_bucket(&name);
     let after = t.client.head_bucket().bucket(&name).send().await;
 
     if !t.is_aws {
@@ -47,6 +49,7 @@ async fn list_buckets_sorted_with_creation_date() {
     let listed = t.client.list_buckets().send().await;
     for name in &names {
         t.client.delete_bucket().bucket(name).send().await.unwrap();
+        t.forget_bucket(name);
     }
     let listed = listed.unwrap();
     names.sort();
@@ -119,12 +122,13 @@ async fn owner_id_is_stable_and_canonical() {
     let upload = &uploads.uploads()[0];
     assert_eq!(
         upload.initiator().and_then(|i| i.id()),
-        Some(owner_id.as_str())
+        Some(t.initiator_id(&owner_id).await.as_str())
     );
     assert_eq!(upload.owner().and_then(|o| o.id()), Some(owner_id.as_str()));
 }
 
 async fn create_named(t: &conformance::Target, name: &str) {
+    t.track_bucket(name);
     let mut req = t.client.create_bucket().bucket(name);
     if t.region != "us-east-1" {
         req = req.create_bucket_configuration(
@@ -178,6 +182,7 @@ async fn list_buckets_prefix_and_pagination() {
 
     for n in &names {
         t.client.delete_bucket().bucket(n).send().await.unwrap();
+        t.forget_bucket(n);
     }
 
     let by_prefix = by_prefix.unwrap();
@@ -297,12 +302,16 @@ async fn create_bucket_unsupported_inputs_are_501() {
         requests.push((inner.to_owned(), name, req));
     }
     for (what, name, req) in requests {
+        t.track_bucket(&name);
         let resp = req.send().await;
         let head = t
             .raw()
             .request(Method::HEAD, &format!("/{name}"))
             .send()
             .await;
+        if head.status == StatusCode::NOT_FOUND {
+            t.forget_bucket(&name);
+        }
         assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED, "{what}");
         assert_eq!(
             resp.error_code().as_deref(),
@@ -358,13 +367,19 @@ async fn wrong_location_constraint() {
     let body = format!(
         "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>{other}</LocationConstraint></CreateBucketConfiguration>"
     );
+    t.track_bucket_in(&name, other);
     let resp = t
         .raw()
         .request(Method::PUT, &format!("/{name}"))
         .body(body)
         .send()
         .await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    if resp.status.is_success() {
+        t.destroy_bucket_in(&name, other).await;
+    } else {
+        t.forget_bucket(&name);
+    }
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{:?}", resp.body);
     assert_eq!(
         resp.error_code().as_deref(),
         Some("IllegalLocationConstraintException")
@@ -390,11 +405,17 @@ async fn invalid_names() {
             .request(Method::PUT, &format!("/{name}"))
             .send()
             .await;
-        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_REQUEST,
+            "{name}: {:?}",
+            resp.body
+        );
         assert_eq!(
             resp.error_code().as_deref(),
             Some("InvalidBucketName"),
-            "{name}"
+            "{name}: {:?}",
+            resp.body
         );
     }
 }

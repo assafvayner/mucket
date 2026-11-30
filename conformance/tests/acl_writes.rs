@@ -375,6 +375,7 @@ async fn create_bucket_refuses_acls() {
     let t = case("create_bucket_refuses_acls").await;
     let raw = t.raw();
     let private = random_bucket_name();
+    t.track_bucket(&private);
     let accepted = raw
         .request(Method::PUT, &format!("/{private}"))
         .header("x-amz-acl", "private")
@@ -385,6 +386,7 @@ async fn create_bucket_refuses_acls() {
         t.destroy_bucket(&private).await;
         Some(acl)
     } else {
+        t.forget_bucket(&private);
         None
     };
     let mut results = Vec::new();
@@ -399,6 +401,7 @@ async fn create_bucket_refuses_acls() {
         ("x-amz-acl", "bogus"),
     ] {
         let name_ = random_bucket_name();
+        t.track_bucket(&name_);
         let resp = raw
             .request(Method::PUT, &format!("/{name_}"))
             .header(name, value)
@@ -407,6 +410,8 @@ async fn create_bucket_refuses_acls() {
         let exists = head(&t, &format!("/{name_}")).await;
         if exists != StatusCode::NOT_FOUND {
             t.destroy_bucket(&name_).await;
+        } else {
+            t.forget_bucket(&name_);
         }
         results.push((format!("{name}: {value}"), resp, exists));
     }
@@ -615,7 +620,12 @@ async fn acl_writes_need_permission() {
     let bucket = versioned_bucket(&t).await;
     let version = put_version(&t, &bucket, "k", b"x").await;
     let user = t.fresh_user().await;
-    let raw = t.raw_as(&user.creds);
+    let writer = t
+        .user_with_policy(Some(&format!(
+            r#"{{"Effect":"Allow","Action":"s3:PutBucketAcl","Resource":"arn:aws:s3:::{bucket}"}},{{"Effect":"Allow","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::{bucket}/*"}}"#
+        )))
+        .await;
+    let (raw, writer_raw) = (t.raw_as(&user.creds), t.raw_as(&writer.creds));
     let private = [("x-amz-acl", "private")];
     let bucket_path = format!("/{bucket}?acl");
     let object_path = format!("/{bucket}/k?acl");
@@ -631,17 +641,10 @@ async fn acl_writes_need_permission() {
         .unsigned()
         .send()
         .await;
-    t.put_user_policy(
-        &user.name,
-        &format!(
-            r#"{{"Effect":"Allow","Action":"s3:PutBucketAcl","Resource":"arn:aws:s3:::{bucket}"}},{{"Effect":"Allow","Action":"s3:PutObjectAcl","Resource":"arn:aws:s3:::{bucket}/*"}}"#
-        ),
-    )
-    .await;
     let after = t
         .settle(|| async {
-            let b = put_acl(&raw, &bucket_path, &private, None).await;
-            let o = put_acl(&raw, &object_path, &private, None).await;
+            let b = put_acl(&writer_raw, &bucket_path, &private, None).await;
+            let o = put_acl(&writer_raw, &object_path, &private, None).await;
             if b.status == StatusCode::OK && o.status == StatusCode::OK {
                 Ok((b, o))
             } else {
@@ -649,9 +652,10 @@ async fn acl_writes_need_permission() {
             }
         })
         .await;
-    let by_version = put_acl(&raw, &version_path, &private, None).await;
+    let by_version = put_acl(&writer_raw, &version_path, &private, None).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
+    t.destroy_user(&writer.name).await;
 
     for (what, resp) in [
         ("PutBucketAcl without a policy", &before.0),

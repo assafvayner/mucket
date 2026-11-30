@@ -24,7 +24,7 @@
 # Output: dist/aws-verify/<UTC>.log (full cargo output), then the passed, failed and not-run
 # cases, the cases to review by hand (their test mentions is_aws or expire_session, so a pass
 # may be an early return), the command that continues with what did not pass, and an aws_sweep
-# dry run.
+# dry run with --min-age 0s listing what the run leaked.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -170,7 +170,7 @@ echo "continue with what did not pass:"
 echo "  CONFORMANCE_TARGET=aws AWS_REGION=${AWS_REGION} scripts/aws-verify.sh --i-accept-the-cost --exact \$(cat ${skip_file})"
 
 echo
-echo "aws_sweep dry run:"
-cargo run --quiet -p conformance --example aws_sweep || echo "aws_sweep failed (exit $?)"
+echo "aws_sweep dry run (--min-age 0s: the run is over, so whatever is listed leaked):"
+cargo run --quiet -p conformance --example aws_sweep -- --min-age 0s || echo "aws_sweep failed (exit $?)"
 
 [[ -z "${failed}" && -z "${incomplete}" ]]

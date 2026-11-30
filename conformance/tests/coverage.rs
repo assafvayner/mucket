@@ -488,6 +488,8 @@ fn runbook_json_block(runbook: &str, n: usize) -> serde_json::Value {
     serde_json::from_str(block).unwrap_or_else(|e| panic!("json block {n}: {e}"))
 }
 
+const IP_FORM_BUCKET: &str = "arn:aws:s3:::192.168.0.1";
+
 const BOUNDARY_SUFFIX: &str = ":policy/mucket-boundary";
 
 /// IAM writes that grant power to a principal: an Allow that covers one must require the
@@ -556,6 +558,14 @@ fn runbook_policy_is_json_and_scoped() {
                 for action in &these {
                     assert!(global.contains(action.as_str()), "{action} on *");
                 }
+            } else if resource == IP_FORM_BUCKET {
+                assert_eq!(
+                    these,
+                    ["s3:CreateBucket"],
+                    "{IP_FORM_BUCKET} is allowed only for s3:CreateBucket, so that \
+                     buckets::invalid_names reaches S3's name validation (an IP-form name is \
+                     refused after authorization)"
+                );
             } else {
                 assert!(
                     scoped.iter().any(|p| resource.starts_with(p)),

@@ -74,6 +74,7 @@ fn form_bytes(pairs: &[(&str, &str)]) -> String {
 async fn user_lifecycle() {
     let t = case("user_lifecycle").await;
     let name = random_user_name();
+    t.track_user(&name);
     let created = t
         .iam
         .create_user()
@@ -172,6 +173,7 @@ async fn iam_wire_format() {
     let t = case("iam_wire_format").await;
     let raw = t.raw_iam();
     let name = random_user_name();
+    t.track_user(&name);
     let created = create_user_raw(&t, &raw, &name).await;
     let fetched = raw
         .request(
@@ -237,6 +239,8 @@ async fn iam_request_with_tampered_body_is_rejected() {
     let t = case("iam_request_with_tampered_body_is_rejected").await;
     let raw = t.raw_iam();
     let (signed_name, sent_name) = (random_user_name(), random_user_name());
+    t.track_user(&signed_name);
+    t.track_user(&sent_name);
     let form = |name: &str| {
         form_bytes(&bounded(
             &t,
@@ -454,6 +458,7 @@ async fn iam_subset_current_behavior() {
     }
     let raw = t.raw_iam();
     let name = random_user_name();
+    t.track_user(&name);
     let group = call(
         &raw,
         &[
@@ -517,6 +522,7 @@ async fn iam_subset_current_behavior() {
     .send()
     .await;
     let role = random_role_name();
+    t.track_role(&role);
     let trust = trust_document(&trust_root(&t));
     let role_with = |extra: (&'static str, &'static str)| {
         call(
@@ -1167,6 +1173,7 @@ async fn iam_is_root_only() {
     let user = t.fresh_user().await;
     let iam = t.iam_as(&user.creds);
     let other = random_user_name();
+    t.track_user(&other);
     let list = t
         .settle(|| async {
             let failure = failure_of(&iam.list_users().send().await);
@@ -1269,6 +1276,7 @@ const DESCRIPTION: &str = r#"a<b>&"c""#;
 async fn role_lifecycle() {
     let t = case("role_lifecycle").await;
     let name = random_role_name();
+    t.track_role(&name);
     let document = trust_document(&trust_root(&t));
     let created = t
         .iam
@@ -1596,6 +1604,7 @@ async fn create_role_rejects_bad_trust_policy() {
     let mut results = Vec::new();
     for (what, document) in documents {
         let name = random_role_name();
+        t.track_role(&name);
         let r = t
             .iam
             .create_role()
@@ -1654,11 +1663,13 @@ async fn create_role_limits() {
     let mut refused = Vec::new();
     for (what, max) in [("3599 s", 3599), ("43201 s", 43201)] {
         let name = random_role_name();
+        t.track_role(&name);
         refused.push((what, create(name.clone(), Some(max), None).await));
         names.push(name);
     }
     let long = format!("{}{}", random_role_name(), "x".repeat(44));
     let longest = format!("{}{}", random_role_name(), "x".repeat(43));
+    t.track_role(&longest);
     for (what, name) in [
         ("65 characters", long),
         ("*", format!("{}*", random_role_name())),
@@ -1669,12 +1680,14 @@ async fn create_role_limits() {
         refused.push((what, create(name, None, None).await));
     }
     let name = random_role_name();
+    t.track_role(&name);
     refused.push((
         "1001-character description",
         create(name.clone(), None, Some("d".repeat(1001))).await,
     ));
     names.push(name);
     let defaulted_name = random_role_name();
+    t.track_role(&defaulted_name);
     let defaulted = create(defaulted_name.clone(), None, Some("d".repeat(1000))).await;
     let longest_made = create(longest.clone(), Some(43200), None).await;
     names.extend([defaulted_name, longest.clone()]);
@@ -1751,6 +1764,7 @@ async fn create_role_rejects_unsupported_trust() {
     let mut results = Vec::new();
     for (what, document) in documents {
         let name = random_role_name();
+        t.track_role(&name);
         let r = t
             .iam
             .create_role()

@@ -6,9 +6,15 @@ fn prefixed_hex(name: &str, prefix: &str, len: usize) -> bool {
     })
 }
 
-/// `mucket-` + 20 lowercase hex digits: the shape of `random_bucket_name`.
+/// `mucket-` + 20 lowercase hex digits (the shape of `random_bucket_name`), optionally followed
+/// by `-` and one digit 1–9 (a `random_bucket_name` shared as a prefix by a few buckets, as in
+/// `list_buckets_prefix_and_pagination`).
 pub fn is_test_bucket(name: &str) -> bool {
-    prefixed_hex(name, "mucket-", 20)
+    let base = match name.rsplit_once('-') {
+        Some((base, tail)) if tail.len() == 1 && matches!(tail.as_bytes()[0], b'1'..=b'9') => base,
+        _ => name,
+    };
+    prefixed_hex(base, "mucket-", 20)
 }
 
 /// `mucket-u-` + 12 lowercase hex digits: the shape of `random_user_name`.
@@ -43,6 +49,18 @@ mod tests {
         assert!(!is_test_bucket("mucket-prod"));
         assert!(!is_test_bucket(&format!("my-mucket-{HEX20}")));
         assert!(!is_test_bucket(&format!("mucket-u-{HEX12}")));
+        for n in 1..=9 {
+            assert!(is_test_bucket(&format!("mucket-{HEX20}-{n}")), "{n}");
+        }
+        assert!(!is_test_bucket(&format!("mucket-{HEX20}-0")));
+        assert!(!is_test_bucket(&format!("mucket-{HEX20}-10")));
+        assert!(!is_test_bucket(&format!("mucket-{HEX20}-a")));
+        assert!(!is_test_bucket(&format!("mucket-{HEX20}-")));
+        assert!(!is_test_bucket(&format!("mucket-{HEX20}-1-1")));
+        assert!(!is_test_bucket(&format!("mucket-{}-1", &HEX20[..19])));
+        assert!(!is_test_bucket(&format!("mucket-{HEX20}0-1")));
+        assert!(!is_test_bucket("mucket-prod-1"));
+        assert!(!is_test_bucket(&format!("my-mucket-{HEX20}-1")));
 
         for (check, prefix, other) in [
             (is_test_user as fn(&str) -> bool, "mucket-u-", "mucket-r-"),

@@ -13,7 +13,7 @@ Use a sandbox account that holds nothing else of value. Two hard requirements; w
 
 ## 3. Permissions
 
-The complete identity policy of the IAM user that runs the suite. It reaches only resources whose names have the suite's shapes (`mucket-` buckets, `mucket-u-` users, `mucket-r-` roles), plus the account-wide listings and STS calls that cannot be scoped. It allows `iam:CreateUser`, `iam:CreateRole`, `iam:PutUserPolicy` and `iam:PutRolePolicy` only on principals whose permissions boundary is `mucket-boundary` (for the `Put*Policy` actions AWS checks `iam:PermissionsBoundary` against the target's current boundary), and denies removing or replacing a boundary: without that, the runner could create a user, or take over an unbounded `mucket-u-*`/`mucket-r-*` principal someone else made, give it an arbitrary inline policy and escalate. `iam:CreateAccessKey` has no `iam:PermissionsBoundary` condition key, and `sts:AssumeRole` has none either, so both stay unconditioned: `scripts/aws-verify.sh` refuses to start while a `mucket-u-*` user or `mucket-r-*` role without the boundary exists, since a key for such a user, or a session of such a role, carries whatever it already holds. A principal created between that pre-flight and the run is not checked; this is acceptable in a sandbox account dedicated to the run. A test role that trusts a principal outside the account gives that principal at most the boundary: access to `mucket-*` buckets (data exposure), not escalation. The runner's own name must not match `mucket-u-*` (use e.g. `mucket-verifier`), or it could rewrite its own policy:
+The complete identity policy of the IAM user that runs the suite. It reaches only resources whose names have the suite's shapes (`mucket-` buckets, `mucket-u-` users, `mucket-r-` roles), plus the account-wide listings and STS calls that cannot be scoped. It allows `iam:CreateUser`, `iam:CreateRole`, `iam:PutUserPolicy` and `iam:PutRolePolicy` only on principals whose permissions boundary is `mucket-boundary` (for the `Put*Policy` actions AWS checks `iam:PermissionsBoundary` against the target's current boundary), and denies removing or replacing a boundary: without that, the runner could create a user, or take over an unbounded `mucket-u-*`/`mucket-r-*` principal someone else made, give it an arbitrary inline policy and escalate. `iam:CreateAccessKey` has no `iam:PermissionsBoundary` condition key, and `sts:AssumeRole` has none either, so both stay unconditioned: `scripts/aws-verify.sh` refuses to start while a `mucket-u-*` user or `mucket-r-*` role without the boundary exists, since a key for such a user, or a session of such a role, carries whatever it already holds. A principal created between that pre-flight and the run is not checked; this is acceptable in a sandbox account dedicated to the run. A test role that trusts a principal outside the account gives that principal at most the boundary: access to `mucket-*` buckets (data exposure), not escalation. The runner's own name must not match `mucket-u-*` (use e.g. `mucket-verifier`), or it could rewrite its own policy. `IpFormBucketName` lets `buckets::invalid_names` reach S3's name validation for `192.168.0.1` (AWS authorizes before it rejects an IP-form name, so without it the answer is 403 AccessDenied); S3 refuses to create that bucket, so the grant creates nothing:
 
 ```json
 {
@@ -30,6 +30,12 @@ The complete identity policy of the IAM user that runs the suite. It reaches onl
       "Effect": "Allow",
       "Action": "s3:ListAllMyBuckets",
       "Resource": "*"
+    },
+    {
+      "Sid": "IpFormBucketName",
+      "Effect": "Allow",
+      "Action": "s3:CreateBucket",
+      "Resource": "arn:aws:s3:::192.168.0.1"
     },
     {
       "Sid": "TestUsersAndRoles",
@@ -148,7 +154,7 @@ The users and roles the suite creates get their own inline policies from the tes
 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 scripts/aws-verify.sh --i-accept-the-cost
 ```
 
-The script refuses to start without `CONFORMANCE_TARGET=aws`, `AWS_REGION` and `--i-accept-the-cost` as its first argument, prints the account id the harness will use, builds the test binaries, then runs `cargo test -p conformance --no-fail-fast --test <binary> -- --test-threads 4` one binary at a time under a 30-minute box (`MAX_MINUTES`), in value order: `objects get_semantics list_v2 list_v1 multipart multipart_checksums copy checksums conditional_writes tagging versioning list_versions delete_objects attributes storage_class buckets auth`, then every other file under `conformance/tests/` alphabetically, so the box cuts the least valuable last. The output goes to `dist/aws-verify/<UTC>.log`. Afterwards it prints the passed, failed and not-run cases, the cases whose test, or a helper of the same file it calls, mentions `is_aws` or `expire_session` (section 8), and an `aws_sweep` dry run.
+The script refuses to start without `CONFORMANCE_TARGET=aws`, `AWS_REGION` and `--i-accept-the-cost` as its first argument, prints the account id the harness will use, builds the test binaries, then runs `cargo test -p conformance --no-fail-fast --test <binary> -- --test-threads 4` one binary at a time under a 30-minute box (`MAX_MINUTES`), in value order: `objects get_semantics list_v2 list_v1 multipart multipart_checksums copy checksums conditional_writes tagging versioning list_versions delete_objects attributes storage_class buckets auth`, then every other file under `conformance/tests/` alphabetically, so the box cuts the least valuable last. The output goes to `dist/aws-verify/<UTC>.log`. Afterwards it prints the passed, failed and not-run cases, the cases whose test, or a helper of the same file it calls, mentions `is_aws` or `expire_session` (section 8), and an `aws_sweep` dry run with `--min-age 0s` (section 7).
 
 A run cut by the box says `INCOMPLETE`. A second run continues with `-- --exact --skip <case>` of everything that passed; the script prints that command (the skip list is written next to the log, and it also carries the `--skip`s the run was started with, so a third run skips what passed in the first two). The expiry cases run in their own invocation with `CONFORMANCE_SLOW=1`, for example `CONFORMANCE_SLOW=1 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance --test sts --test post_object -- --exact expired_session_is_refused_everywhere presigned_url_dies_with_session post_with_temporary_credentials`.
 
@@ -165,16 +171,16 @@ Expected total: under 1 USD per full run. The only open-ended cost is leaked buc
 
 ## 7. Cleanup
 
-Every test destroys its bucket, users and roles before asserting, so a failing assertion leaks nothing; a panic before that point (a failed setup call, a timeout of the box) leaks them. The sweeper lists and removes what was leaked:
+Every test destroys its bucket, users and roles before asserting. Besides, the harness records every bucket, user and role a test creates (`fresh_bucket`, `create_user`, `fresh_user`, `fresh_role`, `create_role`, and `track_bucket` / `track_user` / `track_role` for those a test creates by name) until a `destroy_*` call deletes it; dropping the test's `Target`, which a panic does too, deletes whatever is left, on a thread of its own, within 5 minutes. Only a killed process (the box's timeout) or a failed deletion leaks. The sweeper lists and removes what was leaked:
 
 ```bash
 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo run -p conformance --example aws_sweep              # dry run
 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo run -p conformance --example aws_sweep -- --delete
 ```
 
-It touches only names of the three exact shapes (`mucket-` + 20 lowercase hex digits, `mucket-u-` + 12, `mucket-r-` + 12) that are older than one hour (`--min-age`, default `1h`), so a running suite is never swept; a dry run prints `dry run: <n> resources would be deleted`. Deleting goes through the harness's own `destroy_bucket`, `destroy_role` and `destroy_user` (objects, versions and uploads first; policies and access keys first).
+It touches only names of the exact shapes `mucket-` + 20 lowercase hex digits (optionally followed by `-` and one digit 1–9: `list_buckets_prefix_and_pagination` shares one random name as the prefix of three buckets), `mucket-u-` + 12 and `mucket-r-` + 12 that are older than one hour (`--min-age`, default `1h`), so a running suite is never swept. A dry run also lists the younger ones as `young (skipped): …` and ends with `dry run: <n> resources would be deleted; <m> younger than --min-age skipped`. `scripts/aws-verify.sh` ends with a dry run with `--min-age 0s`: the run is over by then, so everything it lists leaked. Deleting goes through the harness's own `destroy_bucket`, `destroy_role` and `destroy_user` (objects, versions and uploads first; policies and access keys first).
 
-The sweeper lists buckets in `AWS_REGION` only: an owner who ran the suite in two regions sweeps each one. One kind of leak it does not see: `list_buckets_prefix_and_pagination` (`buckets.rs`) creates buckets named `mucket-<20 hex>-<n>` (29 characters), which do not have the sweeper's shape; if that case panics before its cleanup, find them with `aws s3api list-buckets --prefix mucket-` and delete them by hand.
+The sweeper lists buckets in every region (ListBuckets is global; each bucket's region comes from `BucketRegion`, or from GetBucketLocation) and deletes each through a client of its own region, so a bucket created elsewhere (`wrong_location_constraint` on us-east-1 creates one in eu-west-1) is found as well. Users and roles are global.
 
 ## 8. After the run (Plan 7)
 

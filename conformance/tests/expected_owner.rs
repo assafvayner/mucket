@@ -367,6 +367,7 @@ async fn expected_bucket_owner_edge_values() {
 async fn expected_bucket_owner_ignored_where_s3_ignores_it() {
     let t = case("expected_bucket_owner_ignored_where_s3_ignores_it").await;
     let name = random_bucket_name();
+    t.track_bucket(&name);
     let body = if t.region == "us-east-1" {
         String::new()
     } else {
@@ -390,6 +391,8 @@ async fn expected_bucket_owner_ignored_where_s3_ignores_it() {
         .await;
     if create.status == StatusCode::OK {
         t.destroy_bucket(&name).await;
+    } else {
+        t.forget_bucket(&name);
     }
 
     assert_eq!(create.status, StatusCode::OK, "{:?}", create.body);

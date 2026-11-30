@@ -175,9 +175,11 @@ async fn create_upload_part_abort() {
     assert_eq!(parts[0].e_tag(), Some(etag.as_str()));
     assert!(parts[0].last_modified().is_some());
     assert_eq!(listed.storage_class().map(|c| c.as_str()), Some("STANDARD"));
-    let initiator = listed.initiator().and_then(|i| i.id());
-    assert!(initiator.is_some());
-    assert_eq!(initiator, listed.owner().and_then(|o| o.id()));
+    let owner = listed.owner().and_then(|o| o.id()).expect("Owner.ID");
+    assert_eq!(
+        listed.initiator().and_then(|i| i.id()),
+        Some(t.initiator_id(owner).await.as_str())
+    );
     assert_eq!(listed.max_parts(), Some(1000));
     assert_eq!(listed.is_truncated(), Some(false));
     assert_eq!(failure(&head).0, Some(404));

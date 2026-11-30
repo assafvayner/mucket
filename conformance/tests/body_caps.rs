@@ -140,6 +140,7 @@ async fn oversized_xml_bodies_are_refused() {
         let within = send(&t, method, &path, padded(body, cap)).await;
         results.push((op, over, within, ok));
     }
+    t.track_bucket(&new_bucket);
     let create_over = t
         .raw()
         .request(Method::PUT, &format!("/{new_bucket}"))
@@ -154,6 +155,8 @@ async fn oversized_xml_bodies_are_refused() {
     t.destroy_bucket(&bucket).await;
     if created.status == StatusCode::OK {
         t.destroy_bucket(&new_bucket).await;
+    } else {
+        t.forget_bucket(&new_bucket);
     }
 
     for (op, over, within, ok) in &results {

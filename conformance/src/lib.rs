@@ -4,7 +4,7 @@ use std::fmt::{self, Debug, Display};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_config::SdkConfig;
@@ -60,6 +60,19 @@ const AWS_IAM_ENDPOINT: &str = "https://iam.amazonaws.com";
 /// How long `Target::eventually` retries on AWS, and how often.
 const PROPAGATION_TIMEOUT: Duration = Duration::from_secs(60);
 const PROPAGATION_INTERVAL: Duration = Duration::from_secs(2);
+/// How long `Target::settle_change` waits on AWS for a change to a principal already in use, and
+/// how many consecutive successes it takes as settled (AWS answers both ways for a while).
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(300);
+const CHANGE_STREAK: usize = 3;
+/// How long a new principal or access key may take to become usable on AWS, the longest pause
+/// between two tries, and how many consecutive acceptances make a new key usable.
+const IAM_SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_BACKOFF: Duration = Duration::from_secs(8);
+const KEY_STREAK: usize = 5;
+/// How many times a raw IAM or STS request answered `Throttling` is sent again on AWS.
+const THROTTLE_RETRIES: u32 = 6;
+/// How long dropping a `Target` waits for the deletion of what a test left behind.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often `Target::expire_session` asks AWS whether a session has expired.
 const EXPIRY_POLL: Duration = Duration::from_secs(30);
 
@@ -290,6 +303,14 @@ impl Creds {
     }
 }
 
+/// Something a test created that dropping its `Target` deletes unless a `destroy_*` call did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Resource {
+    Bucket { name: String, region: String },
+    User(String),
+    Role(String),
+}
+
 /// An IAM user made by `Target::fresh_user`, with its access key.
 pub struct TestUser {
     pub name: String,
@@ -318,6 +339,9 @@ pub struct Target {
     /// Mucket's website listener, reached with a `Host` override; `None` on AWS, whose website
     /// endpoints are reached by name.
     website_addr: Option<SocketAddr>,
+    /// What the test created and has not destroyed yet; dropping the `Target` (a panic included)
+    /// deletes it.
+    tracked: Mutex<Vec<Resource>>,
 }
 
 impl Target {
@@ -344,6 +368,7 @@ impl Target {
             shared: None,
             website_domain: TEST_WEBSITE_DOMAIN.to_owned(),
             website_addr: Some(server.website_addr),
+            tracked: Mutex::new(Vec::new()),
         }
     }
 
@@ -389,6 +414,7 @@ impl Target {
             shared: Some(shared),
             website_domain,
             website_addr: None,
+            tracked: Mutex::new(Vec::new()),
         }
     }
 
@@ -434,9 +460,84 @@ impl Target {
         }
     }
 
+    /// `settle` for a change to a principal or bucket already in use (a policy replaced, a key
+    /// deleted), which AWS can take minutes to apply everywhere and answers both ways meanwhile:
+    /// on AWS the first of `CHANGE_STREAK` consecutive `Ok`s within 5 minutes. One attempt on
+    /// Mucket.
+    pub async fn settle_change<T, E, F: Future<Output = Result<T, E>>>(
+        &self,
+        mut attempt: impl FnMut() -> F,
+    ) -> Result<T, E> {
+        if !self.is_aws {
+            return attempt().await;
+        }
+        let deadline = Instant::now() + CHANGE_TIMEOUT;
+        let mut streak = 0;
+        loop {
+            let result = attempt().await;
+            streak = if result.is_ok() { streak + 1 } else { 0 };
+            if streak >= CHANGE_STREAK || Instant::now() >= deadline {
+                return result;
+            }
+            tokio::time::sleep(PROPAGATION_INTERVAL).await;
+        }
+    }
+
+    fn tracked(&self) -> std::sync::MutexGuard<'_, Vec<Resource>> {
+        self.tracked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn track(&self, resource: Resource) {
+        let mut tracked = self.tracked();
+        if !tracked.contains(&resource) {
+            tracked.push(resource);
+        }
+    }
+
+    /// Makes dropping this `Target` delete bucket `name` of the target's region unless
+    /// `destroy_bucket` does; for a bucket a test creates by name.
+    pub fn track_bucket(&self, name: &str) {
+        self.track_bucket_in(name, &self.region.clone());
+    }
+
+    /// `track_bucket` for a bucket in `region`.
+    pub fn track_bucket_in(&self, name: &str, region: &str) {
+        self.track(Resource::Bucket {
+            name: name.to_owned(),
+            region: region.to_owned(),
+        });
+    }
+
+    /// `track_bucket` for a user.
+    pub fn track_user(&self, name: &str) {
+        self.track(Resource::User(name.to_owned()));
+    }
+
+    /// `track_bucket` for a role.
+    pub fn track_role(&self, name: &str) {
+        self.track(Resource::Role(name.to_owned()));
+    }
+
+    /// Undoes `track_bucket`, for a bucket the test deleted or that was never created.
+    pub fn forget_bucket(&self, name: &str) {
+        self.tracked()
+            .retain(|r| !matches!(r, Resource::Bucket { name: n, .. } if n == name));
+    }
+
+    fn forget_user(&self, name: &str) {
+        self.tracked()
+            .retain(|r| !matches!(r, Resource::User(n) if n == name));
+    }
+
+    fn forget_role(&self, name: &str) {
+        self.tracked()
+            .retain(|r| !matches!(r, Resource::Role(n) if n == name));
+    }
+
     /// Creates an IAM user named `mucket-u-` + 12 hex characters and returns its name.
     pub async fn create_user(&self) -> String {
         let name = random_user_name();
+        self.track_user(&name);
         self.iam
             .create_user()
             .user_name(&name)
@@ -447,9 +548,20 @@ impl Target {
         name
     }
 
-    /// A new user (see `create_user`) with one access key.
+    /// A new user (see `create_user`) with one access key that `await_key` has seen accepted.
     pub async fn fresh_user(&self) -> TestUser {
+        self.user_with_policy(None).await
+    }
+
+    /// `fresh_user` whose inline policy `p` (as in `put_user_policy`) is in place before its
+    /// access key is made, so that no request is ever evaluated against an earlier policy. On AWS,
+    /// where a policy change on a principal already in use takes minutes to apply, a test gives
+    /// each policy state its own user this way.
+    pub async fn user_with_policy(&self, statements_json: Option<&str>) -> TestUser {
         let name = self.create_user().await;
+        if let Some(statements) = statements_json {
+            self.put_user_policy(&name, statements).await;
+        }
         let key = self
             .iam
             .create_access_key()
@@ -460,13 +572,56 @@ impl Target {
         let key = key
             .access_key()
             .unwrap_or_else(|| panic!("CreateAccessKey for {name} returned no key"));
-        TestUser {
-            creds: Creds {
-                access_key: key.access_key_id().to_owned(),
-                secret_key: key.secret_access_key().to_owned(),
-                session_token: None,
-            },
-            name,
+        let creds = Creds {
+            access_key: key.access_key_id().to_owned(),
+            secret_key: key.secret_access_key().to_owned(),
+            session_token: None,
+        };
+        self.await_key(&creds).await;
+        TestUser { creds, name }
+    }
+
+    /// On AWS, waits until a new access key is accepted `KEY_STREAK` times in a row by both STS
+    /// (GetCallerIdentity) and S3 (ListBuckets, where AccessDenied also means accepted): a new
+    /// key can work once and then answer `InvalidAccessKeyId` / `InvalidClientTokenId` again.
+    /// Panics after about 60 s. Nothing on Mucket.
+    pub async fn await_key(&self, creds: &Creds) {
+        if !self.is_aws {
+            return;
+        }
+        let (sts, s3) = (self.sts_as(creds), self.s3_as(creds));
+        let deadline = Instant::now() + IAM_SETTLE_TIMEOUT;
+        let mut streak = 0;
+        loop {
+            let refused = match sts.get_caller_identity().send().await {
+                Err(e) => Some(format!("GetCallerIdentity: {e:?}")),
+                Ok(_) => match s3.list_buckets().send().await {
+                    Err(e)
+                        if e.as_service_error().and_then(ProvideErrorMetadata::code)
+                            != Some("AccessDenied") =>
+                    {
+                        Some(format!("ListBuckets: {e:?}"))
+                    }
+                    _ => None,
+                },
+            };
+            match refused {
+                None => {
+                    streak += 1;
+                    if streak >= KEY_STREAK {
+                        return;
+                    }
+                }
+                Some(why) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "access key {} not accepted after {IAM_SETTLE_TIMEOUT:?}: {why}",
+                        creds.access_key
+                    );
+                    streak = 0;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -489,7 +644,10 @@ impl Target {
     pub async fn destroy_user(&self, name: &str) {
         let keys = match self.iam.list_access_keys().user_name(name).send().await {
             Ok(keys) => keys,
-            Err(e) if is_no_such_entity(&e) => return,
+            Err(e) if is_no_such_entity(&e) => {
+                self.forget_user(name);
+                return;
+            }
             Err(e) => panic!("listing access keys of {name}: {e:?}"),
         };
         for key in keys.access_key_metadata() {
@@ -523,23 +681,49 @@ impl Target {
             Err(e) if is_no_such_entity(&e) => {}
             Err(e) => panic!("deleting user {name}: {e:?}"),
         }
+        self.forget_user(name);
     }
 
     /// Creates a role named `mucket-r-` + 12 hex characters whose trust policy has version
     /// 2012-10-17 and `Statement` the array of `trust_statements_json`; returns its name.
     pub async fn fresh_role(&self, trust_statements_json: &str) -> String {
         let name = random_role_name();
+        self.create_role(&name, trust_statements_json, None).await;
+        name
+    }
+
+    /// Creates role `name` as `fresh_role` does, with `MaxSessionDuration` when given. On AWS,
+    /// retried for about 60 s while IAM answers `MalformedPolicyDocument` "Invalid principal in
+    /// policy": a principal created moments before is not yet known to it.
+    pub async fn create_role(
+        &self,
+        name: &str,
+        trust_statements_json: &str,
+        max_session_duration: Option<i32>,
+    ) {
+        self.track_role(name);
         let document =
             format!(r#"{{"Version":"2012-10-17","Statement":[{trust_statements_json}]}}"#);
-        self.iam
-            .create_role()
-            .role_name(&name)
-            .assume_role_policy_document(&document)
-            .set_permissions_boundary(self.iam_boundary.clone())
-            .send()
-            .await
-            .unwrap_or_else(|e| panic!("creating role {name}: {e:?}"));
-        name
+        let deadline = Instant::now() + IAM_SETTLE_TIMEOUT;
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let created = self
+                .iam
+                .create_role()
+                .role_name(name)
+                .assume_role_policy_document(&document)
+                .set_max_session_duration(max_session_duration)
+                .set_permissions_boundary(self.iam_boundary.clone())
+                .send()
+                .await;
+            match created {
+                Ok(_) => return,
+                Err(e) if self.is_aws && Instant::now() < deadline && is_invalid_principal(&e) => {
+                    tokio::time::sleep(backoff(&mut delay)).await;
+                }
+                Err(e) => panic!("creating role {name}: {e:?}"),
+            }
+        }
     }
 
     /// Puts the role's inline policy `p`, built as in `put_user_policy`.
@@ -560,7 +744,10 @@ impl Target {
     pub async fn destroy_role(&self, name: &str) {
         let policies = match self.iam.list_role_policies().role_name(name).send().await {
             Ok(policies) => policies,
-            Err(e) if is_no_such_entity(&e) => return,
+            Err(e) if is_no_such_entity(&e) => {
+                self.forget_role(name);
+                return;
+            }
             Err(e) => panic!("listing policies of {name}: {e:?}"),
         };
         for policy in policies.policy_names() {
@@ -577,6 +764,7 @@ impl Target {
             Err(e) if is_no_such_entity(&e) => {}
             Err(e) => panic!("deleting role {name}: {e:?}"),
         }
+        self.forget_role(name);
     }
 
     /// AssumeRole as `as_creds` for the role named `role`, with the default duration.
@@ -700,8 +888,27 @@ impl Target {
             + Duration::from_millis(5)
     }
 
+    /// The `Initiator.ID` S3 reports for an upload this target's credentials start: the
+    /// canonical `owner_id` when they are the account root's, else the caller's ARN (an IAM user's
+    /// or a role session's).
+    pub async fn initiator_id(&self, owner_id: &str) -> String {
+        let identity = self
+            .sts
+            .get_caller_identity()
+            .send()
+            .await
+            .expect("GetCallerIdentity");
+        let arn = identity.arn().expect("GetCallerIdentity without an ARN");
+        if arn.ends_with(":root") {
+            owner_id.to_owned()
+        } else {
+            arn.to_owned()
+        }
+    }
+
     pub async fn fresh_bucket(&self) -> String {
         let name = random_bucket_name();
+        self.track_bucket(&name);
         let mut req = self.client.create_bucket().bucket(&name);
         if self.region != "us-east-1" {
             req = req.create_bucket_configuration(
@@ -716,7 +923,35 @@ impl Target {
         name
     }
 
+    /// An S3 client of this target for `region`; on Mucket, which has one region, `client`.
+    pub fn s3_in(&self, region: &str) -> aws_sdk_s3::Client {
+        match &self.shared {
+            Some(shared) => aws_sdk_s3::Client::from_conf(
+                aws_sdk_s3::config::Builder::from(shared)
+                    .region(Region::new(region.to_owned()))
+                    .build(),
+            ),
+            None => self.client.clone(),
+        }
+    }
+
     pub async fn destroy_bucket(&self, name: &str) {
+        self.destroy_bucket_with(&self.client, name).await;
+    }
+
+    /// `destroy_bucket` for a bucket in `region`.
+    pub async fn destroy_bucket_in(&self, name: &str, region: &str) {
+        self.destroy_bucket_with(&self.s3_in(region), name).await;
+    }
+
+    async fn bucket_exists_in(&self, name: &str, region: &str) -> bool {
+        match self.s3_in(region).head_bucket().bucket(name).send().await {
+            Ok(_) => true,
+            Err(e) => e.raw_response().map(|r| r.status().as_u16()) != Some(404),
+        }
+    }
+
+    async fn destroy_bucket_with(&self, client: &aws_sdk_s3::Client, name: &str) {
         let mut open = Vec::new();
         let (mut key_marker, mut id_marker): (Option<String>, Option<String>) = (None, None);
         loop {
@@ -749,7 +984,7 @@ impl Target {
             );
         }
         for (key, id) in open {
-            self.client
+            client
                 .abort_multipart_upload()
                 .bucket(name)
                 .key(&key)
@@ -778,7 +1013,7 @@ impl Target {
             for (key, version_id) in versions.chain(markers) {
                 let key = key.expect("listed entry has a key");
                 let version_id = version_id.expect("listed entry has a version id");
-                self.client
+                client
                     .delete_object()
                     .bucket(name)
                     .key(key)
@@ -797,12 +1032,13 @@ impl Target {
                 "ListObjectVersions of {name} is truncated without next markers"
             );
         }
-        self.client
+        client
             .delete_bucket()
             .bucket(name)
             .send()
             .await
             .unwrap_or_else(|e| panic!("deleting bucket {name}: {e:?}"));
+        self.forget_bucket(name);
     }
 
     /// Deletes the bucket's Block Public Access configuration so that public bucket policies can
@@ -890,7 +1126,9 @@ impl Target {
         } else {
             &self.endpoint
         };
-        RawClient::new(endpoint, IAM_REGION, "iam", &self.creds())
+        let mut raw = RawClient::new(endpoint, IAM_REGION, "iam", &self.creds());
+        raw.retry_throttling = self.is_aws;
+        raw
     }
 
     /// A raw client for the STS endpoint: on Mucket the API endpoint, signed as `sts`.
@@ -905,7 +1143,9 @@ impl Target {
         } else {
             self.endpoint.clone()
         };
-        RawClient::new(&endpoint, &self.region, "sts", creds)
+        let mut raw = RawClient::new(&endpoint, &self.region, "sts", creds);
+        raw.retry_throttling = self.is_aws;
+        raw
     }
 
     fn creds(&self) -> Creds {
@@ -924,6 +1164,114 @@ fn temporary_creds(credentials: Option<&aws_sdk_sts::types::Credentials>) -> Cre
         secret_key: c.secret_access_key().to_owned(),
         session_token: Some(c.session_token().to_owned()),
     }
+}
+
+impl Drop for Target {
+    /// Deletes what the test created and did not destroy (it panicked first, say), on a thread
+    /// of its own with its own runtime: the test's runtime is the current thread's, blocked here.
+    fn drop(&mut self) {
+        let left = std::mem::take(
+            self.tracked
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if left.is_empty() {
+            return;
+        }
+        let what = format!("{left:?}");
+        let is_aws = self.is_aws;
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("conformance-cleanup".to_owned())
+            .spawn(move || {
+                let failures = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(clean_up(is_aws, left)),
+                    Err(e) => vec![format!("building a runtime: {e}")],
+                };
+                let _ = tx.send(failures);
+            });
+        let handle = match spawned {
+            Ok(handle) => handle,
+            Err(e) => {
+                eprintln!("conformance cleanup: spawning a thread: {e}; left behind: {what}");
+                return;
+            }
+        };
+        match rx.recv_timeout(CLEANUP_TIMEOUT) {
+            Ok(failures) => {
+                let _ = handle.join();
+                for failure in failures {
+                    eprintln!("conformance cleanup: {failure}");
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!(
+                    "conformance cleanup: not done after {CLEANUP_TIMEOUT:?}; left behind: {what}"
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                eprintln!("conformance cleanup: failed; left behind: {what}");
+            }
+        }
+    }
+}
+
+/// Deletes `left` through a new `Target` (buckets, then roles, then users); each deletion runs as
+/// a task of its own so that one failing does not stop the others. Returns what failed.
+async fn clean_up(is_aws: bool, mut left: Vec<Resource>) -> Vec<String> {
+    let t = Arc::new(if is_aws {
+        Target::aws().await
+    } else {
+        Target::mucket()
+    });
+    left.sort_by_key(|r| match r {
+        Resource::Bucket { .. } => 0,
+        Resource::Role(_) => 1,
+        Resource::User(_) => 2,
+    });
+    let mut failures = Vec::new();
+    for resource in left {
+        let what = format!("{resource:?}");
+        let t = Arc::clone(&t);
+        let deleted = tokio::spawn(async move {
+            match &resource {
+                Resource::Bucket { name, region } => {
+                    if t.bucket_exists_in(name, region).await {
+                        t.destroy_bucket_in(name, region).await;
+                    }
+                }
+                Resource::User(name) => t.destroy_user(name).await,
+                Resource::Role(name) => t.destroy_role(name).await,
+            }
+        })
+        .await;
+        if let Err(e) = deleted {
+            failures.push(format!("deleting {what}: {e}"));
+        }
+    }
+    failures
+}
+
+/// The current `delay`, which then doubles up to `MAX_BACKOFF`.
+fn backoff(delay: &mut Duration) -> Duration {
+    let current = *delay;
+    *delay = (current * 2).min(MAX_BACKOFF);
+    current
+}
+
+/// IAM's answer to a trust policy naming a principal it does not know (yet).
+fn is_invalid_principal<E: ProvideErrorMetadata>(
+    e: &aws_sdk_iam::error::SdkError<E, aws_sdk_iam::config::http::HttpResponse>,
+) -> bool {
+    e.as_service_error().is_some_and(|e| {
+        e.code() == Some("MalformedPolicyDocument")
+            && e.message()
+                .is_some_and(|m| m.starts_with("Invalid principal in policy"))
+    })
 }
 
 fn is_no_such_entity<E: ProvideErrorMetadata>(
@@ -1058,11 +1406,14 @@ pub struct RawClient {
     region: String,
     /// The SigV4 signing name: `s3`, `iam` or `sts`.
     service: String,
+    /// Whether a query-protocol `Throttling` answer is retried (AWS's IAM and STS endpoints).
+    retry_throttling: bool,
     access_key: String,
     secret_key: String,
     session_token: Option<String>,
 }
 
+#[derive(Clone)]
 enum Signing {
     Target,
     Unsigned,
@@ -1072,6 +1423,7 @@ enum Signing {
     },
 }
 
+#[derive(Clone)]
 pub struct RawRequest {
     client: RawClient,
     method: Method,
@@ -1093,6 +1445,7 @@ impl RawClient {
             host: None,
             region: region.to_owned(),
             service: service.to_owned(),
+            retry_throttling: false,
             access_key: creds.access_key.clone(),
             secret_key: creds.secret_key.clone(),
             session_token: creds.session_token.clone(),
@@ -1229,8 +1582,29 @@ impl RawRequest {
         self.try_send().await.unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// `send` that returns a transport failure instead of panicking.
+    /// `send` that returns a transport failure instead of panicking. A client that retries
+    /// throttling (`Target::raw_iam`, `Target::raw_sts` on AWS) sends the request again, with
+    /// backoff, while it answers 400 `Throttling`.
     pub async fn try_send(self) -> Result<RawResponse, SendError> {
+        if !self.client.retry_throttling {
+            return self.send_once().await;
+        }
+        let mut delay = Duration::from_secs(1);
+        for _ in 0..THROTTLE_RETRIES {
+            let resp = self.clone().send_once().await?;
+            let throttled = resp.status == StatusCode::BAD_REQUEST
+                && resp
+                    .query_error()
+                    .is_some_and(|(code, _)| code == "Throttling");
+            if !throttled {
+                return Ok(resp);
+            }
+            tokio::time::sleep(backoff(&mut delay)).await;
+        }
+        self.send_once().await
+    }
+
+    async fn send_once(self) -> Result<RawResponse, SendError> {
         let http = self.client.http.clone();
         let req = self.into_http();
         let request = format!("{} {}", req.method(), req.uri());
@@ -1684,4 +2058,39 @@ impl RawResponse {
 
 fn header_value(value: &str) -> HeaderValue {
     HeaderValue::from_str(value).expect("valid header value")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_test_still_deletes_what_it_created() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let body = tokio::spawn(async move {
+            let t = Target::mucket();
+            let bucket = t.fresh_bucket().await;
+            put(&t, &bucket, "k", b"data").await;
+            let user = t.fresh_user().await;
+            tx.send((bucket, user.name))
+                .expect("the test waits for the names");
+            panic!("the test body fails before its cleanup");
+        });
+        let failed = body.await.expect_err("the body panics");
+        assert!(failed.is_panic());
+        let (bucket, user) = rx.await.expect("the body sent its names");
+
+        let t = Target::mucket();
+        let head = t.client.head_bucket().bucket(&bucket).send().await;
+        let fetched = t.iam.get_user().user_name(&user).send().await;
+        assert_eq!(
+            head.map_err(|e| e.raw_response().map(|r| r.status().as_u16())),
+            Err(Some(404)),
+            "bucket {bucket} is left behind"
+        );
+        assert!(
+            fetched.as_ref().is_err_and(is_no_such_entity),
+            "user {user} is left behind: {fetched:?}"
+        );
+    }
 }

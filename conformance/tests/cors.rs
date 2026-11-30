@@ -47,6 +47,24 @@ async fn get_cors_rules(t: &Target, bucket: &str) -> Vec<CorsRule> {
     .to_vec()
 }
 
+/// `get_cors_rules` read again until the rules are `expected` (AWS can answer with the
+/// configuration a put replaced for a while); the last read either way. One read on Mucket.
+async fn get_cors_rules_until(t: &Target, bucket: &str, expected: &[CorsRule]) -> Vec<CorsRule> {
+    let read = t
+        .settle(|| async {
+            let rules = get_cors_rules(t, bucket).await;
+            if rules == expected {
+                Ok(rules)
+            } else {
+                Err(rules)
+            }
+        })
+        .await;
+    match read {
+        Ok(rules) | Err(rules) => rules,
+    }
+}
+
 fn cors_xml(rules: &str) -> String {
     format!(
         r#"<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{rules}</CORSConfiguration>"#
@@ -170,10 +188,15 @@ async fn put_get_delete_bucket_cors() {
         .unwrap();
     let second = cors_rule(&["*"], &["GET"], &[]);
     put_cors(&t, &bucket, vec![first.clone(), second.clone()]).await;
-    let two = get_cors_rules(&t, &bucket).await;
+    let two = get_cors_rules_until(&t, &bucket, &[first.clone(), second.clone()]).await;
     let other = cors_xml(&rule_xml("https://b.example", "HEAD", None));
     let replaced = put_with_md5(&t, &bucket, &other).await;
-    let one = get_cors_rules(&t, &bucket).await;
+    let one = get_cors_rules_until(
+        &t,
+        &bucket,
+        &[cors_rule(&["https://b.example"], &["HEAD"], &[])],
+    )
+    .await;
     let deleted = delete_raw(&raw, &bucket).await;
     let after_delete = until_code(&t, || get_raw(&raw, &bucket), "NoSuchCORSConfiguration").await;
     t.destroy_bucket(&bucket).await;
@@ -307,21 +330,26 @@ async fn bucket_cors_errors() {
     let missing_get = get_raw(&root, &missing).await;
     let missing_delete = delete_raw(&root, &missing).await;
     let user = t.fresh_user().await;
+    let reader = t
+        .user_with_policy(Some(&format!(
+            r#"{{"Effect":"Allow","Action":"s3:GetBucketCORS","Resource":"arn:aws:s3:::{bucket}"}}"#
+        )))
+        .await;
     let raw = t.raw_as(&user.creds);
     let denied_get = until_code(&t, || get_raw(&raw, &bucket), "AccessDenied").await;
     let denied_put = put_raw(&raw, &bucket, &body, &[("content-md5", &md5)]).await;
     let denied_delete = delete_raw(&raw, &bucket).await;
-    t.put_user_policy(
-        &user.name,
-        &format!(
-            r#"{{"Effect":"Allow","Action":"s3:GetBucketCORS","Resource":"arn:aws:s3:::{bucket}"}}"#
-        ),
+    let reader_raw = t.raw_as(&reader.creds);
+    let allowed_get = until_code(
+        &t,
+        || get_raw(&reader_raw, &bucket),
+        "NoSuchCORSConfiguration",
     )
     .await;
-    let allowed_get = until_code(&t, || get_raw(&raw, &bucket), "NoSuchCORSConfiguration").await;
-    let still_denied_put = put_raw(&raw, &bucket, &body, &[("content-md5", &md5)]).await;
+    let still_denied_put = put_raw(&reader_raw, &bucket, &body, &[("content-md5", &md5)]).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
+    t.destroy_user(&reader.name).await;
 
     for (what, resp) in [
         ("PutBucketCors", &missing_put),

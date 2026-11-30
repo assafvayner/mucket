@@ -452,19 +452,8 @@ async fn assume_role_refusals_and_limits() {
     let u = t.fresh_user().await;
     let role = t.fresh_role(&trust(&t.user_arn(&u.name))).await;
     let long_role = random_role_name();
-    let document = format!(
-        r#"{{"Version":"2012-10-17","Statement":[{}]}}"#,
-        trust(&t.user_arn(&u.name))
-    );
-    t.iam
-        .create_role()
-        .role_name(&long_role)
-        .assume_role_policy_document(&document)
-        .max_session_duration(7200)
-        .set_permissions_boundary(t.iam_boundary.clone())
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("creating role {long_role}: {e:?}"));
+    t.create_role(&long_role, &trust(&t.user_arn(&u.name)), Some(7200))
+        .await;
     let arn = t.role_arn(&role);
     let arn = arn.as_str();
     let long_arn = t.role_arn(&long_role);
@@ -616,19 +605,8 @@ async fn assume_role_chaining() {
     let u = t.fresh_user().await;
     let first = t.fresh_role(&trust(&t.user_arn(&u.name))).await;
     let second = random_role_name();
-    let document = format!(
-        r#"{{"Version":"2012-10-17","Statement":[{}]}}"#,
-        trust(&t.role_arn(&first))
-    );
-    t.iam
-        .create_role()
-        .role_name(&second)
-        .assume_role_policy_document(&document)
-        .max_session_duration(7200)
-        .set_permissions_boundary(t.iam_boundary.clone())
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("creating role {second}: {e:?}"));
+    t.create_role(&second, &trust(&t.role_arn(&first)), Some(7200))
+        .await;
     t.put_role_policy(&first, &allow("sts:AssumeRole", &t.role_arn(&second)))
         .await;
     let c1 = assume(&t, &u.creds, &first, "one").await;

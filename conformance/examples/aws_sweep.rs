@@ -6,8 +6,10 @@
 //!   cargo run -p conformance --example aws_sweep -- --delete              delete what is listed
 //!   cargo run -p conformance --example aws_sweep -- --min-age 30m         (s, m, h or d; default 1h)
 //!
-//! Only names of the exact shapes `mucket-` + 20 hex, `mucket-u-` + 12 hex and `mucket-r-` + 12
-//! hex are touched, and only when older than the minimum age, so a running suite is never swept.
+//! Only names of the exact shapes `mucket-` + 20 hex (optionally `-` and one digit 1-9),
+//! `mucket-u-` + 12 hex and `mucket-r-` + 12 hex are touched, and only when older than the minimum
+//! age, so a running suite is never swept; younger ones are listed as `young (skipped)`. Buckets
+//! are found in every region (ListBuckets is global) and deleted through their own region.
 
 use std::error::Error;
 use std::process::ExitCode;
@@ -33,6 +35,8 @@ struct Found {
     kind: Kind,
     name: String,
     created: SystemTime,
+    /// A bucket's region.
+    region: Option<String>,
 }
 
 struct Args {
@@ -71,15 +75,24 @@ fn system_time(date: &aws_sdk_s3::primitives::DateTime) -> Result<SystemTime> {
     SystemTime::try_from(*date).map_err(|e| format!("creation date {date}: {e}").into())
 }
 
+/// The region of `bucket`: the one ListBuckets reported, else GetBucketLocation's (an empty
+/// constraint is us-east-1, `EU` is eu-west-1).
+async fn bucket_region(t: &Target, bucket: &aws_sdk_s3::types::Bucket) -> Result<String> {
+    if let Some(region) = bucket.bucket_region().filter(|r| !r.is_empty()) {
+        return Ok(region.to_owned());
+    }
+    let name = bucket.name().unwrap_or_default();
+    let location = t.client.get_bucket_location().bucket(name).send().await?;
+    Ok(match location.location_constraint().map(|c| c.as_str()) {
+        None | Some("") => "us-east-1".to_owned(),
+        Some("EU") => "eu-west-1".to_owned(),
+        Some(region) => region.to_owned(),
+    })
+}
+
 async fn list(t: &Target) -> Result<Vec<Found>> {
     let mut found = Vec::new();
-    let mut buckets = t
-        .client
-        .list_buckets()
-        .bucket_region(&t.region)
-        .into_paginator()
-        .items()
-        .send();
+    let mut buckets = t.client.list_buckets().into_paginator().items().send();
     while let Some(bucket) = buckets.next().await {
         let bucket = bucket?;
         let name = bucket.name().unwrap_or_default();
@@ -91,6 +104,7 @@ async fn list(t: &Target) -> Result<Vec<Found>> {
                 kind: Kind::Bucket,
                 name: name.to_owned(),
                 created: system_time(created)?,
+                region: Some(bucket_region(t, &bucket).await?),
             });
         }
     }
@@ -102,6 +116,7 @@ async fn list(t: &Target) -> Result<Vec<Found>> {
                 kind: Kind::User,
                 name: user.user_name().to_owned(),
                 created: system_time(user.create_date())?,
+                region: None,
             });
         }
     }
@@ -113,6 +128,7 @@ async fn list(t: &Target) -> Result<Vec<Found>> {
                 kind: Kind::Role,
                 name: role.role_name().to_owned(),
                 created: system_time(role.create_date())?,
+                region: None,
             });
         }
     }
@@ -138,22 +154,37 @@ async fn main() -> ExitCode {
         }
     };
     let now = SystemTime::now();
-    let stale: Vec<Found> = found
+    let (stale, young): (Vec<Found>, Vec<Found>) = found
         .into_iter()
-        .filter(|f| old_enough(f.created, now, args.min_age))
-        .collect();
-    for f in &stale {
+        .partition(|f| old_enough(f.created, now, args.min_age));
+    let describe = |f: &Found| {
         let age = now.duration_since(f.created).unwrap_or_default().as_secs() / 60;
-        println!("{:?} {} ({age} min old)", f.kind, f.name);
+        match &f.region {
+            Some(region) => format!("{:?} {} in {region} ({age} min old)", f.kind, f.name),
+            None => format!("{:?} {} ({age} min old)", f.kind, f.name),
+        }
+    };
+    for f in &stale {
+        println!("{}", describe(f));
     }
     if !args.delete {
-        println!("dry run: {} resources would be deleted", stale.len());
+        for f in &young {
+            println!("young (skipped): {}", describe(f));
+        }
+        println!(
+            "dry run: {} resources would be deleted; {} younger than --min-age skipped",
+            stale.len(),
+            young.len()
+        );
         return ExitCode::SUCCESS;
     }
     for kind in [Kind::Bucket, Kind::Role, Kind::User] {
         for f in stale.iter().filter(|f| f.kind == kind) {
             match kind {
-                Kind::Bucket => t.destroy_bucket(&f.name).await,
+                Kind::Bucket => {
+                    let region = f.region.as_deref().unwrap_or(&t.region);
+                    t.destroy_bucket_in(&f.name, region).await;
+                }
                 Kind::Role => t.destroy_role(&f.name).await,
                 Kind::User => t.destroy_user(&f.name).await,
             }

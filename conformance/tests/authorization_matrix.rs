@@ -415,7 +415,11 @@ async fn fixture(t: &Target, row: &Row) -> Ctx {
     Ctx {
         bucket,
         empty,
-        new: random_bucket_name(),
+        new: {
+            let new = random_bucket_name();
+            t.track_bucket(&new);
+            new
+        },
         version,
         upload,
         secure: t.endpoint.starts_with("https://"),
@@ -506,6 +510,8 @@ async fn authorization_matrix() {
                 .await;
             if exists.status == StatusCode::OK {
                 t.destroy_bucket(name).await;
+            } else {
+                t.forget_bucket(name);
             }
         }
 
