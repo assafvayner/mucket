@@ -2100,7 +2100,8 @@ verified = false
 deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, NotPrincipal with Allow, or a trust policy statement that is not an Allow of exactly the action sts:AssumeRole (Deny, NotAction, sts:*, *, sts:AssumeRoleWithWebIdentity and the other STS actions); it matches principals by name, accepts only s3: actions on its built-in list of S3 actions (which can lag behind AWS), and treats a * principal in a trust policy like the account principal, so the caller also needs an identity policy allowing sts:AssumeRole on the role; AWS accepts and evaluates all of these"
 
 # source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
-# unverified: a session policy over 2,048 characters (whitespace between tokens not counted) answers 400 PackedPolicyTooLarge (AWS may answer ValidationError); an unknown role and an untrusted caller answer the identical 403 AccessDenied, before any role-specific DurationSeconds check; root is refused (research 27)
+# unverified: an unknown role and an untrusted caller answer the identical 403 AccessDenied, before any role-specific DurationSeconds check; root is refused (research 27)
+# source: observed on AWS 2026-11-30 run 3 (400 ValidationError: a session policy over 2,048 characters, its value echoed)
 [assume_role_refusals_and_limits]
 ops = []
 verified = false

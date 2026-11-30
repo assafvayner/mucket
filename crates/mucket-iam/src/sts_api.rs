@@ -5,7 +5,7 @@ use mucket_store::{IamRole, NewSession, SessionOwner, StoreError};
 
 use crate::credentials;
 use crate::eval::{Caller, Decision, may_assume};
-use crate::iam_api::{KEY_ID_ATTEMPTS, MAX_ROLE_NAME, check_name, counted_chars, parse_document};
+use crate::iam_api::{KEY_ID_ATTEMPTS, MAX_ROLE_NAME, check_name, parse_document};
 use crate::identity::{role_arn, root_arn, session_arn, user_arn};
 use crate::policy::{ACCOUNT_PLACEHOLDER, MAX_SESSION_POLICY_CHARS, Policy, PolicyKind};
 use crate::query::{QueryError, elem, iso8601};
@@ -185,14 +185,14 @@ async fn authorized_role(
     Ok((decision == Decision::Allow).then_some(role))
 }
 
-/// A session policy as AssumeRole accepts it.
+/// A session policy as AssumeRole accepts it: at most 2,048 characters, whitespace included, as
+/// the `Policy` parameter's own constraint (AWS echoes the value in the refusal).
 fn session_policy(text: &str, account: &str) -> Result<Policy, QueryError> {
-    if counted_chars(text) > MAX_SESSION_POLICY_CHARS {
-        return Err(QueryError::new(
-            StatusCode::BAD_REQUEST,
-            "PackedPolicyTooLarge",
-            format!("Session policy exceeds the maximum of {MAX_SESSION_POLICY_CHARS} characters"),
-        ));
+    if text.chars().count() > MAX_SESSION_POLICY_CHARS {
+        return Err(QueryError::validation(format!(
+            "1 validation error detected: Value '{text}' at 'policy' failed to satisfy \
+             constraint: Member must have length less than or equal to {MAX_SESSION_POLICY_CHARS}"
+        )));
     }
     parse_document(text, PolicyKind::Session, account)
 }

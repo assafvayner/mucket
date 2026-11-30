@@ -293,8 +293,9 @@ impl Params {
     }
 }
 
+/// `<name>text</name>`, with `&`, `<`, `>` and `"` escaped and `'` left as is, as AWS writes text.
 pub fn elem(name: &str, text: &str) -> String {
-    format!("<{name}>{}</{name}>", escape(text))
+    format!("<{name}>{}</{name}>", escape(text).replace("&apos;", "'"))
 }
 
 /// `YYYY-MM-DDThh:mm:ssZ`, truncated to whole seconds.
@@ -453,6 +454,14 @@ mod tests {
     use super::*;
 
     const DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+
+    #[test]
+    fn elements_escape_text_as_aws_does() {
+        assert_eq!(
+            elem("Message", r#"Value '{"a":1}' <&>"#),
+            "<Message>Value '{&quot;a&quot;:1}' &lt;&amp;&gt;</Message>"
+        );
+    }
 
     fn with_auth(values: &[&str]) -> HeaderMap {
         let mut headers = HeaderMap::new();

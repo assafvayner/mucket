@@ -449,8 +449,8 @@ async fn assume_role_wildcard_trust_current_behavior() {
 }
 
 // source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
-// unverified: the error codes (AccessDenied for an unknown role, PackedPolicyTooLarge for a
-// session policy over 2,048 characters without whitespace); root is refused (research 27, mem)
+// unverified: the error codes (AccessDenied for an unknown role); root is refused (research 27, mem)
+// source: observed on AWS 2026-11-30 run 3 (400 ValidationError: a session policy over 2,048 characters, its value echoed)
 #[tokio::test]
 async fn assume_role_refusals_and_limits() {
     let t = case("assume_role_refusals_and_limits").await;
@@ -522,7 +522,7 @@ async fn assume_role_refusals_and_limits() {
             arn,
             "sess",
             vec![("Policy", big_policy.as_str())],
-            invalid("PackedPolicyTooLarge"),
+            invalid("ValidationError"),
         ),
     ] {
         let resp = assume_raw(&t, &u.creds, role_arn, session, &params).await;
@@ -561,9 +561,21 @@ async fn assume_role_refusals_and_limits() {
     t.destroy_user(&u.name).await;
     t.destroy_user(&stranger.name).await;
 
-    for (what, got, expected, body) in outcomes {
+    for (what, got, expected, body) in &outcomes {
         assert_eq!(got, expected, "{what}: {body:?}");
     }
+    let big = outcomes
+        .iter()
+        .find(|(what, ..)| *what == "2,100-character policy")
+        .map(|(_, _, _, body)| String::from_utf8_lossy(body).into_owned())
+        .unwrap_or_default();
+    let escaped = big_policy.replace('"', "&quot;");
+    assert!(
+        big.contains(&format!(
+            "<Message>1 validation error detected: Value '{escaped}' at 'policy' failed to satisfy constraint: Member must have length less than or equal to 2048</Message>"
+        )),
+        "{big}"
+    );
     assert_eq!(long.status, StatusCode::OK, "{:?}", long.body);
     let expiration = field(&long, "Expiration").expect("Expiration");
     let expires = DateTime::from_str(&expiration, DateTimeFormat::DateTime)
