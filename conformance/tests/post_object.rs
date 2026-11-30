@@ -147,6 +147,7 @@ fn is(status: StatusCode) -> impl Fn(&RawResponse) -> bool {
     move |resp| resp.status == status
 }
 
+// unverified: the stored body, Content-Type and metadata, and a chunked form upload
 // source: observed on AWS 2026-11-30 run 2 (204: Location https://s3.us-east-1.amazonaws.com/<bucket>/dir%2Fa.txt)
 #[tokio::test]
 async fn post_object_signed() {
@@ -1579,6 +1580,7 @@ async fn post_duplicated_fields() {
     assert_eq!(status_and_code(&signature), denied("SignatureDoesNotMatch"));
 }
 
+// unverified: nothing is stored
 // source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: Invalid according to Policy: Extra input fields: bucket)
 #[tokio::test]
 async fn post_policy_replay_across_buckets() {

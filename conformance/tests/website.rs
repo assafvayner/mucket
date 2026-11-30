@@ -203,7 +203,7 @@ async fn website_missing_key_is_404_with_public_get_object() {
     let without_list = until(&t, || w.get("/missing"), status(StatusCode::NOT_FOUND)).await;
     t.public_read(&bucket, &["s3:GetObject", "s3:ListBucket"])
         .await;
-    let missing = w.get("/missing").await;
+    let missing = until(&t, || w.get("/missing"), status(StatusCode::NOT_FOUND)).await;
     let no_index = w.get("/nodir/").await;
     t.destroy_bucket(&bucket).await;
 

@@ -125,7 +125,7 @@ async fn redirect_location_is_per_version() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (400 MetadataTooLarge: a 2,049-byte redirect location, no user metadata)
-// unverified: the create and copy rows, and whether the location counts toward the 2 KB user-metadata total
+// unverified: the create and copy rows; whether the location counts toward the 2 KB user-metadata total; the length check precedes the prefix rule (a 2,049-byte value without a valid prefix is MetadataTooLarge)
 #[tokio::test]
 async fn invalid_redirect_location() {
     let t = case("invalid_redirect_location").await;

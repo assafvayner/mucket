@@ -26,6 +26,7 @@ roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 serde_urlencoded = "0.7"
+sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 toml = "0.8"
@@ -35,7 +36,6 @@ aws-smithy-checksums = "0.65"
 http-body = "1"
 md-5.workspace = true
 percent-encoding = "2"
-sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }
 
 [lints]

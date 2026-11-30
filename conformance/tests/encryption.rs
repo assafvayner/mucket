@@ -406,7 +406,7 @@ async fn objects_report_sse_s3_whatever_the_bucket_says() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (200: a 4,097-byte PutBucketEncryption body)
-// unverified: AWS's limit is not documented; Mucket refuses a body over 65,536 bytes before it is read and stores nothing (deviation xml-body-caps)
+// unverified: a 65,536-byte body is accepted; AWS's limit is not documented, so the 65,537-byte refusal (Mucket's cap, deviation xml-body-caps) is asserted on Mucket only
 #[tokio::test]
 async fn oversized_encryption_body_stores_nothing() {
     let t = case("oversized_encryption_body_stores_nothing").await;
@@ -422,6 +422,9 @@ async fn oversized_encryption_body_stores_nothing() {
     let over_body = padded(65_537);
     let mut resets = Vec::new();
     let over = loop {
+        if t.is_aws {
+            break None;
+        }
         match t
             .raw()
             .request(Method::PUT, &path)
@@ -430,7 +433,7 @@ async fn oversized_encryption_body_stores_nothing() {
             .try_send()
             .await
         {
-            Ok(resp) => break resp,
+            Ok(resp) => break Some(resp),
             Err(e) if e.is_reset_while_sending() && resets.len() < 50 => resets.push(e.to_string()),
             Err(e) => panic!("{e} after {resets:?}"),
         }
@@ -441,12 +444,14 @@ async fn oversized_encryption_body_stores_nothing() {
     let after_within = get_encryption_until(&t, &bucket, &sse_s3(true)).await;
     t.destroy_bucket(&bucket).await;
 
-    assert_error(
-        &over,
-        StatusCode::BAD_REQUEST,
-        "MaxMessageLengthExceeded",
-        "over the cap",
-    );
+    if let Some(over) = &over {
+        assert_error(
+            over,
+            StatusCode::BAD_REQUEST,
+            "MaxMessageLengthExceeded",
+            "over the cap",
+        );
+    }
     assert_eq!(summary(&after_over), sse_s3(false));
     assert_eq!(past_4096.status, StatusCode::OK, "{:?}", past_4096.body);
     assert_eq!(within.status, StatusCode::OK, "{:?}", within.body);

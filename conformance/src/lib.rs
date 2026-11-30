@@ -31,6 +31,7 @@ use mucket::{Config, LogFormat, MaxConnections, Server, purge_expired_sessions};
 use mucket_store::Store;
 use rand::Rng as _;
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
 pub mod deviations;
@@ -1477,14 +1478,12 @@ impl RawRequest {
         self
     }
 
-    /// An `application/x-www-form-urlencoded` body of `pairs`, as IAM and STS clients send it.
+    /// An `application/x-www-form-urlencoded` body of `pairs` with the `Content-Type` the AWS SDK
+    /// sends for IAM and STS.
     pub fn form(self, pairs: &[(&str, &str)]) -> Self {
         let body = serde_urlencoded::to_string(pairs).expect("encoding form");
-        self.header(
-            "content-type",
-            "application/x-www-form-urlencoded; charset=utf-8",
-        )
-        .body(body)
+        self.header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
     }
 
     pub fn unsigned(mut self) -> Self {
@@ -1604,7 +1603,9 @@ impl RawRequest {
 
     async fn send_once(self) -> Result<RawResponse, SendError> {
         let http = self.client.http.clone();
+        let on_aws_query = self.client.retry_throttling;
         let req = self.into_http();
+        let canonical = on_aws_query.then(|| canonical_request(&req)).flatten();
         let request = format!("{} {}", req.method(), req.uri());
         let req = reqwest::Request::try_from(req).expect("converting request");
         let resp = match http.execute(req).await {
@@ -1619,11 +1620,19 @@ impl RawRequest {
         };
         let (status, headers) = (resp.status(), resp.headers().clone());
         match resp.bytes().await {
-            Ok(body) => Ok(RawResponse {
-                status,
-                headers,
-                body,
-            }),
+            Ok(body) => {
+                let resp = RawResponse {
+                    status,
+                    headers,
+                    body,
+                };
+                if let Some(canonical) = &canonical
+                    && let Some(report) = signature_mismatch_report(&resp, canonical)
+                {
+                    eprintln!("{request}: {report}");
+                }
+                Ok(resp)
+            }
             Err(error) => Err(SendError {
                 request,
                 stage: SendStage::ResponseBody,
@@ -1671,6 +1680,78 @@ impl RawRequest {
         let (instructions, _signature) = sign(signable, &params).expect("signing").into_parts();
         instructions.apply_to_request_http1x(req);
     }
+}
+
+/// The SigV4 canonical request of a signed request, rebuilt from its `Authorization` header's
+/// `SignedHeaders` (a diagnostic; the query string is sorted as sent, not re-encoded; `host` falls
+/// back to the URI's authority).
+fn canonical_request(req: &http::Request<Bytes>) -> Option<String> {
+    let authorization = req
+        .headers()
+        .get(http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let signed = authorization
+        .split(", ")
+        .find_map(|part| part.strip_prefix("SignedHeaders="))?;
+    let headers: Vec<String> = signed
+        .split(';')
+        .map(|name| {
+            let mut values: Vec<&str> = req
+                .headers()
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(str::trim)
+                .collect();
+            if values.is_empty()
+                && name == "host"
+                && let Some(authority) = req.uri().authority()
+            {
+                values.push(authority.as_str());
+            }
+            format!("{name}:{}", values.join(","))
+        })
+        .collect();
+    let mut query: Vec<&str> = req
+        .uri()
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .collect();
+    query.sort_unstable();
+    let payload: String = Sha256::digest(req.body())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(format!(
+        "{}\n{}\n{}\n{}\n\n{signed}\n{payload}",
+        req.method(),
+        req.uri().path(),
+        query.join("&"),
+        headers.join("\n")
+    ))
+}
+
+/// For a `SignatureDoesNotMatch` answer: AWS's `CanonicalRequest` and `StringToSign` (when its
+/// error body carries them) and the harness's own canonical request.
+fn signature_mismatch_report(resp: &RawResponse, canonical: &str) -> Option<String> {
+    let text = std::str::from_utf8(&resp.body).ok()?;
+    let doc = roxmltree::Document::parse(text).ok()?;
+    let field = |name: &str| {
+        doc.descendants()
+            .find(|n| n.tag_name().name() == name)
+            .map(|n| n.text().unwrap_or_default().to_owned())
+    };
+    if field("Code").as_deref() != Some("SignatureDoesNotMatch") {
+        return None;
+    }
+    Some(format!(
+        "SignatureDoesNotMatch\nAWS CanonicalRequest: {:?}\nAWS StringToSign: {:?}\nharness canonical request:\n{canonical}",
+        field("CanonicalRequest"),
+        field("StringToSign"),
+    ))
 }
 
 /// `s3-website-<region>.amazonaws.com` for the older regions, `s3-website.<region>.amazonaws.com`
@@ -2124,15 +2205,13 @@ mod tests {
         list.split(';').map(str::to_owned).collect()
     }
 
-    /// `RawRequest`'s signer applied to the SDK's own request (same body, same signed headers,
-    /// same time) gives the SDK's signature; and the form body `RawRequest::form` builds for the
-    /// same parameters is byte for byte the SDK's.
-    async fn raw_signer_matches_the_sdk(
+    /// The request `RawRequest::form` builds for `params`, with the other headers the SDK signed
+    /// (same values), signed by the harness at the SDK's time.
+    fn raw_form_like_the_sdk(
         sdk: &http::Request<Bytes>,
         params: &[(&str, &str)],
-    ) -> (String, String) {
+    ) -> http::Request<Bytes> {
         let header = |name: &str| sdk.headers()[name].to_str().unwrap().to_owned();
-        let authorization = header("authorization");
         let amz_date = header("x-amz-date");
         let rfc3339 = format!(
             "{}-{}-{}T{}:{}:{}Z",
@@ -2151,22 +2230,16 @@ mod tests {
             secret_key: SECRET.to_owned(),
             session_token: None,
         };
-        let client = RawClient::new(ENDPOINT, IAM_REGION, "iam", &creds);
-        let mut raw = client
+        let mut raw = RawClient::new(ENDPOINT, IAM_REGION, "iam", &creds)
             .request(Method::POST, sdk.uri().path())
-            .body(sdk.body().clone())
+            .form(params)
             .sign_at(time);
-        for name in signed_header_names(&authorization) {
-            if name != "host" && name != "x-amz-date" {
+        for name in signed_header_names(&header("authorization")) {
+            if !matches!(name.as_str(), "host" | "x-amz-date" | "content-type") {
                 raw = raw.header(&name, &header(&name));
             }
         }
-        let raw = raw.into_http();
-        let form = client.request(Method::POST, "/").form(params).into_http();
-        (
-            raw.headers()["authorization"].to_str().unwrap().to_owned(),
-            String::from_utf8(form.body().to_vec()).unwrap(),
-        )
+        raw.into_http()
     }
 
     #[tokio::test]
@@ -2208,13 +2281,19 @@ mod tests {
         ] {
             let body = String::from_utf8(sdk.body().to_vec()).unwrap();
             assert!(body.contains('%'), "{what}: {body}");
-            let (raw_authorization, raw_form) = raw_signer_matches_the_sdk(sdk, &params).await;
+            let raw = raw_form_like_the_sdk(sdk, &params);
+            assert_eq!(raw.body(), sdk.body(), "{what}");
             assert_eq!(
-                raw_authorization,
-                sdk.headers()["authorization"].to_str().unwrap(),
+                raw.headers()["content-type"],
+                sdk.headers()["content-type"],
                 "{what}"
             );
-            assert_eq!(raw_form, body, "{what}");
+            assert_eq!(
+                raw.headers()["authorization"],
+                sdk.headers()["authorization"],
+                "{what}"
+            );
+            assert_eq!(canonical_request(&raw), canonical_request(sdk), "{what}");
         }
     }
 

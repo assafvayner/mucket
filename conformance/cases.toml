@@ -2276,7 +2276,7 @@ verified = true
 ops = ["PutObject", "GetObject", "PutBucketVersioning"]
 verified = true
 
-# unverified: the create and copy rows; whether the location counts toward the 2 KB user-metadata total
+# unverified: the create and copy rows; whether the location counts toward the 2 KB user-metadata total; the length check precedes the prefix rule (a 2,049-byte value without a valid prefix is MetadataTooLarge)
 # source: observed on AWS 2026-11-30 run 2 (400 MetadataTooLarge: a 2,049-byte redirect location, no user metadata)
 [invalid_redirect_location]
 ops = ["PutObject", "CreateMultipartUpload", "CopyObject"]
@@ -2492,6 +2492,7 @@ verified = false
 ops = ["PostObject", "HeadObject"]
 verified = false
 
+# unverified: nothing is stored
 # source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: Invalid according to Policy: Extra input fields: bucket)
 [post_policy_replay_across_buckets]
 ops = ["PostObject", "HeadObject"]
@@ -2695,7 +2696,7 @@ verified = false
 ops = ["PutBucketEncryption", "PutObject", "HeadObject"]
 verified = true
 
-# unverified: AWS's limit is not documented; Mucket refuses a body over 65,536 bytes before it is read and stores nothing (deviation xml-body-caps)
+# unverified: a 65,536-byte body is accepted; AWS's limit is not documented, so the 65,537-byte refusal (Mucket's cap, deviation xml-body-caps) is asserted on Mucket only
 # source: observed on AWS 2026-11-30 run 2 (200: a 4,097-byte PutBucketEncryption body)
 [oversized_encryption_body_stores_nothing]
 ops = ["PutBucketEncryption", "GetBucketEncryption"]
