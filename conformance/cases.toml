@@ -2546,8 +2546,9 @@ verified = true
 ops = ["PutBucketPolicy", "DeleteBucketWebsite", "PutObject"]
 verified = true
 
-# unverified: 404 only with public s3:ListBucket; from third-party tests
-[website_403_vs_404]
+# unverified: the answers with public s3:ListBucket added, and /nodir/
+# source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: anonymous website GET of a missing key, bucket policy allowing only s3:GetObject)
+[website_missing_key_is_404_with_public_get_object]
 ops = ["PutBucketWebsite", "PutBucketPolicy"]
 verified = false
 
@@ -2599,6 +2600,7 @@ ops = ["PutBucketWebsite", "HeadObject"]
 verified = true
 
 # unverified: HEAD on the website endpoint answers the status and headers GET does (error pages and redirects included), with an empty body
+# source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: website GET /missing with only public s3:GetObject)
 [website_head_matches_get]
 ops = ["PutBucketWebsite"]
 verified = false
@@ -2621,7 +2623,8 @@ verified = true
 ops = ["PutBucketWebsite", "PutBucketPolicy"]
 verified = true
 
-# unverified: the website endpoint applies the bucket's CORS configuration and answers preflight; preflight errors there are S3's XML bodies, not HTML pages
+# unverified: the preflight's Access-Control-Allow-* headers and the other origin's GET; preflight errors there are S3's XML bodies, not HTML pages
+# source: observed on AWS 2026-11-30 run 2 (204: an allowed preflight on the website endpoint)
 [website_cors]
 ops = ["PutBucketWebsite", "PutBucketCors"]
 verified = false

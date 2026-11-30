@@ -19,7 +19,7 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_enco
 use s3s::Body;
 use s3s::dto::{Range, StreamingBlob, Timestamp, TimestampFormat};
 
-use crate::access::{Authz, reveals_missing_keys};
+use crate::access::Authz;
 use crate::addressing::{website_bucket, website_host};
 use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, header_list, last_modified, not_modified,
@@ -181,6 +181,8 @@ impl PageError {
 enum Lookup {
     Found(Box<(ObjectVersion, Option<ObjectReader>)>),
     Denied,
+    /// Absent, to a caller allowed to read the key: `NoSuchKey` on the website endpoint, which
+    /// does not ask for `s3:ListBucket` as the REST endpoint does.
     Absent,
 }
 
@@ -282,7 +284,7 @@ impl WebsiteService {
                 {
                     return redirect(req, &name, &directory_redirect(&key));
                 }
-                site.missing(&target)
+                PageError::no_such_key(&target)
             }
         };
 
@@ -304,7 +306,7 @@ impl WebsiteService {
                 }
             },
             Lookup::Denied => Err(error.with_document_error(PageError::access_denied())),
-            Lookup::Absent => Err(error.with_document_error(site.missing(error_key))),
+            Lookup::Absent => Err(error.with_document_error(PageError::no_such_key(error_key))),
         }
     }
 
@@ -367,15 +369,6 @@ impl<D> Site<'_, D>
 where
     D: Fn(&str, Option<&str>, &[(ConditionKey, String)]) -> Decision,
 {
-    /// A missing key is `NoSuchKey` only to a caller allowed to list the bucket.
-    fn missing(&self, key: &str) -> PageError {
-        if reveals_missing_keys(&self.decide) {
-            PageError::no_such_key(key)
-        } else {
-            PageError::access_denied()
-        }
-    }
-
     /// The page itself: its redirect, else conditionals and `Range`, then the bytes.
     fn object(
         &self,
@@ -1015,7 +1008,7 @@ mod tests {
         assert_body(&docs, StatusCode::FOUND, "");
         assert_eq!(docs.header("location"), "/docs/");
         assert_body(&site.get("/plain").await, StatusCode::OK, "plain");
-        assert_page(&site.get("/nodir").await, &PageError::access_denied());
+        assert_page(&site.get("/nodir").await, &PageError::no_such_key("nodir"));
         site.put("w", "a b/index.html", b"spaced", None, None).await;
         let spaced = site.get("/a%20b").await;
         assert_eq!(spaced.status, StatusCode::FOUND);
@@ -1030,7 +1023,9 @@ mod tests {
         let site = w().await;
         site.policy("w", &[allow(&["s3:GetObject"], &["arn:aws:s3:::w/docs"])])
             .await;
-        assert_page(&site.get("/docs").await, &PageError::access_denied());
+        let docs = site.get("/docs").await;
+        assert_page(&docs, &PageError::no_such_key("docs"));
+        assert!(docs.headers.get("location").is_none());
         site.public("w", &["s3:GetObject", "s3:ListBucket"]).await;
         site.policy(
             "w",
@@ -1134,10 +1129,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_key_is_403_without_list_bucket() {
+    async fn missing_key_is_no_such_key_where_get_object_is_allowed() {
         let site = w().await;
+        site.policy(
+            "w",
+            &[
+                allow(&["s3:GetObject"], &["arn:aws:s3:::w/a.txt"]),
+                allow(&["s3:ListBucket"], &["arn:aws:s3:::w"]),
+            ],
+        )
+        .await;
         assert_page(&site.get("/missing").await, &PageError::access_denied());
-        site.public("w", &["s3:GetObject", "s3:ListBucket"]).await;
+        site.public("w", &["s3:GetObject"]).await;
         let missing = site.get("/missing").await;
         assert_page(&missing, &PageError::no_such_key("missing"));
         assert!(missing.text().contains("<li>Key: missing</li>"));
@@ -1173,6 +1176,14 @@ mod tests {
         .await;
         site.put("w", "err.html", b"custom", Some("text/x-custom"), None)
             .await;
+        let without_list = site.get("/missing").await;
+        assert_body(&without_list, StatusCode::NOT_FOUND, "custom");
+        assert_eq!(without_list.header("x-amz-error-code"), "NoSuchKey");
+        site.policy(
+            "w",
+            &[allow(&["s3:GetObject"], &["arn:aws:s3:::w/err.html"])],
+        )
+        .await;
         let denied = site.get("/missing").await;
         assert_body(&denied, StatusCode::FORBIDDEN, "custom");
         assert_eq!(denied.header("x-amz-error-code"), "AccessDenied");
@@ -1317,8 +1328,13 @@ mod tests {
             },
         )
         .await;
+        site.policy(
+            "w",
+            &[allow(&["s3:GetObject"], &["arn:aws:s3:::w/err.html"])],
+        )
+        .await;
         assert_body(&site.get("/nope").await, StatusCode::FORBIDDEN, "custom");
-        site.public("w", &["s3:GetObject", "s3:ListBucket"]).await;
+        site.public("w", &["s3:GetObject"]).await;
         let nope = site.get("/nope").await;
         assert_body(&nope, StatusCode::MOVED_PERMANENTLY, "");
         assert_eq!(nope.header("location"), format!("{host}/missing.html"));
@@ -1469,7 +1485,10 @@ mod tests {
             .req(Method::POST, Some(&format!("nope.{DOMAIN}")), "/a.txt", &[])
             .await;
         assert_page(&nope, &PageError::method_not_allowed(&Method::POST));
-        assert_page(&site.get("/-/health").await, &PageError::access_denied());
+        assert_page(
+            &site.get("/-/health").await,
+            &PageError::no_such_key("-/health"),
+        );
         let head = site
             .req(Method::HEAD, Some(&format!("nope.{DOMAIN}")), "/", &[])
             .await;
@@ -1637,6 +1656,8 @@ mod tests {
             },
         )
         .await;
+        site.policy("w", &[allow(&["s3:GetObject"], &["arn:aws:s3:::w/a.txt"])])
+            .await;
         let missing = site.get("/missing").await;
         assert_body(&missing, StatusCode::MOVED_PERMANENTLY, "");
         assert_eq!(
@@ -1697,7 +1718,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn error_document_denied_or_missing_look_alike_without_list_bucket() {
+    async fn error_document_missing_shows_only_where_get_object_is_allowed() {
         let site = w().await;
         site.website(
             "w",
@@ -1724,10 +1745,15 @@ mod tests {
             .unwrap();
         site.public("w", &["s3:GetObject"]).await;
         let missing = site.get("/missing").await;
-        let expected = PageError::access_denied().with_document_error(PageError::access_denied());
-        assert_page(&denied, &expected);
-        assert_page(&missing, &expected);
-        assert_eq!(denied.headers, missing.headers);
+        assert_page(
+            &denied,
+            &PageError::no_such_key("missing").with_document_error(PageError::access_denied()),
+        );
+        assert_page(
+            &missing,
+            &PageError::no_such_key("missing")
+                .with_document_error(PageError::no_such_key("err.html")),
+        );
     }
 
     #[tokio::test]

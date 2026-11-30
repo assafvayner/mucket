@@ -2,11 +2,11 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use http::header::{CONNECTION, ORIGIN};
-use http::{HeaderValue, Method, Request};
+use http::header::{CONNECTION, CONTENT_LENGTH, ORIGIN};
+use http::{HeaderValue, Method, Request, StatusCode};
 use hyper::body::Incoming;
 use mucket_s3::addressing::request_target;
-use mucket_s3::cors::{grant_for, preflight, preflight_response, probe};
+use mucket_s3::cors::{Preflight, grant_for, preflight, preflight_response, probe};
 use mucket_s3::{WebsiteRequest, WebsiteService};
 use mucket_store::Store;
 use s3s::{HttpError, HttpResponse};
@@ -16,6 +16,17 @@ use crate::request_id::stamp_error_body;
 use crate::server::{
     ResponseFuture, close_after_preflight, header_value, new_id_2, new_request_id, peer_info,
 };
+
+/// The REST answer to a preflight, except that an allowed one is `204 No Content` on the website
+/// endpoint (observed on AWS 2026-11-30).
+fn website_preflight_response(answer: &Preflight) -> HttpResponse {
+    let mut resp = preflight_response(answer);
+    if matches!(answer, Preflight::Allowed(_)) {
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        resp.headers_mut().remove(CONTENT_LENGTH);
+    }
+    resp
+}
 
 /// The website listener's service: nothing but `WebsiteService`, CORS and the request ids. The
 /// request body is never read.
@@ -70,7 +81,7 @@ impl hyper::service::Service<Request<Incoming>> for WebsiteHttpService {
                             let answer = preflight(&store, target.as_ref(), &req.headers).await;
                             stamp_error_body(
                                 &req.method,
-                                preflight_response(&answer),
+                                website_preflight_response(&answer),
                                 &request_id,
                                 &id_2,
                             )

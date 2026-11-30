@@ -193,20 +193,27 @@ async fn website_requires_configuration() {
     assert!(missing.html_field("RequestId").is_some());
 }
 
-// unverified: 404 only with public s3:ListBucket; from third-party tests
+// source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: anonymous website GET of a missing key, bucket policy allowing only s3:GetObject)
+// unverified: the answers with public s3:ListBucket added, and /nodir/
 #[tokio::test]
-async fn website_403_vs_404() {
-    let t = case("website_403_vs_404").await;
+async fn website_missing_key_is_404_with_public_get_object() {
+    let t = case("website_missing_key_is_404_with_public_get_object").await;
     let bucket = site(&t).await;
     let w = t.website(&bucket);
-    let denied = until(&t, || w.get("/missing"), status(StatusCode::FORBIDDEN)).await;
+    let without_list = until(&t, || w.get("/missing"), status(StatusCode::NOT_FOUND)).await;
     t.public_read(&bucket, &["s3:GetObject", "s3:ListBucket"])
         .await;
-    let missing = until(&t, || w.get("/missing"), status(StatusCode::NOT_FOUND)).await;
+    let missing = w.get("/missing").await;
     let no_index = w.get("/nodir/").await;
     t.destroy_bucket(&bucket).await;
 
-    assert_page(&denied, StatusCode::FORBIDDEN, "AccessDenied", "no list");
+    assert_page(
+        &without_list,
+        StatusCode::NOT_FOUND,
+        "NoSuchKey",
+        "without list",
+    );
+    assert_eq!(without_list.html_field("Key").as_deref(), Some("missing"));
     assert_page(&missing, StatusCode::NOT_FOUND, "NoSuchKey", "with list");
     assert_eq!(missing.html_field("Key").as_deref(), Some("missing"));
     assert_page(&no_index, StatusCode::NOT_FOUND, "NoSuchKey", "/nodir/");
@@ -542,6 +549,7 @@ async fn website_methods() {
 }
 
 // unverified: HEAD on the website endpoint answers the status and headers GET does (error pages and redirects included), with an empty body
+// source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: website GET /missing with only public s3:GetObject)
 #[tokio::test]
 async fn website_head_matches_get() {
     let t = case("website_head_matches_get").await;
@@ -576,12 +584,7 @@ async fn website_head_matches_get() {
     let [(_, missing, missing_head), (_, docs, docs_head)] = &pairs[..] else {
         unreachable!()
     };
-    assert_page(
-        missing,
-        StatusCode::FORBIDDEN,
-        "AccessDenied",
-        "GET /missing",
-    );
+    assert_page(missing, StatusCode::NOT_FOUND, "NoSuchKey", "GET /missing");
     assert_eq!(docs.status, StatusCode::FOUND, "{}", body(docs));
     assert_eq!(docs.header("location"), Some("/docs/"));
     for (path, get, head) in &pairs {
@@ -590,7 +593,7 @@ async fn website_head_matches_get() {
         assert!(head.body.is_empty(), "{path}");
     }
     assert!(!missing.body.is_empty());
-    assert_eq!(missing_head.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_head.status, StatusCode::NOT_FOUND);
     assert_eq!(docs_head.header("location"), Some("/docs/"));
 }
 
@@ -706,7 +709,8 @@ async fn website_ignores_credentials() {
     );
 }
 
-// unverified: the website endpoint applies the bucket's CORS configuration and answers preflight
+// unverified: the preflight's Access-Control-Allow-* headers, and the other origin's GET
+// source: observed on AWS 2026-11-30 run 2 (204: an allowed preflight on the website endpoint)
 #[tokio::test]
 async fn website_cors() {
     let t = case("website_cors").await;
@@ -756,7 +760,12 @@ async fn website_cors() {
     assert_eq!(get.status, StatusCode::OK);
     assert_eq!(&get.body[..], b"hello");
     assert_eq!(get.header("access-control-allow-origin"), Some(ORIGIN));
-    assert_eq!(preflight.status, StatusCode::OK, "{}", body(&preflight));
+    assert_eq!(
+        preflight.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        body(&preflight)
+    );
     assert_eq!(
         preflight.header("access-control-allow-origin"),
         Some(ORIGIN)
