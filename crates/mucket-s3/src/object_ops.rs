@@ -285,6 +285,7 @@ pub(crate) async fn put_object(
     let mut output = PutObjectOutput {
         e_tag: Some(ETag::Strong(version.etag)),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
+        // A Suspended PUT answers x-amz-version-id: null, unlike POST (unverified).
         version_id: version_header(versioning, &version.version_id, false),
         ..Default::default()
     };
@@ -373,6 +374,7 @@ pub(crate) async fn get_object(
         .get_object(&bucket, &req.input.key, &sel)
         .await
         .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
+    // GET ?versionId=null of an unversioned bucket omits x-amz-version-id (observed).
     let version_id = version_header(bucket.versioning, &version.version_id, false);
     check_preconditions(
         &req,
@@ -492,6 +494,7 @@ pub(crate) async fn head_object(
             None,
         ),
     };
+    // HEAD ?versionId=null of an unversioned bucket sends null, unlike GET (unverified).
     let version_id = version_header(bucket.versioning, &version.version_id, sel.is_explicit());
     check_preconditions(
         &req,
@@ -757,6 +760,7 @@ pub(crate) async fn get_object_tagging(
         .map_err(|e| tagging_read_error(authz, &bucket, e))?;
     Ok(S3Response::new(GetObjectTaggingOutput {
         tag_set: tag_set(&version.meta.tags),
+        // ?versionId=null of an unversioned bucket sends null, unlike PUT (unverified).
         version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
     }))
 }
@@ -784,6 +788,7 @@ pub(crate) async fn put_object_tagging(
         .await
         .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
     Ok(S3Response::new(PutObjectTaggingOutput {
+        // ?versionId=null of an unversioned bucket omits x-amz-version-id (observed).
         version_id: version_header(bucket.versioning, &version.version_id, false),
     }))
 }
@@ -806,6 +811,7 @@ pub(crate) async fn delete_object_tagging(
         .await
         .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
     Ok(S3Response::new(DeleteObjectTaggingOutput {
+        // ?versionId=null of an unversioned bucket sends null, unlike PUT (unverified).
         version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
     }))
 }

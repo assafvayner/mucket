@@ -427,6 +427,23 @@ fn runbook_documents_every_conformance_variable() {
     }
 }
 
+#[test]
+fn runbook_cost_counts_every_case() {
+    let runbook = read_repo_file("docs/aws-verification.md");
+    let line = runbook
+        .lines()
+        .find(|l| l.starts_with("- Requests: "))
+        .expect("runbook cost line");
+    let count = conformance::cases().len();
+    let requests = count * 30;
+    let expected = format!(
+        "- Requests: {count} cases (`DEVIATIONS.md`, \"Conformance cases\") × about 30 requests ≈ {},{:03} ",
+        requests / 1000,
+        requests % 1000
+    );
+    assert!(line.starts_with(&expected), "{line}\nexpected: {expected}");
+}
+
 fn spec_iam_actions() -> BTreeSet<String> {
     let spec = read_repo_file("docs/superpowers/specs/2026-11-27-mucket-design.md");
     let (_, section) = spec
@@ -561,10 +578,10 @@ fn runbook_policy_is_json_and_scoped() {
             } else if resource == IP_FORM_BUCKET {
                 assert_eq!(
                     these,
-                    ["s3:CreateBucket"],
-                    "{IP_FORM_BUCKET} is allowed only for s3:CreateBucket, so that \
-                     buckets::invalid_names reaches S3's name validation (an IP-form name is \
-                     refused after authorization)"
+                    ["s3:CreateBucket", "s3:DeleteBucket"],
+                    "{IP_FORM_BUCKET} is allowed only for s3:CreateBucket and s3:DeleteBucket, so \
+                     that buckets::invalid_names reaches S3's name validation (an IP-form name is \
+                     refused after authorization) and can delete the bucket should S3 create it"
                 );
             } else {
                 assert!(

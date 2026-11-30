@@ -274,6 +274,7 @@ async fn list_v1_encoding_type_url() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (200: MaxKeys 5000 echoed)
+// unverified: the rows around the echo: max-keys=0 lists nothing untruncated, max-keys=5000 lists all 8 keys, max-keys=-1 is 400 InvalidArgument
 #[tokio::test]
 async fn list_v1_max_keys() {
     let t = case("list_v1_max_keys").await;

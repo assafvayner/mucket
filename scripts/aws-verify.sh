@@ -16,7 +16,10 @@
 #   CONFORMANCE_SLOW     1 adds the session-expiry cases (a 15-minute sleep each); run it as a
 #                        separate invocation
 #   CONFORMANCE_IAM_BOUNDARY  ARN of the mucket-boundary policy attached to every created user
-#                        and role (docs/aws-verification.md section 3)
+#                        and role (docs/aws-verification.md section 3); required unless
+#                        CONFORMANCE_ALLOW_NO_BOUNDARY=1
+#   CONFORMANCE_ALLOW_NO_BOUNDARY  1 starts without CONFORMANCE_IAM_BOUNDARY (no pre-flight; under
+#                        the runbook policy every user and role creation then fails)
 #   CONFORMANCE_WEBSITE_SUFFIX  overrides the website endpoint suffix of the region
 #   MAX_MINUTES          time box of the test run (default 30); the test binaries run one at a
 #                        time in value order, so the box cuts the least valuable last
@@ -49,9 +52,19 @@ account="$(aws sts get-caller-identity --query Account --output text)"
 echo "account ${account} region ${AWS_REGION}"
 
 if [[ -z "${CONFORMANCE_IAM_BOUNDARY:-}" ]]; then
+    [[ "${CONFORMANCE_ALLOW_NO_BOUNDARY:-}" == "1" ]] \
+        || die "refusing to start: CONFORMANCE_IAM_BOUNDARY is unset (set CONFORMANCE_ALLOW_NO_BOUNDARY=1 to run without it)"
     echo "aws-verify: WARNING: CONFORMANCE_IAM_BOUNDARY is unset; under the runbook policy every user and role creation fails with AccessDenied" >&2
 else
-    users="$(aws iam list-users --query "Users[?starts_with(UserName, 'mucket-u-')].UserName" --output text)" \
+    # The runbook policy names users/mucket-u-* and role/mucket-r-*, whose `*` also matches a
+    # path, so principals are matched by ARN; the suite never creates a pathed principal.
+    pathed="$(aws iam list-users --query "Users[?starts_with(Path, '/mucket-')].Arn" --output text)" \
+        || die "pre-flight: cannot list users"
+    [[ -z "${pathed}" ]] || die "refusing to start: users under the path /mucket- exist: ${pathed}; delete them first"
+    pathed="$(aws iam list-roles --query "Roles[?starts_with(Path, '/mucket-')].Arn" --output text)" \
+        || die "pre-flight: cannot list roles"
+    [[ -z "${pathed}" ]] || die "refusing to start: roles under the path /mucket- exist: ${pathed}; delete them first"
+    users="$(aws iam list-users --query "Users[?contains(Arn, ':user/mucket-u-')].UserName" --output text)" \
         || die "pre-flight: cannot list users"
     for user in ${users}; do
         boundary="$(aws iam get-user --user-name "${user}" --query User.PermissionsBoundary.PermissionsBoundaryArn --output text)" \
@@ -59,7 +72,7 @@ else
         [[ "${boundary}" == "${CONFORMANCE_IAM_BOUNDARY}" ]] \
             || die "refusing to start: ${user} has boundary ${boundary}, not ${CONFORMANCE_IAM_BOUNDARY}; delete it first (the runner can mint keys for it)"
     done
-    roles="$(aws iam list-roles --query "Roles[?starts_with(RoleName, 'mucket-r-')].RoleName" --output text)" \
+    roles="$(aws iam list-roles --query "Roles[?contains(Arn, ':role/mucket-r-')].RoleName" --output text)" \
         || die "pre-flight: cannot list roles"
     for role in ${roles}; do
         boundary="$(aws iam get-role --role-name "${role}" --query Role.PermissionsBoundary.PermissionsBoundaryArn --output text)" \

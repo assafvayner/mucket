@@ -2596,6 +2596,7 @@ const ANONYMOUS_UPLOAD: &str =
     "Anonymous users cannot initiate multipart uploads.  Please authenticate.";
 
 // source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: anonymous CreateMultipartUpload under a bucket policy naming "*")
+// unverified: the refused CreateMultipartUpload leaves no upload behind
 #[tokio::test]
 async fn multipart_initiator_anonymous() {
     let t = case("multipart_initiator_anonymous").await;

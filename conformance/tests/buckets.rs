@@ -465,6 +465,17 @@ async fn invalid_names() {
             .request(Method::PUT, &format!("/{name}"))
             .send()
             .await;
+        if resp.status.is_success() {
+            t.track_bucket(name);
+            let deleted = t
+                .raw()
+                .request(Method::DELETE, &format!("/{name}"))
+                .send()
+                .await;
+            if deleted.status.is_success() {
+                t.forget_bucket(name);
+            }
+        }
         assert_eq!(
             resp.status,
             StatusCode::BAD_REQUEST,

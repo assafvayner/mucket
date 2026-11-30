@@ -238,6 +238,7 @@ async fn start_after_is_echoed_and_applied() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (200: MaxKeys 5000 echoed)
+// unverified: KeyCount 8 alongside the echoed MaxKeys
 #[tokio::test]
 async fn max_keys_above_limit_is_echoed() {
     let t = case("max_keys_above_limit_is_echoed").await;
@@ -388,6 +389,7 @@ async fn encoding_type_url() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (200: Contents Key sp+ace/1)
+// unverified: the second page (the token echoed verbatim, Contents Key sp+ace/2)
 #[tokio::test]
 async fn encoding_type_url_keeps_continuation_token_verbatim() {
     let t = case("encoding_type_url_keeps_continuation_token_verbatim").await;

@@ -189,6 +189,9 @@ impl Access {
         };
         let extra = condition_extras(op, uri, headers)?;
         let anonymous = caller == Caller::Anonymous;
+        // Signed callers get query and expected-owner errors before authorization, as S3 orders
+        // them; anonymous callers get them only after, so no answer is an oracle on a bucket's
+        // owner or contents. CreateBucket has no owner to compare until it is authorized.
         if !anonymous {
             self.validate_query(rule, uri)?;
         }

@@ -1229,6 +1229,7 @@ async fn form_data_post_to_object_url_current_behavior() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (204: POST with x-amz-expected-bucket-owner of another account)
+// unverified: the object of the mismatched POST is stored
 #[tokio::test]
 async fn post_expected_bucket_owner() {
     let t = case("post_expected_bucket_owner").await;

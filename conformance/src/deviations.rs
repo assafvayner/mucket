@@ -165,8 +165,13 @@ pub fn render(
             count(Provenance::Source)
         ),
         format!(
-            "- Expectation chosen while planning (`# unverified:`): {}",
-            count(Provenance::Chosen)
+            "- Not yet verified, expectation chosen while planning (`# unverified:`): {}",
+            cases
+                .iter()
+                .filter(|(name, case)| {
+                    !case.verified && provenance.get(*name) == Some(&Provenance::Chosen)
+                })
+                .count()
         ),
         format!("- No annotation: {}", count(Provenance::None)),
         String::new(),
@@ -381,11 +386,13 @@ s3tests/functional/test_s3.py::test_e  # deviation:range-unparseable
             ("one".to_owned(), case(true, None)),
             ("two".to_owned(), case(false, Some("x: s"))),
             ("three".to_owned(), case(false, Some("x: s"))),
+            ("four".to_owned(), case(true, None)),
         ]);
         let provenance = BTreeMap::from([
             ("one".to_owned(), Provenance::Source),
             ("two".to_owned(), Provenance::Chosen),
             ("three".to_owned(), Provenance::None),
+            ("four".to_owned(), Provenance::Chosen),
         ]);
         let design = DesignDeviations {
             design: BTreeMap::from([("d".to_owned(), "t".to_owned())]),
@@ -407,11 +414,11 @@ s3tests/functional/test_s3.py::test_e  # deviation:range-unparseable
 
 ## Verification status
 
-- Conformance cases: 3
-- Verified against AWS S3: 1
+- Conformance cases: 4
+- Verified against AWS S3: 2
 - Not yet verified: 2
 - Expectation from a cited source (`# source:`): 1
-- Expectation chosen while planning (`# unverified:`): 1
+- Not yet verified, expectation chosen while planning (`# unverified:`): 1
 - No annotation: 1
 
 ## Behaviour that differs from AWS S3

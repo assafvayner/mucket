@@ -8,7 +8,7 @@
 - Verified against AWS S3: 295
 - Not yet verified: 195
 - Expectation from a cited source (`# source:`): 247
-- Expectation chosen while planning (`# unverified:`): 130
+- Not yet verified, expectation chosen while planning (`# unverified:`): 46
 - No annotation: 113
 
 ## Behaviour that differs from AWS S3
@@ -28,7 +28,7 @@
 - `cross-region-create-bucket`: Mucket refuses a CreateBucket whose LocationConstraint names a region other than its own with 400 IllegalLocationConstraintException, also on a us-east-1 endpoint; AWS's us-east-1 endpoint creates the bucket in the named region (200) (1 case)
 - `delete-objects-unsupported-inputs`: Mucket answers 501 NotImplemented for DeleteObjects entries with ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them (1 case)
 - `expired-session-retention`: Mucket forgets a temporary credential 7 days after it expired and then answers 403 InvalidAccessKeyId; AWS keeps answering 400 ExpiredToken (1 case)
-- `form-data-post-to-object`: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 behavior unverified (2 cases)
+- `form-data-post-to-object`: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 performs the CreateMultipartUpload (200) (2 cases)
 - `health-endpoint`: Mucket answers GET and HEAD /-/health without authentication; AWS has no such endpoint (1 case)
 - `iam-sts-subset`: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header (4 cases)
 - `if-match-unquoted`: Mucket answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified (1 case)

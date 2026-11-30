@@ -22,10 +22,14 @@ pub fn is_test_user(name: &str) -> bool {
     prefixed_hex(name, "mucket-u-", 12)
 }
 
-/// `mucket-r-` + 12 lowercase hex digits: the shape of `random_role_name`.
+/// `mucket-r-` + 12 lowercase hex digits (the shape of `random_role_name`), optionally followed
+/// by exactly 43 `x` (the 64-character name of `iam::create_role_limits`).
 pub fn is_test_role(name: &str) -> bool {
-    prefixed_hex(name, "mucket-r-", 12)
+    let base = name.strip_suffix(LONGEST_ROLE_PADDING).unwrap_or(name);
+    prefixed_hex(base, "mucket-r-", 12)
 }
+
+const LONGEST_ROLE_PADDING: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
 /// Whether a resource created at `created` is at least `min_age` old at `now`; a creation time
 /// in the future is never old enough.
@@ -75,6 +79,31 @@ mod tests {
             assert!(!check(&format!("{other}{HEX12}")), "{prefix}");
             assert!(!check(&format!("mucket-{HEX20}")), "{prefix}");
         }
+        assert_eq!(LONGEST_ROLE_PADDING.len(), 43);
+        let longest = format!("mucket-r-{HEX12}{}", "x".repeat(43));
+        assert_eq!(longest.len(), 64);
+        assert!(is_test_role(&longest));
+        assert!(!is_test_role(&format!(
+            "mucket-r-{HEX12}{}",
+            "x".repeat(42)
+        )));
+        assert!(!is_test_role(&format!(
+            "mucket-r-{HEX12}{}",
+            "x".repeat(44)
+        )));
+        assert!(!is_test_role(&format!(
+            "mucket-r-{}{}",
+            &HEX12[..11],
+            "x".repeat(43)
+        )));
+        assert!(!is_test_role(&format!(
+            "mucket-r-{HEX12}y{}",
+            "x".repeat(43)
+        )));
+        assert!(!is_test_user(&format!(
+            "mucket-u-{HEX12}{}",
+            "x".repeat(43)
+        )));
     }
 
     #[test]

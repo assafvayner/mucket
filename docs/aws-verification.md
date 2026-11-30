@@ -2,7 +2,7 @@
 
 ## 1. What this is
 
-The conformance suite in `conformance/` runs unchanged against in-process Mucket and against real AWS S3, IAM and STS (spec §12). Every expectation in it was written from AWS documentation, recorded third-party observations or prior knowledge: no case is trusted before it has passed here. Plan 6 delivered this runbook, `scripts/aws-verify.sh` and the `aws_sweep` cleanup tool without making a single AWS call. 295 of the 485 cases in `conformance/cases.toml` are verified on AWS (run of 2026-11-30, recorded in `conformance/aws-runs/2026-11-30-run2.toml`); the rest are pending.
+The conformance suite in `conformance/` runs unchanged against in-process Mucket and against real AWS S3, IAM and STS (spec §12). Every expectation in it was written from AWS documentation, recorded third-party observations or prior knowledge: no case is trusted before it has passed here. Plan 6 delivered this runbook, `scripts/aws-verify.sh` and the `aws_sweep` cleanup tool without making a single AWS call. The cases of `conformance/cases.toml` verified on AWS are recorded per run in `conformance/aws-runs/` (first: 2026-11-30, `2026-11-30-run2.toml`); the rest are pending. `DEVIATIONS.md` ("Verification status") has the current counts.
 
 ## 2. Account
 
@@ -13,7 +13,7 @@ Use a sandbox account that holds nothing else of value. Two hard requirements; w
 
 ## 3. Permissions
 
-The complete identity policy of the IAM user that runs the suite. It reaches only resources whose names have the suite's shapes (`mucket-` buckets, `mucket-u-` users, `mucket-r-` roles), plus the account-wide listings and STS calls that cannot be scoped. It allows `iam:CreateUser`, `iam:CreateRole`, `iam:PutUserPolicy` and `iam:PutRolePolicy` only on principals whose permissions boundary is `mucket-boundary` (for the `Put*Policy` actions AWS checks `iam:PermissionsBoundary` against the target's current boundary), and denies removing or replacing a boundary: without that, the runner could create a user, or take over an unbounded `mucket-u-*`/`mucket-r-*` principal someone else made, give it an arbitrary inline policy and escalate. `iam:CreateAccessKey` has no `iam:PermissionsBoundary` condition key, and `sts:AssumeRole` has none either, so both stay unconditioned: `scripts/aws-verify.sh` refuses to start while a `mucket-u-*` user or `mucket-r-*` role without the boundary exists, since a key for such a user, or a session of such a role, carries whatever it already holds. A principal created between that pre-flight and the run is not checked; this is acceptable in a sandbox account dedicated to the run. A test role that trusts a principal outside the account gives that principal at most the boundary: access to `mucket-*` buckets (data exposure), not escalation. The runner's own name must not match `mucket-u-*` (use e.g. `mucket-verifier`), or it could rewrite its own policy. `IpFormBucketName` lets `buckets::invalid_names` reach S3's name validation for `192.168.0.1` (AWS authorizes before it rejects an IP-form name, so without it the answer is 403 AccessDenied); S3 refuses to create that bucket, so the grant creates nothing:
+The complete identity policy of the IAM user that runs the suite. It reaches only resources whose names have the suite's shapes (`mucket-` buckets, `mucket-u-` users, `mucket-r-` roles), plus the account-wide listings and STS calls that cannot be scoped. It allows `iam:CreateUser`, `iam:CreateRole`, `iam:PutUserPolicy` and `iam:PutRolePolicy` only on principals whose permissions boundary is `mucket-boundary` (for the `Put*Policy` actions AWS checks `iam:PermissionsBoundary` against the target's current boundary), and denies removing or replacing a boundary: without that, the runner could create a user, or take over an unbounded `mucket-u-*`/`mucket-r-*` principal someone else made, give it an arbitrary inline policy and escalate. `iam:CreateAccessKey` has no `iam:PermissionsBoundary` condition key, and `sts:AssumeRole` has none either, so both stay unconditioned: `scripts/aws-verify.sh` refuses to start while a user or role whose ARN matches `user/mucket-u-*` or `role/mucket-r-*` (the `*` also matches a path) lacks the boundary, or while any user or role under a path starting `/mucket-` exists (the suite never creates pathed principals), since a key for such a user, or a session of such a role, carries whatever it already holds. A principal created between that pre-flight and the run is not checked; this is acceptable in a sandbox account dedicated to the run. A test role that trusts a principal outside the account gives that principal at most the boundary: access to `mucket-*` buckets (data exposure), not escalation. The runner's own name must not match `mucket-u-*` (use e.g. `mucket-verifier`), or it could rewrite its own policy. `IpFormBucketName` lets `buckets::invalid_names` reach S3's name validation for `192.168.0.1` (AWS authorizes before it rejects an IP-form name, so without it the answer is 403 AccessDenied). S3 is expected to refuse to create that bucket (unobserved: no run has passed `invalid_names` yet); should it create it, the test tracks it and deletes it at once, which `s3:DeleteBucket` on exactly that ARN allows (a bucket left behind is listed by the run's failure; delete it with an administrator's credentials):
 
 ```json
 {
@@ -34,7 +34,7 @@ The complete identity policy of the IAM user that runs the suite. It reaches onl
     {
       "Sid": "IpFormBucketName",
       "Effect": "Allow",
-      "Action": "s3:CreateBucket",
+      "Action": ["s3:CreateBucket", "s3:DeleteBucket"],
       "Resource": "arn:aws:s3:::192.168.0.1"
     },
     {
@@ -144,7 +144,8 @@ The users and roles the suite creates get their own inline policies from the tes
 | `AWS_REGION` | required. Recommended `us-east-1`: the suite's location and website-host expectations were written for it; any region works |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, or `AWS_PROFILE` | the IAM user's long-term keys (section 2 a); no `AWS_SESSION_TOKEN` |
 | `CONFORMANCE_SLOW` | `1` adds the expiry cases (`expire_session` waits until the session answers `ExpiredToken`: one 15-minute sleep). Run it as a second invocation so the 30-minute box holds |
-| `CONFORMANCE_IAM_BOUNDARY` | required with the section 3 policy: ARN of the `mucket-boundary` managed policy (`arn:aws:iam::<ACCOUNT>:policy/mucket-boundary`), attached as the permissions boundary of every user and role the suite creates. Ignored on Mucket |
+| `CONFORMANCE_IAM_BOUNDARY` | required with the section 3 policy: ARN of the `mucket-boundary` managed policy (`arn:aws:iam::<ACCOUNT>:policy/mucket-boundary`), attached as the permissions boundary of every user and role the suite creates. Ignored on Mucket. `scripts/aws-verify.sh` refuses to start without it unless `CONFORMANCE_ALLOW_NO_BOUNDARY` is `1` |
+| `CONFORMANCE_ALLOW_NO_BOUNDARY` | `1` lets `scripts/aws-verify.sh` start without `CONFORMANCE_IAM_BOUNDARY` (no pre-flight; under the section 3 policy every user and role creation then fails with `AccessDenied`) |
 | `CONFORMANCE_WEBSITE_SUFFIX` | overrides the website endpoint suffix (default derived from the region: `s3-website-<region>.amazonaws.com` or `s3-website.<region>.amazonaws.com`) |
 | `MAX_MINUTES` | time box of `scripts/aws-verify.sh` (default `30`) |
 
@@ -162,7 +163,7 @@ A run cut by the box says `INCOMPLETE`. A second run continues with `-- --exact 
 
 An estimate, with its arithmetic:
 
-- Requests: 485 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 14,520 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.07 USD.
+- Requests: 490 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 14,700 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.07 USD.
 - Storage: the largest case writes tens of MiB for minutes: < 0.01 USD.
 - Transfer out: < 1 GiB: < 0.10 USD.
 - IAM and STS: free.
@@ -178,7 +179,7 @@ CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo run -p conformance --example a
 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo run -p conformance --example aws_sweep -- --delete
 ```
 
-It touches only names of the exact shapes `mucket-` + 20 lowercase hex digits (optionally followed by `-` and one digit 1–9: `list_buckets_prefix_and_pagination` shares one random name as the prefix of three buckets), `mucket-u-` + 12 and `mucket-r-` + 12 that are older than one hour (`--min-age`, default `1h`), so a running suite is never swept. A dry run also lists the younger ones as `young (skipped): …` and ends with `dry run: <n> resources would be deleted; <m> younger than --min-age skipped`. `scripts/aws-verify.sh` ends with a dry run with `--min-age 0s`: the run is over by then, so everything it lists leaked. Deleting goes through the harness's own `destroy_bucket`, `destroy_role` and `destroy_user` (objects, versions and uploads first; policies and access keys first).
+It touches only names of the exact shapes `mucket-` + 20 lowercase hex digits (optionally followed by `-` and one digit 1–9: `list_buckets_prefix_and_pagination` shares one random name as the prefix of three buckets), `mucket-u-` + 12 and `mucket-r-` + 12 (optionally followed by exactly 43 `x`: the 64-character role of `iam::create_role_limits`) that are older than one hour (`--min-age`, default `1h`), so a running suite is never swept. A dry run also lists the younger ones as `young (skipped): …` and ends with `dry run: <n> resources would be deleted; <m> younger than --min-age skipped`. `scripts/aws-verify.sh` ends with a dry run with `--min-age 0s`: the run is over by then, so everything it lists leaked. Deleting goes through the harness's own `destroy_bucket`, `destroy_role` and `destroy_user` (objects, versions and uploads first; policies and access keys first).
 
 The sweeper lists buckets in every region (ListBuckets is global; each bucket's region comes from `BucketRegion`, or from GetBucketLocation) and deletes each through a client of its own region, so a bucket created elsewhere (`wrong_location_constraint` on us-east-1 creates one in eu-west-1) is found as well. Users and roles are global.
 

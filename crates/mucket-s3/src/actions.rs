@@ -359,8 +359,8 @@ pub(crate) fn check_versions_max_keys(uri: &Uri) -> S3Result<()> {
 /// The S3 condition keys the request carries, each at most once. A value the operation itself
 /// would refuse (a repeated pair or header, an invalid `max-keys`) is refused here with the same
 /// error and in s3s's order, before authorization; ListObjectVersions' negative `max-keys` is
-/// refused by [`check_versions_max_keys`] once the bucket is found. `s3:max-keys` is the request's number, not the
-/// page size the handler clamps it to.
+/// refused by [`check_versions_max_keys`] once the bucket is found. `s3:max-keys` is the
+/// request's number, not the page size the handler clamps it to.
 pub(crate) fn condition_extras(
     op: &str,
     uri: &Uri,
