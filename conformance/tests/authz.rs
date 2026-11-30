@@ -2373,6 +2373,41 @@ async fn copy_of_missing_source_hides_absence() {
     );
 }
 
+// unverified: a + in x-amz-copy-source is a space for the source read's authorization too, so a grant on key "a b" covers bkt/a+b and not bkt/a%2Bb (AWS run 2 showed bkt/a+b does not read key a+b)
+#[tokio::test]
+async fn copy_source_plus_is_authorized_as_space() {
+    let t = case("copy_source_plus_is_authorized_as_space").await;
+    let src = t.fresh_bucket().await;
+    let dst = t.fresh_bucket().await;
+    put(&t, &src, "a b", b"space").await;
+    put(&t, &src, "a+b", b"plus").await;
+    let policy = [
+        allow(r#""s3:GetObject""#, &format!("arn:aws:s3:::{src}/a b")),
+        allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*")),
+    ]
+    .join(",");
+    let user = t.user_with_policy(Some(&policy)).await;
+    let s3 = t.s3_as(&user.creds);
+    let space_source = format!("{src}/a+b");
+    let spaced = settled(
+        &t,
+        || copy(&s3, &space_source, &dst, "spaced", None),
+        Result::is_ok,
+    )
+    .await;
+    let copied = get_body(&t, &dst, "spaced").await;
+    let plus = copy(&s3, &format!("{src}/a%2Bb"), &dst, "plus", None).await;
+    let plus_written = exists(&t, &dst, "plus").await;
+    t.destroy_bucket(&src).await;
+    t.destroy_bucket(&dst).await;
+    t.destroy_user(&user.name).await;
+
+    assert_eq!(spaced, Ok(()));
+    assert_eq!(copied, b"space");
+    assert!(sdk_denied(&plus), "key a+b without a grant: {plus:?}");
+    assert!(!plus_written, "a denied copy wrote the destination");
+}
+
 /// `Initiator` and `Owner` IDs of an upload `s3` creates in `bucket`, as ListParts and
 /// ListMultipartUploads report them to root.
 async fn initiator_of_upload(

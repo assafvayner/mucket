@@ -1,10 +1,13 @@
 use std::ops::Range;
+use std::time::SystemTime;
 
+use http::{HeaderMap, HeaderValue};
 use mucket_iam::ConditionKey;
 use mucket_store::{
     Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoreError,
     StoredChecksum, WriteCondition, Written,
 };
+use percent_encoding::percent_decode_str;
 use s3s::dto::{
     CopyObjectInput, CopyObjectOutput, CopyObjectResult, CopyPartResult, CopySource, ETag,
     ETagCondition, MetadataDirective, TaggingDirective, Timestamp, UploadPartCopyInput,
@@ -30,6 +33,8 @@ use crate::unsupported::{check_copy_object, check_copy_source, check_upload_part
 use crate::versions::{selector, version_header};
 
 pub(crate) const MAX_COPY_SOURCE_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+const COPY_SOURCE: &str = "x-amz-copy-source";
+const VERSION_ID_QUERY: &str = "?versionId=";
 
 /// The `x-amz-copy-source-if-*` headers of a copy.
 pub(crate) struct CopySourceConditions<'a> {
@@ -48,12 +53,14 @@ fn condition_value(condition: &ETagCondition) -> &str {
 
 impl CopySourceConditions<'_> {
     /// Evaluates the conditions against the source version that is copied, in S3's order
-    /// ([`Conditionals::evaluate`]); any failure, including a "not modified", is 412.
+    /// ([`Conditionals::evaluate`]); any failure, including a "not modified", is 412. S3 ignores
+    /// an `If-Modified-Since` date in the future.
     pub(crate) fn check(&self, version: &ObjectVersion) -> S3Result<()> {
+        let now = Timestamp::from(SystemTime::now());
         let conditionals = Conditionals {
             if_match: self.if_match.map(condition_value),
             if_none_match: self.if_none_match.map(condition_value),
-            if_modified_since: self.if_modified_since,
+            if_modified_since: self.if_modified_since.filter(|t| **t <= now),
             if_unmodified_since: self.if_unmodified_since,
         };
         match conditionals.evaluate(&version.etag, &last_modified(version)) {
@@ -75,19 +82,83 @@ pub(crate) struct CopySourceObject {
     pub explicit: bool,
 }
 
-/// The bucket, key and `versionId` of `x-amz-copy-source`, already accepted by
+/// The bucket, key and `versionId` of `x-amz-copy-source`, already accepted by s3s and by
 /// `check_copy_source`.
-pub(crate) fn copy_source_location(source: &CopySource) -> S3Result<(&str, &str, Option<&str>)> {
-    match source {
-        CopySource::Bucket {
-            bucket,
-            key,
-            version_id,
-        } => Ok((bucket, key, version_id.as_deref())),
-        CopySource::AccessPoint { .. } | CopySource::Outpost { .. } => {
-            Err(s3_error!(NotImplemented))
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SourceLocation {
+    pub bucket: String,
+    pub key: String,
+    pub version_id: Option<String>,
+}
+
+impl SourceLocation {
+    /// Reads the raw header as S3 does, which s3s's parse does not: the bucket and key are form
+    /// decoded, so `+` is a space and a key's `+` arrives as `%2B`, and a `versionId` after
+    /// another query parameter is refused.
+    pub(crate) fn of(headers: &HeaderMap, source: &CopySource) -> S3Result<Self> {
+        if let Some(header) = headers.get(COPY_SOURCE).and_then(|v| v.to_str().ok()) {
+            return parse_copy_source(header);
+        }
+        match source {
+            CopySource::Bucket {
+                bucket,
+                key,
+                version_id,
+            } => Ok(Self {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                version_id: version_id.as_deref().map(str::to_owned),
+            }),
+            CopySource::AccessPoint { .. } | CopySource::Outpost { .. } => {
+                Err(s3_error!(NotImplemented))
+            }
         }
     }
+}
+
+fn invalid_copy_source() -> S3Error {
+    s3_error!(InvalidArgument, "Invalid copy source")
+}
+
+fn parse_copy_source(header: &str) -> S3Result<SourceLocation> {
+    let (path, version_id) = match header.find(VERSION_ID_QUERY) {
+        Some(at) => {
+            let raw = &header[at + VERSION_ID_QUERY.len()..];
+            let id = percent_decode_str(raw)
+                .decode_utf8()
+                .map_err(|_| invalid_copy_source())?;
+            (&header[..at], Some(id.into_owned()))
+        }
+        None => (header, None),
+    };
+    if let Some((_, query)) = path.split_once('?')
+        && query
+            .split('&')
+            .skip(1)
+            .any(|pair| pair.starts_with("versionId="))
+    {
+        return Err(invalid_copy_source());
+    }
+    let spaced = path.replace('+', " ");
+    let decoded = percent_decode_str(&spaced)
+        .decode_utf8()
+        .map_err(|_| invalid_copy_source())?;
+    let decoded = decoded.strip_prefix('/').unwrap_or(&decoded);
+    let (bucket, key) = decoded.split_once('/').ok_or_else(invalid_copy_source)?;
+    Ok(SourceLocation {
+        bucket: bucket.to_owned(),
+        key: key.to_owned(),
+        version_id,
+    })
+}
+
+/// The 404 for a copy source whose latest version is a delete marker.
+fn source_is_delete_marker() -> S3Error {
+    let mut err = s3_error!(NoSuchKey);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-amz-delete-marker", HeaderValue::from_static("true"));
+    err.set_headers(headers);
+    err
 }
 
 /// Opens the copy source, if the caller may read it under the source bucket's policy, and
@@ -95,13 +166,17 @@ pub(crate) fn copy_source_location(source: &CopySource) -> S3Result<(&str, &str,
 pub(crate) async fn open_copy_source(
     s3: &MucketS3,
     authz: &Authz,
-    source: &CopySource,
+    source: &SourceLocation,
     expected_owner: Option<&str>,
     conds: CopySourceConditions<'_>,
 ) -> S3Result<CopySourceObject> {
-    let (bucket, key, version_id) = copy_source_location(source)?;
+    let (key, version_id) = (source.key.as_str(), source.version_id.as_deref());
     let sel = selector(&s3.store, version_id)?;
-    let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
+    let bucket = s3
+        .store
+        .get_bucket(&source.bucket)
+        .await
+        .map_err(to_s3_error)?;
     if let Some(expected_owner) = expected_owner {
         check_owner(expected_owner, &s3.account_id)?;
     }
@@ -123,7 +198,7 @@ pub(crate) async fn open_copy_source(
             let err = match e {
                 StoreError::DeleteMarker {
                     explicit: false, ..
-                } => s3_error!(NoSuchKey),
+                } => source_is_delete_marker(),
                 StoreError::DeleteMarker { explicit: true, .. } => s3_error!(
                     InvalidRequest,
                     "The source of a copy request may not specifically refer to a delete marker by version id."
@@ -182,7 +257,8 @@ fn range_offset(digits: &str) -> S3Result<u64> {
 }
 
 /// The bytes named by `x-amz-copy-source-range`: only `bytes=<first>-<last>` with
-/// `first <= last < size`.
+/// `first <= last < size`. A range starting past the source's end is `InvalidRequest`, one ending
+/// past it `InvalidArgument`.
 pub(crate) fn parse_copy_source_range(value: &str, size: u64) -> S3Result<Range<u64>> {
     let (first, last) = value
         .strip_prefix("bytes=")
@@ -191,6 +267,12 @@ pub(crate) fn parse_copy_source_range(value: &str, size: u64) -> S3Result<Range<
     let (first, last) = (range_offset(first)?, range_offset(last)?);
     if first > last {
         return Err(s3_error!(InvalidArgument, "{RANGE_FORM}"));
+    }
+    if first > size {
+        return Err(s3_error!(
+            InvalidRequest,
+            "Range specified is not valid for source object of size: {size}"
+        ));
     }
     if last >= size {
         return Err(s3_error!(
@@ -220,6 +302,7 @@ pub(crate) async fn upload_part_copy(
     let input = req.input;
     check_upload_part_copy(&input)?;
     check_copy_source(&input.copy_source)?;
+    let location = SourceLocation::of(&req.headers, &input.copy_source)?;
     let part_number = valid_part_number(input.part_number)?;
     let bucket = s3
         .store
@@ -236,7 +319,7 @@ pub(crate) async fn upload_part_copy(
     let source = open_copy_source(
         s3,
         &authz,
-        &input.copy_source,
+        &location,
         input.expected_source_bucket_owner.as_deref(),
         CopySourceConditions {
             if_match: input.copy_source_if_match.as_ref(),
@@ -313,6 +396,7 @@ pub(crate) async fn copy_object(
     check_copy_object(&input)?;
     website_redirect(input.website_redirect_location.as_deref())?;
     check_copy_source(&input.copy_source)?;
+    let location = SourceLocation::of(&req.headers, &input.copy_source)?;
     let metadata = directive(
         input
             .metadata_directive
@@ -353,7 +437,7 @@ pub(crate) async fn copy_object(
     let source = open_copy_source(
         s3,
         &authz,
-        &input.copy_source,
+        &location,
         input.expected_source_bucket_owner.as_deref(),
         CopySourceConditions {
             if_match: input.copy_source_if_match.as_ref(),
@@ -366,7 +450,6 @@ pub(crate) async fn copy_object(
     let unchanged = metadata == Directive::Copy
         && input.storage_class.is_none()
         && input.server_side_encryption.is_none()
-        && input.checksum_algorithm.is_none()
         && input.website_redirect_location.is_none();
     if unchanged
         && !source.explicit
@@ -384,7 +467,7 @@ pub(crate) async fn copy_object(
             &authz,
             &source.bucket,
             &source.version.key,
-            copy_source_location(&input.copy_source)?.2,
+            location.version_id.as_deref(),
         )
     {
         return Err(s3_error!(AccessDenied));
@@ -482,26 +565,47 @@ mod tests {
     use super::*;
     use crate::S3Settings;
 
+    fn raw_source(header: &str) -> S3Result<SourceLocation> {
+        let source = CopySource::parse(header).unwrap();
+        check_copy_source(&source)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(COPY_SOURCE, HeaderValue::try_from(header).unwrap());
+        SourceLocation::of(&headers, &source)
+    }
+
     #[test]
     fn copy_source_parsing() {
         for (header, bucket, key, version_id) in [
             ("bkt/per%25cent", "bkt", "per%cent", None),
             ("bkt/que%3Fstion", "bkt", "que?stion", None),
-            ("bkt/a+b", "bkt", "a+b", None),
+            ("bkt/a+b", "bkt", "a b", None),
+            ("bkt/a%2Bb", "bkt", "a+b", None),
+            ("bkt/sp ace+x%20y", "bkt", "sp ace x y", None),
             ("/bkt/lead", "bkt", "lead", None),
             ("bkt/k%3FversionId%3Dabc", "bkt", "k?versionId=abc", None),
             ("bkt/sp%20ace/%C3%BC", "bkt", "sp ace/ü", None),
             ("bkt/k?versionId=abc", "bkt", "k", Some("abc")),
             ("bkt/k?versionId=null", "bkt", "k", Some("null")),
+            ("bkt/a+b?versionId=v%2B1", "bkt", "a b", Some("v+1")),
+            ("bkt/k?x=1", "bkt", "k?x=1", None),
+            ("bkt/k?versionId", "bkt", "k?versionId", None),
         ] {
-            let source = CopySource::parse(header).unwrap();
-            check_copy_source(&source).unwrap();
-            assert_eq!(
-                copy_source_location(&source).unwrap(),
-                (bucket, key, version_id),
-                "{header}"
-            );
+            let want = SourceLocation {
+                bucket: bucket.to_owned(),
+                key: key.to_owned(),
+                version_id: version_id.map(str::to_owned),
+            };
+            assert_eq!(raw_source(header).unwrap(), want, "{header}");
         }
+        for header in ["bkt/k?x=1&versionId=abc", "bkt/k?x=1&y=2&versionId=abc"] {
+            let err = raw_source(header).map(|_| ()).unwrap_err();
+            assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidArgument, "{header}");
+        }
+        let source = CopySource::parse("bkt/a+b").unwrap();
+        assert_eq!(
+            SourceLocation::of(&HeaderMap::new(), &source).unwrap().key,
+            "a+b"
+        );
         for header in [
             "arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap/object/k",
             "arn:aws:s3-outposts:us-east-1:123456789012:outpost/op-01234567890123456/object/k",
@@ -542,9 +646,14 @@ mod tests {
             assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidArgument, "{form}");
             assert_eq!(err.message(), Some(RANGE_FORM), "{form}");
         }
-        for past in ["bytes=0-11", "bytes=11-12"] {
+        for (past, code) in [
+            ("bytes=0-11", s3s::S3ErrorCode::InvalidArgument),
+            ("bytes=11-12", s3s::S3ErrorCode::InvalidArgument),
+            ("bytes=12-12", s3s::S3ErrorCode::InvalidRequest),
+            ("bytes=16-20", s3s::S3ErrorCode::InvalidRequest),
+        ] {
             let err = parse_copy_source_range(past, 11).unwrap_err();
-            assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidArgument, "{past}");
+            assert_eq!(*err.code(), code, "{past}");
             assert_eq!(
                 err.message(),
                 Some("Range specified is not valid for source object of size: 11")
@@ -660,9 +769,9 @@ mod tests {
 
         let mut opened = Vec::new();
         for key in ["mp", "single"] {
-            let source = CopySource::Bucket {
-                bucket: "src".into(),
-                key: key.into(),
+            let source = SourceLocation {
+                bucket: "src".to_owned(),
+                key: key.to_owned(),
                 version_id: None,
             };
             opened.push((

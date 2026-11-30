@@ -1048,8 +1048,9 @@ verified = true
 ops = ["PutObject", "CopyObject", "GetObjectTagging"]
 verified = true
 
-# unverified: 200 for a copy to itself that only sets x-amz-storage-class or x-amz-server-side-encryption (inferred from the error message); 200 for one that only sets x-amz-checksum-algorithm; 400 InvalidRequest for one that only sets tagging directive REPLACE
+# unverified: 200 for a copy to itself that only sets x-amz-storage-class or x-amz-server-side-encryption (inferred from the error message)
 # source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py
+# source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: self-copy that only sets x-amz-checksum-algorithm)
 [copy_to_self]
 ops = ["PutObject", "CopyObject", "GetObject", "HeadObject"]
 verified = false
@@ -1060,8 +1061,9 @@ verified = false
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "CopyObject", "GetObject"]
 verified = true
 
-# unverified: a future x-amz-copy-source-if-modified-since date fails the copy with 412 (the source does not cover future dates)
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# unverified: the rows after the future x-amz-copy-source-if-modified-since
+# source: observed on AWS 2026-11-30 run 2 (200: x-amz-copy-source-if-modified-since an hour ahead)
 [copy_source_conditionals]
 ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
@@ -1078,7 +1080,8 @@ verified = true
 ops = ["PutObject", "CopyObject", "GetObject"]
 verified = true
 
-# unverified: a literal + in x-amz-copy-source stays +; the /bucket/key form is accepted; a percent-encoded ?versionId= is part of the key, not a version
+# unverified: the 404's code; bucket/a+b copies key "a b"; bucket/a%2Bb copies key a+b; the /bucket/key form is accepted; a percent-encoded ?versionId= is part of the key, not a version
+# source: observed on AWS 2026-11-30 run 2 (404: x-amz-copy-source bucket/a+b when only key a+b exists)
 [copy_source_key_encoding]
 ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
@@ -1113,13 +1116,15 @@ deviation = "storage-class-archive-readable: Mucket stores storage classes as la
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts", "CompleteMultipartUpload", "GetObject"]
 verified = true
 
-# unverified: InvalidArgument for a suffix, open-ended, multi-range or malformed x-amz-copy-source-range and for a range past the end of the source (s3-tests and RGW expect InvalidRange there)
+# unverified: the InvalidRequest message; where InvalidArgument stops (first byte 23 to 26 of a 22-byte source); the rows after it
+# source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: x-amz-copy-source-range bytes=27-31 of a 22-byte source; bytes=0-22 and bytes=22-22 were InvalidArgument)
 [upload_part_copy_bad_ranges]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-# unverified: x-amz-copy-source-if-* conditions behave the same on UploadPartCopy as documented for CopyObject; a failed one stores no part
+# unverified: x-amz-copy-source-if-* conditions after the future If-Modified-Since behave the same on UploadPartCopy as documented for CopyObject; a failed one stores no part
+# source: observed on AWS 2026-11-30 run 2 (200: x-amz-copy-source-if-modified-since an hour ahead)
 [upload_part_copy_conditionals]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
 verified = false
@@ -1392,7 +1397,8 @@ ops = ["PutObject", "PutBucketVersioning", "DeleteObject", "ListObjectVersions"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-# unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned; only a literal ?versionId= after the key selects a version, so bkt/k?x=1&versionId=V names the key k?x=1&versionId=V (404 NoSuchKey when no such key exists)
+# unverified: the 400's code (InvalidArgument assumed); x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned
+# source: observed on AWS 2026-11-30 run 2 (400: x-amz-copy-source bkt/k?x=1&versionId=V)
 [copy_specific_source_version]
 ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning"]
 verified = false
@@ -1417,6 +1423,7 @@ verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectCOPY.html
 # unverified: 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed or empty versionId
+# source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey with x-amz-delete-marker: true: copy from a key whose latest is a delete marker)
 [copy_source_delete_marker]
 ops = ["PutObject", "CopyObject", "DeleteObject", "HeadObject", "PutBucketVersioning", "ListObjectVersions"]
 verified = false
@@ -1949,6 +1956,11 @@ verified = false
 
 # unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to a copy source, decided on the source bucket
 [copy_of_missing_source_hides_absence]
+ops = ["CopyObject"]
+verified = false
+
+# unverified: a + in x-amz-copy-source is a space for the source read's authorization too, so a grant on key "a b" covers bkt/a+b and not bkt/a%2Bb (AWS run 2 showed bkt/a+b does not read key a+b)
+[copy_source_plus_is_authorized_as_space]
 ops = ["CopyObject"]
 verified = false
 

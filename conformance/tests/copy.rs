@@ -313,12 +313,12 @@ async fn tagging_directive() {
     );
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: self-copy that only sets x-amz-checksum-algorithm)
 #[tokio::test]
 async fn copy_to_self() {
     // source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py
     // unverified: the 200s for a storage class or x-amz-server-side-encryption header are
-    // inferred from the error message; a self-copy that only sets x-amz-checksum-algorithm is
-    // allowed, and one that only sets tagging directive REPLACE is rejected with 400.
+    // inferred from the error message.
     let t = case("copy_to_self").await;
     let bucket = t.fresh_bucket().await;
     t.client
@@ -374,14 +374,9 @@ async fn copy_to_self() {
     let (status, code) = failure(&tags_only);
     assert_eq!(status, Some(400), "tagging directive REPLACE only");
     assert_eq!(code.as_deref(), Some("InvalidRequest"));
-    let checksum_only = checksum_only
-        .unwrap()
-        .copy_object_result
-        .expect("CopyObjectResult");
-    assert_eq!(
-        checksum_only.checksum_sha256(),
-        Some(digest_of(aws_smithy_checksums::ChecksumAlgorithm::Sha256, BODY).as_str())
-    );
+    let (status, code) = failure(&checksum_only);
+    assert_eq!(status, Some(400), "x-amz-checksum-algorithm only");
+    assert_eq!(code.as_deref(), Some("InvalidRequest"));
     replaced.unwrap();
     assert_eq!(
         replaced_head.unwrap().metadata().unwrap(),
@@ -422,6 +417,8 @@ async fn copy_multipart_source() {
     assert_eq!(etag_of(&body), etag_of(&whole));
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200: x-amz-copy-source-if-modified-since an hour ahead)
+// unverified: the rows after it
 #[tokio::test]
 async fn copy_source_conditionals() {
     // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
@@ -460,7 +457,6 @@ async fn copy_source_conditionals() {
                 .await,
             412,
         ),
-        // unverified: a future If-Modified-Since date fails the copy.
         (
             "if-modified-since hour ahead",
             "d4",
@@ -468,7 +464,7 @@ async fn copy_source_conditionals() {
                 .copy_source_if_modified_since(hour_ahead)
                 .send()
                 .await,
-            412,
+            200,
         ),
         (
             "if-match right, if-unmodified-since hour ago",
@@ -582,21 +578,29 @@ async fn copy_awkward_source_key() {
     assert_eq!(body, BODY);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (404: x-amz-copy-source bucket/a+b when only key a+b exists)
+// unverified: the 404's code; bucket/a+b copies key "a b"; bucket/a%2Bb copies key a+b; the
+// `/bucket/key` form is accepted; a percent-encoded `?versionId=` belongs to the key rather than
+// selecting a version.
 #[tokio::test]
 async fn copy_source_key_encoding() {
-    // unverified: a literal `+` stays `+` (not a space), the `/bucket/key` form is accepted, and a
-    // percent-encoded `?versionId=` belongs to the key rather than selecting a version.
     let t = case("copy_source_key_encoding").await;
     let bucket = t.fresh_bucket().await;
     let cases = [
-        ("per%cent", format!("{bucket}/per%25cent")),
-        ("que?stion", format!("{bucket}/que%3Fstion")),
-        ("a+b", format!("{bucket}/a+b")),
-        ("lead", format!("/{bucket}/lead")),
-        ("k?versionId=abc", format!("{bucket}/k%3FversionId%3Dabc")),
+        ("per%cent", format!("{bucket}/per%25cent"), StatusCode::OK),
+        ("que?stion", format!("{bucket}/que%3Fstion"), StatusCode::OK),
+        ("a+b", format!("{bucket}/a+b"), StatusCode::NOT_FOUND),
+        ("a b", format!("{bucket}/a+b"), StatusCode::OK),
+        ("a+b", format!("{bucket}/a%2Bb"), StatusCode::OK),
+        ("lead", format!("/{bucket}/lead"), StatusCode::OK),
+        (
+            "k?versionId=abc",
+            format!("{bucket}/k%3FversionId%3Dabc"),
+            StatusCode::OK,
+        ),
     ];
     let mut results = Vec::new();
-    for (i, (key, header)) in cases.iter().enumerate() {
+    for (i, (key, header, expected)) in cases.iter().enumerate() {
         put_body(&t, &bucket, key, BODY).await;
         let dest = format!("dest{i}");
         let copy = t
@@ -610,18 +614,20 @@ async fn copy_source_key_encoding() {
             .request(Method::HEAD, &format!("/{bucket}/{dest}"))
             .send()
             .await;
-        results.push((*key, copy, head));
+        results.push((header.clone(), *expected, copy, head));
     }
     t.destroy_bucket(&bucket).await;
 
-    for (key, copy, head) in results {
-        assert_eq!(copy.status, StatusCode::OK, "{key}");
-        assert_eq!(head.status, StatusCode::OK, "{key}");
-        assert_eq!(
-            head.header("content-length"),
-            Some(BODY.len().to_string().as_str()),
-            "{key}"
-        );
+    for (header, expected, copy, head) in results {
+        assert_eq!(copy.status, expected, "{header}");
+        assert_eq!(head.status, expected, "{header}");
+        if expected == StatusCode::OK {
+            assert_eq!(
+                head.header("content-length"),
+                Some(BODY.len().to_string().as_str()),
+                "{header}"
+            );
+        }
     }
 }
 
@@ -973,6 +979,8 @@ async fn upload_part_copy_whole_and_ranges() {
     assert!(body == expected, "completed object differs from the copies");
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: x-amz-copy-source-range bytes=27-31 of a 22-byte source; bytes=0-22 and bytes=22-22 were InvalidArgument)
+// unverified: the InvalidRequest message; where InvalidArgument stops (first byte 23 to 26); the rows after it
 #[tokio::test]
 async fn upload_part_copy_bad_ranges() {
     let t = case("upload_part_copy_bad_ranges").await;
@@ -1019,10 +1027,16 @@ async fn upload_part_copy_bad_ranges() {
         .unwrap();
     t.destroy_bucket(&bucket).await;
 
+    let past_end = format!("bytes={}-{}", size + 5, size + 9);
     for (range, result) in &results {
+        let code = if **range == past_end {
+            "InvalidRequest"
+        } else {
+            "InvalidArgument"
+        };
         assert_eq!(
             failure(result),
-            (Some(400), Some("InvalidArgument".to_owned())),
+            (Some(400), Some(code.to_owned())),
             "range {range:?}"
         );
     }
@@ -1033,6 +1047,8 @@ async fn upload_part_copy_bad_ranges() {
     assert_eq!(listed.parts().len(), 1);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200: x-amz-copy-source-if-modified-since an hour ahead)
+// unverified: the rows after it and the listed parts
 #[tokio::test]
 async fn upload_part_copy_conditionals() {
     let t = case("upload_part_copy_conditionals").await;
@@ -1060,7 +1076,7 @@ async fn upload_part_copy_conditionals() {
                 .copy_source_if_modified_since(hour_ahead)
                 .send()
                 .await,
-            412,
+            200,
         ),
         (
             "if-unmodified-since past",
@@ -1097,7 +1113,7 @@ async fn upload_part_copy_conditionals() {
         assert_eq!(failure(result), (Some(*status), expected), "{what}");
     }
     let numbers: Vec<_> = listed.parts().iter().map(|p| p.part_number()).collect();
-    assert_eq!(numbers, [Some(5), Some(6)]);
+    assert_eq!(numbers, [Some(3), Some(5), Some(6)]);
 }
 
 #[tokio::test]
@@ -1444,7 +1460,8 @@ fn sorted(mut listed: Vec<Listed>) -> Vec<Listed> {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-// unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned; only a literal ?versionId= after the key selects a version, so bkt/k?x=1&versionId=V names the key k?x=1&versionId=V (404 NoSuchKey when no such key exists)
+// source: observed on AWS 2026-11-30 run 2 (400: x-amz-copy-source bkt/k?x=1&versionId=V)
+// unverified: the 400's code (InvalidArgument assumed); x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned
 #[tokio::test]
 async fn copy_specific_source_version() {
     let t = case("copy_specific_source_version").await;
@@ -1475,11 +1492,10 @@ async fn copy_specific_source_version() {
     );
     assert_eq!(latest.header("x-amz-version-id"), None);
     assert_eq!(latest_body, b"second");
-    assert_error(
-        &not_first,
-        StatusCode::NOT_FOUND,
-        "NoSuchKey",
-        "versionId not first after the key",
+    assert_eq!(
+        not_first.status,
+        StatusCode::BAD_REQUEST,
+        "versionId not first after the key"
     );
 }
 
@@ -1600,6 +1616,7 @@ async fn copy_restores_old_version_onto_same_key() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectCOPY.html
+// source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey with x-amz-delete-marker: true: copy from a key whose latest is a delete marker)
 // unverified: 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed or empty versionId
 #[tokio::test]
 async fn copy_source_delete_marker() {
@@ -1631,7 +1648,7 @@ async fn copy_source_delete_marker() {
     t.destroy_bucket(&bucket).await;
 
     assert_error(&latest, StatusCode::NOT_FOUND, "NoSuchKey", "latest");
-    assert_eq!(latest.header("x-amz-delete-marker"), None);
+    assert_eq!(latest.header("x-amz-delete-marker"), Some("true"));
     assert_error(
         &by_marker,
         StatusCode::BAD_REQUEST,
