@@ -284,41 +284,15 @@ async fn temp_key_requires_matching_token() {
         assert_code(&err, S3ErrorCode::InvalidToken, StatusCode::BAD_REQUEST);
     };
 
-    // unverified: AWS looks a temporary key presented without a token up as a long-term key.
-    assert_code(
-        &ids.caller(Some(&c), &HeaderMap::new(), &uri(""), now)
-            .await
-            .unwrap_err(),
-        S3ErrorCode::InvalidAccessKeyId,
-        StatusCode::FORBIDDEN,
-    );
-    invalid(
-        ids.caller(Some(&c), &hdr(&other.token), &uri(""), now)
-            .await
-            .unwrap_err(),
-    );
-    assert_code(
-        &ids.form_caller(&c, &hdr(&other.token), &uri(""), now)
-            .await
-            .unwrap_err(),
-        S3ErrorCode::InvalidAccessKeyId,
-        StatusCode::FORBIDDEN,
-    );
-    assert!(
-        ids.form_caller(&c, &hdr(&session.token), &uri(""), now)
-            .await
-            .is_ok()
-    );
-    invalid(
-        ids.form_caller(
-            &creds(&alice.id, &alice.secret),
-            &hdr(&session.token),
-            &uri(""),
-            now,
-        )
-        .await
-        .unwrap_err(),
-    );
+    for token in [HeaderMap::new(), hdr(&other.token)] {
+        assert_code(
+            &ids.caller(Some(&c), &token, &uri(""), now)
+                .await
+                .unwrap_err(),
+            S3ErrorCode::InvalidAccessKeyId,
+            StatusCode::FORBIDDEN,
+        );
+    }
     let query = uri(&format!("?{}", percent_encoded(&session.token)));
     assert!(query.query().unwrap().contains('%'), "{query}");
     assert!(
@@ -407,7 +381,7 @@ async fn expired_session_is_refused() {
         .caller(Some(&c), &hdr(&other.token), &uri(""), expires)
         .await
         .unwrap_err();
-    assert_code(&err, S3ErrorCode::InvalidToken, StatusCode::BAD_REQUEST);
+    assert_code(&err, S3ErrorCode::InvalidAccessKeyId, StatusCode::FORBIDDEN);
     let err = ids
         .caller(Some(&c), &HeaderMap::new(), &uri(""), expires)
         .await
@@ -470,7 +444,7 @@ async fn query_token_encoding() {
         .caller(Some(&c), &HeaderMap::new(), &literal, now)
         .await
         .unwrap_err();
-    assert_code(&err, S3ErrorCode::InvalidToken, StatusCode::BAD_REQUEST);
+    assert_code(&err, S3ErrorCode::InvalidAccessKeyId, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

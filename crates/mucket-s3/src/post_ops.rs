@@ -346,7 +346,7 @@ impl PostService {
             token.insert(SECURITY_TOKEN, field_header(SECURITY_TOKEN, value)?);
         }
         self.identities
-            .form_caller(&credentials, &token, uri, SystemTime::now())
+            .caller(Some(&credentials), &token, uri, SystemTime::now())
             .await?;
         Ok(Some(credentials))
     }

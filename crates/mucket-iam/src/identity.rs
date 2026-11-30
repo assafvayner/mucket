@@ -7,7 +7,7 @@ use http::{HeaderMap, Uri};
 use mucket_store::{Credential, CredentialOwner, Store, StoreError};
 use s3s::auth::{Credentials, S3Auth, SecretKey};
 use s3s::crypto::{Checksum as _, Sha256};
-use s3s::{S3Error, S3Result, s3_error};
+use s3s::{S3Result, s3_error};
 use subtle::ConstantTimeEq as _;
 
 use crate::credentials::token_sha256;
@@ -94,40 +94,15 @@ impl Identities {
         bool::from(access_key.as_bytes().ct_eq(self.root_access_key.as_bytes()))
     }
 
-    /// The caller behind credentials s3s has verified; `None` is an unsigned request.
+    /// The caller behind credentials s3s has verified; `None` is an unsigned request. A temporary
+    /// key presented without its own session's token is an unknown key (`403 InvalidAccessKeyId`),
+    /// on S3, presigned URLs and POST forms alike; IAM and STS answer it `InvalidClientTokenId`.
     pub async fn caller(
         &self,
         credentials: Option<&Credentials>,
         headers: &HeaderMap,
         uri: &Uri,
         now: SystemTime,
-    ) -> S3Result<Caller> {
-        self.resolve(credentials, headers, uri, now, || s3_error!(InvalidToken))
-            .await
-    }
-
-    /// [`Self::caller`] for a POST form, whose temporary key presented with another session's
-    /// token answers `403 InvalidAccessKeyId`, as an unknown key does.
-    pub async fn form_caller(
-        &self,
-        credentials: &Credentials,
-        headers: &HeaderMap,
-        uri: &Uri,
-        now: SystemTime,
-    ) -> S3Result<Caller> {
-        self.resolve(Some(credentials), headers, uri, now, || {
-            s3_error!(InvalidAccessKeyId)
-        })
-        .await
-    }
-
-    async fn resolve(
-        &self,
-        credentials: Option<&Credentials>,
-        headers: &HeaderMap,
-        uri: &Uri,
-        now: SystemTime,
-        foreign_token: fn() -> S3Error,
     ) -> S3Result<Caller> {
         let Some(credentials) = credentials else {
             return Ok(Caller::Anonymous);
@@ -152,12 +127,10 @@ impl Identities {
         match (&session, token) {
             (None, None) => {}
             (None, Some(_)) => return Err(s3_error!(InvalidToken)),
-            // unverified: AWS looks a temporary key presented without a token up as a long-term
-            // key, which does not exist.
             (Some(_), None) => return Err(s3_error!(InvalidAccessKeyId)),
             (Some(session), Some(token)) => {
                 if !bool::from(token_sha256(&token).ct_eq(&session.token_sha256)) {
-                    return Err(foreign_token());
+                    return Err(s3_error!(InvalidAccessKeyId));
                 }
                 if now >= session.expires {
                     return Err(s3_error!(ExpiredToken));

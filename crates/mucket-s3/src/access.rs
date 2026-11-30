@@ -2371,7 +2371,7 @@ mod tests {
         get(token.clone()).await.unwrap();
         assert_eq!(
             code(get(format!("{token}x")).await),
-            Some(S3ErrorCode::InvalidToken)
+            Some(S3ErrorCode::InvalidAccessKeyId)
         );
         assert_eq!(
             code(f.at("GetObject", &object, Some(&temp), "/b/k").await),

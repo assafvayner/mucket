@@ -619,7 +619,7 @@ async fn identities_survive_restart(signal: Signal) {
     let s_wrong_token = clients(addr, &s.access_key, &s.secret_key, Some(&g.token));
     assert_eq!(
         put(&s_wrong_token.s3, BUCKET, "up/x").await,
-        Err("InvalidToken".to_owned())
+        Err("InvalidAccessKeyId".to_owned())
     );
 
     assert_eq!(raw_get(addr, "/iamb/pub/a").await, (200, None));

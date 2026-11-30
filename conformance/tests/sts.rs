@@ -778,7 +778,9 @@ async fn session_policy_narrows_role() {
     );
 }
 
-// unverified: a temporary key without its token is looked up as a long-term key (403 InvalidAccessKeyId); a foreign token answers 400 InvalidToken, as does a long-term key sent with a token
+// unverified: a long-term key sent with a token answers 400 InvalidToken
+// source: observed on AWS 2026-11-30 run 3 (403 InvalidAccessKeyId: a temporary key without its token)
+// source: observed on AWS 2026-11-30 run 3 (403 InvalidAccessKeyId: a temporary key with another session's token)
 #[tokio::test]
 async fn temporary_credentials_need_their_token() {
     let t = case("temporary_credentials_need_their_token").await;
@@ -824,7 +826,7 @@ async fn temporary_credentials_need_their_token() {
     );
     assert_eq!(
         s3_code(&foreign),
-        invalid_token,
+        (StatusCode::FORBIDDEN, Some("InvalidAccessKeyId".to_owned())),
         "foreign token: {:?}",
         foreign.body
     );
@@ -925,6 +927,7 @@ async fn presigned_ok(t: &Target, c: &Creds, bucket: &str, key: &str) -> (String
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html
+// source: observed on AWS 2026-11-30 run 3 (403 InvalidAccessKeyId: a URL presigned with another session's token)
 #[tokio::test]
 async fn presigned_url_with_temporary_credentials() {
     let t = case("presigned_url_with_temporary_credentials").await;
@@ -994,7 +997,7 @@ async fn presigned_url_with_temporary_credentials() {
     );
     assert_eq!(
         s3_code(&foreign),
-        (StatusCode::BAD_REQUEST, Some("InvalidToken".to_owned())),
+        (StatusCode::FORBIDDEN, Some("InvalidAccessKeyId".to_owned())),
         "signed with another session's token: {:?}",
         foreign.body
     );
