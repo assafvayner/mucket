@@ -598,7 +598,8 @@ async fn tagging_version_id_errors() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: PutObjectTagging ?versionId=null in a never-versioned bucket)
-// unverified: GetObjectTagging and DeleteObjectTagging with versionId=null answer x-amz-version-id: null; the rows after the PUT
+// source: observed on AWS 2026-11-30 run 3 (200 without x-amz-version-id: GetObjectTagging ?versionId=null in a never-versioned bucket)
+// unverified: DeleteObjectTagging with versionId=null answers x-amz-version-id: null
 #[tokio::test]
 async fn tagging_in_unversioned_bucket_with_null() {
     let t = case("tagging_in_unversioned_bucket_with_null").await;
@@ -618,7 +619,7 @@ async fn tagging_in_unversioned_bucket_with_null() {
     assert_eq!(null.status, StatusCode::OK);
     assert_eq!(null.header("x-amz-version-id"), None);
     assert_eq!(tags, pairs(&[("b", "2")]));
-    assert_eq!(get_null, (pairs(&[("b", "2")]), Some("null".to_owned())));
+    assert_eq!(get_null, (pairs(&[("b", "2")]), None));
     assert_eq!(delete_null.status, StatusCode::NO_CONTENT);
     assert_eq!(delete_null.header("x-amz-version-id"), Some("null"));
     assert!(after_delete.is_empty());

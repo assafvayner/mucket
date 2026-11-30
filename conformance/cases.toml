@@ -594,8 +594,9 @@ verified = false
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning"]
 verified = true
 
-# unverified: GetObjectTagging and DeleteObjectTagging with versionId=null in a never-versioned bucket answer x-amz-version-id: null
+# unverified: DeleteObjectTagging with versionId=null in a never-versioned bucket answers x-amz-version-id: null
 # source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: PutObjectTagging ?versionId=null in a never-versioned bucket)
+# source: observed on AWS 2026-11-30 run 3 (200 without x-amz-version-id: GetObjectTagging ?versionId=null in a never-versioned bucket)
 [tagging_in_unversioned_bucket_with_null]
 ops = ["PutObjectTagging", "GetObjectTagging", "DeleteObjectTagging", "PutObject"]
 verified = false
@@ -1393,8 +1394,9 @@ ops = ["PutBucketVersioning", "PutBucketTagging", "PutObjectTagging", "DeleteObj
 verified = false
 deviation = "xml-body-trailer-unsupported: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption (trailing checksums on XML request bodies are not implemented); S3 behavior unverified"
 
-# unverified: no x-amz-version-id in a never-versioned bucket; x-amz-version-id: null on a Suspended PUT; HEAD ?versionId=null in a never-versioned bucket answers x-amz-version-id: null
+# unverified: the rows after HEAD ?versionId=null (the 304s; x-amz-version-id: null on a Suspended PUT)
 # source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: GET ?versionId=null in a never-versioned bucket)
+# source: observed on AWS 2026-11-30 run 3 (200 without x-amz-version-id: HEAD ?versionId=null in a never-versioned bucket)
 [put_returns_version_ids_per_state]
 ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning", "ListObjectVersions"]
 verified = false
@@ -1435,9 +1437,9 @@ verified = true
 ops = ["ListObjectVersions", "DeleteObject", "GetObject", "HeadObject"]
 verified = false
 
-# unverified: a HEAD 412 carries x-amz-version-id under the same rule as a 200
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
 # source: observed on AWS 2026-11-30 run 2 (412 PreconditionFailed without x-amz-version-id: GET ?versionId=<v1> with a failing If-Match; the 304s carried it)
+# source: observed on AWS 2026-11-30 run 3 (412 without x-amz-version-id: HEAD ?versionId=<v1> with a failing If-Match)
 [metadata_is_per_version]
 ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning"]
 verified = false

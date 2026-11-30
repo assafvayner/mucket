@@ -35,8 +35,7 @@ use crate::error::to_s3_error;
 use crate::multipart_ops::valid_part_number;
 use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, ResponseOverrides, check_renderable, header_list,
-    last_modified, not_modified, precondition_failed, resolve_range, website_redirect,
-    write_condition,
+    last_modified, not_modified, resolve_range, website_redirect, write_condition,
 };
 use crate::storage_class::stored_storage_class;
 use crate::tagging::{TagSource, parse_tagging_header, tag_set, validate_tags};
@@ -293,15 +292,13 @@ pub(crate) async fn put_object(
     Ok(S3Response::new(output))
 }
 
-/// S3 answers a GET 412 without `x-amz-version-id`, so its version id is passed apart from the
-/// one a 304 carries.
+/// A 304 carries `version_id`; S3 answers a GET or HEAD 412 without `x-amz-version-id`.
 fn check_preconditions<T>(
     req: &S3Request<T>,
     if_modified_since: Option<&Timestamp>,
     if_unmodified_since: Option<&Timestamp>,
     version: &ObjectVersion,
     version_id: Option<&str>,
-    failed_version_id: Option<&str>,
 ) -> S3Result<()> {
     let if_match = header_list(&req.headers, IF_MATCH);
     let if_none_match = header_list(&req.headers, IF_NONE_MATCH);
@@ -315,7 +312,7 @@ fn check_preconditions<T>(
     match conditionals.evaluate(&version.etag, &last_modified(version), &now) {
         Precondition::Proceed => Ok(()),
         Precondition::NotModified => Err(not_modified(version, version_id)?),
-        Precondition::Failed => Err(precondition_failed(failed_version_id)?),
+        Precondition::Failed => Err(s3_error!(PreconditionFailed)),
     }
 }
 
@@ -382,7 +379,6 @@ pub(crate) async fn get_object(
         req.input.if_unmodified_since.as_ref(),
         &version,
         version_id.as_deref(),
-        None,
     )?;
     let (range, part_checksum) = match part {
         Some(number) => (
@@ -494,14 +490,13 @@ pub(crate) async fn head_object(
             None,
         ),
     };
-    // HEAD ?versionId=null of an unversioned bucket sends null, unlike GET (unverified).
-    let version_id = version_header(bucket.versioning, &version.version_id, sel.is_explicit());
+    // HEAD ?versionId=null of an unversioned bucket omits x-amz-version-id, as GET (observed).
+    let version_id = version_header(bucket.versioning, &version.version_id, false);
     check_preconditions(
         &req,
         req.input.if_modified_since.as_ref(),
         req.input.if_unmodified_since.as_ref(),
         &version,
-        version_id.as_deref(),
         version_id.as_deref(),
     )?;
     let range = match &location {
@@ -760,8 +755,8 @@ pub(crate) async fn get_object_tagging(
         .map_err(|e| tagging_read_error(authz, &bucket, e))?;
     Ok(S3Response::new(GetObjectTaggingOutput {
         tag_set: tag_set(&version.meta.tags),
-        // ?versionId=null of an unversioned bucket sends null, unlike PUT (unverified).
-        version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
+        // ?versionId=null of an unversioned bucket omits x-amz-version-id, as PUT (observed).
+        version_id: version_header(bucket.versioning, &version.version_id, false),
     }))
 }
 
@@ -811,7 +806,7 @@ pub(crate) async fn delete_object_tagging(
         .await
         .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
     Ok(S3Response::new(DeleteObjectTaggingOutput {
-        // ?versionId=null of an unversioned bucket sends null, unlike PUT (unverified).
+        // ?versionId=null of an unversioned bucket sends null, unlike PUT and GET (unverified).
         version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
     }))
 }

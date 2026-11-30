@@ -115,7 +115,7 @@ pub(crate) async fn get_object_attributes(
 
     let mut output = GetObjectAttributesOutput {
         last_modified: Some(last_modified(&version)),
-        // ?versionId=null of an unversioned bucket sends null, unlike GET (unverified).
+        // ?versionId=null of an unversioned bucket sends null, unlike GET and HEAD (unverified).
         version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
         ..Default::default()
     };

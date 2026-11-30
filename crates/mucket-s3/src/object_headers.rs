@@ -227,19 +227,6 @@ pub(crate) fn not_modified(version: &ObjectVersion, version_id: Option<&str>) ->
     Ok(err)
 }
 
-pub(crate) fn precondition_failed(version_id: Option<&str>) -> S3Result<S3Error> {
-    let mut err = s3_error!(PreconditionFailed);
-    if let Some(version_id) = version_id {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            VERSION_ID,
-            HeaderValue::try_from(version_id).map_err(S3Error::internal_error)?,
-        );
-        err.set_headers(headers);
-    }
-    Ok(err)
-}
-
 #[derive(Default)]
 pub(crate) struct ResponseOverrides {
     pub content_type: Option<String>,

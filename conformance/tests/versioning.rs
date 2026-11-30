@@ -892,9 +892,9 @@ fn version(key: &str, version_id: &str, is_latest: bool, body: &[u8]) -> Listed 
     }
 }
 
-// unverified: no x-amz-version-id in a never-versioned bucket; x-amz-version-id: null on a Suspended PUT
 // source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: GET ?versionId=null in a never-versioned bucket)
-// unverified: HEAD ?versionId=null in a never-versioned bucket answers x-amz-version-id: null; the rows after it
+// source: observed on AWS 2026-11-30 run 3 (200 without x-amz-version-id: HEAD ?versionId=null in a never-versioned bucket)
+// unverified: the rows after it (the 304s; x-amz-version-id: null on a Suspended PUT)
 #[tokio::test]
 async fn put_returns_version_ids_per_state() {
     let t = case("put_returns_version_ids_per_state").await;
@@ -948,11 +948,7 @@ async fn put_returns_version_ids_per_state() {
         StatusCode::OK,
         "HEAD ?versionId=null"
     );
-    assert_eq!(
-        plain_head_null.header("x-amz-version-id"),
-        Some("null"),
-        "HEAD"
-    );
+    assert_eq!(plain_head_null.header("x-amz-version-id"), None, "HEAD");
     for (name, resp) in [("GET", &plain_get_304), ("HEAD", &plain_head_304)] {
         assert_eq!(
             resp.status,
@@ -1213,9 +1209,9 @@ async fn version_arguments_on_a_missing_bucket() {
     }
 }
 
-// unverified: a HEAD 412 carries x-amz-version-id under the same rule as a 200
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
 // source: observed on AWS 2026-11-30 run 2 (412 PreconditionFailed without x-amz-version-id: GET ?versionId=<v1> with a failing If-Match; the 304s carried it)
+// source: observed on AWS 2026-11-30 run 3 (412 without x-amz-version-id: HEAD ?versionId=<v1> with a failing If-Match)
 #[tokio::test]
 async fn metadata_is_per_version() {
     let t = case("metadata_is_per_version").await;
@@ -1326,11 +1322,7 @@ async fn metadata_is_per_version() {
     );
     assert_eq!(failed.header("x-amz-version-id"), None, "GET");
     assert_eq!(head_failed.status, StatusCode::PRECONDITION_FAILED);
-    assert_eq!(
-        head_failed.header("x-amz-version-id"),
-        Some(v1.as_str()),
-        "HEAD"
-    );
+    assert_eq!(head_failed.header("x-amz-version-id"), None, "HEAD");
 }
 
 async fn list_v2_pages(t: &Target, bucket: &str, max_keys: Option<i32>) -> Vec<Vec<(String, i64)>> {
