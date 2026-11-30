@@ -349,14 +349,62 @@ fn as_strings(value: &serde_json::Value) -> Vec<String> {
     }
 }
 
+/// Whether IAM action pattern `pattern` (`*` matches any run of characters) matches `action`.
+fn action_matches(pattern: &str, action: &str) -> bool {
+    let (pattern, action) = (pattern.to_ascii_lowercase(), action.to_ascii_lowercase());
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = action.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+/// The `n`th (0-based) ```json block of the runbook, parsed.
+fn runbook_json_block(runbook: &str, n: usize) -> serde_json::Value {
+    let block = runbook
+        .split("```json\n")
+        .nth(n + 1)
+        .unwrap_or_else(|| panic!("the runbook has json block {n}"));
+    let (block, _) = block.split_once("\n```").expect("the json block is closed");
+    serde_json::from_str(block).unwrap_or_else(|e| panic!("json block {n}: {e}"))
+}
+
+const BOUNDARY_SUFFIX: &str = ":policy/mucket-boundary";
+
+/// IAM writes that grant power to a principal: an Allow that covers one must require the
+/// principal's permissions boundary.
+const BOUNDED_WRITES: [&str; 7] = [
+    "iam:CreateUser",
+    "iam:CreateRole",
+    "iam:PutUserPolicy",
+    "iam:PutRolePolicy",
+    "iam:AttachUserPolicy",
+    "iam:AttachRolePolicy",
+    "iam:UpdateAssumeRolePolicy",
+];
+
+const BOUNDARY_ACTIONS: [&str; 4] = [
+    "iam:PutUserPermissionsBoundary",
+    "iam:PutRolePermissionsBoundary",
+    "iam:DeleteUserPermissionsBoundary",
+    "iam:DeleteRolePermissionsBoundary",
+];
+
 #[test]
 fn runbook_policy_is_json_and_scoped() {
     let runbook = read_repo_file("docs/aws-verification.md");
-    let (_, after) = runbook
-        .split_once("```json\n")
-        .expect("the runbook has a json block");
-    let (block, _) = after.split_once("\n```").expect("the json block is closed");
-    let policy: serde_json::Value = serde_json::from_str(block).expect("the policy is JSON");
+    let policy = runbook_json_block(&runbook, 0);
     let global: BTreeSet<&str> = [
         "s3:ListAllMyBuckets",
         "iam:ListUsers",
@@ -371,21 +419,28 @@ fn runbook_policy_is_json_and_scoped() {
         "arn:aws:iam::*:role/mucket-r-",
     ];
     let mut actions = BTreeSet::new();
+    let mut denied = BTreeSet::new();
     let statements = policy["Statement"].as_array().expect("Statement is a list");
     assert!(!statements.is_empty());
     for statement in statements {
+        let these = as_strings(&statement["Action"]);
         if statement["Effect"] == "Deny" {
+            if as_strings(&statement["Resource"]) == ["*"] {
+                denied.extend(these);
+            }
             continue;
         }
         assert_eq!(statement["Effect"], "Allow", "{statement}");
-        let these = as_strings(&statement["Action"]);
         if these
             .iter()
-            .any(|a| a == "iam:CreateUser" || a == "iam:CreateRole")
+            .any(|p| BOUNDED_WRITES.iter().any(|a| action_matches(p, a)))
         {
+            let boundary = &statement["Condition"]["StringEquals"]["iam:PermissionsBoundary"];
             assert!(
-                statement["Condition"]["StringEquals"]["iam:PermissionsBoundary"].is_string(),
-                "principal creation without a permissions boundary condition: {statement}"
+                boundary
+                    .as_str()
+                    .is_some_and(|arn| arn.ends_with(BOUNDARY_SUFFIX)),
+                "IAM write without the mucket-boundary condition: {statement}"
             );
         }
         for resource in as_strings(&statement["Resource"]) {
@@ -405,4 +460,64 @@ fn runbook_policy_is_json_and_scoped() {
     for action in spec_iam_actions() {
         assert!(actions.contains(&action), "{action} is missing");
     }
+    for action in BOUNDARY_ACTIONS {
+        assert!(
+            denied.iter().any(|p| action_matches(p, action)),
+            "{action} is not denied on *"
+        );
+    }
+}
+
+#[test]
+fn runbook_boundary_is_scoped_and_grants_no_iam() {
+    let runbook = read_repo_file("docs/aws-verification.md");
+    let boundary = runbook_json_block(&runbook, 1);
+    let global: BTreeSet<&str> = [
+        "s3:ListAllMyBuckets",
+        "sts:GetCallerIdentity",
+        "sts:GetSessionToken",
+    ]
+    .into();
+    let statements = boundary["Statement"]
+        .as_array()
+        .expect("Statement is a list");
+    assert!(!statements.is_empty());
+    for statement in statements {
+        assert_eq!(statement["Effect"], "Allow", "{statement}");
+        let these = as_strings(&statement["Action"]);
+        for action in &these {
+            assert!(
+                !action.to_ascii_lowercase().starts_with("iam:") && action != "*",
+                "the boundary grants {action}"
+            );
+        }
+        for resource in as_strings(&statement["Resource"]) {
+            for action in &these {
+                if resource == "*" {
+                    assert!(global.contains(action.as_str()), "{action} on *");
+                } else if action.starts_with("s3:") {
+                    assert!(
+                        resource.starts_with("arn:aws:s3:::mucket-"),
+                        "{action} on {resource}"
+                    );
+                } else {
+                    assert_eq!(action, "sts:AssumeRole", "{action} on {resource}");
+                    assert!(
+                        resource.starts_with("arn:aws:iam::*:role/mucket-r-"),
+                        "{action} on {resource}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn action_patterns_match_as_globs() {
+    assert!(action_matches("*", "iam:PutUserPolicy"));
+    assert!(action_matches("iam:*", "iam:CreateUser"));
+    assert!(action_matches("iam:Put*Policy", "iam:PutRolePolicy"));
+    assert!(action_matches("iam:create*", "iam:CreateRole"));
+    assert!(!action_matches("iam:Get*", "iam:PutUserPolicy"));
+    assert!(!action_matches("iam:CreateAccessKey", "iam:CreateUser"));
 }

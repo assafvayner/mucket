@@ -15,6 +15,8 @@
 #                        AWS_PROFILE (an IAM user's long-term keys, see the runbook)
 #   CONFORMANCE_SLOW     1 adds the session-expiry cases (a 15-minute sleep each); run it as a
 #                        separate invocation
+#   CONFORMANCE_IAM_BOUNDARY  ARN of the mucket-boundary policy attached to every created user
+#                        and role (docs/aws-verification.md section 3)
 #   CONFORMANCE_WEBSITE_SUFFIX  overrides the website endpoint suffix of the region
 #   MAX_MINUTES          time box of the test run (default 30); the test binaries run one at a
 #                        time in value order, so the box cuts the least valuable last
@@ -45,6 +47,16 @@ export CONFORMANCE_TARGET AWS_REGION
 cd "${ROOT}"
 account="$(aws sts get-caller-identity --query Account --output text)"
 echo "account ${account} region ${AWS_REGION}"
+
+if [[ -z "${CONFORMANCE_IAM_BOUNDARY:-}" ]]; then
+    echo "aws-verify: WARNING: CONFORMANCE_IAM_BOUNDARY is unset; under the runbook policy every user and role creation fails with AccessDenied" >&2
+else
+    for user in $(aws iam list-users --query "Users[?starts_with(UserName, 'mucket-u-')].UserName" --output text); do
+        boundary="$(aws iam get-user --user-name "${user}" --query User.PermissionsBoundary.PermissionsBoundaryArn --output text)"
+        [[ "${boundary}" == "${CONFORMANCE_IAM_BOUNDARY}" ]] \
+            || die "refusing to start: ${user} has boundary ${boundary}, not ${CONFORMANCE_IAM_BOUNDARY}; delete it first (the runner can mint keys for it)"
+    done
+fi
 
 binaries=("${ORDER[@]}")
 for file in conformance/tests/*.rs; do

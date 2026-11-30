@@ -142,8 +142,13 @@ async fn user_lifecycle() {
         );
     }
     let mut user = user.clone();
-    if t.iam_boundary.is_some() {
-        user.permissions_boundary = None;
+    if let Some(arn) = &t.iam_boundary {
+        let attached = user.permissions_boundary.take();
+        assert_eq!(
+            attached.as_ref().and_then(|b| b.permissions_boundary_arn()),
+            Some(arn.as_str()),
+            "CreateUser permissions boundary"
+        );
     }
     assert_eq!(fetched, user);
     assert_eq!(listed.iter().filter(|n| **n == name).count(), 1);

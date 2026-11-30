@@ -13,7 +13,7 @@ Use a sandbox account that holds nothing else of value. Two hard requirements; w
 
 ## 3. Permissions
 
-The complete identity policy of the IAM user that runs the suite. It reaches only resources whose names have the suite's shapes (`mucket-` buckets, `mucket-u-` users, `mucket-r-` roles), plus the account-wide listings and STS calls that cannot be scoped. It allows `iam:CreateUser` and `iam:CreateRole` only with the permissions boundary `mucket-boundary` attached, and denies removing or replacing a boundary: without that, the runner could create a user, give it an arbitrary inline policy and escalate. The runner's own name must not match `mucket-u-*` (use e.g. `mucket-verifier`), or it could rewrite its own policy:
+The complete identity policy of the IAM user that runs the suite. It reaches only resources whose names have the suite's shapes (`mucket-` buckets, `mucket-u-` users, `mucket-r-` roles), plus the account-wide listings and STS calls that cannot be scoped. It allows `iam:CreateUser`, `iam:CreateRole`, `iam:PutUserPolicy` and `iam:PutRolePolicy` only on principals whose permissions boundary is `mucket-boundary` (for the `Put*Policy` actions AWS checks `iam:PermissionsBoundary` against the target's current boundary), and denies removing or replacing a boundary: without that, the runner could create a user, or take over an unbounded `mucket-u-*`/`mucket-r-*` principal someone else made, give it an arbitrary inline policy and escalate. `iam:CreateAccessKey` has no `iam:PermissionsBoundary` condition key, so it stays unconditioned: `scripts/aws-verify.sh` refuses to start while a `mucket-u-*` user without the boundary exists, since a key for such a user carries whatever it already holds. A test role that trusts a principal outside the account gives that principal at most the boundary: access to `mucket-*` buckets (data exposure), not escalation. The runner's own name must not match `mucket-u-*` (use e.g. `mucket-verifier`), or it could rewrite its own policy:
 
 ```json
 {
@@ -38,17 +38,14 @@ The complete identity policy of the IAM user that runs the suite. It reaches onl
         "iam:GetUser",
         "iam:DeleteUser",
         "iam:ListUsers",
-        "iam:CreateAccessKey",
         "iam:DeleteAccessKey",
         "iam:ListAccessKeys",
-        "iam:PutUserPolicy",
         "iam:GetUserPolicy",
         "iam:DeleteUserPolicy",
         "iam:ListUserPolicies",
         "iam:GetRole",
         "iam:DeleteRole",
         "iam:ListRoles",
-        "iam:PutRolePolicy",
         "iam:GetRolePolicy",
         "iam:DeleteRolePolicy",
         "iam:ListRolePolicies"
@@ -56,9 +53,9 @@ The complete identity policy of the IAM user that runs the suite. It reaches onl
       "Resource": ["arn:aws:iam::*:user/mucket-u-*", "arn:aws:iam::*:role/mucket-r-*"]
     },
     {
-      "Sid": "CreateBoundedUsersAndRoles",
+      "Sid": "WriteBoundedUsersAndRoles",
       "Effect": "Allow",
-      "Action": ["iam:CreateUser", "iam:CreateRole"],
+      "Action": ["iam:CreateUser", "iam:CreateRole", "iam:PutUserPolicy", "iam:PutRolePolicy"],
       "Resource": ["arn:aws:iam::*:user/mucket-u-*", "arn:aws:iam::*:role/mucket-r-*"],
       "Condition": {
         "StringEquals": {"iam:PermissionsBoundary": "arn:aws:iam::<ACCOUNT>:policy/mucket-boundary"}
@@ -74,6 +71,12 @@ The complete identity policy of the IAM user that runs the suite. It reaches onl
         "iam:PutRolePermissionsBoundary"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "TestUserKeys",
+      "Effect": "Allow",
+      "Action": "iam:CreateAccessKey",
+      "Resource": "arn:aws:iam::*:user/mucket-u-*"
     },
     {
       "Sid": "AccountWide",
