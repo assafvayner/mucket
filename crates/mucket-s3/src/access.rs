@@ -112,6 +112,16 @@ pub(crate) struct Authz {
     account_id: Arc<str>,
     /// The request bucket's policy as parsed for the request's own decision.
     parsed: Option<ParsedPolicy>,
+    /// A ListParts its signed caller is not allowed: still made for the upload's initiator.
+    unless_initiator: Option<Refusal>,
+}
+
+/// A refusal decided by authorization and answered later, unless the handler finds an exemption.
+#[derive(Clone, Debug)]
+struct Refusal {
+    action: &'static str,
+    resource: String,
+    outcome: Outcome,
 }
 
 /// A parsed bucket policy and the stored text it came from; reused only for that bucket while
@@ -230,6 +240,7 @@ impl Access {
             secure_transport: peer.secure,
             account_id: Arc::from(self.identities.account_id()),
             parsed: None,
+            unless_initiator: None,
         };
         let tagging = has_tagging(headers) && (rule.op != "CopyObject" || replaces_tags(headers));
         let actions = request_actions(rule, has_version_id(uri), tagging);
@@ -265,7 +276,13 @@ impl Access {
                 };
                 let outcome =
                     authorize_outcome(&authz.caller, policy.as_deref(), restrict_public, &access);
-                if outcome != Outcome::Allow {
+                if op == "ListParts" && !anonymous && matches!(outcome, Outcome::ImplicitDeny(_)) {
+                    authz.unless_initiator = Some(Refusal {
+                        action,
+                        resource: resource.clone(),
+                        outcome,
+                    });
+                } else if outcome != Outcome::Allow {
                     return Err(authz.denial(action, &resource, outcome));
                 }
             }
@@ -529,6 +546,14 @@ impl Authz {
         }
     }
 
+    /// The denial of a request authorization allows only for an upload's initiator (ListParts
+    /// without s3:ListMultipartUploadParts), which the handler answers unless the caller is it.
+    pub(crate) fn unless_initiator(&self) -> Option<S3Error> {
+        self.unless_initiator
+            .as_ref()
+            .map(|r| self.denial(r.action, &r.resource, r.outcome))
+    }
+
     /// A missing key or version is reported only to a caller allowed to list the bucket.
     pub(crate) fn hide_missing_key(&self, bucket: &Bucket, err: S3Error) -> S3Error {
         if matches!(
@@ -553,6 +578,7 @@ impl Authz {
             secure_transport: peer.secure,
             account_id,
             parsed: None,
+            unless_initiator: None,
         }
     }
 
@@ -564,6 +590,7 @@ impl Authz {
             secure_transport: false,
             account_id: Arc::from("123456789012"),
             parsed: None,
+            unless_initiator: None,
         }
     }
 }
@@ -1243,6 +1270,60 @@ mod tests {
             f.at("GetBucketPolicy", &path("b", None), None, "/b?policy")
                 .await
         ));
+    }
+
+    #[tokio::test]
+    async fn list_parts_without_its_action_is_left_to_the_initiator_check() {
+        let f = fixture().await;
+        let uri = "/b/k?uploadId=u";
+        let object = path("b", Some("k"));
+        let mut ext = peer([10, 0, 0, 9], false);
+        f.run(
+            "ListParts",
+            &object,
+            Some(&f.alice),
+            uri,
+            &empty_body(),
+            &mut ext,
+        )
+        .await
+        .unwrap();
+        let pending = ext.get::<Authz>().unwrap().unless_initiator().unwrap();
+        assert_eq!(pending.code(), &S3ErrorCode::AccessDenied);
+        assert!(
+            pending
+                .message()
+                .is_some_and(|m| m.contains("s3:ListMultipartUploadParts")),
+            "{pending:?}"
+        );
+        assert!(denied(f.at("ListParts", &object, None, uri).await));
+        f.set_policy(&policy(&[statement(
+            "Deny",
+            &format!(r#"{{"AWS":"arn:aws:iam::{ACCOUNT}:user/alice"}}"#),
+            r#""s3:ListMultipartUploadParts""#,
+            r#""arn:aws:s3:::b/*""#,
+            "",
+        )]))
+        .await;
+        assert!(denied(
+            f.at("ListParts", &object, Some(&f.alice), uri).await
+        ));
+        let bucket = f.store.get_bucket("b").await.unwrap();
+        f.store.set_bucket_policy(&bucket, None).await.unwrap();
+        f.alice_policy(&identity(r#""s3:ListMultipartUploadParts""#, r#""*""#, ""))
+            .await;
+        let mut ext = peer([10, 0, 0, 9], false);
+        f.run(
+            "ListParts",
+            &object,
+            Some(&f.alice),
+            uri,
+            &empty_body(),
+            &mut ext,
+        )
+        .await
+        .unwrap();
+        assert!(ext.get::<Authz>().unwrap().unless_initiator().is_none());
     }
 
     #[tokio::test]
@@ -1940,6 +2021,7 @@ mod tests {
             secure_transport: false,
             account_id: Arc::from(ACCOUNT),
             parsed: None,
+            unless_initiator: None,
         };
         let hidden = |a: &Authz, bucket: &Bucket| {
             a.hide_missing_key(bucket, s3_error!(NoSuchKey))
@@ -2492,6 +2574,7 @@ mod tests {
                 secure_transport: false,
                 account_id: Arc::from(ACCOUNT),
                 parsed: None,
+                unless_initiator: None,
             };
             for (action, key) in [
                 ("s3:GetObject", Some("k")),

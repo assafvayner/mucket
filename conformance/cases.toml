@@ -1972,7 +1972,9 @@ verified = true
 ops = ["PutObject", "CreateMultipartUpload", "GetObject"]
 verified = true
 
+# unverified: ListParts without the grant of another caller's upload, or of a missing one, is 403 AccessDenied
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+# source: observed on AWS 2026-11-30 run 3 (200: ListParts by the upload's initiator without s3:ListMultipartUploadParts)
 [bucket_level_actions_for_user]
 ops = ["ListBuckets", "GetBucketLocation", "GetBucketVersioning", "PutBucketVersioning", "GetBucketTagging", "PutBucketTagging", "DeleteBucketTagging", "ListMultipartUploads", "ListParts", "AbortMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetBucketPolicy", "GetPublicAccessBlock"]
 verified = false

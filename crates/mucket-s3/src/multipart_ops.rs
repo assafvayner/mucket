@@ -267,15 +267,26 @@ pub(crate) async fn list_parts(
     s3: &MucketS3,
     req: S3Request<ListPartsInput>,
 ) -> S3Result<S3Response<ListPartsOutput>> {
+    let authz = authz(&req)?.clone();
     let input = req.input;
-    check_list_parts(&input)?;
-    let max_parts = non_negative(input.max_parts, MAX_PARTS, "max-parts")?.min(MAX_PARTS);
-    let marker = non_negative(input.part_number_marker, 0, "part-number-marker")?;
     let bucket = s3
         .store
         .get_bucket(&input.bucket)
         .await
         .map_err(to_s3_error)?;
+    if let Some(denial) = authz.unless_initiator() {
+        let initiator = s3
+            .store
+            .list_parts(&bucket, &input.key, &input.upload_id, 0, 0)
+            .await
+            .map(|(upload, ..)| upload.initiator);
+        if initiator.ok() != Some(initiator_tag(authz.caller())) {
+            return Err(denial);
+        }
+    }
+    check_list_parts(&input)?;
+    let max_parts = non_negative(input.max_parts, MAX_PARTS, "max-parts")?.min(MAX_PARTS);
+    let marker = non_negative(input.part_number_marker, 0, "part-number-marker")?;
     let (upload, parts, truncated) = s3
         .store
         .list_parts(

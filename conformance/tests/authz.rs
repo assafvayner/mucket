@@ -1020,6 +1020,9 @@ fn sdk_denied(o: &Outcome) -> bool {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html (the initiator may list the parts of its upload)
+// source: observed on AWS 2026-11-30 run 3 (200: ListParts by the upload's initiator without s3:ListMultipartUploadParts)
+// unverified: ListParts without the grant of another caller's upload, or of a missing one, is 403 AccessDenied
 #[tokio::test]
 async fn bucket_level_actions_for_user() {
     use aws_sdk_s3::Client;
@@ -1226,7 +1229,14 @@ async fn bucket_level_actions_for_user() {
 
     let open_id = t.settle(|| create(b, name, "open")).await;
     let open = open_id.as_deref().unwrap_or_default();
-    before.push(("ListParts", list_parts(b, name, open).await));
+    let foreign_id = create(&t.client, name, "open").await;
+    let foreign = foreign_id.as_deref().unwrap_or_default();
+    before.push(("ListParts", list_parts(b, name, foreign).await));
+    before.push((
+        "ListParts of a missing upload",
+        list_parts(b, name, "missing").await,
+    ));
+    let by_initiator = list_parts(b, name, open).await;
     after.push(("ListParts", t.settle(|| list_parts(a, name, open)).await));
     before.push(("AbortMultipartUpload", abort(a, name, open).await));
     after.push((
@@ -1257,6 +1267,11 @@ async fn bucket_level_actions_for_user() {
         assert!(outcome.is_ok(), "{what} with its grant: {outcome:?}");
     }
     open_id.expect("second CreateMultipartUpload");
+    foreign_id.expect("CreateMultipartUpload by another caller");
+    assert!(
+        by_initiator.is_ok(),
+        "ListParts by the upload's initiator without the grant: {by_initiator:?}"
+    );
     no_policy.expect("GetBucketPolicy answering NoSuchBucketPolicy");
     assert_eq!(
         versioning.expect("root GetBucketVersioning").status(),
