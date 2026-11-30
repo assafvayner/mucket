@@ -237,6 +237,7 @@ pub(crate) async fn get_bucket_tagging(
     }))
 }
 
+/// An empty TagSet succeeds and leaves the bucket without tags.
 pub(crate) async fn put_bucket_tagging(
     s3: &MucketS3,
     req: S3Request<PutBucketTaggingInput>,
@@ -248,12 +249,9 @@ pub(crate) async fn put_bucket_tagging(
         .map_err(to_s3_error)?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
     let pairs = pairs(req.input.tagging.tag_set)?;
-    if pairs.is_empty() {
-        return Err(s3_error!(MalformedXML));
-    }
     let tags = validate_tags(pairs, TagSource::BucketBody)?;
     s3.store
-        .set_bucket_tags(&bucket, Some(tags))
+        .set_bucket_tags(&bucket, (!tags.is_empty()).then_some(tags))
         .await
         .map_err(to_s3_error)?;
     let mut resp = S3Response::new(PutBucketTaggingOutput::default());

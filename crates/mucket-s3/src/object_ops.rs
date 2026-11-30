@@ -7,7 +7,7 @@ use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
 use mucket_iam::{Caller, ConditionKey, Decision, Outcome};
 use mucket_store::{
-    Bucket, ChecksumKind, Deletion, ObjectVersion, PendingBlob, Store, StoredChecksum,
+    Bucket, ChecksumKind, Deletion, ObjectVersion, PendingBlob, Store, StoreError, StoredChecksum,
     VersionSelector, Written,
 };
 use s3s::dto::{
@@ -516,6 +516,16 @@ pub(crate) async fn head_object(
             req.input.checksum_mode.as_ref(),
         )?;
     }
+    if !version.meta.tags.is_empty()
+        && !may_read_tags(
+            &authz,
+            &bucket,
+            &req.input.key,
+            req.input.version_id.as_deref(),
+        )
+    {
+        headers = headers.without_tag_count();
+    }
     let headers = headers.with_version_id(version_id);
     Ok(S3Response::new(headers.into_head_output()))
 }
@@ -698,6 +708,23 @@ fn authorize_entries(
         .collect())
 }
 
+/// S3 answers GetObjectTagging on a key whose latest version is a delete marker with 405, as if
+/// the marker's version id had been named.
+fn latest_marker_is_405(e: StoreError) -> StoreError {
+    match e {
+        StoreError::DeleteMarker {
+            version_id,
+            last_modified,
+            ..
+        } => StoreError::DeleteMarker {
+            version_id,
+            last_modified,
+            explicit: true,
+        },
+        e => e,
+    }
+}
+
 pub(crate) async fn get_object_tagging(
     s3: &MucketS3,
     req: S3Request<GetObjectTaggingInput>,
@@ -714,7 +741,7 @@ pub(crate) async fn get_object_tagging(
         .store
         .head_object(&bucket, &req.input.key, &sel)
         .await
-        .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
+        .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(latest_marker_is_405(e))))?;
     Ok(S3Response::new(GetObjectTaggingOutput {
         tag_set: tag_set(&version.meta.tags),
         version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),

@@ -421,6 +421,52 @@ async fn tagging_count_needs_tag_read() {
     assert_eq!(with.header("x-amz-tagging-count"), Some("1"));
 }
 
+// unverified: HeadObject, like GetObject, omits x-amz-tagging-count when the caller may not s3:GetObjectTagging (AWS run 2 showed HeadObject carries the count for the bucket owner)
+#[tokio::test]
+async fn head_tagging_count_needs_tag_read() {
+    let t = case("head_tagging_count_needs_tag_read").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    t.client
+        .put_object()
+        .bucket(&bucket)
+        .key("k")
+        .tagging("a=1")
+        .body(b"tagged".to_vec().into())
+        .send()
+        .await
+        .unwrap();
+    let object = format!("arn:aws:s3:::{bucket}/k");
+    let path = format!("/{bucket}/k");
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement("Allow", r#""s3:GetObject""#, &object, "")]),
+    )
+    .await;
+    let without = unsigned(&t, Method::HEAD, &path).await;
+    let root = t.raw().request(Method::HEAD, &path).send().await;
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement(
+            "Allow",
+            r#"["s3:GetObject","s3:GetObjectTagging"]"#,
+            &object,
+            "",
+        )]),
+    )
+    .await;
+    let with = unsigned(&t, Method::HEAD, &path).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_status(&without, StatusCode::OK, "anonymous without tag read");
+    assert_eq!(without.header("x-amz-tagging-count"), None);
+    assert_eq!(root.header("x-amz-tagging-count"), Some("1"));
+    assert_status(&with, StatusCode::OK, "anonymous with tag read");
+    assert_eq!(with.header("x-amz-tagging-count"), Some("1"));
+}
+
 const CHUNKED_BODY: &[u8] = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
 
 async fn unsigned_chunked_put(t: &Target, path: &str, trailer: bool) -> RawResponse {

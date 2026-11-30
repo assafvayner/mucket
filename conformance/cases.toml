@@ -497,6 +497,8 @@ ops = ["PutObject", "GetObject"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html
+# unverified: the rows after the HeadObject tag count
+# source: observed on AWS 2026-11-30 run 2 (200 with x-amz-tagging-count: 2 on HeadObject)
 [put_get_delete_object_tagging]
 ops = ["PutObjectTagging", "GetObjectTagging", "DeleteObjectTagging", "GetObject", "HeadObject"]
 verified = false
@@ -507,6 +509,8 @@ ops = ["PutObject", "GetObjectTagging"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html
+# unverified: the BadRequest message; the rows after eleven tags
+# source: observed on AWS 2026-11-30 run 2 (400 BadRequest: PutObjectTagging with eleven tags)
 [object_tag_limits]
 ops = ["PutObjectTagging"]
 verified = false
@@ -521,7 +525,8 @@ verified = true
 ops = ["PutObjectTagging"]
 verified = true
 
-# unverified: behaviour for an empty TagSet is assumed
+# unverified: GetBucketTagging after the empty PUT is 404 NoSuchTagSet; the rows after it
+# source: observed on AWS 2026-11-30 run 2 (204: PutBucketTagging with an empty TagSet)
 [put_get_delete_bucket_tagging]
 ops = ["PutBucketTagging", "GetBucketTagging", "DeleteBucketTagging"]
 verified = false
@@ -543,11 +548,14 @@ verified = false
 deviation = "tagging-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-request-payer on object tagging operations; AWS applies it"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html
+# unverified: the rows after the HeadObject tag count
+# source: observed on AWS 2026-11-30 run 2 (200 with x-amz-tagging-count: 1 on HeadObject ?versionId=<v1>)
 [tagging_addresses_a_version]
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning", "GetObject", "ListObjectVersions"]
 verified = false
 
-# unverified: 404 NoSuchKey without versionId, 405 MethodNotAllowed with a marker's versionId
+# unverified: that 405's code and headers; 404 NoSuchKey for PutObjectTagging and DeleteObjectTagging without versionId; 405 MethodNotAllowed with a marker's versionId
+# source: observed on AWS 2026-11-30 run 2 (405: GetObjectTagging without versionId when the latest is a delete marker)
 [tagging_on_delete_marker]
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning", "DeleteObject"]
 verified = false
@@ -1627,6 +1635,11 @@ verified = true
 [tagging_count_needs_tag_read]
 ops = ["GetObject", "PutBucketPolicy", "PutObject"]
 verified = true
+
+# unverified: HeadObject, like GetObject, omits x-amz-tagging-count when the caller may not s3:GetObjectTagging (AWS run 2 showed HeadObject carries the count for the bucket owner)
+[head_tagging_count_needs_tag_read]
+ops = ["HeadObject", "PutBucketPolicy", "PutObject"]
+verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
 # verified: aws 2026-11-30 run2

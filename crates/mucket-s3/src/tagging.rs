@@ -68,8 +68,9 @@ pub(crate) fn validate_tags(
     };
     if pairs.len() > limit {
         return Err(match source {
-            TagSource::ObjectBody => invalid_tag("Object tags cannot be greater than 10"),
-            TagSource::ObjectHeader => bad_request("Object tags cannot be greater than 10"),
+            TagSource::ObjectBody | TagSource::ObjectHeader => {
+                bad_request("Object tags cannot be greater than 10")
+            }
             TagSource::BucketBody => bad_request("Bucket tag count cannot be greater than 50"),
         });
     }
@@ -164,7 +165,7 @@ mod tests {
         assert!(validate_tags(pairs_of(10), TagSource::ObjectBody).is_ok());
         assert_eq!(
             code(validate_tags(pairs_of(11), TagSource::ObjectBody)),
-            "InvalidTag"
+            "BadRequest"
         );
         assert_eq!(
             code(validate_tags(pairs_of(11), TagSource::ObjectHeader)),

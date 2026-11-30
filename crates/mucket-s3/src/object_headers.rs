@@ -471,6 +471,7 @@ impl ObjectHeaders {
             metadata: self.metadata,
             server_side_encryption: Some(Self::sse_s3()),
             storage_class: self.storage_class.map(StorageClass::from),
+            tag_count: i32::try_from(self.tag_count).ok().filter(|n| *n > 0),
             parts_count: self.parts_count,
             version_id: self.version_id,
             website_redirect_location: self.website_redirect_location,

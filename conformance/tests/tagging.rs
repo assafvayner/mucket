@@ -64,6 +64,8 @@ fn pairs(tags: &[(&str, &str)]) -> BTreeSet<(String, String)> {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html
+// source: observed on AWS 2026-11-30 run 2 (200 with x-amz-tagging-count: 2 on HeadObject)
+// unverified: the rows after it
 #[tokio::test]
 async fn put_get_delete_object_tagging() {
     let t = case("put_get_delete_object_tagging").await;
@@ -99,7 +101,7 @@ async fn put_get_delete_object_tagging() {
 
     assert_eq!(tags, pairs(&[("a", "1"), ("b", "2")]));
     assert_eq!(get.header("x-amz-tagging-count"), Some("2"));
-    assert_eq!(head.header("x-amz-tagging-count"), None);
+    assert_eq!(head.header("x-amz-tagging-count"), Some("2"));
     for after in [&get, &head] {
         assert_eq!(after.header("etag"), head_before.header("etag"));
         assert_eq!(
@@ -163,6 +165,8 @@ async fn tagging_header_on_put() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html
+// source: observed on AWS 2026-11-30 run 2 (400 BadRequest: PutObjectTagging with eleven tags)
+// unverified: the BadRequest message; the rows after it
 #[tokio::test]
 async fn object_tag_limits() {
     let t = case("object_tag_limits").await;
@@ -191,8 +195,13 @@ async fn object_tag_limits() {
     t.destroy_bucket(&bucket).await;
 
     for (name, resp) in rejected {
+        let code = if name == "eleven tags" {
+            "BadRequest"
+        } else {
+            "InvalidTag"
+        };
         assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{name}");
-        assert_eq!(resp.error_code().as_deref(), Some("InvalidTag"), "{name}");
+        assert_eq!(resp.error_code().as_deref(), Some(code), "{name}");
     }
     assert_eq!(at_limit.status, StatusCode::OK);
     assert_eq!(ten_tags.status, StatusCode::OK);
@@ -234,6 +243,8 @@ async fn object_tagging_bad_content_md5() {
     assert!(tags.is_empty());
 }
 
+// source: observed on AWS 2026-11-30 run 2 (204: PutBucketTagging with an empty TagSet)
+// unverified: GetBucketTagging after the empty PUT is 404 NoSuchTagSet; the rows after it
 #[tokio::test]
 async fn put_get_delete_bucket_tagging() {
     let t = case("put_get_delete_bucket_tagging").await;
@@ -269,6 +280,7 @@ async fn put_get_delete_bucket_tagging() {
     let fifty_one = numbered(51);
     let too_many = put_tagging(&t, &path, &borrowed(&fifty_one)).await;
     let empty = put_tagging(&t, &path, &[]).await;
+    let after_empty = t.raw().request(Method::GET, &path).send().await;
     let delete = t.raw().request(Method::DELETE, &path).send().await;
     let after = t.raw().request(Method::GET, &path).send().await;
     t.destroy_bucket(&bucket).await;
@@ -279,8 +291,9 @@ async fn put_get_delete_bucket_tagging() {
     assert_eq!(tags, pairs(&[("a", "1"), ("b", "2")]));
     assert_eq!(too_many.status, StatusCode::BAD_REQUEST);
     assert_eq!(too_many.error_code().as_deref(), Some("BadRequest"));
-    assert_eq!(empty.status, StatusCode::BAD_REQUEST);
-    assert_eq!(empty.error_code().as_deref(), Some("MalformedXML"));
+    assert_eq!(empty.status, StatusCode::NO_CONTENT);
+    assert_eq!(after_empty.status, StatusCode::NOT_FOUND);
+    assert_eq!(after_empty.error_code().as_deref(), Some("NoSuchTagSet"));
     assert_eq!(delete.status, StatusCode::NO_CONTENT);
     assert_eq!(after.status, StatusCode::NOT_FOUND);
     assert_eq!(after.error_code().as_deref(), Some("NoSuchTagSet"));
@@ -429,6 +442,8 @@ fn sorted(listed: &[Listed]) -> Vec<Listed> {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html
+// source: observed on AWS 2026-11-30 run 2 (200 with x-amz-tagging-count: 1 on HeadObject ?versionId=<v1>)
+// unverified: the rows after it
 #[tokio::test]
 async fn tagging_addresses_a_version() {
     let t = case("tagging_addresses_a_version").await;
@@ -463,8 +478,8 @@ async fn tagging_addresses_a_version() {
     assert_eq!(head_after.status, StatusCode::OK);
     assert_eq!(
         head_after.header("x-amz-tagging-count"),
-        None,
-        "HeadObject has no tag count"
+        Some("1"),
+        "HeadObject has the tag count"
     );
     assert!(head_before.header("last-modified").is_some());
     assert_eq!(
@@ -488,7 +503,8 @@ async fn tagging_addresses_a_version() {
     assert_eq!(after, sorted(&before));
 }
 
-// unverified: 404 NoSuchKey without versionId, 405 MethodNotAllowed with a marker's versionId
+// source: observed on AWS 2026-11-30 run 2 (405: GetObjectTagging without versionId when the latest is a delete marker)
+// unverified: that 405's code and headers; 404 NoSuchKey for PutObjectTagging and DeleteObjectTagging without versionId; 405 MethodNotAllowed with a marker's versionId
 #[tokio::test]
 async fn tagging_on_delete_marker() {
     let t = case("tagging_on_delete_marker").await;
@@ -514,12 +530,13 @@ async fn tagging_on_delete_marker() {
 
     assert!(!marker.is_empty());
     for (method, latest, by_id) in results {
-        assert_eq!(latest.status, StatusCode::NOT_FOUND, "{method}");
-        assert_eq!(
-            latest.error_code().as_deref(),
-            Some("NoSuchKey"),
-            "{method}"
-        );
+        let (status, code) = if method == Method::GET {
+            (StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed")
+        } else {
+            (StatusCode::NOT_FOUND, "NoSuchKey")
+        };
+        assert_eq!(latest.status, status, "{method}");
+        assert_eq!(latest.error_code().as_deref(), Some(code), "{method}");
         assert_eq!(
             latest.header("x-amz-delete-marker"),
             Some("true"),
