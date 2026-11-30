@@ -51,13 +51,19 @@ echo "account ${account} region ${AWS_REGION}"
 if [[ -z "${CONFORMANCE_IAM_BOUNDARY:-}" ]]; then
     echo "aws-verify: WARNING: CONFORMANCE_IAM_BOUNDARY is unset; under the runbook policy every user and role creation fails with AccessDenied" >&2
 else
-    for user in $(aws iam list-users --query "Users[?starts_with(UserName, 'mucket-u-')].UserName" --output text); do
-        boundary="$(aws iam get-user --user-name "${user}" --query User.PermissionsBoundary.PermissionsBoundaryArn --output text)"
+    users="$(aws iam list-users --query "Users[?starts_with(UserName, 'mucket-u-')].UserName" --output text)" \
+        || die "pre-flight: cannot list users"
+    for user in ${users}; do
+        boundary="$(aws iam get-user --user-name "${user}" --query User.PermissionsBoundary.PermissionsBoundaryArn --output text)" \
+            || die "pre-flight: cannot read user ${user}"
         [[ "${boundary}" == "${CONFORMANCE_IAM_BOUNDARY}" ]] \
             || die "refusing to start: ${user} has boundary ${boundary}, not ${CONFORMANCE_IAM_BOUNDARY}; delete it first (the runner can mint keys for it)"
     done
-    for role in $(aws iam list-roles --query "Roles[?starts_with(RoleName, 'mucket-r-')].RoleName" --output text); do
-        boundary="$(aws iam get-role --role-name "${role}" --query Role.PermissionsBoundary.PermissionsBoundaryArn --output text)"
+    roles="$(aws iam list-roles --query "Roles[?starts_with(RoleName, 'mucket-r-')].RoleName" --output text)" \
+        || die "pre-flight: cannot list roles"
+    for role in ${roles}; do
+        boundary="$(aws iam get-role --role-name "${role}" --query Role.PermissionsBoundary.PermissionsBoundaryArn --output text)" \
+            || die "pre-flight: cannot read role ${role}"
         [[ "${boundary}" == "${CONFORMANCE_IAM_BOUNDARY}" ]] \
             || die "refusing to start: ${role} has boundary ${boundary}, not ${CONFORMANCE_IAM_BOUNDARY}; delete it first (the runner can assume it)"
     done
