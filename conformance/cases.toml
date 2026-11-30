@@ -2675,8 +2675,9 @@ verified = true
 ops = ["PutBucketWebsite", "HeadObject"]
 verified = true
 
-# unverified: HEAD on the website endpoint answers the status and headers GET does (error pages and redirects included), with an empty body
+# unverified: HEAD of a redirect (/docs) answers the status and headers GET does, with an empty body
 # source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: website GET /missing with only public s3:GetObject)
+# source: observed on AWS 2026-11-30 run 3 (404: website HEAD /missing with x-amz-error-code/-message/-detail-key and no Content-Type or Content-Length; GET /missing with Content-Type and Content-Length and no x-amz-error-*)
 [website_head_matches_get]
 ops = ["PutBucketWebsite"]
 verified = false

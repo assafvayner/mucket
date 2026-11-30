@@ -575,8 +575,9 @@ async fn website_methods() {
     assert!(still_there.is_ok(), "{still_there:?}");
 }
 
-// unverified: HEAD on the website endpoint answers the status and headers GET does (error pages and redirects included), with an empty body
 // source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: website GET /missing with only public s3:GetObject)
+// source: observed on AWS 2026-11-30 run 3 (404: website HEAD /missing with x-amz-error-code/-message/-detail-key and no Content-Type or Content-Length; GET /missing with Content-Type and Content-Length and no x-amz-error-*)
+// unverified: HEAD of a redirect (/docs) answers the status and headers GET does; AWS's transfer-encoding: chunked on the bodyless HEAD 404 is not asserted
 #[tokio::test]
 async fn website_head_matches_get() {
     let t = case("website_head_matches_get").await;
@@ -614,13 +615,37 @@ async fn website_head_matches_get() {
     assert_page(missing, StatusCode::NOT_FOUND, "NoSuchKey", "GET /missing");
     assert_eq!(docs.status, StatusCode::FOUND, "{}", body(docs));
     assert_eq!(docs.header("location"), Some("/docs/"));
-    for (path, get, head) in &pairs {
-        assert_eq!(head.status, get.status, "{path}");
-        assert_eq!(comparable(head), comparable(get), "{path}");
-        assert!(head.body.is_empty(), "{path}");
-    }
+    let error_headers = |resp: &RawResponse| -> Vec<(String, String)> {
+        comparable(resp)
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("x-amz-error-"))
+            .collect()
+    };
     assert!(!missing.body.is_empty());
+    assert_eq!(
+        missing.header("content-length"),
+        Some(missing.body.len().to_string().as_str())
+    );
+    assert_eq!(error_headers(missing), [], "GET /missing");
     assert_eq!(missing_head.status, StatusCode::NOT_FOUND);
+    assert!(missing_head.body.is_empty());
+    assert_eq!(missing_head.header("content-type"), None, "HEAD /missing");
+    assert_eq!(missing_head.header("content-length"), None, "HEAD /missing");
+    assert_eq!(
+        error_headers(missing_head),
+        [
+            ("x-amz-error-code".to_owned(), "NoSuchKey".to_owned()),
+            ("x-amz-error-detail-key".to_owned(), "missing".to_owned()),
+            (
+                "x-amz-error-message".to_owned(),
+                "The specified key does not exist.".to_owned()
+            ),
+        ],
+        "HEAD /missing"
+    );
+    assert_eq!(docs_head.status, docs.status, "/docs");
+    assert_eq!(comparable(docs_head), comparable(docs), "/docs");
+    assert!(docs_head.body.is_empty(), "/docs");
     assert_eq!(docs_head.header("location"), Some("/docs/"));
 }
 

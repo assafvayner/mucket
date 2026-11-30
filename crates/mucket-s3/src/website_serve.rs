@@ -509,19 +509,22 @@ fn error_headers(headers: &mut HeaderMap, err: &PageError) {
     }
 }
 
+/// S3 answers a HEAD error with `x-amz-error-*` headers and no Content-Type or Content-Length,
+/// and a GET error with the HTML page and no `x-amz-error-*` headers.
 fn page_response(err: &PageError, req: &WebsiteRequest, head: bool) -> Response {
+    if head {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = err.status;
+        error_headers(resp.headers_mut(), err);
+        return resp;
+    }
     let page = error_page(err, &req.request_id, &req.host_id);
     let len = page.len();
-    let mut resp = Response::new(if head {
-        Body::empty()
-    } else {
-        Body::from(page)
-    });
+    let mut resp = Response::new(Body::from(page));
     *resp.status_mut() = err.status;
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(HTML));
     headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
-    error_headers(headers, err);
     resp
 }
 
@@ -831,8 +834,19 @@ mod tests {
         assert_eq!(answer.status, err.status, "{}", answer.text());
         assert_eq!(answer.text(), page(err));
         assert_eq!(answer.header("content-type"), "text/html; charset=utf-8");
-        assert_eq!(answer.header("x-amz-error-code"), err.code);
-        assert_eq!(answer.header("x-amz-error-message"), err.message);
+        for name in [ERROR_CODE, ERROR_MESSAGE, ERROR_DETAIL_KEY] {
+            assert!(answer.headers.get(name).is_none(), "{name}");
+        }
+    }
+
+    fn assert_head_page(answer: &Answer, err: &PageError) {
+        assert_eq!(answer.status, err.status);
+        assert!(answer.body.is_empty());
+        for name in ["content-type", "content-length"] {
+            assert!(answer.headers.get(name).is_none(), "{name}");
+        }
+        assert_eq!(answer.header(ERROR_CODE), err.code);
+        assert_eq!(answer.header(ERROR_MESSAGE), err.message);
     }
 
     fn assert_body(answer: &Answer, status: StatusCode, body: &str) {
@@ -913,8 +927,12 @@ mod tests {
             .req(Method::GET, Some(&format!("nope.{DOMAIN}")), "/", &[])
             .await;
         assert_page(&nope, &PageError::no_such_bucket("nope"));
+        let nope_head = site
+            .req(Method::HEAD, Some(&format!("nope.{DOMAIN}")), "/", &[])
+            .await;
+        assert_head_page(&nope_head, &PageError::no_such_bucket("nope"));
         assert_eq!(
-            nope.header("x-amz-error-message"),
+            nope_head.header(ERROR_MESSAGE),
             "The specified bucket does not exist"
         );
         assert!(nope.text().contains("<li>BucketName: nope</li>"));
@@ -1144,7 +1162,9 @@ mod tests {
         let missing = site.get("/missing").await;
         assert_page(&missing, &PageError::no_such_key("missing"));
         assert!(missing.text().contains("<li>Key: missing</li>"));
-        assert_eq!(missing.header("x-amz-error-detail-key"), "missing");
+        let missing_head = site.with(Method::HEAD, "/missing", &[]).await;
+        assert_head_page(&missing_head, &PageError::no_such_key("missing"));
+        assert_eq!(missing_head.header(ERROR_DETAIL_KEY), "missing");
         assert_page(
             &site.get("/nodir/").await,
             &PageError::no_such_key("nodir/index.html"),
@@ -1492,13 +1512,7 @@ mod tests {
         let head = site
             .req(Method::HEAD, Some(&format!("nope.{DOMAIN}")), "/", &[])
             .await;
-        assert_eq!(head.status, StatusCode::NOT_FOUND);
-        assert!(head.body.is_empty());
-        assert_eq!(head.header("x-amz-error-code"), "NoSuchBucket");
-        assert_eq!(
-            head.header("content-length"),
-            page(&PageError::no_such_bucket("nope")).len().to_string()
-        );
+        assert_head_page(&head, &PageError::no_such_bucket("nope"));
     }
 
     #[test]
@@ -1541,8 +1555,14 @@ mod tests {
                 .contains("&lt;script&gt;alert(1)&lt;/script&gt;")
         );
         assert!(!hostile.text().contains("<script>"));
+        let detail_key = async |path: &str| {
+            site.with(Method::HEAD, path, &[])
+                .await
+                .header(ERROR_DETAIL_KEY)
+                .to_owned()
+        };
         assert_eq!(
-            hostile.header("x-amz-error-detail-key"),
+            detail_key("/%3Cscript%3Ealert(1)%3C%2Fscript%3E").await,
             "<script>alert(1)</script>"
         );
         let quoted = site.get("/a%22b'c&d%0D%0Ae%C3%A9").await;
@@ -1552,12 +1572,12 @@ mod tests {
                 .contains("<li>Key: a&quot;b&#39;c&amp;d\r\ne\u{e9}</li>")
         );
         assert_eq!(
-            quoted.header("x-amz-error-detail-key"),
+            detail_key("/a%22b'c&d%0D%0Ae%C3%A9").await,
             "a\"b'c&d%0D%0Ae%C3%A9"
         );
         let percent = site.get("/100%25%2541").await;
         assert_page(&percent, &PageError::no_such_key("100%%41"));
-        assert_eq!(percent.header("x-amz-error-detail-key"), "100%25%2541");
+        assert_eq!(detail_key("/100%25%2541").await, "100%25%2541");
         assert_eq!(html_escape("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&#39;");
         assert_page(&site.get("/%ff").await, &PageError::invalid_uri());
     }
@@ -1809,12 +1829,7 @@ mod tests {
         let failed = site
             .with(Method::HEAD, "/a.txt", &[("if-match", "\"other\"")])
             .await;
-        assert_body(&failed, StatusCode::PRECONDITION_FAILED, "");
-        assert_eq!(failed.header("x-amz-error-code"), "PreconditionFailed");
-        assert_eq!(
-            failed.header("content-length"),
-            page(&PageError::precondition_failed()).len().to_string()
-        );
+        assert_head_page(&failed, &PageError::precondition_failed());
     }
 
     #[tokio::test]
