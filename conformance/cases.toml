@@ -1612,12 +1612,15 @@ verified = true
 ops = ["GetBucketLocation", "PutObject", "GetObject", "HeadObject", "ListObjectsV2", "DeleteObject", "PutObjectTagging", "GetBucketVersioning", "CreateMultipartUpload", "AbortMultipartUpload", "DeleteObjects", "ListObjectVersions", "GetBucketPolicy"]
 verified = true
 
-# unverified: a value that is not a 12-digit account id (empty included) is 403 AccessDenied like a mismatch, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
+# unverified: an empty value is 403 AccessDenied like a mismatch, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
+# source: observed on AWS 2026-11-30 run 2 (400 InvalidBucketOwnerAWSAccountID: value abc)
 [expected_bucket_owner_edge_values]
 ops = ["GetBucketLocation"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
+# unverified: ListBuckets ignores the header
+# source: observed on AWS 2026-11-30 run 2 (404 NoSuchBucket: CreateBucket with another account as expected owner)
 [expected_bucket_owner_ignored_where_s3_ignores_it]
 ops = ["CreateBucket", "ListBuckets"]
 verified = false
@@ -2319,7 +2322,7 @@ ops = ["CreateMultipartUpload", "ListMultipartUploads"]
 verified = false
 deviation = "form-data-post-to-object: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 behavior unverified"
 
-# unverified: x-amz-expected-bucket-owner applies to a POST form request as to PutObject
+# source: observed on AWS 2026-11-30 run 2 (204: POST with x-amz-expected-bucket-owner of another account)
 [post_expected_bucket_owner]
 ops = ["PostObject", "HeadObject"]
 verified = false

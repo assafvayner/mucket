@@ -128,11 +128,17 @@ impl Access {
                 return Err(s3_error!(InternalError));
             }
         };
+        let owners = headers.get_all(EXPECTED_BUCKET_OWNER);
         if bucket.is_some() {
-            check_expected_owner(
-                headers.get_all(EXPECTED_BUCKET_OWNER),
-                self.identities.account_id(),
-            )?;
+            check_expected_owner(owners, self.identities.account_id())?;
+        } else if op == "CreateBucket" {
+            check_expected_owner(owners, self.identities.account_id()).map_err(|e| {
+                if *e.code() == S3ErrorCode::AccessDenied {
+                    s3_error!(NoSuchBucket, "The specified bucket does not exist")
+                } else {
+                    e
+                }
+            })?;
         }
         check_body_cap(op, headers)?;
 
@@ -459,14 +465,21 @@ pub(crate) fn authz<T>(req: &S3Request<T>) -> S3Result<&Authz> {
     })
 }
 
-/// Every value of an expected-owner header must be this account; S3 answers a mismatch as a
-/// denial.
+/// Every value of an expected-owner header must be this account; S3 answers a value that is not an
+/// account id as invalid and a mismatch as a denial.
 pub(crate) fn check_expected_owner(
     values: GetAll<'_, HeaderValue>,
     account_id: &str,
 ) -> S3Result<()> {
     for value in values {
-        check_owner(value.to_str().unwrap_or_default(), account_id)?;
+        let value = value.to_str().unwrap_or_default();
+        if !value.is_empty() && !(value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(s3_error!(
+                InvalidBucketOwnerAWSAccountID,
+                "The value of the expected bucket owner parameter must be an AWS Account ID... [{value}]"
+            ));
+        }
+        check_owner(value, account_id)?;
     }
     Ok(())
 }
@@ -905,10 +918,26 @@ mod tests {
         run("GetObject", path("b", Some("k")), "/b/k", ACCOUNT)
             .await
             .unwrap();
-        for value in ["999999999999", "abc"] {
-            assert!(
-                denied(run("GetObject", path("b", Some("k")), "/b/k", value).await),
+        assert!(denied(
+            run("GetObject", path("b", Some("k")), "/b/k", "999999999999").await
+        ));
+        for value in ["abc", "12345678901", "1234567890123", "12345678901x"] {
+            let err = run("GetObject", path("b", Some("k")), "/b/k", value)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                &S3ErrorCode::InvalidBucketOwnerAWSAccountID,
                 "{value}"
+            );
+            assert_eq!(
+                err.message(),
+                Some(
+                    format!(
+                        "The value of the expected bucket owner parameter must be an AWS Account ID... [{value}]"
+                    )
+                    .as_str()
+                )
             );
         }
         assert_eq!(
@@ -923,14 +952,21 @@ mod tests {
             ),
             Some(S3ErrorCode::NoSuchBucket)
         );
-        run(
-            "CreateBucket",
-            path("fresh", None),
-            "/fresh",
-            "999999999999",
-        )
-        .await
-        .unwrap();
+        assert_eq!(
+            code(
+                run(
+                    "CreateBucket",
+                    path("fresh", None),
+                    "/fresh",
+                    "999999999999",
+                )
+                .await
+            ),
+            Some(S3ErrorCode::NoSuchBucket)
+        );
+        run("CreateBucket", path("fresh", None), "/fresh", ACCOUNT)
+            .await
+            .unwrap();
         run("ListBuckets", S3Path::root(), "/", "999999999999")
             .await
             .unwrap();

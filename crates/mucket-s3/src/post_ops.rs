@@ -66,7 +66,6 @@ const STORED_TEXT_FIELDS: [&str; 11] = [
     "x-amz-server-side-encryption",
     "acl",
 ];
-const EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
 const SECURITY_TOKEN: &str = "x-amz-security-token";
 /// Query parameters of presigned (query-string) authentication, compared ASCII-case-insensitively.
 const QUERY_AUTH_PARAMS: [&str; 6] = [
@@ -354,15 +353,12 @@ fn form_tagging(xml: &str) -> S3Result<String> {
     serde_urlencoded::to_string(pairs).map_err(|_| s3_error!(MalformedXML))
 }
 
-/// The headers authorization and put_object read: `host`, `content-type` and the expected bucket
-/// owner from the request, the rest from the form. Nothing else of the request applies.
+/// The headers authorization and put_object read: `host` and `content-type` from the request, the
+/// rest from the form. Nothing else of the request applies, `x-amz-expected-bucket-owner`
+/// included.
 fn header_view(headers: &HeaderMap, form: &PostForm, tagging: Option<&str>) -> S3Result<HeaderMap> {
     let mut view = HeaderMap::new();
-    for name in [
-        HOST,
-        CONTENT_TYPE,
-        HeaderName::from_static(EXPECTED_BUCKET_OWNER),
-    ] {
+    for name in [HOST, CONTENT_TYPE] {
         for value in headers.get_all(&name) {
             view.append(name.clone(), value.clone());
         }

@@ -315,7 +315,8 @@ async fn expected_bucket_owner_mismatch_is_403() {
     assert_eq!(keys, ["mp"], "uploads after the mismatched requests");
 }
 
-// unverified: a value that is not a 12-digit account id (empty included) is 403 AccessDenied like a mismatch, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
+// unverified: an empty value is 403 AccessDenied like a mismatch, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidBucketOwnerAWSAccountID: value abc)
 #[tokio::test]
 async fn expected_bucket_owner_edge_values() {
     let t = case("expected_bucket_owner_edge_values").await;
@@ -352,8 +353,20 @@ async fn expected_bucket_owner_edge_values() {
         .send()
         .await;
 
-    assert_denied(&malformed, "abc");
-    assert!(!malformed.body.is_empty());
+    assert_eq!(
+        malformed.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        malformed.body
+    );
+    assert_eq!(
+        malformed.error_code().as_deref(),
+        Some("InvalidBucketOwnerAWSAccountID")
+    );
+    assert_eq!(
+        malformed.error_field("Message").as_deref(),
+        Some("The value of the expected bucket owner parameter must be an AWS Account ID... [abc]")
+    );
     assert_denied(&empty, "empty value");
     for (values, resp) in &repeated {
         assert_denied(resp, values);
@@ -363,6 +376,8 @@ async fn expected_bucket_owner_edge_values() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
+// unverified: ListBuckets ignores the header
+// source: observed on AWS 2026-11-30 run 2 (404 NoSuchBucket: CreateBucket with another account as expected owner)
 #[tokio::test]
 async fn expected_bucket_owner_ignored_where_s3_ignores_it() {
     let t = case("expected_bucket_owner_ignored_where_s3_ignores_it").await;
@@ -389,13 +404,19 @@ async fn expected_bucket_owner_ignored_where_s3_ignores_it() {
         .header(EXPECTED_OWNER, WRONG_OWNER)
         .send()
         .await;
-    if create.status == StatusCode::OK {
+    let created = t
+        .raw()
+        .request(Method::HEAD, &format!("/{name}"))
+        .send()
+        .await;
+    if created.status == StatusCode::OK {
         t.destroy_bucket(&name).await;
     } else {
         t.forget_bucket(&name);
     }
 
-    assert_eq!(create.status, StatusCode::OK, "{:?}", create.body);
+    assert_eq!(create.status, StatusCode::NOT_FOUND, "{:?}", create.body);
+    assert_eq!(create.error_code().as_deref(), Some("NoSuchBucket"));
     assert_eq!(list.status, StatusCode::OK, "{:?}", list.body);
 }
 

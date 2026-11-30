@@ -1179,6 +1179,7 @@ async fn form_data_post_to_object_url_current_behavior() {
     );
 }
 
+// source: observed on AWS 2026-11-30 run 2 (204: POST with x-amz-expected-bucket-owner of another account)
 #[tokio::test]
 async fn post_expected_bucket_owner() {
     let t = case("post_expected_bucket_owner").await;
@@ -1194,9 +1195,9 @@ async fn post_expected_bucket_owner() {
     let stored = exists(&t, &bucket, "o/a").await;
     t.destroy_bucket(&bucket).await;
 
-    assert_eq!(status_and_code(&wrong), denied("AccessDenied"));
+    assert_eq!(wrong.status, StatusCode::NO_CONTENT, "{:?}", wrong.body);
     assert_eq!(right.status, StatusCode::NO_CONTENT, "{:?}", right.body);
-    assert!(!stored);
+    assert!(stored);
 }
 
 #[tokio::test]
