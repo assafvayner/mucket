@@ -330,7 +330,8 @@ verified = true
 ops = ["ListObjectsV2"]
 verified = true
 
-[max_keys_above_limit_is_capped]
+# source: observed on AWS 2026-11-30 run 2 (200: MaxKeys 5000 echoed)
+[max_keys_above_limit_is_echoed]
 ops = ["ListObjectsV2"]
 verified = false
 
@@ -349,10 +350,13 @@ verified = true
 ops = ["ListObjectsV2"]
 verified = true
 
+# unverified: Delimiter, StartAfter, Contents Key and CommonPrefixes use the same encoder as Prefix
+# source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
 [encoding_type_url]
 ops = ["ListObjectsV2"]
 verified = false
 
+# source: observed on AWS 2026-11-30 run 2 (200: Contents Key sp+ace/1)
 [encoding_type_url_keeps_continuation_token_verbatim]
 ops = ["ListObjectsV2"]
 verified = false
@@ -393,10 +397,13 @@ verified = true
 ops = ["ListObjects"]
 verified = true
 
+# unverified: Delimiter, Marker, NextMarker, Contents Key and CommonPrefixes use the same encoder as Prefix
+# source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
 [list_v1_encoding_type_url]
 ops = ["ListObjects"]
 verified = false
 
+# source: observed on AWS 2026-11-30 run 2 (200: MaxKeys 5000 echoed)
 [list_v1_max_keys]
 ops = ["ListObjects"]
 verified = false
@@ -406,6 +413,8 @@ verified = false
 ops = ["ListObjects"]
 verified = true
 
+# unverified: the pages together list every key after a
+# source: observed on AWS 2026-11-30 run 2 (200: no StartAfter on a continuation page)
 [start_after_with_continuation_token]
 ops = ["ListObjectsV2"]
 verified = false
@@ -741,6 +750,8 @@ ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+# unverified: KeyMarker, Upload Key, NextKeyMarker, Delimiter and CommonPrefixes use the same encoder as Prefix
+# source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
 [list_uploads_encoding_type_url]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
@@ -1202,11 +1213,14 @@ ops = ["PutBucketVersioning", "PutObject", "ListObjectVersions"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+# unverified: Delimiter, KeyMarker, NextKeyMarker, Version Key and CommonPrefixes use the same encoder as Prefix
+# source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
 [list_versions_encoding_type_url]
 ops = ["PutBucketVersioning", "PutObject", "ListObjectVersions"]
 verified = false
 
-# unverified: max-keys above 1000 is capped to 1000 and a negative max-keys is 400 InvalidArgument, as in ListObjectsV2
+# unverified: a negative max-keys is 400 InvalidArgument, as in ListObjectsV2
+# source: observed on AWS 2026-11-30 run 2 (200: MaxKeys 5000 echoed)
 [list_versions_max_keys]
 ops = ["PutBucketVersioning", "PutObject", "ListObjectVersions"]
 verified = false

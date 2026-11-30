@@ -1469,6 +1469,8 @@ async fn list_uploads_delimiter_skips_prefix_at_key_marker() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+// source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
+// unverified: KeyMarker, Upload Key, NextKeyMarker, Delimiter and CommonPrefixes use the same encoder as Prefix
 #[tokio::test]
 async fn list_uploads_encoding_type_url() {
     let t = case("list_uploads_encoding_type_url").await;
@@ -1505,18 +1507,18 @@ async fn list_uploads_encoding_type_url() {
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(keyed.encoding_type(), Some(&EncodingType::Url));
-    assert_eq!(keyed.prefix(), Some("sp%20ace/"));
-    assert_eq!(keyed.key_marker(), Some("sp%20ace/"));
+    assert_eq!(keyed.prefix(), Some("sp+ace/"));
+    assert_eq!(keyed.key_marker(), Some("sp+ace/"));
     assert_eq!(
         upload_pairs(&keyed),
-        [("sp%20ace/%C3%BC%2B".to_owned(), first.clone())]
+        [("sp+ace/%C3%BC%2B".to_owned(), first.clone())]
     );
-    assert_eq!(keyed.next_key_marker(), Some("sp%20ace/%C3%BC%2B"));
+    assert_eq!(keyed.next_key_marker(), Some("sp+ace/%C3%BC%2B"));
     assert_eq!(keyed.next_upload_id_marker(), Some(first.as_str()));
 
     assert_eq!(grouped.delimiter(), Some("%C3%BC"));
-    assert_eq!(common_prefixes(&grouped), ["sp%20ace/%C3%BC"]);
-    assert_eq!(grouped.next_key_marker(), Some("sp%20ace/%C3%BC"));
+    assert_eq!(common_prefixes(&grouped), ["sp+ace/%C3%BC"]);
+    assert_eq!(grouped.next_key_marker(), Some("sp+ace/%C3%BC"));
     assert_eq!(grouped.next_upload_id_marker(), None);
 }
 

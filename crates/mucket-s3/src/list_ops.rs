@@ -16,11 +16,14 @@ use crate::{MucketS3, OWNER_DISPLAY_NAME};
 
 const MAX_KEYS_LIMIT: i32 = 1000;
 
+/// `encoding-type=url` text as S3 writes it: form encoding, so a space is `+` and a `+` is `%2B`.
 pub(crate) fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for byte in s.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
             out.push(char::from(byte));
+        } else if byte == b' ' {
+            out.push('+');
         } else {
             out.push_str(&format!("%{byte:02X}"));
         }
@@ -58,6 +61,7 @@ pub(crate) fn parse_encoding(encoding_type: Option<&EncodingType>) -> S3Result<b
     }
 }
 
+/// The `MaxKeys` S3 echoes: the requested value, even above the 1000 a page holds.
 pub(crate) fn parse_max_keys(max_keys: Option<i32>) -> S3Result<i32> {
     match max_keys {
         None => Ok(MAX_KEYS_LIMIT),
@@ -65,8 +69,12 @@ pub(crate) fn parse_max_keys(max_keys: Option<i32>) -> S3Result<i32> {
             InvalidArgument,
             "Argument maxKeys must be an integer between 0 and 2147483647"
         )),
-        Some(n) => Ok(n.min(MAX_KEYS_LIMIT)),
+        Some(n) => Ok(n),
     }
+}
+
+fn page_size(max_keys: i32) -> u32 {
+    u32::try_from(max_keys.min(MAX_KEYS_LIMIT)).unwrap_or_default()
 }
 
 pub(crate) fn bucket_owner(s3: &MucketS3) -> Owner {
@@ -101,7 +109,7 @@ pub(crate) async fn list_objects_v2(
                 delimiter: delimiter.clone(),
                 start_after: input.start_after.clone(),
                 continuation: input.continuation_token.clone(),
-                max_keys: u32::try_from(max_keys).unwrap_or_default(),
+                max_keys: page_size(max_keys),
             },
         )
         .await
@@ -122,6 +130,10 @@ pub(crate) async fn list_objects_v2(
             prefix: Some(text(p)),
         })
         .collect();
+    let start_after = input
+        .start_after
+        .filter(|_| input.continuation_token.is_none())
+        .map(text);
     let output = ListObjectsV2Output {
         name: Some(input.bucket),
         prefix: Some(text(prefix)),
@@ -134,7 +146,7 @@ pub(crate) async fn list_objects_v2(
         common_prefixes: Some(common_prefixes),
         delimiter: delimiter.map(text),
         encoding_type: input.encoding_type,
-        start_after: input.start_after.map(text),
+        start_after,
         ..Default::default()
     };
     Ok(S3Response::new(output))
@@ -166,7 +178,7 @@ pub(crate) async fn list_objects(
                 delimiter: delimiter.clone(),
                 start_after: marker.clone(),
                 continuation: None,
-                max_keys: u32::try_from(max_keys).unwrap_or_default(),
+                max_keys: page_size(max_keys),
             },
         )
         .await
@@ -284,7 +296,7 @@ pub(crate) async fn list_object_versions(
                 delimiter: delimiter.clone(),
                 key_marker: key_marker.clone(),
                 version_id_marker: version_id_marker.clone(),
-                max_keys: u32::try_from(max_keys).unwrap_or_default(),
+                max_keys: page_size(max_keys),
             },
         )
         .await
@@ -347,12 +359,21 @@ pub(crate) fn check_version_id_marker(
 
 #[cfg(test)]
 mod tests {
-    use super::url_encode;
+    use super::{page_size, parse_max_keys, url_encode};
 
     #[test]
     fn encodes_like_s3() {
-        assert_eq!(url_encode("sp ace/ü+"), "sp%20ace/%C3%BC%2B");
+        assert_eq!(url_encode("sp ace/ü+"), "sp+ace/%C3%BC%2B");
         assert_eq!(url_encode("a-b_c.d~e/f"), "a-b_c.d~e/f");
         assert_eq!(url_encode("%*"), "%25%2A");
+    }
+
+    #[test]
+    fn max_keys_echo_does_not_widen_the_page() {
+        assert_eq!(parse_max_keys(Some(5000)).unwrap(), 5000);
+        assert_eq!(page_size(5000), 1000);
+        assert_eq!(page_size(i32::MAX), 1000);
+        assert_eq!(page_size(7), 7);
+        assert_eq!(parse_max_keys(None).unwrap(), 1000);
     }
 }

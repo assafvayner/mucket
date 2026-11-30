@@ -286,6 +286,8 @@ async fn list_versions_prefix_and_delimiter() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+// source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
+// unverified: Delimiter, KeyMarker, NextKeyMarker, Version Key and CommonPrefixes use the same encoder as Prefix
 #[tokio::test]
 async fn list_versions_encoding_type_url() {
     let t = case("list_versions_encoding_type_url").await;
@@ -316,16 +318,16 @@ async fn list_versions_encoding_type_url() {
     };
     t.destroy_bucket(&bucket).await;
 
-    let encoded = "sp%20ace/%C3%BC%2B";
+    let encoded = "sp+ace/%C3%BC%2B";
     assert_eq!(first.status, StatusCode::OK);
     assert_eq!(xml_texts(&first, &["EncodingType"]), ["url"]);
-    assert_eq!(xml_texts(&first, &["Prefix"]), ["sp%20ace/"]);
-    assert_eq!(xml_texts(&first, &["Delimiter"]), ["%20"]);
+    assert_eq!(xml_texts(&first, &["Prefix"]), ["sp+ace/"]);
+    assert_eq!(xml_texts(&first, &["Delimiter"]), ["+"]);
     assert_eq!(xml_texts(&first, &["KeyMarker"]), [""]);
     assert_eq!(xml_texts(&first, &["Version", "Key"]), [encoded]);
     assert_eq!(
         xml_texts(&first, &["CommonPrefixes", "Prefix"]),
-        ["sp%20ace/a%20"]
+        ["sp+ace/a+"]
     );
     assert_eq!(xml_texts(&first, &["IsTruncated"]), ["true"]);
     assert_eq!(xml_texts(&first, &["NextKeyMarker"]), [encoded]);
@@ -344,7 +346,8 @@ async fn list_versions_encoding_type_url() {
     assert_eq!(xml_texts(&second, &["IsTruncated"]), ["false"]);
 }
 
-// unverified: max-keys above 1000 is capped to 1000 and a negative max-keys is 400 InvalidArgument, as in ListObjectsV2
+// source: observed on AWS 2026-11-30 run 2 (200: MaxKeys 5000 echoed)
+// unverified: a negative max-keys is 400 InvalidArgument, as in ListObjectsV2
 #[tokio::test]
 async fn list_versions_max_keys() {
     let t = case("list_versions_max_keys").await;
@@ -361,7 +364,7 @@ async fn list_versions_max_keys() {
     assert!(zero.versions().is_empty() && zero.delete_markers().is_empty());
     assert_eq!(zero.is_truncated(), Some(false));
     let large = large.unwrap();
-    assert_eq!(large.max_keys(), Some(1000));
+    assert_eq!(large.max_keys(), Some(5000));
     assert_eq!(large.versions().len(), 2);
     assert_error(
         &negative,

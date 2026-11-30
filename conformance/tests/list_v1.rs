@@ -214,6 +214,8 @@ async fn list_v1_next_marker_with_delimiter() {
     assert_eq!(visited, ["a", "a/", "b", "c/", "~", "é"]);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
+// unverified: Delimiter, Marker, NextMarker, Contents Key and CommonPrefixes use the same encoder as Prefix
 #[tokio::test]
 async fn list_v1_encoding_type_url() {
     let t = case("list_v1_encoding_type_url").await;
@@ -254,26 +256,24 @@ async fn list_v1_encoding_type_url() {
 
     assert_eq!(by_prefix.status, StatusCode::OK, "{:?}", by_prefix.body);
     assert_eq!(xml_texts(&by_prefix, &["EncodingType"]), ["url"]);
-    assert_eq!(xml_texts(&by_prefix, &["Prefix"]), ["sp%20ace/"]);
+    assert_eq!(xml_texts(&by_prefix, &["Prefix"]), ["sp+ace/"]);
     assert_eq!(xml_texts(&by_prefix, &["Delimiter"]), ["%C3%BC"]);
     assert_eq!(
         xml_texts(&by_prefix, &["CommonPrefixes", "Prefix"]),
-        ["sp%20ace/%C3%BC"]
+        ["sp+ace/%C3%BC"]
     );
-    assert_eq!(
-        xml_texts(&after_marker, &["Marker"]),
-        ["sp%20ace/%C3%BC%2B"]
-    );
+    assert_eq!(xml_texts(&after_marker, &["Marker"]), ["sp+ace/%C3%BC%2B"]);
     assert_eq!(
         xml_texts(&after_marker, &["Contents", "Key"]),
-        ["sp%20ace/%C3%BC%2B/z", "z%2Bz"]
+        ["sp+ace/%C3%BC%2B/z", "z%2Bz"]
     );
     assert_eq!(xml_texts(&truncated, &["IsTruncated"]), ["true"]);
-    assert_eq!(xml_texts(&truncated, &["NextMarker"]), ["sp%20ace/"]);
+    assert_eq!(xml_texts(&truncated, &["NextMarker"]), ["sp+ace/"]);
     assert_eq!(xml_texts(&truncated, &["Delimiter"]), ["/"]);
     assert_eq!(xml_texts(&keys, &["Contents", "Key"]), ["other"]);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200: MaxKeys 5000 echoed)
 #[tokio::test]
 async fn list_v1_max_keys() {
     let t = case("list_v1_max_keys").await;
@@ -285,7 +285,7 @@ async fn list_v1_max_keys() {
         .max_keys(0)
         .send()
         .await;
-    let capped = t
+    let large = t
         .client
         .list_objects()
         .bucket(&bucket)
@@ -304,9 +304,9 @@ async fn list_v1_max_keys() {
     assert!(zero.contents().is_empty());
     assert_eq!(zero.is_truncated(), Some(false));
     assert!(zero.next_marker().is_none());
-    let capped = capped.unwrap();
-    assert_eq!(capped.max_keys(), Some(1000));
-    assert_eq!(capped.contents().len(), 8);
+    let large = large.unwrap();
+    assert_eq!(large.max_keys(), Some(5000));
+    assert_eq!(large.contents().len(), 8);
     assert_eq!(negative.status, StatusCode::BAD_REQUEST);
     assert_eq!(negative.error_code().as_deref(), Some("InvalidArgument"));
 }

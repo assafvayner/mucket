@@ -237,9 +237,10 @@ async fn start_after_is_echoed_and_applied() {
     assert_eq!(keys, ["é"]);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200: MaxKeys 5000 echoed)
 #[tokio::test]
-async fn max_keys_above_limit_is_capped() {
-    let t = case("max_keys_above_limit_is_capped").await;
+async fn max_keys_above_limit_is_echoed() {
+    let t = case("max_keys_above_limit_is_echoed").await;
     let bucket = fixture_bucket(&t, &FIXTURE).await;
     let listed = t
         .client
@@ -251,7 +252,7 @@ async fn max_keys_above_limit_is_capped() {
     t.destroy_bucket(&bucket).await;
 
     let listed = listed.unwrap();
-    assert_eq!(listed.max_keys(), Some(1000));
+    assert_eq!(listed.max_keys(), Some(5000));
     assert_eq!(listed.key_count(), Some(8));
 }
 
@@ -322,6 +323,8 @@ async fn bad_continuation_token() {
     assert_eq!(err.raw_response().map(|r| r.status().as_u16()), Some(400));
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
+// unverified: Delimiter, StartAfter, Contents Key and CommonPrefixes use the same encoder as Prefix
 #[tokio::test]
 async fn encoding_type_url() {
     let t = case("encoding_type_url").await;
@@ -362,31 +365,29 @@ async fn encoding_type_url() {
 
     assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
     assert_eq!(xml_texts(&resp, &["EncodingType"]), ["url"]);
-    assert_eq!(xml_texts(&resp, &["Prefix"]), ["sp%20ace/"]);
+    assert_eq!(xml_texts(&resp, &["Prefix"]), ["sp+ace/"]);
     assert_eq!(xml_texts(&resp, &["Delimiter"]), ["%C3%BC"]);
-    assert_eq!(xml_texts(&after, &["StartAfter"]), ["sp%20ace/%C3%BC%2B"]);
+    assert_eq!(xml_texts(&after, &["StartAfter"]), ["sp+ace/%C3%BC%2B"]);
     assert_eq!(
         xml_texts(&after, &["Contents", "Key"]),
-        ["sp%20ace/%C3%BC%2B/z"]
+        ["sp+ace/%C3%BC%2B/z"]
     );
     assert_eq!(xml_texts(&resp, &["Contents", "Key"]), Vec::<String>::new());
     assert_eq!(
         xml_texts(&resp, &["CommonPrefixes", "Prefix"]),
-        ["sp%20ace/%C3%BC"]
+        ["sp+ace/%C3%BC"]
     );
 
     assert_eq!(xml_texts(&both, &["Contents", "Key"]), ["other"]);
-    assert_eq!(
-        xml_texts(&both, &["CommonPrefixes", "Prefix"]),
-        ["sp%20ace/"]
-    );
+    assert_eq!(xml_texts(&both, &["CommonPrefixes", "Prefix"]), ["sp+ace/"]);
 
     let plain = plain.unwrap();
     assert_eq!(plain.encoding_type(), Some(&EncodingType::Url));
     let keys: Vec<&str> = plain.contents().iter().filter_map(|o| o.key()).collect();
-    assert_eq!(keys, ["sp%20ace/%C3%BC%2B", "sp%20ace/%C3%BC%2B/z"]);
+    assert_eq!(keys, ["sp+ace/%C3%BC%2B", "sp+ace/%C3%BC%2B/z"]);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200: Contents Key sp+ace/1)
 #[tokio::test]
 async fn encoding_type_url_keeps_continuation_token_verbatim() {
     let t = case("encoding_type_url_keeps_continuation_token_verbatim").await;
@@ -418,9 +419,9 @@ async fn encoding_type_url_keeps_continuation_token_verbatim() {
     t.destroy_bucket(&bucket).await;
 
     assert!(!token.is_empty());
-    assert_eq!(xml_texts(&first, &["Contents", "Key"]), ["sp%20ace/1"]);
+    assert_eq!(xml_texts(&first, &["Contents", "Key"]), ["sp+ace/1"]);
     assert_eq!(xml_texts(&second, &["ContinuationToken"]), [token]);
-    assert_eq!(xml_texts(&second, &["Contents", "Key"]), ["sp%20ace/2"]);
+    assert_eq!(xml_texts(&second, &["Contents", "Key"]), ["sp+ace/2"]);
 }
 
 #[tokio::test]
@@ -547,6 +548,8 @@ async fn unsupported_list_inputs_are_501() {
     }
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200: no StartAfter on a continuation page)
+// unverified: the pages together list every key after a
 #[tokio::test]
 async fn start_after_with_continuation_token() {
     let t = case("start_after_with_continuation_token").await;
@@ -577,9 +580,10 @@ async fn start_after_with_continuation_token() {
     t.destroy_bucket(&bucket).await;
 
     let mut all = Vec::new();
-    for page in pages {
+    for (i, page) in pages.into_iter().enumerate() {
         let page = page.unwrap();
-        assert_eq!(page.start_after(), Some("a"));
+        let echoed = (i == 0).then_some("a");
+        assert_eq!(page.start_after(), echoed, "page {i}");
         all.extend(
             page.contents()
                 .iter()
