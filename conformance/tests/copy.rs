@@ -1613,7 +1613,8 @@ async fn copy_restores_old_version_onto_same_key() {
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectCOPY.html
 // source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey with x-amz-delete-marker: true: copy from a key whose latest is a delete marker)
-// unverified: that 404 carries the marker's x-amz-version-id, as GetObject's does; 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed or empty versionId
+// source: observed on AWS 2026-11-30 run 3 (400 InvalidRequest: x-amz-copy-source with versionId=abc; the rows before it passed)
+// unverified: the malformed versionId's message; 400 InvalidArgument for an empty versionId
 #[tokio::test]
 async fn copy_source_delete_marker() {
     let t = case("copy_source_delete_marker").await;
@@ -1667,7 +1668,7 @@ async fn copy_source_delete_marker() {
     assert_error(
         &malformed,
         StatusCode::BAD_REQUEST,
-        "InvalidArgument",
+        "InvalidRequest",
         "malformed versionId",
     );
     assert_error(

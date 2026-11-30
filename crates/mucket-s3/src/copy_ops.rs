@@ -4,7 +4,7 @@ use std::time::SystemTime;
 use http::HeaderMap;
 use mucket_store::{
     Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoreError,
-    StoredChecksum, WriteCondition, Written,
+    StoredChecksum, VersionSelector, WriteCondition, Written,
 };
 use percent_encoding::percent_decode_str;
 use s3s::dto::{
@@ -12,7 +12,7 @@ use s3s::dto::{
     ETagCondition, MetadataDirective, TaggingDirective, Timestamp, UploadPartCopyInput,
     UploadPartCopyOutput,
 };
-use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
+use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
 use crate::access::{Authz, authz, check_owner};
@@ -155,6 +155,20 @@ fn parse_copy_source(header: &str) -> S3Result<SourceLocation> {
 /// evaluates `conds` against the opened version. A source whose latest version is a delete marker
 /// answers GetObject's 404 (`x-amz-delete-marker`, the marker's version id), hidden like any
 /// missing key.
+/// A copy source's version selector. A malformed version id is `InvalidRequest` there, where
+/// GetObject answers `InvalidArgument`; an empty one stays `InvalidArgument`.
+fn copy_source_selector(store: &Store, version_id: Option<&str>) -> S3Result<VersionSelector> {
+    selector(store, version_id).map_err(|e| match version_id {
+        Some(id) if !id.is_empty() && *e.code() == S3ErrorCode::InvalidArgument => {
+            S3Error::with_message(
+                S3ErrorCode::InvalidRequest,
+                e.message().unwrap_or_default().to_owned(),
+            )
+        }
+        _ => e,
+    })
+}
+
 pub(crate) async fn open_copy_source(
     s3: &MucketS3,
     authz: &Authz,
@@ -163,7 +177,7 @@ pub(crate) async fn open_copy_source(
     conds: CopySourceConditions<'_>,
 ) -> S3Result<CopySourceObject> {
     let (key, version_id) = (source.key.as_str(), source.version_id.as_deref());
-    let sel = selector(&s3.store, version_id)?;
+    let sel = copy_source_selector(&s3.store, version_id)?;
     let bucket = s3
         .store
         .get_bucket(&source.bucket)
@@ -549,7 +563,7 @@ mod tests {
     use futures_util::TryStreamExt as _;
     use http::HeaderValue;
     use mucket_iam::{ACCOUNT_PLACEHOLDER, PeerInfo, Policy, PolicyKind};
-    use mucket_store::{Completion, Deletion, NewPart, StoreOptions, VersionSelector};
+    use mucket_store::{Completion, Deletion, NewPart, StoreOptions};
 
     use super::*;
     use crate::S3Settings;
@@ -560,6 +574,21 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(COPY_SOURCE, HeaderValue::try_from(header).unwrap());
         SourceLocation::of(&headers, &source)
+    }
+
+    #[test]
+    fn copy_source_version_ids() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+        let code = |id| {
+            copy_source_selector(&store, Some(id))
+                .err()
+                .map(|e| e.code().as_str().to_owned())
+        };
+        assert_eq!(code("abc").as_deref(), Some("InvalidRequest"));
+        assert_eq!(code("").as_deref(), Some("InvalidArgument"));
+        assert_eq!(code("null"), None);
+        assert!(copy_source_selector(&store, None).is_ok());
     }
 
     #[test]
