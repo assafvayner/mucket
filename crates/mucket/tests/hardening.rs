@@ -280,6 +280,23 @@ async fn unusable_form_post_is_412_without_reading_the_body() {
     }
 }
 
+/// A form without `Content-Length` is refused from the request head, before its body.
+#[tokio::test(flavor = "multi_thread")]
+async fn chunked_form_post_is_411_without_reading_the_body() {
+    let (addr, _data_dir) = start().await;
+    let resp = post_head_only(
+        addr,
+        "/nosuchbucketxyz",
+        &[b"multipart/form-data; boundary=b"],
+    )
+    .await;
+    assert_s3_error(
+        &resp,
+        "HTTP/1.1 411 Length Required",
+        "MissingContentLength",
+    );
+}
+
 /// A form with an `Authorization` header is refused from the request head, before its body.
 #[tokio::test(flavor = "multi_thread")]
 async fn form_post_with_authorization_is_refused_without_reading_the_body() {

@@ -44,13 +44,13 @@ pub(crate) const SIZE_TOO_LARGE: u8 = 1;
 pub(crate) const SIZE_TOO_SMALL: u8 = 2;
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 /// Any of these makes a form signed; all but the token are then required.
-const SIGNING_FIELDS: [&str; 6] = [
+/// The fields that make a form signed; a session token alone does not.
+const SIGNING_FIELDS: [&str; 5] = [
     "policy",
     "x-amz-algorithm",
     "x-amz-credential",
     "x-amz-date",
     "x-amz-signature",
-    "x-amz-security-token",
 ];
 const MAX_REDIRECT_LEN: usize = 2048;
 /// Fields stored as object headers or read as request headers whose value must be header text.
@@ -69,11 +69,10 @@ const STORED_TEXT_FIELDS: [&str; 11] = [
 ];
 const SECURITY_TOKEN: &str = "x-amz-security-token";
 /// Query parameters of presigned (query-string) authentication, compared ASCII-case-insensitively.
-const QUERY_AUTH_PARAMS: [&str; 6] = [
+const QUERY_AUTH_PARAMS: [&str; 5] = [
     "x-amz-algorithm",
     "x-amz-credential",
     "x-amz-signature",
-    "x-amz-security-token",
     "awsaccesskeyid",
     "signature",
 ];
@@ -165,6 +164,13 @@ impl PostService {
         }
         check_no_request_auth(&parts.headers, &parts.uri)?;
         let boundary = boundary(&parts.headers).map_err(FormError::into_s3)?;
+        if !parts.headers.contains_key(CONTENT_LENGTH) {
+            return Err(s3_error!(
+                MissingContentLength,
+                "You must provide the Content-Length HTTP header."
+            )
+            .into());
+        }
         let mut form = tokio::time::timeout(self.form_timeout, read_form(body, &boundary))
             .await
             .map_err(|_| {
@@ -354,7 +360,8 @@ impl PostService {
 
 /// A form authenticates itself; an `Authorization` header (`InvalidRequest`, observed) or
 /// query-string authentication (`InvalidArgument`, unverified) on it would be a second
-/// credential. Decided from the request head, before any of the body is read.
+/// credential. `X-Amz-Security-Token` alone is not query authentication (the query does not apply
+/// to a form). Decided from the request head, before any of the body is read.
 fn check_no_request_auth(headers: &HeaderMap, uri: &Uri) -> S3Result<()> {
     let query_auth = uri.query().is_some_and(|query| {
         query.split('&').any(|pair| {
@@ -790,6 +797,22 @@ mod tests {
     use super::*;
 
     type Chunks = stream::Iter<std::vec::IntoIter<Result<Bytes, BodyError>>>;
+
+    #[test]
+    fn a_query_token_alone_is_not_query_authentication() {
+        let check = |query: &str| {
+            let uri: Uri = format!("/b?{query}").parse().unwrap();
+            check_no_request_auth(&HeaderMap::new(), &uri).map_err(|e| e.code().clone())
+        };
+        assert_eq!(check("X-Amz-Security-Token=abc"), Ok(()));
+        for query in ["X-Amz-Signature=00", "X-Amz-Credential=a", "Signature=x"] {
+            assert_eq!(
+                check(query),
+                Err(s3s::S3ErrorCode::InvalidArgument),
+                "{query}"
+            );
+        }
+    }
 
     fn chunks(items: Vec<Result<&'static [u8], &'static str>>) -> Chunks {
         stream::iter(

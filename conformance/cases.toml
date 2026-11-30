@@ -2348,8 +2348,9 @@ ops = ["CopyObject", "PutObject", "HeadObject"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
-# unverified: the stored body, Content-Type and metadata, and a chunked form upload
+# unverified: the stored body, Content-Type and metadata
 # source: observed on AWS 2026-11-30 run 2 (204: Location https://s3.us-east-1.amazonaws.com/<bucket>/dir%2Fa.txt)
+# source: observed on AWS 2026-11-30 run 3 (411 MissingContentLength: a form sent with Transfer-Encoding: chunked)
 [post_object_signed]
 ops = ["PostObject", "GetObject"]
 verified = false
@@ -2387,9 +2388,12 @@ ops = ["PostObject", "HeadObject"]
 verified = true
 
 # unverified: codes for missing signing fields
+# source: observed on AWS 2026-11-30 run 2 (500 InternalError: a signed form without its policy field)
+# source: observed on AWS 2026-11-30 run 3 (500 InternalError: a signed form without its policy field)
 [post_tampered_policy_is_rejected]
 ops = ["PostObject", "HeadObject"]
 verified = false
+deviation = "post-without-policy: Mucket answers a signed POST form that lacks its policy field with 400 InvalidArgument (\"Bucket POST must contain a field named 'policy'.\"); AWS answers it, stably, with 500 InternalError (\"We encountered an internal error. Please try again.\"), which Mucket does not emulate"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
 # verified: aws 2026-11-30 run2
@@ -2408,6 +2412,7 @@ deviation = "invalid-argument-detail: Mucket's InvalidArgument error bodies carr
 
 # unverified: the message; an Authorization header scoped to iam is refused the same way; query-string authentication is refused with 400 InvalidArgument
 # source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: form with an Authorization header)
+# source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: an unsigned form posted to ?X-Amz-Security-Token=abc)
 [post_with_request_credentials_is_refused]
 ops = ["PostObject", "HeadObject"]
 verified = false
@@ -2530,8 +2535,9 @@ verified = false
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject", "DeleteObjects"]
 verified = true
 
-# unverified: codes for the malformed signing fields after the region row; an uppercase-hex signature does not match
+# unverified: codes for the malformed signing fields after the "only a token" row; an uppercase-hex signature does not match
 # source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: the region 'eu-west-3' is wrong; expecting 'us-east-1')
+# source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: an unsigned form whose only signing field is x-amz-security-token)
 [post_signing_field_checks]
 ops = ["PostObject", "HeadObject"]
 verified = false

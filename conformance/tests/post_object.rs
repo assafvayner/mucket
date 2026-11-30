@@ -142,8 +142,9 @@ fn is(status: StatusCode) -> impl Fn(&RawResponse) -> bool {
     move |resp| resp.status == status
 }
 
-// unverified: the stored body, Content-Type and metadata, and a chunked form upload
+// unverified: the stored body, Content-Type and metadata
 // source: observed on AWS 2026-11-30 run 2 (204: Location https://s3.us-east-1.amazonaws.com/<bucket>/dir%2Fa.txt)
+// source: observed on AWS 2026-11-30 run 3 (411 MissingContentLength: a form sent with Transfer-Encoding: chunked)
 #[tokio::test]
 async fn post_object_signed() {
     let t = case("post_object_signed").await;
@@ -189,7 +190,19 @@ async fn post_object_signed() {
     assert_eq!(&body[..], b"hello");
     assert_eq!(content_type.as_deref(), Some("text/plain"));
     assert_eq!(color.as_deref(), Some("blue"));
-    assert_eq!(chunked.status, StatusCode::NO_CONTENT, "{:?}", chunked.body);
+    assert_eq!(
+        status_and_code(&chunked),
+        (
+            StatusCode::LENGTH_REQUIRED,
+            Some("MissingContentLength".to_owned())
+        ),
+        "{:?}",
+        chunked.body
+    );
+    assert_eq!(
+        message(&chunked),
+        "You must provide the Content-Length HTTP header."
+    );
 }
 
 #[tokio::test]
@@ -469,6 +482,9 @@ async fn post_undocumented_fields() {
     );
 }
 
+// source: observed on AWS 2026-11-30 run 2 (500 InternalError: a signed form without its policy field)
+// source: observed on AWS 2026-11-30 run 3 (500 InternalError: a signed form without its policy field)
+// Deviation post-without-policy: Mucket answers 400 InvalidArgument there.
 #[tokio::test]
 async fn post_tampered_policy_is_rejected() {
     let t = case("post_tampered_policy_is_rejected").await;
@@ -539,7 +555,14 @@ async fn post_tampered_policy_is_rejected() {
         (
             "no policy",
             signed().remove("policy").send().await,
-            bad("InvalidArgument"),
+            if t.is_aws {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some("InternalError".to_owned()),
+                )
+            } else {
+                bad("InvalidArgument")
+            },
         ),
     ];
     let stored = exists(&t, &bucket, "t/a").await;
@@ -548,6 +571,13 @@ async fn post_tampered_policy_is_rejected() {
     for (what, resp, expected) in &answers {
         assert_eq!(&status_and_code(resp), expected, "{what}: {:?}", resp.body);
     }
+    let no_policy = &answers[answers.len() - 1].1;
+    let expected = if t.is_aws {
+        "We encountered an internal error. Please try again."
+    } else {
+        "Bucket POST must contain a field named 'policy'.  If it is specified, please check the order of the fields."
+    };
+    assert_eq!(message(no_policy), expected);
     assert!(!stored);
 }
 
@@ -665,7 +695,8 @@ async fn post_malformed_requests() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: form with an Authorization header)
-// unverified: the message; an Authorization header scoped to iam is refused the same way; query-string authentication is 400 InvalidArgument
+// source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: an unsigned form posted to ?X-Amz-Security-Token=abc)
+// unverified: the message; an Authorization header scoped to iam is refused the same way
 #[tokio::test]
 async fn post_with_request_credentials_is_refused() {
     let t = case("post_with_request_credentials_is_refused").await;
@@ -697,7 +728,7 @@ async fn post_with_request_credentials_is_refused() {
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(status_and_code(&with_header), bad("InvalidRequest"));
-    assert_eq!(status_and_code(&with_query), bad("InvalidArgument"));
+    assert_eq!(status_and_code(&with_query), denied("AccessDenied"));
     assert_eq!(status_and_code(&with_iam_header), bad("InvalidRequest"));
     assert_eq!(stored, (false, false));
 }
@@ -1395,7 +1426,8 @@ async fn multipart_content_types_reach_s3() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: the region 'eu-west-3' is wrong; expecting 'us-east-1')
-// unverified: the answers to the rows after the region row
+// source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: an unsigned form whose only signing field is x-amz-security-token)
+// unverified: the answers to the rows after the "only a token" row
 #[tokio::test]
 async fn post_signing_field_checks() {
     let t = case("post_signing_field_checks").await;
@@ -1476,7 +1508,7 @@ async fn post_signing_field_checks() {
         (
             "only a token",
             anonymous_with("x-amz-security-token", "abc").send().await,
-            bad("InvalidArgument"),
+            denied("AccessDenied"),
         ),
         (
             "only a date",
