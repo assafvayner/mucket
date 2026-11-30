@@ -307,6 +307,9 @@ pub struct Target {
     pub is_aws: bool,
     /// The account the target's credentials belong to.
     pub account_id: String,
+    /// The managed policy ARN attached as the permissions boundary of every user and role the
+    /// suite creates on AWS (`CONFORMANCE_IAM_BOUNDARY`); `None` on Mucket.
+    pub iam_boundary: Option<String>,
     session_token: Option<String>,
     /// The AWS SDK configuration; `None` on Mucket.
     shared: Option<SdkConfig>,
@@ -336,6 +339,7 @@ impl Target {
             secret_key: TEST_SECRET_KEY.to_owned(),
             is_aws: false,
             account_id: TEST_ACCOUNT_ID.to_owned(),
+            iam_boundary: None,
             session_token: None,
             shared: None,
             website_domain: TEST_WEBSITE_DOMAIN.to_owned(),
@@ -367,6 +371,9 @@ impl Target {
             .ok()
             .filter(|suffix| !suffix.is_empty())
             .unwrap_or_else(|| aws_website_suffix(&region));
+        let iam_boundary = std::env::var("CONFORMANCE_IAM_BOUNDARY")
+            .ok()
+            .filter(|arn| !arn.is_empty());
         Target {
             client: aws_sdk_s3::Client::new(&shared),
             iam: aws_sdk_iam::Client::new(&shared),
@@ -377,6 +384,7 @@ impl Target {
             secret_key: credentials.secret_access_key().to_owned(),
             is_aws: true,
             account_id,
+            iam_boundary,
             session_token: credentials.session_token().map(str::to_owned),
             shared: Some(shared),
             website_domain,
@@ -432,6 +440,7 @@ impl Target {
         self.iam
             .create_user()
             .user_name(&name)
+            .set_permissions_boundary(self.iam_boundary.clone())
             .send()
             .await
             .unwrap_or_else(|e| panic!("creating user {name}: {e:?}"));
@@ -526,6 +535,7 @@ impl Target {
             .create_role()
             .role_name(&name)
             .assume_role_policy_document(&document)
+            .set_permissions_boundary(self.iam_boundary.clone())
             .send()
             .await
             .unwrap_or_else(|e| panic!("creating role {name}: {e:?}"));

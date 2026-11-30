@@ -374,8 +374,20 @@ fn runbook_policy_is_json_and_scoped() {
     let statements = policy["Statement"].as_array().expect("Statement is a list");
     assert!(!statements.is_empty());
     for statement in statements {
+        if statement["Effect"] == "Deny" {
+            continue;
+        }
         assert_eq!(statement["Effect"], "Allow", "{statement}");
         let these = as_strings(&statement["Action"]);
+        if these
+            .iter()
+            .any(|a| a == "iam:CreateUser" || a == "iam:CreateRole")
+        {
+            assert!(
+                statement["Condition"]["StringEquals"]["iam:PermissionsBoundary"].is_string(),
+                "principal creation without a permissions boundary condition: {statement}"
+            );
+        }
         for resource in as_strings(&statement["Resource"]) {
             if resource == "*" {
                 for action in &these {

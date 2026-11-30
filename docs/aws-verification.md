@@ -8,12 +8,12 @@ The conformance suite in `conformance/` runs unchanged against in-process Mucket
 
 Use a sandbox account that holds nothing else of value. Two hard requirements; without them the cases named stay unverified:
 
-- **(a) Long-term access keys of an IAM *user*.** `GetSessionToken` must be called with an IAM user's long-term credentials; it cannot be called with a role session or an SSO session, and temporary credentials can call no STS API but `AssumeRole` and `GetCallerIdentity` (AWS behaviour research 27). With a role or SSO session, the session cases of `sts.rs` (and `post_with_temporary_credentials` in `post_object.rs`) cannot pass and stay unverified.
+- **(a) Long-term access keys of an IAM *user*,** named outside the suite's `mucket-u-*` shape (e.g. `mucket-verifier`): the runner may edit `mucket-u-*` users' policies, its own included if its name matched. `GetSessionToken` must be called with an IAM user's long-term credentials; it cannot be called with a role session or an SSO session, and temporary credentials can call no STS API but `AssumeRole` and `GetCallerIdentity` (AWS behaviour research 27). With a role or SSO session, the session cases of `sts.rs` (and `post_with_temporary_credentials` in `post_object.rs`) cannot pass and stay unverified.
 - **(b) Account-level Block Public Access with `BlockPublicPolicy` and `RestrictPublicBuckets` off (or absent).** The suite turns Block Public Access off per test bucket, which the account-level setting overrides. With either flag on, `anonymous.rs`, `website.rs` and the public-policy cases of `bucket_policy.rs` and `post_object.rs` cannot pass. An organization SCP that denies `s3:PutBucketPublicAccessBlock` or `s3:PutBucketPolicy` has the same effect.
 
 ## 3. Permissions
 
-The complete identity policy of the IAM user that runs the suite. It reaches only resources whose names have the suite's shapes (`mucket-` buckets, `mucket-u-` users, `mucket-r-` roles), plus the account-wide listings and STS calls that cannot be scoped:
+The complete identity policy of the IAM user that runs the suite. It reaches only resources whose names have the suite's shapes (`mucket-` buckets, `mucket-u-` users, `mucket-r-` roles), plus the account-wide listings and STS calls that cannot be scoped. It allows `iam:CreateUser` and `iam:CreateRole` only with the permissions boundary `mucket-boundary` attached, and denies removing or replacing a boundary: without that, the runner could create a user, give it an arbitrary inline policy and escalate. The runner's own name must not match `mucket-u-*` (use e.g. `mucket-verifier`), or it could rewrite its own policy:
 
 ```json
 {
@@ -35,7 +35,6 @@ The complete identity policy of the IAM user that runs the suite. It reaches onl
       "Sid": "TestUsersAndRoles",
       "Effect": "Allow",
       "Action": [
-        "iam:CreateUser",
         "iam:GetUser",
         "iam:DeleteUser",
         "iam:ListUsers",
@@ -46,7 +45,6 @@ The complete identity policy of the IAM user that runs the suite. It reaches onl
         "iam:GetUserPolicy",
         "iam:DeleteUserPolicy",
         "iam:ListUserPolicies",
-        "iam:CreateRole",
         "iam:GetRole",
         "iam:DeleteRole",
         "iam:ListRoles",
@@ -56,6 +54,26 @@ The complete identity policy of the IAM user that runs the suite. It reaches onl
         "iam:ListRolePolicies"
       ],
       "Resource": ["arn:aws:iam::*:user/mucket-u-*", "arn:aws:iam::*:role/mucket-r-*"]
+    },
+    {
+      "Sid": "CreateBoundedUsersAndRoles",
+      "Effect": "Allow",
+      "Action": ["iam:CreateUser", "iam:CreateRole"],
+      "Resource": ["arn:aws:iam::*:user/mucket-u-*", "arn:aws:iam::*:role/mucket-r-*"],
+      "Condition": {
+        "StringEquals": {"iam:PermissionsBoundary": "arn:aws:iam::<ACCOUNT>:policy/mucket-boundary"}
+      }
+    },
+    {
+      "Sid": "KeepBoundaries",
+      "Effect": "Deny",
+      "Action": [
+        "iam:DeleteUserPermissionsBoundary",
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:PutUserPermissionsBoundary",
+        "iam:PutRolePermissionsBoundary"
+      ],
+      "Resource": "*"
     },
     {
       "Sid": "AccountWide",
@@ -73,6 +91,40 @@ The complete identity policy of the IAM user that runs the suite. It reaches onl
 }
 ```
 
+Create the customer managed policy `mucket-boundary` below, and set `CONFORMANCE_IAM_BOUNDARY` to its ARN (section 4): the suite then attaches it to every user and role it creates. A boundary caps what the tests' inline policies can grant, so a created user or role never reaches past the suite's buckets and roles:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TestBuckets",
+      "Effect": "Allow",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::mucket-*", "arn:aws:s3:::mucket-*/*"]
+    },
+    {
+      "Sid": "ListBuckets",
+      "Effect": "Allow",
+      "Action": "s3:ListAllMyBuckets",
+      "Resource": "*"
+    },
+    {
+      "Sid": "AssumeTestRoles",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::*:role/mucket-r-*"
+    },
+    {
+      "Sid": "Sts",
+      "Effect": "Allow",
+      "Action": ["sts:GetCallerIdentity", "sts:GetSessionToken"],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
 The users and roles the suite creates get their own inline policies from the tests; they never need more than the runner has. S3-only credentials (spec §12) leave the IAM, STS, website and anonymous cases unverified: `iam.rs`, `sts.rs`, `authz.rs`, `authorization_matrix.rs` and every other case that calls `fresh_user` or `fresh_role` fail at their first IAM call, and without `s3:PutBucketPublicAccessBlock` / `s3:DeleteBucketPublicAccessBlock` on the test buckets `anonymous.rs`, `website.rs` and the public-policy cases cannot pass.
 
 ## 4. Environment
@@ -83,6 +135,7 @@ The users and roles the suite creates get their own inline policies from the tes
 | `AWS_REGION` | required. Recommended `us-east-1`: the suite's location and website-host expectations were written for it; any region works |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, or `AWS_PROFILE` | the IAM user's long-term keys (section 2 a); no `AWS_SESSION_TOKEN` |
 | `CONFORMANCE_SLOW` | `1` adds the expiry cases (`expire_session` waits until the session answers `ExpiredToken`: one 15-minute sleep). Run it as a second invocation so the 30-minute box holds |
+| `CONFORMANCE_IAM_BOUNDARY` | required with the section 3 policy: ARN of the `mucket-boundary` managed policy (`arn:aws:iam::<ACCOUNT>:policy/mucket-boundary`), attached as the permissions boundary of every user and role the suite creates. Ignored on Mucket |
 | `CONFORMANCE_WEBSITE_SUFFIX` | overrides the website endpoint suffix (default derived from the region: `s3-website-<region>.amazonaws.com` or `s3-website.<region>.amazonaws.com`) |
 | `MAX_MINUTES` | time box of `scripts/aws-verify.sh` (default `30`) |
 

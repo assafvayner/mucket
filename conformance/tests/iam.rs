@@ -24,14 +24,26 @@ fn call(raw: &RawClient, params: &[(&str, &str)]) -> conformance::RawRequest {
     raw.request(Method::POST, "/").form(params)
 }
 
-async fn create_user_raw(raw: &RawClient, name: &str) -> RawResponse {
+/// `params` plus `PermissionsBoundary` when the target sets one (`Target::iam_boundary`).
+fn bounded<'a>(t: &'a Target, params: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut params = params.to_vec();
+    if let Some(arn) = &t.iam_boundary {
+        params.push(("PermissionsBoundary", arn));
+    }
+    params
+}
+
+async fn create_user_raw(t: &Target, raw: &RawClient, name: &str) -> RawResponse {
     call(
         raw,
-        &[
-            ("Action", "CreateUser"),
-            ("Version", VERSION),
-            ("UserName", name),
-        ],
+        &bounded(
+            t,
+            &[
+                ("Action", "CreateUser"),
+                ("Version", VERSION),
+                ("UserName", name),
+            ],
+        ),
     )
     .send()
     .await
@@ -62,7 +74,13 @@ fn form_bytes(pairs: &[(&str, &str)]) -> String {
 async fn user_lifecycle() {
     let t = case("user_lifecycle").await;
     let name = random_user_name();
-    let created = t.iam.create_user().user_name(&name).send().await;
+    let created = t
+        .iam
+        .create_user()
+        .user_name(&name)
+        .set_permissions_boundary(t.iam_boundary.clone())
+        .send()
+        .await;
     let fetched = t.iam.get_user().user_name(&name).send().await;
     let mut listed = Vec::new();
     let mut marker: Option<String> = None;
@@ -81,7 +99,13 @@ async fn user_lifecycle() {
         marker = page.marker().map(str::to_owned);
         assert!(marker.is_some(), "truncated ListUsers without a Marker");
     }
-    let again = t.iam.create_user().user_name(&name).send().await;
+    let again = t
+        .iam
+        .create_user()
+        .user_name(&name)
+        .set_permissions_boundary(t.iam_boundary.clone())
+        .send()
+        .await;
     let deleted = t.iam.delete_user().user_name(&name).send().await;
     let gone = t.iam.get_user().user_name(&name).send().await;
     let deleted_again = t.iam.delete_user().user_name(&name).send().await;
@@ -105,7 +129,23 @@ async fn user_lifecycle() {
         "{:?}",
         user.create_date()
     );
-    assert_eq!(fetched.expect("GetUser").user(), Some(user));
+    let mut fetched = fetched
+        .expect("GetUser")
+        .user
+        .expect("GetUser returns the user");
+    if let Some(arn) = &t.iam_boundary {
+        let attached = fetched.permissions_boundary.take();
+        assert_eq!(
+            attached.as_ref().and_then(|b| b.permissions_boundary_arn()),
+            Some(arn.as_str()),
+            "GetUser permissions boundary"
+        );
+    }
+    let mut user = user.clone();
+    if t.iam_boundary.is_some() {
+        user.permissions_boundary = None;
+    }
+    assert_eq!(fetched, user);
     assert_eq!(listed.iter().filter(|n| **n == name).count(), 1);
     assert_eq!(
         sdk_error(&again.expect_err("second CreateUser")),
@@ -127,7 +167,7 @@ async fn iam_wire_format() {
     let t = case("iam_wire_format").await;
     let raw = t.raw_iam();
     let name = random_user_name();
-    let created = create_user_raw(&raw, &name).await;
+    let created = create_user_raw(&t, &raw, &name).await;
     let fetched = raw
         .request(
             Method::GET,
@@ -193,18 +233,24 @@ async fn iam_request_with_tampered_body_is_rejected() {
     let raw = t.raw_iam();
     let (signed_name, sent_name) = (random_user_name(), random_user_name());
     let form = |name: &str| {
-        form_bytes(&[
-            ("Action", "CreateUser"),
-            ("Version", VERSION),
-            ("UserName", name),
-        ])
+        form_bytes(&bounded(
+            &t,
+            &[
+                ("Action", "CreateUser"),
+                ("Version", VERSION),
+                ("UserName", name),
+            ],
+        ))
     };
     let signed_hash = sha256_hex(form(&signed_name).as_bytes());
-    let sent_pairs = [
-        ("Action", "CreateUser"),
-        ("Version", VERSION),
-        ("UserName", sent_name.as_str()),
-    ];
+    let sent_pairs = bounded(
+        &t,
+        &[
+            ("Action", "CreateUser"),
+            ("Version", VERSION),
+            ("UserName", sent_name.as_str()),
+        ],
+    );
     let tampered = call(&raw, &sent_pairs)
         .payload_hash(&signed_hash)
         .send()
@@ -268,7 +314,7 @@ async fn iam_validation() {
     for name in ["a".repeat(65), "a b".to_owned(), String::new()] {
         results.push((
             format!("UserName {name:?}"),
-            create_user_raw(&raw, &name).await,
+            create_user_raw(&t, &raw, &name).await,
         ));
     }
     for (field, value) in [
@@ -1128,7 +1174,13 @@ async fn iam_is_root_only() {
     let list = match list {
         Ok(f) | Err(f) => f,
     };
-    let create = failure_of(&iam.create_user().user_name(&other).send().await);
+    let create = failure_of(
+        &iam.create_user()
+            .user_name(&other)
+            .set_permissions_boundary(t.iam_boundary.clone())
+            .send()
+            .await,
+    );
     let own_key = failure_of(&iam.create_access_key().user_name(&user.name).send().await);
     let raw = t
         .raw_iam()
@@ -1220,6 +1272,7 @@ async fn role_lifecycle() {
         .assume_role_policy_document(&document)
         .description(DESCRIPTION)
         .max_session_duration(7200)
+        .set_permissions_boundary(t.iam_boundary.clone())
         .send()
         .await;
     let (iam, role) = (&t.iam, name.as_str());
@@ -1248,12 +1301,15 @@ async fn role_lifecycle() {
         .await;
     let again = call(
         &raw,
-        &[
-            ("Action", "CreateRole"),
-            ("Version", VERSION),
-            ("RoleName", role),
-            ("AssumeRolePolicyDocument", &document),
-        ],
+        &bounded(
+            &t,
+            &[
+                ("Action", "CreateRole"),
+                ("Version", VERSION),
+                ("RoleName", role),
+                ("AssumeRolePolicyDocument", &document),
+            ],
+        ),
     )
     .send()
     .await;
@@ -1540,6 +1596,7 @@ async fn create_role_rejects_bad_trust_policy() {
             .create_role()
             .role_name(&name)
             .assume_role_policy_document(document)
+            .set_permissions_boundary(t.iam_boundary.clone())
             .send()
             .await;
         results.push((what, name, r));
@@ -1585,6 +1642,7 @@ async fn create_role_limits() {
             .assume_role_policy_document(&document)
             .set_max_session_duration(max)
             .set_description(description)
+            .set_permissions_boundary(t.iam_boundary.clone())
             .send()
     };
     let mut names = Vec::new();
@@ -1693,6 +1751,7 @@ async fn create_role_rejects_unsupported_trust() {
             .create_role()
             .role_name(&name)
             .assume_role_policy_document(document)
+            .set_permissions_boundary(t.iam_boundary.clone())
             .send()
             .await;
         t.destroy_role(&name).await;

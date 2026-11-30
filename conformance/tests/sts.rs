@@ -461,6 +461,7 @@ async fn assume_role_refusals_and_limits() {
         .role_name(&long_role)
         .assume_role_policy_document(&document)
         .max_session_duration(7200)
+        .set_permissions_boundary(t.iam_boundary.clone())
         .send()
         .await
         .unwrap_or_else(|e| panic!("creating role {long_role}: {e:?}"));
@@ -624,6 +625,7 @@ async fn assume_role_chaining() {
         .role_name(&second)
         .assume_role_policy_document(&document)
         .max_session_duration(7200)
+        .set_permissions_boundary(t.iam_boundary.clone())
         .send()
         .await
         .unwrap_or_else(|e| panic!("creating role {second}: {e:?}"));
