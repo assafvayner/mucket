@@ -513,7 +513,7 @@ impl s3s::S3 for MucketS3 {
         &self,
         req: S3Request<PutBucketAclInput>,
     ) -> S3Result<S3Response<PutBucketAclOutput>> {
-        acl::put_bucket_acl(req).await
+        acl::put_bucket_acl(self, req).await
     }
 
     async fn put_object_acl(

@@ -224,11 +224,7 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     ),
     row("PutBucketWebsite", Scope::Bucket, &["s3:PutBucketWebsite"]),
     tagged("PutObject"),
-    versioned(
-        "PutObjectAcl",
-        &["s3:PutObjectAcl"],
-        &["s3:PutObjectVersionAcl"],
-    ),
+    versioned("PutObjectAcl", &["s3:PutObjectAcl"], &["s3:PutObjectAcl"]),
     versioned(
         "PutObjectTagging",
         &["s3:PutObjectTagging"],
@@ -663,7 +659,7 @@ mod tests {
                 "PutObjectAcl",
                 Object,
                 &["s3:PutObjectAcl"],
-                &["s3:PutObjectVersionAcl"],
+                &["s3:PutObjectAcl"],
             ),
             (
                 "PutObjectTagging",

@@ -5,8 +5,10 @@ use s3s::dto::{
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
-use crate::access::authz;
+use crate::access::{Authz, authz};
+use crate::actions::{bucket_arn, object_arn};
 use crate::checksum::{body_digest, verify_body_digest};
+use crate::error::to_s3_error;
 use crate::object_ops::lookup_for_head;
 use crate::unsupported::check_put_object_acl;
 
@@ -44,31 +46,41 @@ fn known_canned(known: &[&str], value: &str) -> S3Result<()> {
 }
 
 /// The canned ACLs an object write may carry: owner-only, so nothing is ignored by accepting them.
+/// `grants` are the values of the request's grant headers.
 pub(crate) fn check_object_write_acl(
     canned: Option<&ObjectCannedACL>,
-    grants: bool,
+    grants: &[&str],
 ) -> S3Result<()> {
     if let Some(acl) = canned {
         known_canned(&OBJECT_CANNED_ACLS, acl.as_str())?;
     }
-    if grants || canned.is_some_and(|a| !owner_only_object_acl(a)) {
+    for value in grants {
+        check_grantee_ids(value)?;
+    }
+    if !grants.is_empty() || canned.is_some_and(|a| !owner_only_object_acl(a)) {
         return Err(acl_not_supported());
     }
     Ok(())
 }
 
-/// `grants` are the values of the request's grant headers.
+/// `full_control` is the `x-amz-grant-full-control` value, accepted when it names only the owner
+/// (`owner_id`), as `private` is; `grants` are the values of the other grant headers.
 pub(crate) fn check_create_bucket_acl(
     canned: Option<&BucketCannedACL>,
+    full_control: Option<&str>,
     grants: &[&str],
+    owner_id: &str,
 ) -> S3Result<()> {
     if let Some(acl) = canned {
         known_canned(&BUCKET_CANNED_ACLS, acl.as_str())?;
     }
-    for value in grants {
+    for value in full_control.iter().chain(grants) {
         check_grantee_ids(value)?;
     }
-    if !grants.is_empty() || canned.is_some_and(|a| a.as_str() != BucketCannedACL::PRIVATE) {
+    if !grants.is_empty()
+        || full_control.is_some_and(|value| !names_only(value, owner_id))
+        || canned.is_some_and(|a| a.as_str() != BucketCannedACL::PRIVATE)
+    {
         return Err(s3_error!(
             InvalidBucketAclWithObjectOwnership,
             "Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting"
@@ -77,24 +89,64 @@ pub(crate) fn check_create_bucket_acl(
     Ok(())
 }
 
-/// A grant header lists `type="value"` grantees separated by commas; an `id` grantee must be a
-/// canonical user id, 64 hex digits.
-fn check_grantee_ids(value: &str) -> S3Result<()> {
-    for grantee in value.split(',') {
-        let Some((kind, id)) = grantee.split_once('=') else {
-            continue;
-        };
-        if !kind.trim().eq_ignore_ascii_case("id") {
-            continue;
-        }
+/// The `(type, value)` grantees of a grant header: `type="value"` pairs separated by commas.
+fn grantees(value: &str) -> impl Iterator<Item = (&str, &str)> {
+    value.split(',').map(|grantee| {
+        let (kind, id) = grantee.split_once('=').unwrap_or((grantee, ""));
         let id = id.trim();
         let id = id
             .strip_prefix('"')
             .and_then(|id| id.strip_suffix('"'))
             .unwrap_or(id);
-        if id.len() != CANONICAL_ID_LEN || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        (kind.trim(), id)
+    })
+}
+
+/// An `id` grantee must be a canonical user id, 64 hex digits.
+fn check_grantee_ids(value: &str) -> S3Result<()> {
+    for (kind, id) in grantees(value) {
+        if kind.eq_ignore_ascii_case("id")
+            && (id.len() != CANONICAL_ID_LEN || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             return Err(s3_error!(InvalidArgument, "Invalid id"));
         }
+    }
+    Ok(())
+}
+
+fn names_only(value: &str, owner_id: &str) -> bool {
+    grantees(value).all(|(kind, id)| kind.eq_ignore_ascii_case("id") && id == owner_id)
+}
+
+/// AWS counts an ACL as public when it grants to AllUsers or AuthenticatedUsers.
+fn public_canned(acl: &str) -> bool {
+    matches!(
+        acl,
+        BucketCannedACL::PUBLIC_READ
+            | BucketCannedACL::PUBLIC_READ_WRITE
+            | BucketCannedACL::AUTHENTICATED_READ
+    )
+}
+
+/// BlockPublicAcls refuses a public canned ACL as part of authorization, ahead of the refusal every
+/// ACL write gets.
+async fn check_block_public_acls(
+    s3: &MucketS3,
+    authz: &Authz,
+    bucket: &str,
+    canned: Option<&str>,
+    action: &str,
+    resource: &str,
+) -> S3Result<()> {
+    if !canned.is_some_and(public_canned) {
+        return Ok(());
+    }
+    let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
+    if bucket
+        .public_access_block
+        .is_some_and(|b| b.block_public_acls)
+    {
+        return Err(authz.blocked_public_acls(action, resource));
     }
     Ok(())
 }
@@ -140,6 +192,7 @@ fn any_grant(full_control: bool, read: bool, read_acp: bool, write: bool, write_
 }
 
 pub(crate) async fn put_bucket_acl(
+    s3: &MucketS3,
     req: S3Request<PutBucketAclInput>,
 ) -> S3Result<S3Response<PutBucketAclOutput>> {
     verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
@@ -158,6 +211,15 @@ pub(crate) async fn put_bucket_acl(
             input.grant_write_acp.is_some(),
         ),
     )?;
+    check_block_public_acls(
+        s3,
+        authz(&req)?,
+        &input.bucket,
+        input.acl.as_ref().map(BucketCannedACL::as_str),
+        "s3:PutBucketAcl",
+        &bucket_arn(&input.bucket),
+    )
+    .await?;
     Err(acl_not_supported())
 }
 
@@ -182,6 +244,15 @@ pub(crate) async fn put_object_acl(
             input.grant_write_acp.is_some(),
         ),
     )?;
+    check_block_public_acls(
+        s3,
+        authz(&req)?,
+        &input.bucket,
+        input.acl.as_ref().map(ObjectCannedACL::as_str),
+        "s3:PutObjectAcl",
+        &object_arn(&input.bucket, &input.key),
+    )
+    .await?;
     lookup_for_head(
         s3,
         authz(&req)?,
@@ -211,10 +282,10 @@ mod tests {
     #[test]
     fn object_write_acls() {
         let canned = |s: &str| ObjectCannedACL::from(s.to_owned());
-        assert!(check_object_write_acl(None, false).is_ok());
+        assert!(check_object_write_acl(None, &[]).is_ok());
         for owner_only in ["private", "bucket-owner-read", "bucket-owner-full-control"] {
             assert!(
-                check_object_write_acl(Some(&canned(owner_only)), false).is_ok(),
+                check_object_write_acl(Some(&canned(owner_only)), &[]).is_ok(),
                 "{owner_only}"
             );
         }
@@ -225,22 +296,30 @@ mod tests {
             "aws-exec-read",
         ] {
             assert!(
-                rejected(check_object_write_acl(Some(&canned(other)), false)),
+                rejected(check_object_write_acl(Some(&canned(other)), &[])),
                 "{other}"
             );
         }
         for unknown in ["bogus", "Private", "log-delivery-write"] {
             assert_eq!(
-                code(check_object_write_acl(Some(&canned(unknown)), false)),
+                code(check_object_write_acl(Some(&canned(unknown)), &[])),
                 Some(S3ErrorCode::InvalidArgument),
                 "{unknown}"
             );
         }
-        assert!(rejected(check_object_write_acl(None, true)));
+        let other = format!("id=\"{}\"", "a".repeat(64));
+        assert!(rejected(check_object_write_acl(None, &[&other])));
         assert!(rejected(check_object_write_acl(
             Some(&canned("private")),
-            true
+            &[&other]
         )));
+        for malformed in ["id=\"0123456789abcdef\"", "id=\"\""] {
+            assert_eq!(
+                code(check_object_write_acl(None, &[&other, malformed])),
+                Some(S3ErrorCode::InvalidArgument),
+                "{malformed}"
+            );
+        }
     }
 
     #[test]
@@ -249,47 +328,65 @@ mod tests {
         let ownership = Some(S3ErrorCode::InvalidBucketAclWithObjectOwnership);
         let owner = "a".repeat(64);
         let owner_grant = format!("id=\"{owner}\"");
-        assert!(check_create_bucket_acl(None, &[]).is_ok());
-        assert!(check_create_bucket_acl(Some(&canned("private")), &[]).is_ok());
+        let check = |acl: Option<&str>, full: Option<&str>, grants: &[&str]| {
+            check_create_bucket_acl(acl.map(canned).as_ref(), full, grants, &owner)
+        };
+        assert!(check(None, None, &[]).is_ok());
+        assert!(check(Some("private"), None, &[]).is_ok());
+        assert!(check(None, Some(&owner_grant), &[]).is_ok());
+        assert!(check(None, Some(&format!("id={owner}")), &[]).is_ok());
         for other in ["public-read", "public-read-write", "authenticated-read"] {
-            assert_eq!(
-                code(check_create_bucket_acl(Some(&canned(other)), &[])),
-                ownership,
-                "{other}"
-            );
+            assert_eq!(code(check(Some(other), None, &[])), ownership, "{other}");
         }
         assert_eq!(
-            code(check_create_bucket_acl(
-                Some(&canned("bucket-owner-full-control")),
-                &[]
-            )),
+            code(check(Some("bucket-owner-full-control"), None, &[])),
             Some(S3ErrorCode::InvalidArgument)
         );
         for grant in [
-            owner_grant.as_str(),
             "uri=\"http://acs.amazonaws.com/groups/global/AllUsers\"",
             "emailAddress=\"a@example.com\"",
             &format!("id={owner}, uri=\"http://x\""),
+            &format!("id=\"{}\"", "b".repeat(64)),
+            &format!("{owner_grant}, id=\"{}\"", "b".repeat(64)),
         ] {
-            assert_eq!(
-                code(check_create_bucket_acl(None, &[grant])),
-                ownership,
-                "{grant}"
-            );
+            assert_eq!(code(check(None, Some(grant), &[])), ownership, "{grant}");
+            assert_eq!(code(check(None, None, &[grant])), ownership, "{grant}");
         }
+        assert_eq!(
+            code(check(None, None, &[owner_grant.as_str()])),
+            ownership,
+            "x-amz-grant-read naming the owner"
+        );
         for malformed in [
             "id=\"0123456789abcdef\"",
             "id=\"\"",
             &format!("uri=\"http://x\", id=\"{}\"", "g".repeat(64)),
         ] {
             assert_eq!(
-                code(check_create_bucket_acl(
-                    None,
-                    &[owner_grant.as_str(), malformed]
-                )),
+                code(check(None, None, &[owner_grant.as_str(), malformed])),
                 Some(S3ErrorCode::InvalidArgument),
                 "{malformed}"
             );
+            assert_eq!(
+                code(check(None, Some(malformed), &[])),
+                Some(S3ErrorCode::InvalidArgument),
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_canned_acls() {
+        for public in ["public-read", "public-read-write", "authenticated-read"] {
+            assert!(public_canned(public), "{public}");
+        }
+        for other in [
+            "private",
+            "aws-exec-read",
+            "bucket-owner-read",
+            "bucket-owner-full-control",
+        ] {
+            assert!(!public_canned(other), "{other}");
         }
     }
 

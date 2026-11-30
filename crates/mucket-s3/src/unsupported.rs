@@ -44,13 +44,16 @@ pub fn check_unsigned_streaming(headers: &HeaderMap) -> S3Result<()> {
 macro_rules! check_object_write_input {
     ($input:expr) => {{
         let input = $input;
-        check_object_write_acl(
-            input.acl.as_ref(),
-            input.grant_full_control.is_some()
-                || input.grant_read.is_some()
-                || input.grant_read_acp.is_some()
-                || input.grant_write_acp.is_some(),
-        )?;
+        let grants: Vec<&str> = [
+            &input.grant_full_control,
+            &input.grant_read,
+            &input.grant_read_acp,
+            &input.grant_write_acp,
+        ]
+        .into_iter()
+        .filter_map(Option::as_deref)
+        .collect();
+        check_object_write_acl(input.acl.as_ref(), &grants)?;
         reject(
             input
                 .server_side_encryption

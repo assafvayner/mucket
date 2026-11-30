@@ -2838,29 +2838,33 @@ ops = ["PutObject", "CopyObject", "CreateMultipartUpload", "PostObject", "GetObj
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-# unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument; CopyObject and CreateMultipartUpload accept bucket-owner-read as PutObject does; every grant header is refused
+# unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument; CopyObject and CreateMultipartUpload accept bucket-owner-read as PutObject does; every grant header naming another account's canonical id is refused
 # source: observed on AWS 2026-11-30 run 2 (200: PutObject with x-amz-acl bucket-owner-read)
+# source: observed on AWS 2026-11-30 run 3 (400 InvalidArgument: PutObject x-amz-grant-full-control with a malformed id)
 [object_writes_refuse_other_acls]
 ops = ["PutObject", "CopyObject", "CreateMultipartUpload", "PostObject", "HeadObject", "ListMultipartUploads"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-# unverified: every grant header naming a canonical user id (the owner's included) is refused like a public canned ACL; an unknown canned ACL is 400 InvalidArgument
+# unverified: every other grant header naming a canonical user id (the owner's included) is refused like a public canned ACL; an unknown canned ACL is 400 InvalidArgument
 # source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: x-amz-grant-full-control with a malformed id)
+# source: observed on AWS 2026-11-30 run 3 (200: x-amz-grant-full-control naming only the owner)
 [create_bucket_refuses_acls]
 ops = ["CreateBucket", "GetBucketAcl", "HeadBucket"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-# unverified: an AccessControlPolicy granting only the owner FULL_CONTROL is refused like x-amz-acl private, and neither changes the ACL; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also an object-only one) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest
+# unverified: an AccessControlPolicy granting only the owner FULL_CONTROL is refused like x-amz-acl private, and neither changes the ACL; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also an object-only one) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported
 # source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
+# source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 [put_bucket_acl_refuses_every_acl]
 ops = ["PutBucketAcl", "GetBucketAcl"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-# unverified: PutObjectAcl refuses bucket-owner-full-control, an owner-only AccessControlPolicy and a versionId as it refuses private, and changes nothing; it reads the object as HeadObject does first (404 NoSuchKey); the form errors of PutBucketAcl apply
+# unverified: PutObjectAcl refuses bucket-owner-full-control, an owner-only AccessControlPolicy and a versionId as it refuses private, and changes nothing; it reads the object as HeadObject does first (404 NoSuchKey); the form errors of PutBucketAcl apply; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported
 # source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
+# source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 [put_object_acl_refuses_every_acl]
 ops = ["PutObjectAcl", "GetObjectAcl", "GetObject"]
 verified = false
@@ -2871,7 +2875,8 @@ ops = ["PutBucketAcl", "PutObjectAcl"]
 verified = true
 
 # source: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html
-# unverified: an authorized PutBucketAcl or PutObjectAcl of x-amz-acl private reaches the 400 AccessControlListNotSupported every ACL write gets
+# unverified: an authorized PutBucketAcl or PutObjectAcl of x-amz-acl private reaches the 400 AccessControlListNotSupported every ACL write gets; s3:PutObjectVersionAcl alone does not authorize a PutObjectAcl with a versionId
+# source: observed on AWS 2026-11-30 run 3 (400 AccessControlListNotSupported: PutObjectAcl with a versionId and s3:PutObjectAcl only)
 [acl_writes_need_permission]
 ops = ["PutBucketAcl", "PutObjectAcl"]
 verified = false

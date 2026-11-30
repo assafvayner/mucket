@@ -501,6 +501,24 @@ impl Authz {
         ))
     }
 
+    /// The `AccessDenied` of an ACL write that BlockPublicAcls refuses; like `denial_message`, only
+    /// an IAM user or role session is told why.
+    pub(crate) fn blocked_public_acls(&self, action: &str, resource: &str) -> S3Error {
+        let arn = match *self.caller {
+            Caller::User { .. } | Caller::Role { .. } => self.caller.arn(&self.account_id),
+            _ => None,
+        };
+        match arn {
+            Some(arn) => S3Error::with_message(
+                S3ErrorCode::AccessDenied,
+                format!(
+                    "User: {arn} is not authorized to perform: {action} on resource: \"{resource}\" because public ACLs are prevented by the BlockPublicAcls setting in S3 Block Public Access."
+                ),
+            ),
+            None => s3_error!(AccessDenied),
+        }
+    }
+
     /// A missing key or version is reported only to a caller allowed to list the bucket.
     pub(crate) fn hide_missing_key(&self, bucket: &Bucket, err: S3Error) -> S3Error {
         if matches!(
@@ -2339,6 +2357,22 @@ mod tests {
             assert_eq!(authz.denial_message("s3:GetObject", object, outcome), None);
             assert_eq!(
                 authz.denial("s3:GetObject", object, outcome).message(),
+                s3_error!(AccessDenied).message()
+            );
+        }
+        let blocked = user.blocked_public_acls("s3:PutObjectAcl", object);
+        assert_eq!(blocked.code(), &S3ErrorCode::AccessDenied);
+        assert_eq!(
+            blocked.message(),
+            Some(
+                "User: arn:aws:iam::123456789012:user/alice is not authorized to perform: s3:PutObjectAcl on resource: \"arn:aws:s3:::b/k\" because public ACLs are prevented by the BlockPublicAcls setting in S3 Block Public Access."
+            )
+        );
+        for authz in [as_caller(Caller::Anonymous), Authz::root_for_tests()] {
+            assert_eq!(
+                authz
+                    .blocked_public_acls("s3:PutBucketAcl", "arn:aws:s3:::b")
+                    .message(),
                 s3_error!(AccessDenied).message()
             );
         }
