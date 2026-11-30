@@ -53,17 +53,16 @@ fn condition_value(condition: &ETagCondition) -> &str {
 
 impl CopySourceConditions<'_> {
     /// Evaluates the conditions against the source version that is copied, in S3's order
-    /// ([`Conditionals::evaluate`]); any failure, including a "not modified", is 412. S3 ignores
-    /// an `If-Modified-Since` date in the future.
+    /// ([`Conditionals::evaluate`]); any failure, including a "not modified", is 412.
     pub(crate) fn check(&self, version: &ObjectVersion) -> S3Result<()> {
-        let now = Timestamp::from(SystemTime::now());
         let conditionals = Conditionals {
             if_match: self.if_match.map(condition_value),
             if_none_match: self.if_none_match.map(condition_value),
-            if_modified_since: self.if_modified_since.filter(|t| **t <= now),
+            if_modified_since: self.if_modified_since,
             if_unmodified_since: self.if_unmodified_since,
         };
-        match conditionals.evaluate(&version.etag, &last_modified(version)) {
+        let now = Timestamp::from(SystemTime::now());
+        match conditionals.evaluate(&version.etag, &last_modified(version), &now) {
             Precondition::Proceed => Ok(()),
             Precondition::NotModified | Precondition::Failed => Err(s3_error!(PreconditionFailed)),
         }

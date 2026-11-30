@@ -46,15 +46,22 @@ fn invalid_redirect_location(message: &'static str) -> S3Error {
     err
 }
 
-/// Validates an `x-amz-website-redirect-location` request value.
+fn metadata_too_large() -> S3Error {
+    s3_error!(
+        MetadataTooLarge,
+        "Your metadata headers exceed the maximum allowed metadata size."
+    )
+}
+
+/// Validates an `x-amz-website-redirect-location` request value. One over 2,048 bytes is
+/// `MetadataTooLarge`, as S3 answers (observed without other metadata; whether the location counts
+/// toward the user-metadata total is unverified).
 pub(crate) fn website_redirect(value: Option<&str>) -> S3Result<()> {
     let Some(value) = value else {
         return Ok(());
     };
     if value.len() > MAX_REDIRECT_LOCATION_LEN {
-        return Err(invalid_redirect_location(
-            "The length of website redirect location cannot exceed 2,048 characters.",
-        ));
+        return Err(metadata_too_large());
     }
     let prefixed = ["/", "http://", "https://"]
         .iter()
@@ -91,8 +98,14 @@ pub(crate) enum Precondition {
 
 impl Conditionals<'_> {
     /// Evaluates in S3's order: `If-Match` (else `If-Unmodified-Since`) can fail the request;
-    /// then `If-None-Match` (else `If-Modified-Since`) can answer 304.
-    pub(crate) fn evaluate(&self, etag: &str, last_modified: &Timestamp) -> Precondition {
+    /// then `If-None-Match` (else `If-Modified-Since`) can answer 304. An `If-Modified-Since`
+    /// later than `now` is ignored (RFC 9110 §13.1.3), as S3 does.
+    pub(crate) fn evaluate(
+        &self,
+        etag: &str,
+        last_modified: &Timestamp,
+        now: &Timestamp,
+    ) -> Precondition {
         match self.if_match {
             Some(list) if !etag_listed(list, etag) => return Precondition::Failed,
             Some(_) => {}
@@ -105,7 +118,10 @@ impl Conditionals<'_> {
         match self.if_none_match {
             Some(list) if etag_listed(list, etag) => Precondition::NotModified,
             Some(_) => Precondition::Proceed,
-            None if self.if_modified_since.is_some_and(|t| last_modified <= t) => {
+            None if self
+                .if_modified_since
+                .is_some_and(|t| t <= now && last_modified <= t) =>
+            {
                 Precondition::NotModified
             }
             None => Precondition::Proceed,
@@ -554,10 +570,7 @@ pub(crate) fn check_renderable(meta: &ObjectMeta) -> S3Result<()> {
         .map(|(name, value)| name.len() + value.len())
         .sum();
     if meta_size > MAX_USER_METADATA_SIZE {
-        return Err(s3_error!(
-            MetadataTooLarge,
-            "Your metadata headers exceed the maximum allowed metadata size."
-        ));
+        return Err(metadata_too_large());
     }
     let text_ok = meta
         .content_type
@@ -666,7 +679,7 @@ mod tests {
             if_modified_since: ims.as_ref(),
             if_unmodified_since: ius.as_ref(),
         }
-        .evaluate(ETAG, &ts(1000))
+        .evaluate(ETAG, &ts(1000), &ts(5000))
     }
 
     #[test]
@@ -725,6 +738,11 @@ mod tests {
             Precondition::NotModified
         );
         assert_eq!(eval(None, None, Some(999), None), Precondition::Proceed);
+        assert_eq!(
+            eval(None, None, Some(5000), None),
+            Precondition::NotModified
+        );
+        assert_eq!(eval(None, None, Some(5001), None), Precondition::Proceed);
     }
 
     #[test]
@@ -853,7 +871,6 @@ mod tests {
             "ftp://x",
             "HTTP://x",
             "",
-            too_long.as_str(),
             "/a\r\nx: y",
             "/a\0",
             "/a\x7f",
@@ -873,6 +890,9 @@ mod tests {
             );
             assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
         }
+        let err = website_redirect(Some(&too_long)).unwrap_err();
+        assert_eq!(err.code().as_str(), "MetadataTooLarge");
+        assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
     }
 
     #[test]

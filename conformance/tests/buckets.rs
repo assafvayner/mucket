@@ -246,21 +246,45 @@ async fn list_buckets_bad_continuation_token() {
     assert_eq!(resp.error_code().as_deref(), Some("InvalidArgument"));
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: ListBuckets with another region's bucket-region)
+// unverified: a bucket-region of the endpoint's own region lists the bucket
 #[tokio::test]
-async fn list_buckets_other_region_is_empty() {
-    let t = case("list_buckets_other_region_is_empty").await;
+async fn list_buckets_other_region_is_refused() {
+    let t = case("list_buckets_other_region_is_refused").await;
     let bucket = t.fresh_bucket().await;
     let other = if t.region == "eu-west-1" {
         "eu-central-1"
     } else {
         "eu-west-1"
     };
-    let listed = t.client.list_buckets().bucket_region(other).send().await;
+    let refused = t.client.list_buckets().bucket_region(other).send().await;
+    let own = t
+        .client
+        .list_buckets()
+        .bucket_region(&t.region)
+        .send()
+        .await;
     t.destroy_bucket(&bucket).await;
-    let listed = listed.unwrap();
+
+    let refused = refused.expect_err("ListBuckets with another region's bucket-region");
+    assert_eq!(
+        (
+            refused.raw_response().map(|r| r.status().as_u16()),
+            refused.code(),
+            refused.message(),
+        ),
+        (
+            Some(400),
+            Some("InvalidArgument"),
+            Some(
+                "Requests with bucket-region specified must be made to the corresponding regional endpoint"
+            ),
+        )
+    );
+    let own = own.expect("ListBuckets with the endpoint's bucket-region");
     assert!(
-        !listed.buckets().iter().any(|b| b.name() == Some(&bucket)),
-        "{listed:?}"
+        own.buckets().iter().any(|b| b.name() == Some(&bucket)),
+        "{own:?}"
     );
 }
 
@@ -355,9 +379,8 @@ async fn recreate_own_bucket_in_us_east_1_succeeds() {
     again.unwrap();
 }
 
-#[tokio::test]
-async fn wrong_location_constraint() {
-    let t = case("wrong_location_constraint").await;
+/// PUT /`name` with a LocationConstraint naming a region other than the target's.
+async fn create_in_other_region(t: &conformance::Target) -> (conformance::RawResponse, String) {
     let name = random_bucket_name();
     let other = if t.region == "eu-west-1" {
         "eu-central-1"
@@ -379,11 +402,48 @@ async fn wrong_location_constraint() {
     } else {
         t.forget_bucket(&name);
     }
+    (resp, name)
+}
+
+// source: observed on AWS 2026-11-30 run 2 (200: us-east-1 endpoint, LocationConstraint eu-west-1)
+// unverified: another region's endpoint refuses it with 400 IllegalLocationConstraintException
+#[tokio::test]
+async fn wrong_location_constraint() {
+    let t = case("wrong_location_constraint").await;
+    if !t.is_aws {
+        return;
+    }
+    let (resp, _) = create_in_other_region(&t).await;
+    if t.region == "us-east-1" {
+        assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
+    } else {
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{:?}", resp.body);
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("IllegalLocationConstraintException")
+        );
+    }
+}
+
+// Mucket only: deviation cross-region-create-bucket.
+#[tokio::test]
+async fn wrong_location_constraint_current_behavior() {
+    let t = case("wrong_location_constraint_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    let (resp, name) = create_in_other_region(&t).await;
+    let head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{name}"))
+        .send()
+        .await;
     assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{:?}", resp.body);
     assert_eq!(
         resp.error_code().as_deref(),
         Some("IllegalLocationConstraintException")
     );
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

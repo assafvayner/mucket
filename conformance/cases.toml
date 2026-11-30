@@ -76,9 +76,17 @@ verified = true
 ops = ["CreateBucket"]
 verified = true
 
+# unverified: another region's endpoint refuses it with 400 IllegalLocationConstraintException
+# source: observed on AWS 2026-11-30 run 2 (200: us-east-1 endpoint, LocationConstraint eu-west-1)
 [wrong_location_constraint]
 ops = ["CreateBucket"]
 verified = false
+
+# unverified: Mucket is single-region and refuses it on every endpoint (owner ruling 2026-11-30)
+[wrong_location_constraint_current_behavior]
+ops = ["CreateBucket", "HeadBucket"]
+verified = false
+deviation = "cross-region-create-bucket: Mucket refuses a CreateBucket whose LocationConstraint names a region other than its own with 400 IllegalLocationConstraintException, also on a us-east-1 endpoint; AWS's us-east-1 endpoint creates the bucket in the named region (200)"
 
 [invalid_names]
 ops = ["CreateBucket"]
@@ -108,9 +116,12 @@ verified = true
 ops = ["ListBuckets"]
 verified = false
 
-[list_buckets_other_region_is_empty]
+# unverified: a bucket-region of the endpoint's own region lists the bucket
+# source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: ListBuckets with another region's bucket-region)
+[list_buckets_other_region_is_refused]
 ops = ["ListBuckets"]
 verified = false
+deviation = "invalid-argument-detail: Mucket's InvalidArgument error bodies carry Code and Message only, except POST's repeated-key and credential-region answers; AWS adds ArgumentName and ArgumentValue elements"
 
 [create_bucket_unsupported_inputs_are_501]
 ops = ["CreateBucket"]
@@ -238,6 +249,8 @@ deviation = "meta-repeated: Mucket answers 400 InvalidRequest when an x-amz-meta
 ops = ["GetObject"]
 verified = true
 
+# unverified: the rows after if-modified-since future (If-Unmodified-Since past 412, the combinations)
+# source: observed on AWS 2026-11-30 run 2 (200: GetObject with an If-Modified-Since in the future)
 [conditional_reads]
 ops = ["GetObject"]
 verified = false
@@ -2204,6 +2217,7 @@ ops = ["PutBucketCors"]
 verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+# source: observed on AWS 2026-11-30 run 2 (403 AccessForbidden: a missing bucket's preflight echoes Method PUT)
 [preflight_failures]
 ops = ["PutBucketCors"]
 verified = false
@@ -2262,7 +2276,8 @@ verified = true
 ops = ["PutObject", "GetObject", "PutBucketVersioning"]
 verified = true
 
-# unverified: InvalidRedirectLocation, the prefix rule and the 2,048 limit
+# unverified: the create and copy rows; whether the location counts toward the 2 KB user-metadata total
+# source: observed on AWS 2026-11-30 run 2 (400 MetadataTooLarge: a 2,049-byte redirect location, no user metadata)
 [invalid_redirect_location]
 ops = ["PutObject", "CreateMultipartUpload", "CopyObject"]
 verified = false
@@ -2677,7 +2692,8 @@ verified = false
 ops = ["PutBucketEncryption", "PutObject", "HeadObject"]
 verified = true
 
-# unverified: a PutBucketEncryption body over 4,096 bytes is refused before it is read and stores nothing (plan cap)
+# unverified: AWS's limit is not documented; Mucket refuses a body over 65,536 bytes before it is read and stores nothing (deviation xml-body-caps)
+# source: observed on AWS 2026-11-30 run 2 (200: a 4,097-byte PutBucketEncryption body)
 [oversized_encryption_body_stores_nothing]
 ops = ["PutBucketEncryption", "GetBucketEncryption"]
 verified = false

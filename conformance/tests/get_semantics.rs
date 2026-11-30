@@ -202,6 +202,8 @@ async fn range_on_empty_object_is_416() {
     assert_eq!(resp.error_code().as_deref(), Some("InvalidRange"));
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200: GetObject with an If-Modified-Since in the future)
+// unverified: the rows after if-modified-since future
 #[tokio::test]
 async fn conditional_reads() {
     let t = case("conditional_reads").await;
@@ -246,7 +248,7 @@ async fn conditional_reads() {
         StatusCode::PRECONDITION_FAILED,
         StatusCode::NOT_MODIFIED,
         StatusCode::OK,
-        StatusCode::NOT_MODIFIED,
+        StatusCode::OK,
         StatusCode::PRECONDITION_FAILED,
         StatusCode::OK,
         StatusCode::OK,

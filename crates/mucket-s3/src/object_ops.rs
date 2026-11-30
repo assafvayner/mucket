@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::time::SystemTime;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -309,7 +310,8 @@ fn check_preconditions<T>(
         if_modified_since,
         if_unmodified_since,
     };
-    match conditionals.evaluate(&version.etag, &last_modified(version)) {
+    let now = Timestamp::from(SystemTime::now());
+    match conditionals.evaluate(&version.etag, &last_modified(version), &now) {
         Precondition::Proceed => Ok(()),
         Precondition::NotModified => Err(not_modified(version, version_id)?),
         Precondition::Failed => Err(precondition_failed(failed_version_id)?),

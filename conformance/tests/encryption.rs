@@ -405,7 +405,8 @@ async fn objects_report_sse_s3_whatever_the_bucket_says() {
     assert_eq!(head.bucket_key_enabled(), None);
 }
 
-// unverified: a PutBucketEncryption body over 4,096 bytes is refused before it is read and stores nothing (plan cap)
+// source: observed on AWS 2026-11-30 run 2 (200: a 4,097-byte PutBucketEncryption body)
+// unverified: AWS's limit is not documented; Mucket refuses a body over 65,536 bytes before it is read and stores nothing (deviation xml-body-caps)
 #[tokio::test]
 async fn oversized_encryption_body_stores_nothing() {
     let t = case("oversized_encryption_body_stores_nothing").await;
@@ -418,17 +419,26 @@ async fn oversized_encryption_body_stores_nothing() {
         body.push_str(&" ".repeat(len - body.len()));
         body
     };
-    let over_body = padded(4_097);
-    let over = t
-        .raw()
-        .request(Method::PUT, &path)
-        .header("content-md5", &content_md5(&over_body))
-        .body(over_body.clone())
-        .send()
-        .await;
+    let over_body = padded(65_537);
+    let mut resets = Vec::new();
+    let over = loop {
+        match t
+            .raw()
+            .request(Method::PUT, &path)
+            .header("content-md5", &content_md5(&over_body))
+            .body(over_body.clone())
+            .try_send()
+            .await
+        {
+            Ok(resp) => break resp,
+            Err(e) if e.is_reset_while_sending() && resets.len() < 50 => resets.push(e.to_string()),
+            Err(e) => panic!("{e} after {resets:?}"),
+        }
+    };
     let after_over = get_encryption(&t, &bucket).await;
-    let within = put_raw(&t.raw(), &bucket, &padded(4_096)).await;
-    let after_within = get_encryption(&t, &bucket).await;
+    let past_4096 = put_raw(&t.raw(), &bucket, &padded(4_097)).await;
+    let within = put_raw(&t.raw(), &bucket, &padded(65_536)).await;
+    let after_within = get_encryption_until(&t, &bucket, &sse_s3(true)).await;
     t.destroy_bucket(&bucket).await;
 
     assert_error(
@@ -438,6 +448,7 @@ async fn oversized_encryption_body_stores_nothing() {
         "over the cap",
     );
     assert_eq!(summary(&after_over), sse_s3(false));
+    assert_eq!(past_4096.status, StatusCode::OK, "{:?}", past_4096.body);
     assert_eq!(within.status, StatusCode::OK, "{:?}", within.body);
     assert_eq!(summary(&after_within), sse_s3(true));
 }

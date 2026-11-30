@@ -636,6 +636,7 @@ async fn preflight_wildcard_origin() {
 }
 
 // source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+// source: observed on AWS 2026-11-30 run 2 (403 AccessForbidden: a missing bucket's preflight echoes Method PUT)
 #[tokio::test]
 async fn preflight_failures() {
     let t = case("preflight_failures").await;
@@ -726,7 +727,7 @@ async fn preflight_failures() {
     assert_forbidden(
         &missing,
         "CORSResponse: Bucket not found",
-        "OPTIONS",
+        "PUT",
         "BUCKET",
         "missing bucket",
     );

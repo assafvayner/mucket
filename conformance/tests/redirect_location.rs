@@ -124,6 +124,8 @@ async fn redirect_location_is_per_version() {
     assert_eq!(latest.as_deref(), Some("/three"));
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 MetadataTooLarge: a 2,049-byte redirect location, no user metadata)
+// unverified: the create and copy rows, and whether the location counts toward the 2 KB user-metadata total
 #[tokio::test]
 async fn invalid_redirect_location() {
     let t = case("invalid_redirect_location").await;
@@ -131,7 +133,11 @@ async fn invalid_redirect_location() {
     put_with(&t, &bucket, "src", None).await;
     let too_long = format!("/{}", "a".repeat(2048));
     let mut results = Vec::new();
-    for value in ["other.html", "ftp://x", too_long.as_str()] {
+    for (value, code) in [
+        ("other.html", "InvalidRedirectLocation"),
+        ("ftp://x", "InvalidRedirectLocation"),
+        (too_long.as_str(), "MetadataTooLarge"),
+    ] {
         let r = t
             .raw()
             .request(Method::PUT, &format!("/{bucket}/k"))
@@ -139,7 +145,7 @@ async fn invalid_redirect_location() {
             .body("x")
             .send()
             .await;
-        results.push((format!("put {}", &value[..value.len().min(16)]), r));
+        results.push((format!("put {}", &value[..value.len().min(16)]), r, code));
     }
     let create = t
         .raw()
@@ -147,7 +153,7 @@ async fn invalid_redirect_location() {
         .header(HEADER, "other.html")
         .send()
         .await;
-    results.push(("create".to_owned(), create));
+    results.push(("create".to_owned(), create, "InvalidRedirectLocation"));
     let copy = t
         .raw()
         .request(Method::PUT, &format!("/{bucket}/k"))
@@ -155,7 +161,7 @@ async fn invalid_redirect_location() {
         .header(HEADER, "other.html")
         .send()
         .await;
-    results.push(("copy".to_owned(), copy));
+    results.push(("copy".to_owned(), copy, "InvalidRedirectLocation"));
     let head = t
         .raw()
         .request(Method::HEAD, &format!("/{bucket}/k"))
@@ -169,13 +175,9 @@ async fn invalid_redirect_location() {
         .await;
     t.destroy_bucket(&bucket).await;
 
-    for (what, r) in results {
+    for (what, r, code) in results {
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
-        assert_eq!(
-            r.error_code().as_deref(),
-            Some("InvalidRedirectLocation"),
-            "{what}"
-        );
+        assert_eq!(r.error_code().as_deref(), Some(code), "{what}");
     }
     assert_eq!(head.status, StatusCode::NOT_FOUND);
     assert!(uploads.unwrap().uploads().is_empty());

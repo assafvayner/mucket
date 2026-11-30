@@ -6,6 +6,7 @@
 use std::fmt::Display;
 use std::ops::Range as ByteRange;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use http::header::{
     CONTENT_LENGTH, CONTENT_TYPE, HOST, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH,
@@ -395,7 +396,8 @@ where
             if_modified_since: if_modified_since.as_ref(),
             if_unmodified_since: if_unmodified_since.as_ref(),
         };
-        match conditionals.evaluate(&version.etag, &last_modified(&version)) {
+        let now = Timestamp::from(SystemTime::now());
+        match conditionals.evaluate(&version.etag, &last_modified(&version), &now) {
             Precondition::Proceed => {}
             Precondition::NotModified => {
                 let err = not_modified(&version, None)
@@ -1408,7 +1410,7 @@ mod tests {
                 &[("if-modified-since", "Fri, 01 Jan 2100 00:00:00 GMT")],
             )
             .await;
-        assert_body(&future, StatusCode::NOT_MODIFIED, "");
+        assert_body(&future, StatusCode::OK, "hello");
         let unparsed = site
             .with(Method::GET, "/a.txt", &[("if-modified-since", "tomorrow")])
             .await;

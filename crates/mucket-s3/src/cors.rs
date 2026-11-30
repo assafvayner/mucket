@@ -288,7 +288,7 @@ pub async fn preflight(
     let stored = match store.bucket_cors(&target.bucket).await {
         Ok(stored) => stored,
         Err(StoreError::NoSuchBucket) => {
-            return forbidden(BUCKET_NOT_FOUND, "OPTIONS".to_owned(), ResourceType::Bucket);
+            return forbidden(BUCKET_NOT_FOUND, shown_method, ResourceType::Bucket);
         }
         Err(error) => {
             tracing::error!(bucket = %target.bucket, %error, "reading bucket cors for a preflight");
@@ -1107,7 +1107,13 @@ mod tests {
         );
         assert_eq!(
             denied(&preflight(&store, Some(&object("nope", "k")), &hdr(&[origin, put])).await),
-            not_found
+            (
+                forbidden,
+                "AccessForbidden",
+                "CORSResponse: Bucket not found",
+                Some("PUT"),
+                Some(ResourceType::Bucket),
+            )
         );
 
         let not_enabled = |method| {

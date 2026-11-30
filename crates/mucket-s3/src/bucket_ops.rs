@@ -166,17 +166,19 @@ pub(crate) async fn list_buckets(
                 .ok_or_else(|| s3_error!(InvalidArgument, "The continuation token is invalid"))
         })
         .transpose()?;
-    let region_matches = input
+    if input
         .bucket_region
         .as_deref()
-        .is_none_or(|r| r == s3.region);
+        .is_some_and(|r| r != s3.region)
+    {
+        return Err(s3_error!(
+            InvalidArgument,
+            "Requests with bucket-region specified must be made to the corresponding regional endpoint"
+        ));
+    }
     let prefix = input.prefix.as_deref().unwrap_or("");
 
-    let mut matching = if region_matches {
-        s3.store.list_buckets().await.map_err(to_s3_error)?
-    } else {
-        Vec::new()
-    };
+    let mut matching = s3.store.list_buckets().await.map_err(to_s3_error)?;
     matching.retain(|b| {
         b.name.starts_with(prefix) && after.as_ref().is_none_or(|a| b.name.as_str() > a.as_str())
     });
