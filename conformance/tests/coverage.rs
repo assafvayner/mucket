@@ -3,6 +3,7 @@ use std::path::Path;
 
 use conformance::deviations;
 use mucket_s3::{OP_TABLE, Support};
+use serde::Deserialize;
 
 #[test]
 fn every_supported_operation_has_a_case() {
@@ -32,16 +33,123 @@ fn cases_reference_only_known_operations() {
     );
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AwsRun {
+    date: String,
+    region: String,
+    identity: String,
+    harness_commit: String,
+    tests_passed: usize,
+    tests_failed: usize,
+    passed: Vec<String>,
+}
+
+/// Test functions renamed since a recorded run; each maps to its current name.
+const RENAMED_TESTS: [(&str, &str); 1] = [(
+    "no_case_is_marked_verified_yet",
+    "every_verified_case_passed_a_recorded_aws_run",
+)];
+
+fn aws_runs() -> Vec<(String, AwsRun)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("aws-runs");
+    let mut runs = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.expect("directory entry").path();
+        if path.extension().is_some_and(|e| e == "toml") {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let run: AwsRun =
+                toml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            runs.push((path.display().to_string(), run));
+        }
+    }
+    runs.sort_by(|a, b| a.0.cmp(&b.0));
+    runs
+}
+
+fn conformance_test_fns() -> BTreeSet<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut names = BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.expect("directory entry").path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            if line != "#[test]" && !line.starts_with("#[tokio::test") {
+                continue;
+            }
+            let name = lines
+                .next()
+                .and_then(|l| l.trim_start_matches("async ").strip_prefix("fn "))
+                .and_then(|l| l.split_once('('))
+                .map(|(name, _)| name.to_owned())
+                .unwrap_or_else(|| {
+                    panic!("{}: a test attribute not followed by fn", path.display())
+                });
+            names.insert(name);
+        }
+    }
+    names
+}
+
 #[test]
-fn no_case_is_marked_verified_yet() {
-    let verified: Vec<String> = conformance::cases()
-        .into_iter()
-        .filter(|(_, c)| c.verified)
+fn every_verified_case_passed_a_recorded_aws_run() {
+    let runs = aws_runs();
+    assert!(!runs.is_empty(), "conformance/aws-runs holds no run record");
+    let cases = conformance::cases();
+    let fns = conformance_test_fns();
+    let mut recorded = BTreeSet::new();
+    for (path, run) in &runs {
+        let file = Path::new(path)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or_default();
+        assert!(
+            file.starts_with(&format!("{}-", run.date)),
+            "{path}: the file name does not start with the run's date"
+        );
+        assert!(
+            !run.region.is_empty() && !run.identity.is_empty() && !run.harness_commit.is_empty(),
+            "{path}: empty header field"
+        );
+        assert_eq!(
+            run.tests_passed,
+            run.passed.len(),
+            "{path}: tests_passed differs from passed ({} tests ran)",
+            run.tests_passed + run.tests_failed
+        );
+        let mut sorted = run.passed.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            run.passed, sorted,
+            "{path}: passed is not sorted and unique"
+        );
+        for name in &run.passed {
+            let current = RENAMED_TESTS
+                .iter()
+                .find(|(old, _)| old == name)
+                .map_or(name.as_str(), |(_, new)| new);
+            assert!(
+                cases.contains_key(current) || fns.contains(current),
+                "{path}: {name} is neither a conformance case nor a test fn"
+            );
+        }
+        recorded.extend(run.passed.iter().cloned());
+    }
+    let unrecorded: Vec<&String> = cases
+        .iter()
+        .filter(|(name, c)| c.verified && !recorded.contains(*name))
         .map(|(name, _)| name)
         .collect();
     assert!(
-        verified.is_empty(),
-        "no case may be verified before an AWS run: {verified:?}"
+        unrecorded.is_empty(),
+        "verified cases that passed no recorded AWS run: {unrecorded:?}"
     );
 }
 

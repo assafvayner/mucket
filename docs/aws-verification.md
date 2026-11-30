@@ -2,7 +2,7 @@
 
 ## 1. What this is
 
-The conformance suite in `conformance/` runs unchanged against in-process Mucket and against real AWS S3, IAM and STS (spec §12). Every expectation in it was written from AWS documentation, recorded third-party observations or prior knowledge: no case is trusted before it has passed here, and every case in `conformance/cases.toml` is still `verified = false`. Plan 6 delivered this runbook, `scripts/aws-verify.sh` and the `aws_sweep` cleanup tool without making a single AWS call; the first run is the owner's.
+The conformance suite in `conformance/` runs unchanged against in-process Mucket and against real AWS S3, IAM and STS (spec §12). Every expectation in it was written from AWS documentation, recorded third-party observations or prior knowledge: no case is trusted before it has passed here. Plan 6 delivered this runbook, `scripts/aws-verify.sh` and the `aws_sweep` cleanup tool without making a single AWS call. 295 of the 485 cases in `conformance/cases.toml` are verified on AWS (run of 2026-11-30, recorded in `conformance/aws-runs/2026-11-30-run2.toml`); the rest are pending.
 
 ## 2. Account
 
@@ -181,5 +181,5 @@ The sweeper lists buckets in `AWS_REGION` only: an owner who ran the suite in tw
 - A case flips to `verified = true` only when it ran its assertions on AWS and passed: not a Mucket-only case (`if t.is_aws { return; }`), not a case that returned early on AWS (an `expire_session` case without `CONFORMANCE_SLOW=1`). The script lists the candidates to check by hand.
 - A failing case is a wrong expectation or a wrong server: fix both, in that order — first the expectation from what AWS answered, then the server behind it.
 - `DEVIATIONS.md` is regenerated (`cargo run -p conformance --example deviations`) and its counts move.
-- `no_case_is_marked_verified_yet` is replaced by a test tied to a committed record of the run.
+- Each run that flips cases is committed as `conformance/aws-runs/<date>-<run>.toml` (date, region, identity kind, harness commit, counts and the sorted `passed` test names; no account id, no secrets). `every_verified_case_passed_a_recorded_aws_run` (`conformance/tests/coverage.rs`) fails when a `verified = true` case is in no record's `passed`, or when a record names neither a case nor a test fn. A flipped case carries `# verified: aws <date> <run>` directly above its header.
 - The op-table probe (`conformance/tests/op_table.rs`) runs signed as root, so the AWS pass will not re-check that each `OP_TABLE`/ACTIONS row names the right IAM action; the authorization cases cover it partially.

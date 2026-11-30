@@ -8,34 +8,40 @@ ops = ["ListBuckets"]
 verified = false
 
 # unverified: 404 NoSuchBucket for an unsigned request
+# verified: aws 2026-11-30 run2
 [unsigned_request_for_missing_bucket]
 ops = ["GetObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [unknown_access_key]
 ops = ["ListBuckets"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [wrong_secret]
 ops = ["ListBuckets"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [skewed_clock]
 ops = ["ListBuckets"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [wrong_region_in_signature]
 ops = ["ListBuckets"]
-verified = false
+verified = true
 
 [unsupported_operation_is_501]
 ops = ["ListBucketInventoryConfigurations"]
 verified = false
 deviation = "unsupported-operations: Mucket answers 501 NotImplemented for operations it does not implement"
 
+# verified: aws 2026-11-30 run2
 [unsigned_unsupported_operation_is_denied]
 ops = ["ListBucketInventoryConfigurations"]
-verified = false
+verified = true
 
 # unverified: one request per operation, derived from s3s's router; 501 for every NotImplemented operation, 403 for every unsigned request
 [operation_table_matches_the_server]
@@ -43,25 +49,30 @@ ops = []
 verified = false
 deviation = "unsupported-operations: Mucket answers 501 NotImplemented for operations it does not implement"
 
+# verified: aws 2026-11-30 run2
 [request_ids_are_present_and_consistent]
 ops = ["GetBucketLocation"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [create_head_delete]
 ops = ["CreateBucket", "HeadBucket", "DeleteBucket"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [list_buckets_sorted_with_creation_date]
 ops = ["ListBuckets"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [get_location_us_east_1_is_empty]
 ops = ["GetBucketLocation"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [recreate_own_bucket_in_us_east_1_succeeds]
 ops = ["CreateBucket"]
-verified = false
+verified = true
 
 [wrong_location_constraint]
 ops = ["CreateBucket"]
@@ -71,21 +82,25 @@ verified = false
 ops = ["CreateBucket"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [delete_missing_bucket]
 ops = ["DeleteBucket"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [head_missing_bucket_has_no_body]
 ops = ["HeadBucket"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [list_buckets_prefix_and_pagination]
 ops = ["ListBuckets"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [list_buckets_bad_max_buckets]
 ops = ["ListBuckets"]
-verified = false
+verified = true
 
 [list_buckets_bad_continuation_token]
 ops = ["ListBuckets"]
@@ -105,79 +120,95 @@ deviation = "create-bucket-unsupported-inputs: Mucket answers 501 NotImplemented
 ops = ["ListBuckets", "ListObjects", "ListMultipartUploads", "PutObject"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [delete_non_empty_bucket]
 ops = ["PutObject", "DeleteBucket", "DeleteObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [put_get_head_delete]
 ops = ["PutObject", "GetObject", "HeadObject", "DeleteObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [default_content_type]
 ops = ["PutObject", "GetObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [system_and_user_metadata_round_trip]
 ops = ["PutObject", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [delete_missing_key_is_204]
 ops = ["DeleteObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [get_from_missing_bucket]
 ops = ["GetObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [head_missing_key_has_no_body]
 ops = ["HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [content_md5_is_checked]
 ops = ["PutObject", "HeadObject"]
-verified = false
+verified = true
 
 [awkward_keys_round_trip]
 ops = ["PutObject", "GetObject"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [key_too_long]
 ops = ["PutObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [zero_byte_object]
 ops = ["PutObject", "GetObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [truncated_put_leaves_previous_object]
 ops = ["PutObject", "GetObject"]
-verified = false
+verified = true
 
 [unsupported_headers_are_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
 deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
+# verified: aws 2026-11-30 run2
 [sse_s3_is_reported]
 ops = ["PutObject", "GetObject", "HeadObject"]
-verified = false
+verified = true
 deviation = "sse-s3-label: SSE-S3 is reported but data is not encrypted at rest; S3 encrypts"
 
+# verified: aws 2026-11-30 run2
 [streaming_chunked_upload]
 ops = ["PutObject", "GetObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [presigned_get_and_put]
 ops = ["PutObject", "GetObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [ranges]
 ops = ["GetObject", "HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [unusable_ranges_are_ignored]
 ops = ["GetObject"]
-verified = false
+verified = true
 deviation = "range-unparseable: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object"
 
 [unusable_ranges_current_behavior]
@@ -200,57 +231,69 @@ ops = ["PutObject", "HeadObject"]
 verified = false
 deviation = "meta-repeated: Mucket answers 400 InvalidRequest when an x-amz-meta-* header appears more than once and stores nothing; S3 is believed to join the values with a comma (S3 behavior unverified)"
 
+# verified: aws 2026-11-30 run2
 [range_on_empty_object_is_416]
 ops = ["GetObject"]
-verified = false
+verified = true
 
 [conditional_reads]
 ops = ["GetObject"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [response_header_overrides]
 ops = ["GetObject", "HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [conditional_head]
 ops = ["HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [sdk_default_checksum_round_trips]
 ops = ["PutObject", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [each_algorithm]
 ops = ["PutObject", "HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [default_checksum_is_crc64nvme]
 ops = ["PutObject", "HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [header_checksum_mismatch]
 ops = ["PutObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [trailer_checksum_mismatch]
 ops = ["PutObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [two_checksum_headers_are_rejected]
 ops = ["PutObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [algorithm_header_without_value_is_rejected]
 ops = ["PutObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [algorithm_header_disagreeing_with_value_is_rejected]
 ops = ["PutObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [malformed_checksum_value_is_rejected]
 ops = ["PutObject"]
-verified = false
+verified = true
 
 [declared_trailer_missing_is_rejected]
 ops = ["PutObject"]
@@ -265,37 +308,44 @@ ops = ["PutObject"]
 verified = false
 deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
+# verified: aws 2026-11-30 run2
 [response_shape]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [delimiter_and_prefix]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [pagination_with_tokens]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [start_after_is_echoed_and_applied]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
 [max_keys_above_limit_is_capped]
 ops = ["ListObjectsV2"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [max_keys_zero]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [negative_or_garbage_max_keys]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [bad_continuation_token]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
 [encoding_type_url]
 ops = ["ListObjectsV2"]
@@ -309,32 +359,37 @@ verified = false
 ops = ["ListObjectsV2"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [list_missing_bucket]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [fetch_owner]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
 [unsupported_list_inputs_are_501]
 ops = ["ListObjects", "ListObjectsV2"]
 verified = false
 deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them"
 
+# verified: aws 2026-11-30 run2
 [list_v1_response_shape]
 ops = ["ListObjects"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjects.html
+# verified: aws 2026-11-30 run2
 [list_v1_marker_pagination_without_delimiter]
 ops = ["ListObjects"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjects.html
+# verified: aws 2026-11-30 run2
 [list_v1_next_marker_with_delimiter]
 ops = ["ListObjects"]
-verified = false
+verified = true
 
 [list_v1_encoding_type_url]
 ops = ["ListObjects"]
@@ -344,49 +399,58 @@ verified = false
 ops = ["ListObjects"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [list_v1_missing_bucket]
 ops = ["ListObjects"]
-verified = false
+verified = true
 
 [start_after_with_continuation_token]
 ops = ["ListObjectsV2"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
+# verified: aws 2026-11-30 run2
 [start_after_equal_to_common_prefix_skips_it]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
+# verified: aws 2026-11-30 run2
 [start_after_inside_common_prefix_filters_it]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [prefix_without_trailing_delimiter]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [delimiter_at_key_start]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [invalid_encoding_type]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [storage_class_round_trips]
 ops = ["PutObject", "GetObject", "HeadObject", "ListObjectsV2"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+# verified: aws 2026-11-30 run2
 [invalid_storage_class]
 ops = ["PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+# verified: aws 2026-11-30 run2
 [archive_class_read_is_invalid_object_state]
 ops = ["PutObject", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 [archive_class_read_current_behavior]
 ops = ["GetObject", "RestoreObject"]
@@ -394,14 +458,16 @@ verified = false
 deviation = "storage-class-archive-readable: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+# verified: aws 2026-11-30 run2
 [put_if_none_match_star]
 ops = ["PutObject", "GetObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+# verified: aws 2026-11-30 run2
 [put_if_match]
 ops = ["PutObject", "GetObject"]
-verified = false
+verified = true
 
 [put_if_none_match_etag_is_501]
 ops = ["PutObject", "HeadObject"]
@@ -414,45 +480,51 @@ verified = false
 deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+# verified: aws 2026-11-30 run2
 [concurrent_if_none_match_has_one_winner]
 ops = ["PutObject", "GetObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html
 [put_get_delete_object_tagging]
 ops = ["PutObjectTagging", "GetObjectTagging", "DeleteObjectTagging", "GetObject", "HeadObject"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [tagging_header_on_put]
 ops = ["PutObject", "GetObjectTagging"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html
 [object_tag_limits]
 ops = ["PutObjectTagging"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [object_tagging_missing_key]
 ops = ["GetObjectTagging", "PutObjectTagging"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [object_tagging_bad_content_md5]
 ops = ["PutObjectTagging"]
-verified = false
+verified = true
 
 # unverified: behaviour for an empty TagSet is assumed
 [put_get_delete_bucket_tagging]
 ops = ["PutBucketTagging", "GetBucketTagging", "DeleteBucketTagging"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [bucket_tagging_requires_content_md5]
 ops = ["PutBucketTagging"]
-verified = false
+verified = true
 
 # unverified: x-amz-sdk-checksum-algorithm must name the checksum header sent (400 InvalidRequest), as on PutObject
+# verified: aws 2026-11-30 run2
 [bucket_tagging_sdk_checksum_algorithm]
 ops = ["PutBucketTagging", "GetBucketTagging"]
-verified = false
+verified = true
 
 [tagging_unsupported_inputs_are_501]
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging"]
@@ -470,9 +542,10 @@ ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject
 verified = false
 
 # unverified: a malformed or empty versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
+# verified: aws 2026-11-30 run2
 [tagging_version_id_errors]
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # unverified: in a never-versioned bucket x-amz-version-id is absent unless versionId=null was sent
 [tagging_in_unversioned_bucket_with_null]
@@ -480,36 +553,43 @@ ops = ["PutObjectTagging", "GetObjectTagging", "DeleteObjectTagging", "PutObject
 verified = false
 
 # unverified: in a Suspended bucket every tagging response on the null version carries x-amz-version-id: null, with or without versionId=null
+# verified: aws 2026-11-30 run2
 [tagging_null_version_in_suspended_bucket]
 ops = ["PutObjectTagging", "GetObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+# verified: aws 2026-11-30 run2
 [delete_objects_reports_each_key]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+# verified: aws 2026-11-30 run2
 [quiet_mode_reports_only_errors]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [more_than_1000_keys_is_malformed_xml]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [empty_delete_is_malformed_xml]
 ops = ["DeleteObjects"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+# verified: aws 2026-11-30 run2
 [delete_objects_requires_content_md5]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [delete_objects_awkward_keys]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html (sources the 1024-byte key limit only; the per-key KeyTooLongError code in DeleteObjects is unverified)
 [delete_objects_key_too_long_is_a_per_key_error]
@@ -522,19 +602,22 @@ verified = false
 deviation = "delete-objects-unsupported-inputs: Mucket answers 501 NotImplemented for DeleteObjects entries with ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+# verified: aws 2026-11-30 run2
 [delete_objects_creates_markers_in_versioned_bucket]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions", "ListObjectsV2"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+# verified: aws 2026-11-30 run2
 [delete_objects_by_version_id]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+# verified: aws 2026-11-30 run2
 [delete_objects_removing_a_marker]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "DeleteObject", "GetObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
 [delete_objects_mixed_entries_in_order]
@@ -542,29 +625,34 @@ ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+# verified: aws 2026-11-30 run2
 [delete_objects_suspended_and_unversioned]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # unverified: per-entry NoSuchVersion error for a malformed or empty VersionId; the other entries proceed. NoSuchVersion for an empty VersionId is this server's extension of the research row (single-object operations answer InvalidArgument for an empty id)
+# verified: aws 2026-11-30 run2
 [delete_objects_bad_version_id]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
-verified = false
+verified = true
 
 # unverified: a nonexistent version is reported Deleted
+# verified: aws 2026-11-30 run2
 [delete_objects_nonexistent_version_id]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+# verified: aws 2026-11-30 run2
 [delete_objects_quiet_with_version_ids]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
-verified = false
+verified = true
 
 # unverified: VersionId null in a never-versioned bucket deletes the object and is reported Deleted with VersionId null
+# verified: aws 2026-11-30 run2
 [delete_objects_null_version_in_unversioned_bucket]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: each entry without VersionId inserts its own delete marker, also for a key listed twice
 [delete_objects_same_key_twice_creates_two_markers]
@@ -576,38 +664,45 @@ verified = false
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload", "HeadObject"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [upload_part_number_bounds]
 ops = ["CreateMultipartUpload", "UploadPart", "AbortMultipartUpload"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [upload_to_wrong_key_or_id]
 ops = ["CreateMultipartUpload", "UploadPart", "AbortMultipartUpload"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [upload_part_digests]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [sdk_default_upload_part_checksum]
 ops = ["CreateMultipartUpload", "UploadPart", "AbortMultipartUpload"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [list_parts_pagination]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [truncated_upload_part_keeps_previous_part]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
-verified = false
+verified = true
 
 # unverified: S3 behavior for max-parts=0 is assumed to match ListObjects max-keys=0 (empty page, not truncated)
 [list_parts_max_parts_zero]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [delete_bucket_with_upload_in_progress]
 ops = ["CreateMultipartUpload", "UploadPart", "DeleteBucket"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
 [list_uploads_order_and_shape]
@@ -615,9 +710,10 @@ ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+# verified: aws 2026-11-30 run2
 [list_uploads_pagination]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
-verified = false
+verified = true
 
 # unverified: S3 behavior for max-uploads=0 is assumed to match ListObjects max-keys=0 (empty page, not truncated)
 [list_uploads_max_uploads_zero]
@@ -625,58 +721,67 @@ ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+# verified: aws 2026-11-30 run2
 [list_uploads_prefix_and_delimiter]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+# verified: aws 2026-11-30 run2
 [key_marker_alone_skips_that_key]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
-verified = false
+verified = true
 
 # unverified: a common prefix at or before the key-marker is assumed to be skipped, as ListObjectsV2 start-after does
+# verified: aws 2026-11-30 run2
 [list_uploads_delimiter_skips_prefix_at_key_marker]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
 [list_uploads_encoding_type_url]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [finished_uploads_are_not_listed]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
-verified = false
+verified = true
 
 [multipart_unsupported_inputs_are_501]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload", "ListMultipartUploads"]
 verified = false
 deviation = "multipart-unsupported-inputs: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer; AWS applies them"
 
+# verified: aws 2026-11-30 run2
 [complete_and_read_back]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject", "ListObjectsV2", "ListParts"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [create_metadata_applies_to_object]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject", "GetObjectTagging"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
 [complete_validation]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts"]
 verified = false
 
+# verified: aws 2026-11-30 run2
 [single_small_part_completes]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [complete_subset_of_parts]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [complete_is_idempotent_for_retries]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "PutObject"]
-verified = false
+verified = true
 
 # unverified: AWS behaviour for a retry listing other parts than the completed ones is unknown
 [complete_retry_with_other_parts_is_invalid_part]
@@ -684,9 +789,10 @@ ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+# verified: aws 2026-11-30 run2
 [complete_conditional_writes]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "PutObject"]
-verified = false
+verified = true
 
 [complete_conditional_etag_forms_are_501]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts"]
@@ -694,9 +800,10 @@ verified = false
 deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+# verified: aws 2026-11-30 run2
 [complete_if_none_match_after_delete_is_conflict]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "DeleteObject"]
-verified = false
+verified = true
 deviation = "complete-if-none-match-after-delete: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
@@ -706,23 +813,27 @@ verified = false
 deviation = "complete-if-none-match-after-delete: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+# verified: aws 2026-11-30 run2
 [mp_object_size_header]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [ranged_get_across_parts]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html
+# verified: aws 2026-11-30 run2
 [last_modified_is_initiation_time]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+# verified: aws 2026-11-30 run2
 [default_checksum_of_multipart_object]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
-verified = false
+verified = true
 
 [composite_crc32]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "CompleteMultipartUpload", "HeadObject", "GetObject", "ListObjectsV2"]
@@ -733,19 +844,22 @@ ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "CompleteMultipartUpl
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+# verified: aws 2026-11-30 run2
 [full_object_crc32c]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject", "GetObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+# verified: aws 2026-11-30 run2
 [crc64nvme_defaults_to_full_object]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+# verified: aws 2026-11-30 run2
 [invalid_algorithm_and_type_combinations]
 ops = ["CreateMultipartUpload", "ListMultipartUploads"]
-verified = false
+verified = true
 
 # unverified: InvalidRequest for a part checksum in another algorithm than the upload's, and a server-computed checksum for a part sent without one
 [part_checksum_algorithm_mismatch]
@@ -760,14 +874,16 @@ ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+# verified: aws 2026-11-30 run2
 [complete_header_checksum_without_algorithm_is_ignored]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+# verified: aws 2026-11-30 run2
 [composite_nonconsecutive_parts_is_500]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
-verified = false
+verified = true
 deviation = "composite-checksum-nonconsecutive-parts: Mucket completes a composite-checksum multipart upload whose part numbers are not consecutive from 1; S3 fails it with HTTP 500"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
@@ -783,38 +899,44 @@ deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD
 
 # unverified: the status and message of partNumber combined with Range, and of partNumber=0
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+# verified: aws 2026-11-30 run2
 [get_and_head_part_number]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://bugs.launchpad.net/swift/+bug/1735284
+# verified: aws 2026-11-30 run2
 [part_number_on_single_part_object]
 ops = ["PutObject", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: the part's own checksum for a composite upload, none for a full-object one, and the object's checksum for partNumber=1 of a single-blob object; sources are silent
+# verified: aws 2026-11-30 run2
 [part_number_checksum_mode]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "PutObject", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+# verified: aws 2026-11-30 run2
 [part_number_with_conditionals]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: assumed 200 without Content-Range for partNumber=1 on an empty object (a 206 needs a satisfiable range)
+# verified: aws 2026-11-30 run2
 [part_number_on_empty_object]
 ops = ["PutObject", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 [get_and_head_unsupported_inputs_are_501]
 ops = ["GetObject", "HeadObject"]
 verified = false
 deviation = "unsupported-object-headers: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them"
 
+# verified: aws 2026-11-30 run2
 [attributes_of_single_part_object]
 ops = ["PutObject", "GetObjectAttributes"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectAttributesParts.html
 [attributes_object_parts]
@@ -822,18 +944,21 @@ ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "PutObj
 verified = false
 
 # unverified: x-amz-max-parts 0 answers an empty, untruncated page, as ListParts does here
+# verified: aws 2026-11-30 run2
 [attributes_zero_max_parts_and_marker_past_the_end]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObjectAttributes"]
-verified = false
+verified = true
 
 # source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py
+# verified: aws 2026-11-30 run2
 [attributes_etag_is_unquoted]
 ops = ["PutObject", "GetObjectAttributes"]
-verified = false
+verified = true
 
+# verified: aws 2026-11-30 run2
 [attributes_of_multipart_object_etag]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObjectAttributes"]
-verified = false
+verified = true
 
 # unverified: the error for an invalid x-amz-max-parts and the code for a missing x-amz-object-attributes header
 [attributes_errors]
@@ -846,9 +971,10 @@ verified = false
 deviation = "object-attributes-unsupported-inputs: Mucket answers 501 NotImplemented for SSE-C and x-amz-request-payer on GetObjectAttributes; AWS applies them"
 
 # unverified: versionId selects the version whose attributes are returned, as on GetObject
+# verified: aws 2026-11-30 run2
 [attributes_of_a_version]
 ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning", "CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
 [attributes_on_delete_marker]
@@ -856,9 +982,10 @@ ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning", "DeleteObject"
 verified = false
 
 # unverified: a malformed or empty versionId is 400 InvalidArgument; another key's version id is 404 NoSuchVersion
+# verified: aws 2026-11-30 run2
 [attributes_version_id_errors]
 ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # unverified: InvalidPart for a wrong part checksum; InvalidRequest for a missing part checksum in a COMPOSITE upload; InvalidRequest "expected checksum Type: null" for a part checksum in an upload created without an algorithm
 [complete_part_checksum_claims]
@@ -871,14 +998,16 @@ ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false
 
 # unverified: BadDigest for an UploadPart whose x-amz-checksum-* header does not match its body, and no part stored
+# verified: aws 2026-11-30 run2
 [upload_part_wrong_checksum_is_bad_digest]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+# verified: aws 2026-11-30 run2
 [complete_extra_checksum_headers_without_algorithm_are_invalid]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
-verified = false
+verified = true
 deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
@@ -888,19 +1017,22 @@ verified = false
 deviation = "checksum-extra-algorithms: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# verified: aws 2026-11-30 run2
 [copy_copies_bytes_metadata_and_tags]
 ops = ["PutObject", "CopyObject", "GetObject", "HeadObject", "GetObjectTagging"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# verified: aws 2026-11-30 run2
 [metadata_directive_replace]
 ops = ["PutObject", "CopyObject", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: x-amz-tagging is ignored under the default COPY tagging directive; REPLACE without x-amz-tagging leaves no tags; an unknown tagging directive is 400 InvalidArgument
+# verified: aws 2026-11-30 run2
 [tagging_directive]
 ops = ["PutObject", "CopyObject", "GetObjectTagging"]
-verified = false
+verified = true
 
 # unverified: 200 for a copy to itself that only sets x-amz-storage-class or x-amz-server-side-encryption (inferred from the error message); 200 for one that only sets x-amz-checksum-algorithm; 400 InvalidRequest for one that only sets tagging directive REPLACE
 # source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py
@@ -909,9 +1041,10 @@ ops = ["PutObject", "CopyObject", "GetObject", "HeadObject"]
 verified = false
 
 # unverified: a copy of a multipart object is a single object whose ETag is the MD5 of its bytes (no -N suffix)
+# verified: aws 2026-11-30 run2
 [copy_multipart_source]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "CopyObject", "GetObject"]
-verified = false
+verified = true
 
 # unverified: a future x-amz-copy-source-if-modified-since date fails the copy with 412 (the source does not cover future dates)
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
@@ -920,14 +1053,16 @@ ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
 
 # unverified: 404 NoSuchKey and NoSuchBucket for a missing copy source; 400 InvalidArgument for an x-amz-copy-source without a key
+# verified: aws 2026-11-30 run2
 [copy_missing_source]
 ops = ["CopyObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# verified: aws 2026-11-30 run2
 [copy_awkward_source_key]
 ops = ["PutObject", "CopyObject", "GetObject"]
-verified = false
+verified = true
 
 # unverified: a literal + in x-amz-copy-source stays +; the /bucket/key form is accepted; a percent-encoded ?versionId= is part of the key, not a version
 [copy_source_key_encoding]
@@ -935,9 +1070,10 @@ ops = ["PutObject", "CopyObject", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# verified: aws 2026-11-30 run2
 [copy_checksum_algorithm]
 ops = ["PutObject", "CopyObject"]
-verified = false
+verified = true
 
 # An x-amz-object-annotation-directive of COPY or EXCLUDE is accepted: no Mucket object can carry annotations (PutObjectAnnotation is 501), so either value copies none and nothing is ignored.
 [copy_unsupported_inputs_are_501]
@@ -946,9 +1082,10 @@ verified = false
 deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C, copy-source SSE-C and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# verified: aws 2026-11-30 run2
 [copy_from_archive_class_is_invalid_object_state]
 ops = ["PutObject", "CopyObject"]
-verified = false
+verified = true
 deviation = "storage-class-archive-readable: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first"
 
 [copy_from_archive_class_current_behavior]
@@ -957,9 +1094,10 @@ verified = false
 deviation = "storage-class-archive-readable: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first"
 
 # unverified: a source range with first <= last < size copies those bytes; no range copies the whole source; each copied part's ETag is the MD5 of its bytes; a range (or whole source) longer than 5 GiB is 400 InvalidRequest; that limit is checked by the unit test copy_part_range_limit, not here
+# verified: aws 2026-11-30 run2
 [upload_part_copy_whole_and_ranges]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts", "CompleteMultipartUpload", "GetObject"]
-verified = false
+verified = true
 
 # unverified: InvalidArgument for a suffix, open-ended, multi-range or malformed x-amz-copy-source-range and for a range past the end of the source (s3-tests and RGW expect InvalidRange there)
 [upload_part_copy_bad_ranges]
@@ -973,19 +1111,22 @@ ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
 verified = false
 
 # unverified: ranges of a multipart source address its concatenated bytes
+# verified: aws 2026-11-30 run2
 [upload_part_copy_from_multipart_source]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "UploadPartCopy", "GetObject"]
-verified = false
+verified = true
 
 # unverified: NoSuchUpload for an unknown upload, NoSuchKey and NoSuchBucket for a missing source, InvalidArgument for a part number outside 1..=10000 or a malformed x-amz-copy-source
+# verified: aws 2026-11-30 run2
 [upload_part_copy_errors]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
-verified = false
+verified = true
 
 # unverified: a part copied into an upload with a checksum algorithm carries a checksum in it, returned in CopyPartResult and by ListParts, and composite Complete works with it
+# verified: aws 2026-11-30 run2
 [upload_part_copy_with_checksum_algorithm]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPart", "UploadPartCopy", "ListParts", "CompleteMultipartUpload", "GetObject"]
-verified = false
+verified = true
 
 [upload_part_copy_unsupported_inputs_are_501]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts"]
@@ -993,24 +1134,28 @@ verified = false
 deviation = "copy-unsupported-inputs: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C, copy-source SSE-C and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them"
 
 # unverified: a whole-object copy of a zero-byte source is a zero-byte part (the ETag of empty content) that can be the only part of a Complete; re-copying a part number replaces the part (one part listed with the new ETag) and the replaced blob is removed
+# verified: aws 2026-11-30 run2
 [upload_part_copy_empty_source_and_replacement]
 ops = ["PutObject", "CreateMultipartUpload", "UploadPartCopy", "ListParts", "CompleteMultipartUpload", "GetObject"]
-verified = false
+verified = true
 
 # unverified: three parts of 8, 8 and 4 MiB uploaded two at a time as streamed bodies with Content-Length by a client with WhenRequired checksums and path-style addressing (what mucket-bench put --multipart does) complete with a "-3" ETag and read back identical
+# verified: aws 2026-11-30 run2
 [three_part_8_mib_upload_round_trips]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketVersioning.html
+# verified: aws 2026-11-30 run2
 [versioning_state_machine]
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
-verified = false
+verified = true
 
 # unverified: Suspended is accepted on a never-versioned bucket
+# verified: aws 2026-11-30 run2
 [suspend_never_versioned_bucket]
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
-verified = false
+verified = true
 
 # unverified: AWS is assumed to answer 400 IllegalVersioningConfigurationException for a missing Status, 400 MalformedXML for an unknown, empty or lowercase (enabled) Status, and 400 MissingRequestBodyError (the code s3s gives) for an empty body
 [versioning_invalid_configurations]
@@ -1018,9 +1163,10 @@ ops = ["PutBucketVersioning", "GetBucketVersioning"]
 verified = false
 
 # unverified: 404 NoSuchBucket from PutBucketVersioning and GetBucketVersioning on a missing bucket
+# verified: aws 2026-11-30 run2
 [versioning_missing_bucket]
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
-verified = false
+verified = true
 
 # the page documents the MfaDelete element and the x-amz-mfa header; the 501 is Mucket's deviation
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketVersioning.html
@@ -1030,24 +1176,28 @@ verified = false
 deviation = "versioning-unsupported-inputs: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented); AWS applies them"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+# verified: aws 2026-11-30 run2
 [list_versions_shape_and_order]
 ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
-verified = false
+verified = true
 
 # unverified: next markers name the last returned entry; a null version-id marker carries no sequence number, so if the key's null version is replaced or deleted between pages the next page repeats (never skips) that key's entries
+# verified: aws 2026-11-30 run2
 [list_versions_pagination]
 ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+# verified: aws 2026-11-30 run2
 [list_versions_key_marker_alone]
 ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+# verified: aws 2026-11-30 run2
 [list_versions_prefix_and_delimiter]
 ops = ["PutBucketVersioning", "PutObject", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
 [list_versions_encoding_type_url]
@@ -1060,24 +1210,28 @@ ops = ["PutBucketVersioning", "PutObject", "ListObjectVersions"]
 verified = false
 
 # unverified: 400 InvalidArgument for a version-id-marker without a key-marker and for a malformed version-id-marker, also when the key-marker lies inside a common prefix
+# verified: aws 2026-11-30 run2
 [list_versions_marker_errors]
 ops = ["PutBucketVersioning", "PutObject", "ListObjectVersions"]
-verified = false
+verified = true
 
 # unverified: a never-versioned bucket lists each object once with VersionId null and IsLatest true
+# verified: aws 2026-11-30 run2
 [list_versions_unversioned_bucket]
 ops = ["PutObject", "ListObjectVersions"]
-verified = false
+verified = true
 
 # unverified: 404 NoSuchBucket from ListObjectVersions on a missing bucket
+# verified: aws 2026-11-30 run2
 [list_versions_missing_bucket]
 ops = ["ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+# verified: aws 2026-11-30 run2
 [list_versions_interleaves_markers_and_versions]
 ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
-verified = false
+verified = true
 deviation = "list-versions-xml-order: s3s serializes every DeleteMarker element before every Version element in ListObjectVersions; S3 interleaves them in key order, newest first (SDK clients parse them into separate lists and see no difference)"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
@@ -1093,39 +1247,46 @@ verified = false
 deviation = "list-unsupported-inputs: Mucket answers 501 NotImplemented for x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them"
 
 # unverified: a listing resumes exactly after next markers that name versions deleted since the previous page
+# verified: aws 2026-11-30 run2
 [delete_everything_page_by_page]
 ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions", "DeleteBucket"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
+# verified: aws 2026-11-30 run2
 [simple_delete_in_each_state]
 ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
+# verified: aws 2026-11-30 run2
 [delete_marker_by_version_id_restores_object]
 ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions", "ListObjectsV2"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
+# verified: aws 2026-11-30 run2
 [delete_latest_version_promotes_previous]
 ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions", "ListObjectsV2"]
-verified = false
+verified = true
 
 # unverified: a malformed or empty versionId is 400 InvalidArgument; a well-formed versionId that names no version of the key (here another key's) is 204 with x-amz-version-id echoed and deletes nothing
+# verified: aws 2026-11-30 run2
 [delete_version_id_errors]
 ops = ["PutBucketVersioning", "PutObject", "DeleteObject", "ListObjectVersions"]
-verified = false
+verified = true
 
 # unverified: versionId=null deletes the null version of a never-versioned bucket and echoes x-amz-version-id: null
+# verified: aws 2026-11-30 run2
 [delete_null_version_in_unversioned_bucket]
 ops = ["PutObject", "DeleteObject", "ListObjectVersions"]
-verified = false
+verified = true
 
 # unverified: Content-MD5 and x-amz-checksum-* are optional and verified when present; x-amz-sdk-checksum-algorithm must name the checksum header sent (400 InvalidRequest), as on PutObject
+# verified: aws 2026-11-30 run2
 [versioning_checksum_headers]
 ops = ["PutBucketVersioning", "GetBucketVersioning"]
-verified = false
+verified = true
 
 # unverified: S3's support for SHA512 and XXHASH3 checksums on PutBucketVersioning; Mucket answers 501
 [versioning_unsupported_checksums_are_501]
@@ -1145,29 +1306,34 @@ ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning", "ListObjec
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
+# verified: aws 2026-11-30 run2
 [preexisting_object_becomes_null_version]
 ops = ["PutObject", "GetObject", "PutBucketVersioning", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/AddingObjectstoVersionSuspendedBuckets.html
+# verified: aws 2026-11-30 run2
 [suspended_put_replaces_only_null_version]
 ops = ["PutObject", "GetObject", "PutBucketVersioning", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html
+# verified: aws 2026-11-30 run2
 [get_and_head_latest_delete_marker]
 ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning", "DeleteObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html
+# verified: aws 2026-11-30 run2
 [get_and_head_delete_marker_by_version_id]
 ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning", "DeleteObject"]
-verified = false
+verified = true
 
 # unverified: an empty versionId is 400; a missing key addressed with versionId=null is 404 NoSuchVersion
+# verified: aws 2026-11-30 run2
 [version_id_errors]
 ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # unverified: AWS's order of validation vs bucket lookup is not documented
 [version_validation_precedes_bucket_lookup]
@@ -1181,24 +1347,28 @@ ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html
+# verified: aws 2026-11-30 run2
 [list_objects_hide_delete_marked_keys]
 ops = ["ListObjects", "ListObjectsV2", "PutObject", "PutBucketVersioning", "DeleteObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteBucket.html
+# verified: aws 2026-11-30 run2
 [delete_bucket_with_versions_or_markers_is_not_empty]
 ops = ["DeleteBucket", "DeleteObject", "ListObjectsV2", "PutObject", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+# verified: aws 2026-11-30 run2
 [conditional_put_in_versioned_bucket]
 ops = ["PutObject", "PutBucketVersioning", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+# verified: aws 2026-11-30 run2
 [conditional_put_with_delete_marker_latest]
 ops = ["PutObject", "PutBucketVersioning", "DeleteObject", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 # unverified: x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned; only a literal ?versionId= after the key selects a version, so bkt/k?x=1&versionId=V names the key k?x=1&versionId=V (404 NoSuchKey when no such key exists)
@@ -1207,19 +1377,22 @@ ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning"]
 verified = false
 
 # unverified: x-amz-copy-source-if-match is checked against the version named by the source versionId, not the latest
+# verified: aws 2026-11-30 run2
 [copy_source_conditionals_use_the_addressed_version]
 ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# verified: aws 2026-11-30 run2
 [copy_into_versioned_bucket]
 ops = ["PutObject", "CopyObject", "PutBucketVersioning", "ListObjectVersions"]
-verified = false
+verified = true
 
 # unverified: a source versionId exempts the copy from the copy-to-itself rejection
+# verified: aws 2026-11-30 run2
 [copy_restores_old_version_onto_same_key]
 ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectCOPY.html
 # unverified: 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed or empty versionId
@@ -1228,15 +1401,17 @@ ops = ["PutObject", "CopyObject", "DeleteObject", "HeadObject", "PutBucketVersio
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# verified: aws 2026-11-30 run2
 [copy_source_null_version]
 ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 # unverified: UploadPartCopy takes a source versionId as CopyObject does, with the same errors
+# verified: aws 2026-11-30 run2
 [upload_part_copy_from_version]
 ops = ["PutObject", "DeleteObject", "PutBucketVersioning", "CreateMultipartUpload", "UploadPartCopy", "CompleteMultipartUpload", "GetObject"]
-verified = false
+verified = true
 
 # unverified: Complete writes a version as PutObject does in each state: no x-amz-version-id in a never-versioned bucket, a new id when Enabled, null (replacing only the null version) when Suspended
 [complete_creates_a_version_per_state]
@@ -1249,24 +1424,28 @@ ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObj
 verified = false
 
 # unverified: partNumber with versionId reads that part of that version
+# verified: aws 2026-11-30 run2
 [part_number_read_of_a_version]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+# verified: aws 2026-11-30 run2
 [complete_if_none_match_with_delete_marker_latest]
 ops = ["CompleteMultipartUpload", "CreateMultipartUpload", "UploadPart", "PutObject", "DeleteObject", "PutBucketVersioning", "ListMultipartUploads", "ListObjectVersions"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketPolicy.html
+# verified: aws 2026-11-30 run2
 [put_get_delete_bucket_policy]
 ops = ["PutBucketPolicy", "GetBucketPolicy", "DeleteBucketPolicy"]
-verified = false
+verified = true
 
 # unverified: MalformedPolicy for each listed document
+# verified: aws 2026-11-30 run2
 [put_bucket_policy_rejects_malformed]
 ops = ["PutBucketPolicy", "GetBucketPolicy"]
-verified = false
+verified = true
 
 # unverified: Mucket rejects these documents at write; AWS accepts them
 [put_bucket_policy_rejects_unsupported]
@@ -1285,25 +1464,29 @@ ops = ["PutBucketPolicy", "GetBucketPolicy"]
 verified = false
 
 # unverified: a bucket recreated under the same name starts without the old bucket's policy
+# verified: aws 2026-11-30 run2
 [recreated_bucket_has_no_policy]
 ops = ["PutBucketPolicy", "DeleteBucket", "CreateBucket", "GetBucketPolicy"]
-verified = false
+verified = true
 
 # unverified: Content-MD5 is optional on PutBucketPolicy and checked when sent (400 BadDigest)
+# verified: aws 2026-11-30 run2
 [bucket_policy_content_md5]
 ops = ["PutBucketPolicy", "GetBucketPolicy"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
 # unverified: 404 NoSuchBucketPolicy from GetBucketPolicyStatus on a bucket without a policy
+# verified: aws 2026-11-30 run2
 [bucket_policy_status]
 ops = ["GetBucketPolicyStatus", "PutBucketPolicy"]
-verified = false
+verified = true
 
 # unverified: 404 NoSuchBucket from every bucket-policy operation on a missing bucket
+# verified: aws 2026-11-30 run2
 [bucket_policy_missing_bucket]
 ops = ["PutBucketPolicy", "GetBucketPolicy", "DeleteBucketPolicy", "GetBucketPolicyStatus"]
-verified = false
+verified = true
 
 # unverified: Mucket answers 501 NotImplemented
 [bucket_policy_unsupported_inputs_are_501]
@@ -1318,71 +1501,84 @@ verified = false
 deviation = "policy-canonical-form: Mucket returns bucket, user, role and trust policies re-serialized in a canonical compact form with principals as ARNs, not the bytes that were put; AWS's exact normalization is unverified"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+# verified: aws 2026-11-30 run2
 [new_bucket_blocks_public_access]
 ops = ["GetPublicAccessBlock", "CreateBucket"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetPublicAccessBlock.html
 # unverified: 404 NoSuchPublicAccessBlockConfiguration after Delete; elements absent from a Put read back false
+# verified: aws 2026-11-30 run2
 [put_get_delete_public_access_block]
 ops = ["PutPublicAccessBlock", "GetPublicAccessBlock", "DeletePublicAccessBlock"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
 # unverified: the rejection is 403 AccessDenied
+# verified: aws 2026-11-30 run2
 [block_public_policy_rejects_public_policy]
 ops = ["PutBucketPolicy", "PutPublicAccessBlock", "GetBucketPolicy"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+# verified: aws 2026-11-30 run2
 [public_policy_status]
 ops = ["GetBucketPolicyStatus", "PutBucketPolicy", "DeletePublicAccessBlock"]
-verified = false
+verified = true
 
 # unverified: 404 NoSuchBucket on a missing bucket, 400 MalformedXML for a body that is not XML, 400 BadDigest for a wrong Content-MD5
+# verified: aws 2026-11-30 run2
 [public_access_block_errors]
 ops = ["PutPublicAccessBlock", "GetPublicAccessBlock", "DeletePublicAccessBlock"]
-verified = false
+verified = true
 
 # unverified: anonymous requests without a bucket policy are 403 AccessDenied for every operation
+# verified: aws 2026-11-30 run2
 [anonymous_is_denied_without_policy]
 ops = ["GetObject", "PutObject", "ListObjectsV2", "HeadBucket", "DeleteObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+# verified: aws 2026-11-30 run2
 [anonymous_read_through_public_policy]
 ops = ["PutBucketPolicy", "GetObject", "HeadObject", "PutObject", "ListObjectsV2"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+# verified: aws 2026-11-30 run2
 [missing_key_is_403_without_list_bucket]
 ops = ["GetObject", "HeadObject", "PutBucketPolicy"]
-verified = false
+verified = true
 
 # unverified: an anonymous PutObject and DeleteObject succeed under a policy granting them to "*"
+# verified: aws 2026-11-30 run2
 [anonymous_write_through_policy]
 ops = ["PutObject", "DeleteObject", "PutBucketPolicy"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+# verified: aws 2026-11-30 run2
 [bucket_policy_deny_applies_to_owner]
 ops = ["PutBucketPolicy", "GetObject", "DeleteBucketPolicy"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+# verified: aws 2026-11-30 run2
 [restrict_public_buckets_blocks_anonymous]
 ops = ["PutPublicAccessBlock", "PutBucketPolicy", "GetObject", "GetBucketPolicyStatus"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketPolicy.html
+# verified: aws 2026-11-30 run2
 [anonymous_cannot_manage_bucket_policy]
 ops = ["PutBucketPolicy", "GetBucketPolicy", "DeleteBucketPolicy"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+# verified: aws 2026-11-30 run2
 [anonymous_response_overrides_are_refused]
 ops = ["GetObject", "HeadObject", "PutBucketPolicy"]
-verified = false
+verified = true
 
 # unverified: an unsigned PutObject or UploadPart without Content-Length is answered 411 MissingContentLength, as a signed one is
 [anonymous_upload_without_length]
@@ -1390,24 +1586,28 @@ ops = ["PutObject", "UploadPart", "CreateMultipartUpload", "ListParts", "AbortMu
 verified = false
 
 # unverified: s3:prefix is absent when the request has no prefix parameter (research 36) and "" for an empty one
+# verified: aws 2026-11-30 run2
 [anonymous_condition_on_prefix]
 ops = ["ListObjectsV2", "ListObjects", "PutBucketPolicy"]
-verified = false
+verified = true
 
 # unverified: x-amz-tagging-count is omitted when the caller may not s3:GetObjectTagging (Decision 13)
+# verified: aws 2026-11-30 run2
 [tagging_count_needs_tag_read]
 ops = ["GetObject", "PutBucketPolicy", "PutObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
+# verified: aws 2026-11-30 run2
 [expected_bucket_owner_matches]
 ops = ["GetBucketLocation", "PutObject", "GetObject", "HeadObject", "ListObjectsV2", "DeleteObject", "PutObjectTagging", "GetBucketVersioning", "CreateMultipartUpload", "AbortMultipartUpload"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
+# verified: aws 2026-11-30 run2
 [expected_bucket_owner_mismatch_is_403]
 ops = ["GetBucketLocation", "PutObject", "GetObject", "HeadObject", "ListObjectsV2", "DeleteObject", "PutObjectTagging", "GetBucketVersioning", "CreateMultipartUpload", "AbortMultipartUpload", "DeleteObjects", "ListObjectVersions", "GetBucketPolicy"]
-verified = false
+verified = true
 
 # unverified: a value that is not a 12-digit account id (empty included) is 403 AccessDenied like a mismatch, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
 [expected_bucket_owner_edge_values]
@@ -1420,14 +1620,16 @@ ops = ["CreateBucket", "ListBuckets"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
+# verified: aws 2026-11-30 run2
 [source_expected_bucket_owner]
 ops = ["CopyObject", "UploadPartCopy"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateUser.html
+# verified: aws 2026-11-30 run2
 [user_lifecycle]
 ops = []
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateUser.html
 [iam_wire_format]
@@ -1435,14 +1637,16 @@ ops = []
 verified = false
 
 # unverified: SignatureDoesNotMatch and InvalidClientTokenId, 403
+# verified: aws 2026-11-30 run2
 [iam_request_with_tampered_body_is_rejected]
 ops = []
-verified = false
+verified = true
 
 # unverified: ValidationError 400 for a UserName outside 1-64 [\w+=,.@-] and for MaxItems outside 1-1000
+# verified: aws 2026-11-30 run2
 [iam_validation]
 ops = []
-verified = false
+verified = true
 
 # unverified: Marker protocol (Marker of a truncated page passed back as Marker)
 [list_users_pagination]
@@ -1460,19 +1664,22 @@ ops = []
 verified = false
 
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_GetUserPolicy.html
+# verified: aws 2026-11-30 run2
 [user_policy_lifecycle]
 ops = []
-verified = false
+verified = true
 
 # unverified: PolicyDocument of GetUserPolicy is RFC 3986 percent-encoded on the wire (research 34)
+# verified: aws 2026-11-30 run2
 [user_policy_document_is_url_encoded]
 ops = []
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_PutUserPolicy.html
+# verified: aws 2026-11-30 run2
 [put_user_policy_rejects_malformed]
 ops = []
-verified = false
+verified = true
 
 # unverified: Mucket rejects these documents at write; AWS accepts them
 [put_user_policy_rejects_unsupported]
@@ -1481,24 +1688,28 @@ verified = false
 deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, NotPrincipal with Allow, or a trust policy statement that is not an Allow of exactly the action sts:AssumeRole (Deny, NotAction, sts:*, *, sts:AssumeRoleWithWebIdentity and the other STS actions); it matches principals by name, accepts only s3: actions on its built-in list of S3 actions (which can lag behind AWS), and treats a * principal in a trust policy like the account principal, so the caller also needs an identity policy allowing sts:AssumeRole on the role; AWS accepts and evaluates all of these"
 
 # unverified: 2,048 characters for all of a user's inline policies together, counted on the submitted text without whitespace between tokens (research 33, mem); 409 LimitExceeded
+# verified: aws 2026-11-30 run2
 [user_policy_size_limit]
 ops = []
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_DeleteUser.html
+# verified: aws 2026-11-30 run2
 [delete_user_with_keys_or_policies_conflicts]
 ops = []
-verified = false
+verified = true
 
 # unverified: DeleteAccessKey naming another user's key id answers 404 NoSuchEntity and deletes nothing
+# verified: aws 2026-11-30 run2
 [delete_access_key_of_another_user]
 ops = ["ListBuckets"]
-verified = false
+verified = true
 
 # unverified: AccessDenied 403 for a user without IAM permissions
+# verified: aws 2026-11-30 run2
 [iam_is_root_only]
 ops = []
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
 [role_lifecycle]
@@ -1511,9 +1722,10 @@ ops = []
 verified = false
 
 # unverified: a trust policy that is not JSON, lacks Principal, has Resource, names a non-STS action or a missing user answers 400 MalformedPolicyDocument and creates nothing; Mucket's message for a missing principal is "Invalid principal in policy" without the ARN suffix AWS appends; trust policies are capped by the plan's 10,240-byte per-document cap, not AWS's 2,048-character trust quota
+# verified: aws 2026-11-30 run2
 [create_role_rejects_bad_trust_policy]
 ops = []
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
 [create_role_limits]
@@ -1527,19 +1739,22 @@ verified = false
 deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, NotPrincipal with Allow, or a trust policy statement that is not an Allow of exactly the action sts:AssumeRole (Deny, NotAction, sts:*, *, sts:AssumeRoleWithWebIdentity and the other STS actions); it matches principals by name, accepts only s3: actions on its built-in list of S3 actions (which can lag behind AWS), and treats a * principal in a trust policy like the account principal, so the caller also needs an identity policy allowing sts:AssumeRole on the role; AWS accepts and evaluates all of these"
 
 # unverified: 10,240 characters for all of a role's inline policies together (research 33, mem); 409 LimitExceeded
+# verified: aws 2026-11-30 run2
 [role_policy_size_limit]
 ops = []
-verified = false
+verified = true
 
 # unverified: ListRoles Marker protocol as ListUsers (MaxItems=1, Marker passed back, no role skipped or repeated); PathPrefix other than / answers 501 on Mucket (iam-sts-subset, pinned in iam_subset_current_behavior)
+# verified: aws 2026-11-30 run2
 [list_roles_pagination]
 ops = []
-verified = false
+verified = true
 
 # unverified: AWS stores the decoded payload of an anonymous aws-chunked upload (what `aws --no-sign-request s3 cp` sends)
+# verified: aws 2026-11-30 run2
 [anonymous_streaming_upload]
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
-verified = false
+verified = true
 deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload"
 
 # unverified: Mucket refuses an anonymous aws-chunked upload rather than store its framing
@@ -1574,14 +1789,16 @@ ops = ["GetObject", "PutObject", "ListObjectsV2", "ListBuckets", "HeadBucket"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+# verified: aws 2026-11-30 run2
 [user_identity_policy_grants]
 ops = ["GetObject", "PutObject", "DeleteObject", "ListObjectsV2", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: DeleteUserPolicy revokes what the policy granted (on AWS after propagation)
+# verified: aws 2026-11-30 run2
 [deleted_user_policy_revokes]
 ops = ["GetObject"]
-verified = false
+verified = true
 
 # unverified: no prefix parameter → the key is absent → denied
 [user_list_with_prefix_condition]
@@ -1589,9 +1806,10 @@ ops = ["ListObjectsV2", "ListObjects", "ListObjectVersions"]
 verified = false
 
 # source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html
+# verified: aws 2026-11-30 run2
 [user_home_prefix_policy]
 ops = ["GetObject", "PutObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html
 [user_source_ip_condition]
@@ -1599,9 +1817,10 @@ ops = ["GetObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
+# verified: aws 2026-11-30 run2
 [user_bucket_policy_grant_needs_no_identity_policy]
 ops = ["PutBucketPolicy", "DeleteBucketPolicy", "GetObject"]
-verified = false
+verified = true
 
 # unverified: a bucket policy naming the account only delegates to the account's identity policies (controller ruling; research 5 infers a grant)
 [user_account_principal_only_delegates]
@@ -1619,9 +1838,10 @@ ops = ["GetObject", "HeadObject", "GetObjectTagging", "GetObjectAttributes"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+# verified: aws 2026-11-30 run2
 [version_actions_are_separate]
 ops = ["GetObject", "DeleteObject", "GetObjectTagging", "PutObjectTagging"]
-verified = false
+verified = true
 
 # unverified: GET omits x-amz-tagging-count when the caller may not s3:GetObjectTagging (Decision 13)
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
@@ -1784,9 +2004,10 @@ verified = false
 deviation = "expired-session-retention: Mucket forgets a temporary credential 7 days after it expired and then answers 403 InvalidAccessKeyId; AWS keeps answering 400 ExpiredToken"
 
 # source: https://docs.aws.amazon.com/IAM/latest/UserGuide/create-signed-request.html
+# verified: aws 2026-11-30 run2
 [presigned_sts_request]
 ops = []
-verified = false
+verified = true
 deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header"
 
 [presigned_sts_request_current_behavior]
@@ -1823,14 +2044,16 @@ verified = false
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
 # unverified: the codes for an origin or header with two wildcards and for 101 rules
+# verified: aws 2026-11-30 run2
 [put_bucket_cors_validation]
 ops = ["PutBucketCors", "GetBucketCors"]
-verified = false
+verified = true
 
 # unverified: InvalidRequest when neither Content-MD5 nor a checksum header is sent
+# verified: aws 2026-11-30 run2
 [put_bucket_cors_integrity_header]
 ops = ["PutBucketCors", "GetBucketCors"]
-verified = false
+verified = true
 
 # unverified: a missing bucket answers NoSuchBucket on the three operations; an IAM user needs s3:GetBucketCORS for Get and s3:PutBucketCORS for Put and Delete
 [bucket_cors_errors]
@@ -1838,24 +2061,28 @@ ops = ["PutBucketCors", "GetBucketCors", "DeleteBucketCors"]
 verified = false
 
 # unverified: a 100-rule configuration of about 50 KB is stored and returned whole
+# verified: aws 2026-11-30 run2
 [put_bucket_cors_hundred_rules]
 ops = ["PutBucketCors", "GetBucketCors"]
-verified = false
+verified = true
 
 # unverified: a PutBucketCors body over 65,536 bytes is refused before it is read and stores nothing (plan cap: the documented 64 KB CORS document limit)
+# verified: aws 2026-11-30 run2
 [oversized_cors_body_stores_nothing]
 ops = ["PutBucketCors", "GetBucketCors"]
-verified = false
+verified = true
 
 # unverified: a PutBucketWebsite body over 131,072 bytes is refused before it is read and stores nothing (plan cap: the documented 128 KB request limit)
+# verified: aws 2026-11-30 run2
 [oversized_website_body_stores_nothing]
 ops = ["PutBucketWebsite", "GetBucketWebsite"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+# verified: aws 2026-11-30 run2
 [cors_error_has_bucket_name]
 ops = ["GetBucketCors", "GetBucketWebsite"]
-verified = false
+verified = true
 deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
 
 [cors_error_has_bucket_name_current_behavior]
@@ -1864,14 +2091,16 @@ verified = false
 deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+# verified: aws 2026-11-30 run2
 [preflight_allowed]
 ops = ["PutBucketCors"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+# verified: aws 2026-11-30 run2
 [preflight_wildcard_origin]
 ops = ["PutBucketCors"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
 [preflight_failures]
@@ -1879,49 +2108,58 @@ ops = ["PutBucketCors"]
 verified = false
 
 # unverified: a preflight with an empty Origin is the "Origin request header needed" 400
+# verified: aws 2026-11-30 run2
 [preflight_empty_origin]
 ops = []
-verified = false
+verified = true
 
 # unverified: a preflight without Access-Control-Request-Method is the "not allowed" 403
+# verified: aws 2026-11-30 run2
 [preflight_without_request_method]
 ops = ["PutBucketCors"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+# verified: aws 2026-11-30 run2
 [actual_request_gets_cors_headers]
 ops = ["PutBucketCors", "GetObject", "HeadObject", "PutObject"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+# verified: aws 2026-11-30 run2
 [no_cors_headers_without_a_match]
 ops = ["PutBucketCors", "GetObject", "DeleteObject"]
-verified = false
+verified = true
 
 # unverified: CORS headers accompany 403, 404 and 304 responses; a 404 for an origin no rule matches has neither CORS headers nor Vary, and its body is the plain error body
+# verified: aws 2026-11-30 run2
 [cors_headers_on_errors_and_304]
 ops = ["PutBucketCors", "GetObject"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
+# verified: aws 2026-11-30 run2
 [actual_request_with_request_method_header]
 ops = ["PutBucketCors", "GetObject"]
-verified = false
+verified = true
 
 # unverified: an anonymous request allowed by a public bucket policy gets the CORS headers of a matching rule
+# verified: aws 2026-11-30 run2
 [anonymous_public_read_gets_cors_headers]
 ops = ["PutBucketCors", "PutBucketPolicy", "DeletePublicAccessBlock", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/how-to-page-redirect.html
+# verified: aws 2026-11-30 run2
 [redirect_location_round_trip]
 ops = ["PutObject", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: each version keeps its own redirect location
+# verified: aws 2026-11-30 run2
 [redirect_location_is_per_version]
 ops = ["PutObject", "GetObject", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # unverified: InvalidRedirectLocation, the prefix rule and the 2,048 limit
 [invalid_redirect_location]
@@ -1929,19 +2167,22 @@ ops = ["PutObject", "CreateMultipartUpload", "CopyObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/how-to-page-redirect.html
+# verified: aws 2026-11-30 run2
 [multipart_redirect_location]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+# verified: aws 2026-11-30 run2
 [copy_does_not_copy_redirect_location]
 ops = ["CopyObject", "PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: copying an object onto itself is allowed when the request sets a website redirect location (inferred from the InvalidRequest message naming it as a change)
+# verified: aws 2026-11-30 run2
 [self_copy_changing_redirect_location]
 ops = ["CopyObject", "PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
 [post_object_signed]
@@ -1949,9 +2190,10 @@ ops = ["PostObject", "GetObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTForms.html
+# verified: aws 2026-11-30 run2
 [post_success_action_status]
 ops = ["PostObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTForms.html
 [post_success_action_redirect]
@@ -1959,20 +2201,23 @@ ops = ["PostObject", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
+# verified: aws 2026-11-30 run2
 [post_filename_variable]
 ops = ["PostObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: the "Extra input fields" and "Policy expired" messages
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
+# verified: aws 2026-11-30 run2
 [post_policy_violations_store_nothing]
 ops = ["PostObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: undocumented covered fields are ignored
+# verified: aws 2026-11-30 run2
 [post_undocumented_fields]
 ops = ["PostObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: codes for missing signing fields
 [post_tampered_policy_is_rejected]
@@ -1980,9 +2225,10 @@ ops = ["PostObject", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
+# verified: aws 2026-11-30 run2
 [post_content_length_range]
 ops = ["PostObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://groups.google.com/g/ruby-shrine/c/xqEBgCXKeqc
 [post_malformed_requests]
@@ -1996,14 +2242,16 @@ ops = ["PostObject", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTForms.html
+# verified: aws 2026-11-30 run2
 [post_fields_after_file_are_ignored]
 ops = ["PostObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: POST Object versions like PutObject and reports x-amz-version-id
+# verified: aws 2026-11-30 run2
 [post_into_versioned_bucket]
 ops = ["PostObject", "ListObjectVersions", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectPOST.html
 [post_checksum_mismatch_is_bad_digest]
@@ -2012,14 +2260,16 @@ verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectPOST.html
 # unverified: content-language is stored as on PutObject (Mucket's choice); AWS's POST form fields table does not list it, so AWS likely ignores it (Plan 7 verifies)
+# verified: aws 2026-11-30 run2
 [post_object_fields]
 ops = ["PostObject", "HeadObject", "GetObjectTagging"]
-verified = false
+verified = true
 
 # unverified: POST Object is authorized as s3:PutObject (plus s3:PutObjectTagging with a tagging field) for the signing principal
+# verified: aws 2026-11-30 run2
 [post_is_authorized_as_put_object]
 ops = ["PostObject", "PutBucketPolicy", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: the session token field is checked as the header is (missing InvalidAccessKeyId, wrong InvalidToken, expired ExpiredToken)
 [post_with_temporary_credentials]
@@ -2027,9 +2277,10 @@ ops = ["PostObject", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTForms.html
+# verified: aws 2026-11-30 run2
 [anonymous_post_needs_public_policy]
 ops = ["PostObject", "PutBucketPolicy", "DeletePublicAccessBlock", "PutPublicAccessBlock", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: the documented but unimplemented POST fields answer 501
 [post_unsupported_fields_are_501]
@@ -2038,14 +2289,16 @@ verified = false
 deviation = "post-unsupported-fields: Mucket answers 501 NotImplemented for a POST form that carries an SSE-KMS or SSE-C field, an x-amz-server-side-encryption other than AES256, an x-amz-object-lock-* field, an x-amz-checksum-* field other than those of CRC32, CRC32C, CRC64NVME, SHA1 and SHA256 or an x-amz-checksum-algorithm naming another algorithm S3 supports, If-Match or If-None-Match, or the Signature Version 2 fields AWSAccessKeyId and signature; AWS applies them"
 
 # unverified: a POST Object response, success or error, gets the CORS headers of a matching rule
+# verified: aws 2026-11-30 run2
 [post_response_gets_cors_headers]
 ops = ["PostObject", "PutBucketCors"]
-verified = false
+verified = true
 
 # unverified: S3 performs CreateMultipartUpload for an object whose Content-Type is multipart/form-data
+# verified: aws 2026-11-30 run2
 [form_data_post_to_object_url]
 ops = ["CreateMultipartUpload"]
-verified = false
+verified = true
 deviation = "form-data-post-to-object: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 behavior unverified"
 
 # unverified: Mucket refuses a multipart/form-data POST to an object URL unread; one to a bucket URL with a query (?delete) takes the form path, so a signed one is 400 InvalidArgument (only one auth mechanism)
@@ -2060,30 +2313,35 @@ ops = ["PostObject", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketWebsite.html
+# verified: aws 2026-11-30 run2
 [put_get_delete_bucket_website]
 ops = ["PutBucketWebsite", "GetBucketWebsite", "DeleteBucketWebsite"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketWebsite.html
+# verified: aws 2026-11-30 run2
 [bucket_website_routing_rules_round_trip]
 ops = ["PutBucketWebsite", "GetBucketWebsite"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
 # unverified: HttpRedirectCode accepts 301, 302, 303, 304, 305, 307 and 308 only (a comment in ceph s3-tests quotes the message for 314)
+# verified: aws 2026-11-30 run2
 [put_bucket_website_validation]
 ops = ["PutBucketWebsite", "GetBucketWebsite"]
-verified = false
+verified = true
 
 # unverified: a missing bucket answers NoSuchBucket on the three operations; an IAM user without policies is denied all three; Content-MD5 is checked when sent and not required
+# verified: aws 2026-11-30 run2
 [bucket_website_errors]
 ops = ["PutBucketWebsite", "GetBucketWebsite", "DeleteBucketWebsite"]
-verified = false
+verified = true
 
 # unverified: the object's Content-Type comes only from the Content-Type field; the file part's own Content-Type is ignored
+# verified: aws 2026-11-30 run2
 [post_content_type_from_field_only]
 ops = ["PostObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: a field that would be stored as a header S3 could not return is refused with 400 InvalidArgument
 [post_unrenderable_fields_are_refused]
@@ -2091,9 +2349,10 @@ ops = ["PostObject", "GetObject"]
 verified = false
 
 # unverified: S3 routes a POST with a multipart Content-Type other than multipart/form-data by its query string
+# verified: aws 2026-11-30 run2
 [multipart_content_types_reach_s3]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject", "DeleteObjects"]
-verified = false
+verified = true
 
 # unverified: codes for malformed signing fields; an uppercase-hex signature does not match
 [post_signing_field_checks]
@@ -2116,15 +2375,17 @@ ops = ["PostObject", "HeadObject"]
 verified = false
 
 # unverified: an unparseable x-amz-date field answers 400 InvalidArgument; a policy field that is not a base64 JSON policy answers 400 InvalidPolicyDocument
+# verified: aws 2026-11-30 run2
 [post_malformed_signing_values]
 ops = ["PostObject", "HeadObject"]
-verified = false
+verified = true
 deviation = "invalid-argument-detail: Mucket's InvalidArgument error bodies carry Code and Message only; AWS adds ArgumentName and ArgumentValue elements"
 
 # unverified: a bucket-policy Deny conditioned on s3:x-amz-storage-class applies to the storage class of a POST form
+# verified: aws 2026-11-30 run2
 [post_storage_class_condition_denies]
 ops = ["PostObject", "PutBucketPolicy", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: POST into a versioning-suspended bucket replaces the null version (x-amz-version-id: null) and keeps earlier versions, as PutObject does
 [post_into_suspended_bucket]
@@ -2132,25 +2393,29 @@ ops = ["PostObject", "PutBucketVersioning", "ListObjectVersions", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectPOST.html
+# verified: aws 2026-11-30 run2
 [post_zero_length_file]
 ops = ["PostObject", "GetObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html
 # unverified: the documented 2 KB limit is the sum of the UTF-8 bytes of every user-defined metadata key and value; Mucket counts each key without its x-amz-meta- prefix, so 2,048 bytes are accepted and 2,049 answer 400 MetadataTooLarge on PutObject, CreateMultipartUpload, CopyObject (REPLACE) and POST
+# verified: aws 2026-11-30 run2
 [user_metadata_is_limited_to_2_kb]
 ops = ["PutObject", "PostObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/IndexDocumentSupport.html
+# verified: aws 2026-11-30 run2
 [website_serves_index_and_objects]
 ops = ["PutBucketWebsite", "PutBucketPolicy", "PutObject"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+# verified: aws 2026-11-30 run2
 [website_requires_configuration]
 ops = ["PutBucketPolicy", "DeleteBucketWebsite", "PutObject"]
-verified = false
+verified = true
 
 # unverified: 404 only with public s3:ListBucket; from third-party tests
 [website_403_vs_404]
@@ -2163,39 +2428,46 @@ ops = ["PutBucketWebsite", "PutBucketPolicy", "DeleteBucketPolicy", "PutPublicAc
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/IndexDocumentSupport.html
+# verified: aws 2026-11-30 run2
 [website_directory_redirect]
 ops = ["PutBucketWebsite"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+# verified: aws 2026-11-30 run2
 [website_error_document]
 ops = ["PutBucketWebsite", "PutObject", "DeleteObject"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+# verified: aws 2026-11-30 run2
 [website_routing_rules]
 ops = ["PutBucketWebsite"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+# verified: aws 2026-11-30 run2
 [website_routing_rules_order]
 ops = ["PutBucketWebsite", "PutObject"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+# verified: aws 2026-11-30 run2
 [website_redirect_all]
 ops = ["PutBucketWebsite"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+# verified: aws 2026-11-30 run2
 [website_object_redirect]
 ops = ["PutBucketWebsite", "PutObject", "GetObject"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+# verified: aws 2026-11-30 run2
 [website_methods]
 ops = ["PutBucketWebsite", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: HEAD on the website endpoint answers the status and headers GET does (error pages and redirects included), with an empty body
 [website_head_matches_get]
@@ -2203,19 +2475,22 @@ ops = ["PutBucketWebsite"]
 verified = false
 
 # unverified: the website endpoint honours If-None-Match (304 with ETag) and Range (206)
+# verified: aws 2026-11-30 run2
 [website_conditionals_and_range]
 ops = ["PutBucketWebsite"]
-verified = false
+verified = true
 
 # unverified: HEAD with a matching If-None-Match answers the 304 GET does, with the same headers
+# verified: aws 2026-11-30 run2
 [website_head_not_modified]
 ops = ["PutBucketWebsite"]
-verified = false
+verified = true
 
 # unverified: a signed request to the website endpoint is served as an anonymous one
+# verified: aws 2026-11-30 run2
 [website_ignores_credentials]
 ops = ["PutBucketWebsite", "PutBucketPolicy"]
-verified = false
+verified = true
 
 # unverified: the website endpoint applies the bucket's CORS configuration and answers preflight; preflight errors there are S3's XML bodies, not HTML pages
 [website_cors]
@@ -2223,9 +2498,10 @@ ops = ["PutBucketWebsite", "PutBucketCors"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/CustomErrorDocSupport.html
+# verified: aws 2026-11-30 run2
 [website_bare_endpoint_redirects]
 ops = []
-verified = false
+verified = true
 deviation = "website-bare-endpoint: Mucket answers 404 NoSuchBucket for a website request whose Host is the bare website domain; AWS redirects it to its product page"
 
 # unverified: Mucket treats the bare website domain as a bucket name that does not exist
@@ -2235,29 +2511,34 @@ verified = false
 deviation = "website-bare-endpoint: Mucket answers 404 NoSuchBucket for a website request whose Host is the bare website domain; AWS redirects it to its product page"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketEncryption.html
+# verified: aws 2026-11-30 run2
 [fresh_bucket_reports_sse_s3]
 ops = ["GetBucketEncryption"]
-verified = false
+verified = true
 
 # unverified: a new bucket reports SSE-C as blocked (announced for April 2026; no recording)
+# verified: aws 2026-11-30 run2
 [fresh_bucket_blocks_sse_c]
 ops = ["GetBucketEncryption"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_api.snapshot.json
+# verified: aws 2026-11-30 run2
 [bucket_encryption_round_trip]
 ops = ["PutBucketEncryption", "GetBucketEncryption", "DeleteBucketEncryption"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_api.snapshot.json
+# verified: aws 2026-11-30 run2
 [put_bucket_encryption_validation]
 ops = ["PutBucketEncryption", "GetBucketEncryption"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketEncryption.html
+# verified: aws 2026-11-30 run2
 [put_bucket_encryption_applies_kms]
 ops = ["PutBucketEncryption", "GetBucketEncryption"]
-verified = false
+verified = true
 deviation = "bucket-encryption-sse-s3-only: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256, an EncryptionType other than SSE-C, or a BlockedEncryptionTypes without an EncryptionType; AWS applies them"
 
 # unverified: an SSEAlgorithm other than AES256 (aws:kms, aws:kms:dsse, aws:fsx, aws:backup, unknown values), an EncryptionType other than SSE-C and an empty BlockedEncryptionTypes answer 501 NotImplemented and store nothing
@@ -2277,9 +2558,10 @@ ops = ["PutBucketEncryption", "GetBucketEncryption"]
 verified = false
 
 # unverified: BucketKeyEnabled does not change object responses for SSE-S3
+# verified: aws 2026-11-30 run2
 [objects_report_sse_s3_whatever_the_bucket_says]
 ops = ["PutBucketEncryption", "PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: a PutBucketEncryption body over 4,096 bytes is refused before it is read and stores nothing (plan cap)
 [oversized_encryption_body_stores_nothing]
@@ -2287,61 +2569,72 @@ ops = ["PutBucketEncryption", "GetBucketEncryption"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketAcl.html
+# verified: aws 2026-11-30 run2
 [fresh_bucket_acl_is_owner_full_control]
 ops = ["GetBucketAcl", "ListBuckets"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketAcl.html
 # unverified: GetObjectAcl reads the object as HeadObject does (404 NoSuchKey, version ids; another key's version id is 404 NoSuchVersion)
+# verified: aws 2026-11-30 run2
 [object_acl_is_owner_full_control]
 ops = ["GetObjectAcl", "PutObject", "PutBucketVersioning"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketOwnershipControls.html
+# verified: aws 2026-11-30 run2
 [fresh_bucket_ownership_controls_are_bucket_owner_enforced]
 ops = ["GetBucketOwnershipControls"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketLifecycleConfiguration.html
+# verified: aws 2026-11-30 run2
 [fresh_bucket_has_no_lifecycle]
 ops = ["GetBucketLifecycleConfiguration"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+# verified: aws 2026-11-30 run2
 [fresh_bucket_has_no_replication]
 ops = ["GetBucketReplication"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_api.snapshot.json
+# verified: aws 2026-11-30 run2
 [fresh_bucket_has_no_object_lock]
 ops = ["GetObjectLockConfiguration"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketNotificationConfiguration.html
+# verified: aws 2026-11-30 run2
 [fresh_bucket_notification_is_empty]
 ops = ["GetBucketNotificationConfiguration"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketLogging.html
 # unverified: the root element's namespace (the documentation sample uses http://doc.s3.amazonaws.com/2006-03-01)
+# verified: aws 2026-11-30 run2
 [fresh_bucket_logging_is_disabled]
 ops = ["GetBucketLogging"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketAccelerateConfiguration.html
+# verified: aws 2026-11-30 run2
 [fresh_bucket_accelerate_is_unset]
 ops = ["GetBucketAccelerateConfiguration"]
-verified = false
+verified = true
 
 # unverified: Payer defaults to BucketOwner
+# verified: aws 2026-11-30 run2
 [fresh_bucket_request_payment_is_bucket_owner]
 ops = ["GetBucketRequestPayment"]
-verified = false
+verified = true
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3.snapshot.json
+# verified: aws 2026-11-30 run2
 [stub_config_errors_name_the_bucket]
 ops = ["GetBucketLifecycleConfiguration", "GetBucketReplication", "GetObjectLockConfiguration"]
-verified = false
+verified = true
 deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
 
 [stub_config_errors_current_behavior]
@@ -2350,9 +2643,10 @@ verified = false
 deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
 
 # unverified: each stub read needs the IAM action the service authorization reference names
+# verified: aws 2026-11-30 run2
 [stubs_need_permission]
 ops = ["GetBucketAcl", "GetObjectAcl", "GetBucketOwnershipControls", "GetBucketLifecycleConfiguration", "GetBucketReplication", "GetObjectLockConfiguration", "GetBucketNotificationConfiguration", "GetBucketLogging", "GetBucketAccelerateConfiguration", "GetBucketRequestPayment"]
-verified = false
+verified = true
 
 [stub_writes_are_501]
 ops = ["PutBucketOwnershipControls", "DeleteBucketOwnershipControls", "PutBucketLifecycleConfiguration", "DeleteBucketLifecycle", "PutBucketReplication", "DeleteBucketReplication", "PutObjectLockConfiguration", "PutBucketNotificationConfiguration", "PutBucketLogging", "PutBucketAccelerateConfiguration", "PutBucketRequestPayment", "GetBucketAcl", "GetObjectAcl", "GetBucketOwnershipControls", "GetBucketLifecycleConfiguration", "GetBucketReplication", "GetObjectLockConfiguration", "GetBucketNotificationConfiguration", "GetBucketLogging", "GetBucketAccelerateConfiguration", "GetBucketRequestPayment"]
@@ -2366,9 +2660,10 @@ deviation = "stub-request-payer: Mucket answers 501 NotImplemented for x-amz-req
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html
 # unverified: x-amz-acl private is accepted like bucket-owner-full-control (owner-only; not named by the documentation)
+# verified: aws 2026-11-30 run2
 [object_writes_accept_owner_only_acls]
 ops = ["PutObject", "CopyObject", "CreateMultipartUpload", "PostObject", "GetObjectAcl"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
 # unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument
