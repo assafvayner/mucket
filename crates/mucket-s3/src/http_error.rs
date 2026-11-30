@@ -33,12 +33,17 @@ pub fn error_response(
 
 /// The `<Error>` document of `err`: its status (else its code's, else 500) and its message.
 pub fn s3_error_response(err: &S3Error) -> http::Response<Body> {
+    s3_error_response_with(err, &[])
+}
+
+/// [`s3_error_response`] with `extra` elements after the message.
+pub fn s3_error_response_with(err: &S3Error, extra: &[(&str, &str)]) -> http::Response<Body> {
     error_response(
         err.status_code()
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         err.code().as_str(),
         err.message().unwrap_or_default(),
-        &[],
+        extra,
     )
 }
 

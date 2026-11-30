@@ -7,7 +7,7 @@ use http::{HeaderMap, Uri};
 use mucket_store::{Credential, CredentialOwner, Store, StoreError};
 use s3s::auth::{Credentials, S3Auth, SecretKey};
 use s3s::crypto::{Checksum as _, Sha256};
-use s3s::{S3Result, s3_error};
+use s3s::{S3Error, S3Result, s3_error};
 use subtle::ConstantTimeEq as _;
 
 use crate::credentials::token_sha256;
@@ -102,6 +102,33 @@ impl Identities {
         uri: &Uri,
         now: SystemTime,
     ) -> S3Result<Caller> {
+        self.resolve(credentials, headers, uri, now, || s3_error!(InvalidToken))
+            .await
+    }
+
+    /// [`Self::caller`] for a POST form, whose temporary key presented with another session's
+    /// token answers `403 InvalidAccessKeyId`, as an unknown key does.
+    pub async fn form_caller(
+        &self,
+        credentials: &Credentials,
+        headers: &HeaderMap,
+        uri: &Uri,
+        now: SystemTime,
+    ) -> S3Result<Caller> {
+        self.resolve(Some(credentials), headers, uri, now, || {
+            s3_error!(InvalidAccessKeyId)
+        })
+        .await
+    }
+
+    async fn resolve(
+        &self,
+        credentials: Option<&Credentials>,
+        headers: &HeaderMap,
+        uri: &Uri,
+        now: SystemTime,
+        foreign_token: fn() -> S3Error,
+    ) -> S3Result<Caller> {
         let Some(credentials) = credentials else {
             return Ok(Caller::Anonymous);
         };
@@ -130,7 +157,7 @@ impl Identities {
             (Some(_), None) => return Err(s3_error!(InvalidAccessKeyId)),
             (Some(session), Some(token)) => {
                 if !bool::from(token_sha256(&token).ct_eq(&session.token_sha256)) {
-                    return Err(s3_error!(InvalidToken));
+                    return Err(foreign_token());
                 }
                 if now >= session.expires {
                     return Err(s3_error!(ExpiredToken));

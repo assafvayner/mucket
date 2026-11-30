@@ -28,8 +28,9 @@ use s3s_sigv4::{AmzDate, CredentialV4, calculate_signature};
 use subtle::ConstantTimeEq as _;
 
 use crate::acl::acl_not_supported;
-use crate::addressing::{RequestTarget, encode_key_path};
-use crate::http_error::{escape_into, s3_error_response};
+use crate::addressing::RequestTarget;
+use crate::checksum::requested_algorithm;
+use crate::http_error::{escape_into, s3_error_response_with};
 use crate::object_headers::is_header_text;
 use crate::post_form::{
     BodyError, FieldClass, FormError, PostForm, boundary, classify_field, read_form,
@@ -90,6 +91,21 @@ const CHECKSUM_FIELDS: [&str; 5] = [
     "x-amz-checksum-sha256",
 ];
 
+/// An error answer, with the elements S3 adds after `Message` to some POST refusals.
+struct Refusal {
+    error: S3Error,
+    detail: Vec<(&'static str, String)>,
+}
+
+impl From<S3Error> for Refusal {
+    fn from(error: S3Error) -> Self {
+        Self {
+            error,
+            detail: Vec::new(),
+        }
+    }
+}
+
 pub struct PostService {
     s3: MucketS3,
     access: Access,
@@ -118,8 +134,12 @@ impl PostService {
     pub async fn call(&self, parts: Parts, body: Body) -> http::Response<Body> {
         match self.post(parts, body).await {
             Ok(resp) => resp,
-            Err(err) => {
-                let mut resp = s3_error_response(&err);
+            Err(Refusal { error, detail }) => {
+                let detail: Vec<(&str, &str)> = detail
+                    .iter()
+                    .map(|(name, value)| (*name, value.as_str()))
+                    .collect();
+                let mut resp = s3_error_response_with(&error, &detail);
                 resp.headers_mut()
                     .insert(CONNECTION, HeaderValue::from_static("close"));
                 resp
@@ -127,7 +147,7 @@ impl PostService {
         }
     }
 
-    async fn post(&self, mut parts: Parts, body: Body) -> S3Result<http::Response<Body>> {
+    async fn post(&self, mut parts: Parts, body: Body) -> Result<http::Response<Body>, Refusal> {
         let Some(target) = parts
             .extensions
             .get::<RequestTarget>()
@@ -137,10 +157,11 @@ impl PostService {
             return Err(s3_error!(
                 MethodNotAllowed,
                 "The specified method is not allowed against this resource."
-            ));
+            )
+            .into());
         };
         if !s3s::path::check_bucket_name(&target.bucket) {
-            return Err(s3_error!(InvalidBucketName));
+            return Err(s3_error!(InvalidBucketName).into());
         }
         check_no_request_auth(&parts.headers, &parts.uri)?;
         let boundary = boundary(&parts.headers).map_err(FormError::into_s3)?;
@@ -158,18 +179,29 @@ impl PostService {
             .iter()
             .find(|(name, value)| classify_field(name, value) == FieldClass::Unsupported)
         {
-            return Err(s3_error!(
-                NotImplemented,
-                "POST form field {name} is not supported"
-            ));
+            return Err(
+                s3_error!(NotImplemented, "POST form field {name} is not supported").into(),
+            );
+        }
+        if form.key_parts > 1 {
+            return Err(Refusal {
+                error: s3_error!(
+                    InvalidArgument,
+                    "POST only supports one key parameter per request."
+                ),
+                detail: vec![
+                    ("ArgumentName", "key".to_owned()),
+                    ("ArgumentValue", form.key_parts.to_string()),
+                ],
+            });
         }
         form.expand_filename();
         let key = match form.get("key") {
             Some(key) if !key.is_empty() => key.to_owned(),
-            _ => return Err(missing_field("key")),
+            _ => return Err(missing_field("key").into()),
         };
         if form.get("bucket").is_some_and(|b| b != target.bucket) {
-            return Err(invalid_field("bucket"));
+            return Err(invalid_field("bucket").into());
         }
         let uri = path_only(&parts.uri)?;
         let credentials = self.authenticate(&form, &uri).await?;
@@ -181,7 +213,13 @@ impl PostService {
         };
         check_stored_fields(&form.fields)?;
         let tagging = form.get("tagging").map(form_tagging).transpose()?;
-        let view = header_view(&parts.headers, &form, tagging.as_deref())?;
+        let algorithm = checksum_algorithm_field(&form.fields)?.map(str::to_owned);
+        let view = header_view(
+            &parts.headers,
+            &form,
+            tagging.as_deref(),
+            algorithm.as_deref(),
+        )?;
         self.access
             .decide(
                 "PostObject",
@@ -198,7 +236,7 @@ impl PostService {
             .iter()
             .any(|(name, _)| name.starts_with("x-amz-grant-"))
         {
-            return Err(acl_not_supported());
+            return Err(acl_not_supported().into());
         }
         let (guard, verdict) = SizeGuard::new(file, file_range(range, MAX_POST_OBJECT_SIZE));
         let input = put_input(
@@ -206,6 +244,7 @@ impl PostService {
             &target.bucket,
             &key,
             tagging,
+            algorithm,
             StreamingBlob::wrap(guard),
         );
         let secure = parts
@@ -229,13 +268,15 @@ impl PostService {
                 return Err(s3_error!(
                     EntityTooLarge,
                     "Your proposed upload exceeds the maximum allowed object size."
-                ));
+                )
+                .into());
             }
             SIZE_TOO_SMALL => {
                 return Err(s3_error!(
                     EntityTooSmall,
                     "Your proposed upload is smaller than the minimum allowed object size."
-                ));
+                )
+                .into());
             }
             _ => {}
         }
@@ -247,7 +288,11 @@ impl PostService {
     /// The caller of a signed form, `None` for an anonymous one. The signature covers the policy
     /// field exactly as sent; the session token (`x-amz-security-token` field) is checked here, as
     /// on the header path, before any policy condition.
-    async fn authenticate(&self, form: &PostForm, uri: &Uri) -> S3Result<Option<Credentials>> {
+    async fn authenticate(
+        &self,
+        form: &PostForm,
+        uri: &Uri,
+    ) -> Result<Option<Credentials>, Refusal> {
         if !SIGNING_FIELDS.iter().any(|name| form.get(name).is_some()) {
             return Ok(None);
         }
@@ -258,23 +303,31 @@ impl PostService {
         let date = field("x-amz-date")?;
         let signature = field("x-amz-signature")?;
         if algorithm != ALGORITHM {
-            return Err(invalid_field("x-amz-algorithm"));
+            return Err(invalid_field("x-amz-algorithm").into());
         }
+        let credential_field = credential;
         let credential = CredentialV4::parse(credential)
             .ok()
             .filter(|c| c.aws_service == "s3")
             .ok_or_else(|| invalid_field("x-amz-credential"))?;
         let amz_date = AmzDate::parse(date).map_err(|_| invalid_field("x-amz-date"))?;
         if credential.aws_region != self.s3.region {
-            return Err(s3_error!(
-                AuthorizationHeaderMalformed,
-                "The authorization header is malformed; the region '{}' is wrong; expecting '{}'",
-                credential.aws_region,
-                self.s3.region
-            ));
+            return Err(Refusal {
+                error: s3_error!(
+                    InvalidArgument,
+                    "the region '{}' is wrong; expecting '{}'",
+                    credential.aws_region,
+                    self.s3.region
+                ),
+                detail: vec![
+                    ("ArgumentName", "X-Amz-Credential".to_owned()),
+                    ("ArgumentValue", credential_field.to_owned()),
+                    ("Region", self.s3.region.clone()),
+                ],
+            });
         }
         if credential.date != amz_date.fmt_date().as_str() {
-            return Err(s3_error!(SignatureDoesNotMatch));
+            return Err(s3_error!(SignatureDoesNotMatch).into());
         }
         let secret = Auth(self.identities.clone())
             .get_secret_key(credential.access_key_id)
@@ -282,7 +335,7 @@ impl PostService {
         let expected =
             calculate_signature(policy, secret.expose(), &amz_date, &self.s3.region, "s3");
         if !bool::from(expected.as_bytes().ct_eq(signature.as_bytes())) {
-            return Err(s3_error!(SignatureDoesNotMatch));
+            return Err(s3_error!(SignatureDoesNotMatch).into());
         }
         let credentials = Credentials {
             access_key: credential.access_key_id.to_owned(),
@@ -293,14 +346,15 @@ impl PostService {
             token.insert(SECURITY_TOKEN, field_header(SECURITY_TOKEN, value)?);
         }
         self.identities
-            .caller(Some(&credentials), &token, uri, SystemTime::now())
+            .form_caller(&credentials, &token, uri, SystemTime::now())
             .await?;
         Ok(Some(credentials))
     }
 }
 
-/// A form authenticates itself; an `Authorization` header or query-string authentication on it
-/// would be a second credential (unverified: S3's answer to this is not documented).
+/// A form authenticates itself; an `Authorization` header (`InvalidRequest`, observed) or
+/// query-string authentication (`InvalidArgument`, unverified) on it would be a second
+/// credential. Decided from the request head, before any of the body is read.
 fn check_no_request_auth(headers: &HeaderMap, uri: &Uri) -> S3Result<()> {
     let query_auth = uri.query().is_some_and(|query| {
         query.split('&').any(|pair| {
@@ -311,11 +365,12 @@ fn check_no_request_auth(headers: &HeaderMap, uri: &Uri) -> S3Result<()> {
                 .any(|param| name.eq_ignore_ascii_case(param))
         })
     });
-    if headers.contains_key(http::header::AUTHORIZATION) || query_auth {
-        return Err(s3_error!(
-            InvalidArgument,
-            "Only one auth mechanism allowed; a POST form is authenticated by its policy fields, not by an Authorization header or query-string authentication"
-        ));
+    let message = "Only one auth mechanism allowed; a POST form is authenticated by its policy fields, not by an Authorization header or query-string authentication";
+    if headers.contains_key(http::header::AUTHORIZATION) {
+        return Err(s3_error!(InvalidRequest, "{message}"));
+    }
+    if query_auth {
+        return Err(s3_error!(InvalidArgument, "{message}"));
     }
     Ok(())
 }
@@ -353,24 +408,52 @@ fn form_tagging(xml: &str) -> S3Result<String> {
     serde_urlencoded::to_string(pairs).map_err(|_| s3_error!(MalformedXML))
 }
 
+/// The `x-amz-checksum-algorithm` field when it selects the checksum: only on a form without a
+/// checksum value field. With one, the value field's algorithm is the one computed, verified,
+/// stored and returned, whatever algorithm the field names (AWS accepts SHA256 with a CRC32
+/// value); the name must still be an algorithm.
+fn checksum_algorithm_field(fields: &[(String, String)]) -> S3Result<Option<&str>> {
+    let Some((_, algorithm)) = fields
+        .iter()
+        .find(|(name, _)| name == "x-amz-checksum-algorithm")
+    else {
+        return Ok(None);
+    };
+    if fields
+        .iter()
+        .any(|(name, _)| CHECKSUM_FIELDS.contains(&name.as_str()))
+    {
+        requested_algorithm(algorithm)?;
+        return Ok(None);
+    }
+    Ok(Some(algorithm))
+}
+
 /// The headers authorization and put_object read: `host` and `content-type` from the request, the
 /// rest from the form. Nothing else of the request applies, `x-amz-expected-bucket-owner`
 /// included.
-fn header_view(headers: &HeaderMap, form: &PostForm, tagging: Option<&str>) -> S3Result<HeaderMap> {
+fn header_view(
+    headers: &HeaderMap,
+    form: &PostForm,
+    tagging: Option<&str>,
+    checksum_algorithm: Option<&str>,
+) -> S3Result<HeaderMap> {
     let mut view = HeaderMap::new();
     for name in [HOST, CONTENT_TYPE] {
         for value in headers.get_all(&name) {
             view.append(name.clone(), value.clone());
         }
     }
-    for (field, header) in [
-        (SECURITY_TOKEN, SECURITY_TOKEN),
-        ("x-amz-storage-class", "x-amz-storage-class"),
-        ("x-amz-checksum-algorithm", "x-amz-sdk-checksum-algorithm"),
-    ] {
+    for field in [SECURITY_TOKEN, "x-amz-storage-class"] {
         if let Some(value) = form.get(field) {
-            view.insert(header, field_header(field, value)?);
+            view.insert(field, field_header(field, value)?);
         }
+    }
+    if let Some(algorithm) = checksum_algorithm {
+        view.insert(
+            "x-amz-sdk-checksum-algorithm",
+            field_header("x-amz-checksum-algorithm", algorithm)?,
+        );
     }
     if let Some(tagging) = tagging {
         view.insert("x-amz-tagging", field_header("tagging", tagging)?);
@@ -415,6 +498,7 @@ fn put_input(
     bucket: &str,
     key: &str,
     tagging: Option<String>,
+    checksum_algorithm: Option<String>,
     body: StreamingBlob,
 ) -> PutObjectInput {
     let get = |name: &str| {
@@ -448,7 +532,7 @@ fn put_input(
         server_side_encryption: get("x-amz-server-side-encryption").map(ServerSideEncryption::from),
         acl: get("acl").map(ObjectCannedACL::from),
         tagging,
-        checksum_algorithm: get("x-amz-checksum-algorithm").map(ChecksumAlgorithm::from),
+        checksum_algorithm: checksum_algorithm.map(ChecksumAlgorithm::from),
         checksum_crc32: crc32,
         checksum_crc32c: crc32c,
         checksum_crc64nvme: crc64nvme,
@@ -459,12 +543,13 @@ fn put_input(
 }
 
 /// `<scheme>://<Host>/<bucket>/<key>` (virtual host: without `/<bucket>`); a path when the request
-/// has no usable `Host`.
+/// has no usable `Host`. The key is percent-encoded, `/` included (observed).
 fn object_location(headers: &HeaderMap, secure: bool, target: &RequestTarget, key: &str) -> String {
+    let key = utf8_percent_encode(key, QUERY_VALUE);
     let path = if target.virtual_host {
-        format!("/{}", encode_key_path(key))
+        format!("/{key}")
     } else {
-        format!("/{}/{}", target.bucket, encode_key_path(key))
+        format!("/{}/{key}", target.bucket)
     };
     let mut hosts = headers.get_all(HOST).iter();
     match (hosts.next().and_then(|h| h.to_str().ok()), hosts.next()) {
@@ -495,10 +580,9 @@ fn success(
         .and_then(|e| e.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let redirect = ["success_action_redirect", "redirect"]
-        .into_iter()
-        .filter_map(get)
-        .find_map(|url| success_redirect(url, bucket, key, &etag_text));
+    let redirect = get("success_action_redirect")
+        .or_else(|| get("redirect"))
+        .and_then(|url| success_redirect(url, bucket, key, &etag_text));
     let (status, body, location) = match (redirect, get("success_action_status")) {
         (Some(url), _) => (StatusCode::SEE_OTHER, None, url),
         (None, Some("200")) => (StatusCode::OK, None, location),
@@ -523,7 +607,10 @@ fn success(
             headers.insert(name, value);
         }
     };
-    put("x-amz-version-id", output.version_id.as_deref());
+    put(
+        "x-amz-version-id",
+        output.version_id.as_deref().filter(|id| *id != "null"),
+    );
     put(
         "x-amz-server-side-encryption",
         output.server_side_encryption.as_ref().map(|s| s.as_str()),
@@ -555,7 +642,8 @@ fn success(
 
 /// The `303` target of `success_action_redirect`: `url` (an absolute `http`/`https` URL of at
 /// most 2,048 visible ASCII characters) with `bucket`, `key` and `etag` appended to its query.
-/// `None`: S3 "acts as if the field is not present".
+/// `None`: S3 "acts as if the field is not present", except that `redirect`, read only when
+/// `success_action_redirect` is absent, is not tried in its place (observed).
 pub(crate) fn success_redirect(url: &str, bucket: &str, key: &str, etag: &str) -> Option<String> {
     if url.len() > MAX_REDIRECT_LEN || !url.bytes().all(|b| b.is_ascii_graphic()) {
         return None;

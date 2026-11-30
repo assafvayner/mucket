@@ -10,7 +10,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
@@ -43,6 +43,8 @@ pub(crate) type FileStream =
 pub(crate) struct PostForm {
     /// Lowercased names in order of first appearance; a repeated name joins its values with `,`.
     pub fields: Vec<(String, String)>,
+    /// How many fields named `key` the form has.
+    pub key_parts: usize,
     /// The file part's `filename` after its last `/` or `\`; empty when absent.
     pub file_name: String,
     /// Ends at the delimiter after the file; ends with an error when the body ends before it.
@@ -55,6 +57,8 @@ pub(crate) enum FormError {
     Malformed,
     PreFileTooLarge,
     NoFile,
+    /// The body has no `--<boundary>` at all.
+    NoParts,
 }
 
 impl FormError {
@@ -81,6 +85,12 @@ impl FormError {
                 S3ErrorCode::InvalidArgument,
                 StatusCode::BAD_REQUEST,
                 "POST requires exactly one file upload per request.",
+            ),
+            // unverified: the message (AWS's code observed for the body `junk`).
+            FormError::NoParts => (
+                S3ErrorCode::InvalidArgument,
+                StatusCode::BAD_REQUEST,
+                "Bucket POST must contain a field named 'key'.  If it is specified, please check the order of the fields.",
             ),
         };
         let mut err = S3Error::with_message(code, message);
@@ -167,12 +177,33 @@ impl std::error::Error for PreFileLimit {}
 
 /// The body as the parser sees it: chunks of at most `MAX_CHUNK` bytes, and no byte beyond
 /// `budget` handed out (the inner stream is not polled once the budget is spent). The budget is
-/// lifted when the file part begins.
+/// lifted when the file part begins. `delimiter_seen` is set once the bytes handed out contain
+/// `--<boundary>`.
 struct Metered<S> {
     inner: S,
     pending: Bytes,
     handed_out: u64,
     budget: Arc<AtomicU64>,
+    delimiter: Vec<u8>,
+    tail: Vec<u8>,
+    delimiter_seen: Arc<AtomicBool>,
+}
+
+impl<S> Metered<S> {
+    fn watch(&mut self, piece: &[u8]) {
+        if self.delimiter_seen.load(Ordering::Relaxed) {
+            return;
+        }
+        self.tail.extend_from_slice(piece);
+        let n = self.delimiter.len();
+        if self.tail.windows(n).any(|w| w == self.delimiter.as_slice()) {
+            self.delimiter_seen.store(true, Ordering::Release);
+            self.tail = Vec::new();
+        } else {
+            let keep = self.tail.len().min(n - 1);
+            self.tail.drain(..self.tail.len() - keep);
+        }
+    }
 }
 
 impl<S> Stream for Metered<S>
@@ -205,7 +236,9 @@ where
             .min(MAX_CHUNK)
             .min(usize::try_from(allowed).unwrap_or(usize::MAX));
         this.handed_out = this.handed_out.saturating_add(n as u64);
-        Poll::Ready(Some(Ok(this.pending.split_to(n))))
+        let piece = this.pending.split_to(n);
+        this.watch(&piece);
+        Poll::Ready(Some(Ok(piece)))
     }
 }
 
@@ -273,30 +306,38 @@ fn add_field_bytes(total: &mut u64, n: usize) -> Result<(), FormError> {
 
 /// Reads the fields up to the part named `file` (ASCII-case-insensitive) and returns with the
 /// file part's data as a stream. Before the file: Σ(name + value bytes) > `MAX_PRE_FILE_BYTES`
-/// or more than `MAX_PRE_FILE_CONSUMED` body bytes → `PreFileTooLarge`; any framing, header or
-/// encoding fault, or an error of `body` → `Malformed`. Cancel-safe: dropping the future drops
-/// the body.
+/// or more than `MAX_PRE_FILE_CONSUMED` body bytes → `PreFileTooLarge`; a body without any
+/// `--<boundary>` → `NoParts`; any other framing, header or encoding fault, or an error of `body`
+/// → `Malformed`. Cancel-safe: dropping the future drops the body.
 pub(crate) async fn read_form<S>(body: S, boundary: &[u8]) -> Result<PostForm, FormError>
 where
     S: Stream<Item = Result<Bytes, BodyError>> + Send + Sync + Unpin + 'static,
 {
     let boundary = Boundary::new(boundary).map_err(|_| FormError::NotMultipart)?;
     let budget = Arc::new(AtomicU64::new(MAX_PRE_FILE_CONSUMED));
+    let delimiter_seen = Arc::new(AtomicBool::new(false));
     let body = Metered {
         inner: body,
         pending: Bytes::new(),
         handed_out: 0,
         budget: budget.clone(),
+        delimiter: [&b"--"[..], boundary.as_bytes()].concat(),
+        tail: Vec::new(),
+        delimiter_seen: delimiter_seen.clone(),
     };
     let mut multipart = Multipart::new(body, &boundary, PART_HEADER_LIMIT);
     let mut fields: Vec<(String, String)> = Vec::new();
+    let mut key_parts = 0;
     let mut field_bytes = 0;
     loop {
-        let mut part = multipart
-            .next_part()
-            .await
-            .map_err(|e| form_error(&e))?
-            .ok_or(FormError::NoFile)?;
+        let mut part = match multipart.next_part().await {
+            Ok(Some(part)) => part,
+            Ok(None) => return Err(FormError::NoFile),
+            Err(MultipartError::InvalidFormat) if !delimiter_seen.load(Ordering::Acquire) => {
+                return Err(FormError::NoParts);
+            }
+            Err(e) => return Err(form_error(&e)),
+        };
         let head = read_head(&mut part).await?;
         if head.name.eq_ignore_ascii_case("file") {
             let data = part.take_data_stream().map_err(|e| form_error(&e))?;
@@ -309,11 +350,15 @@ where
                 .to_owned();
             return Ok(PostForm {
                 fields,
+                key_parts,
                 file_name,
                 file: Box::pin(data.map(|chunk| chunk.map_err(body_error))),
             });
         }
         let name = head.name.to_ascii_lowercase();
+        if name == "key" {
+            key_parts += 1;
+        }
         add_field_bytes(&mut field_bytes, name.len())?;
         let mut value = Vec::new();
         while let Some(chunk) = part.next_data().await.map_err(|e| form_error(&e))? {
@@ -842,8 +887,6 @@ mod tests {
             body
         };
         for body in [
-            Vec::new(),
-            b"no boundary here at all".to_vec(),
             form(&[("filename=\"x\"", None, b"v"), file]),
             form(&[("name=\"\"", None, b"v"), file]),
             form(&[("name=\"k\"", None, b"\xff"), file]),
@@ -877,6 +920,55 @@ mod tests {
             error(read(&form(&[("name=\"key\"", None, b"k")])).await),
             FormError::NoFile
         );
+    }
+
+    #[tokio::test]
+    async fn bodies_without_parts() {
+        for body in [
+            Vec::new(),
+            b"junk".to_vec(),
+            b"no boundary here at all".to_vec(),
+            format!("-{B}\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nx\r\n-{B}--")
+                .into_bytes(),
+        ] {
+            assert_eq!(
+                error(read(&body).await),
+                FormError::NoParts,
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let lf = format!("--{B}\nContent-Disposition: form-data; name=\"file\"\n\nx\n--{B}--\n");
+        for n in [1, 3] {
+            assert_eq!(
+                error(read_form(chunks(lf.as_bytes(), n), B.as_bytes()).await),
+                FormError::Malformed
+            );
+        }
+        assert_eq!(
+            error(read(format!("--{B}--\r\n").as_bytes()).await),
+            FormError::NoFile
+        );
+    }
+
+    #[tokio::test]
+    async fn key_fields_are_counted() {
+        let file = ("name=\"file\"", None, &b"x"[..]);
+        let f = read(&form(&[file])).await.unwrap();
+        assert_eq!(f.key_parts, 0);
+        let f = read(&form(&[("name=\"key\"", None, b"a"), file]))
+            .await
+            .unwrap();
+        assert_eq!(f.key_parts, 1);
+        let f = read(&form(&[
+            ("name=\"key\"", None, b"a"),
+            ("name=\"Key\"", None, b"b"),
+            file,
+        ]))
+        .await
+        .unwrap();
+        assert_eq!(f.key_parts, 2);
+        assert_eq!(f.get("key"), Some("a,b"));
     }
 
     #[tokio::test]
@@ -1104,6 +1196,7 @@ mod tests {
                 ("x-amz-meta-a", "${filename}/${filename}"),
                 ("x-amz-meta-t", "t=${filename}"),
             ]),
+            key_parts: 1,
             file_name: "p.jpg".to_owned(),
             file: Box::pin(stream::empty()),
         };
@@ -1119,6 +1212,7 @@ mod tests {
         );
         let mut f = PostForm {
             fields: fields(&[("key", "${filename}/${filename}")]),
+            key_parts: 1,
             file_name: "p.jpg".to_owned(),
             file: Box::pin(stream::empty()),
         };
@@ -1126,6 +1220,7 @@ mod tests {
         assert_eq!(f.get("key"), Some("p.jpg/p.jpg"));
         let mut f = PostForm {
             fields: fields(&[("key", "a/${filename}")]),
+            key_parts: 1,
             file_name: String::new(),
             file: Box::pin(stream::empty()),
         };
@@ -1159,6 +1254,12 @@ mod tests {
                 400,
                 "InvalidArgument",
                 "POST requires exactly one file upload per request.",
+            ),
+            (
+                FormError::NoParts,
+                400,
+                "InvalidArgument",
+                "Bucket POST must contain a field named 'key'.  If it is specified, please check the order of the fields.",
             ),
         ] {
             let err = e.into_s3();

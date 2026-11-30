@@ -280,6 +280,22 @@ async fn unusable_form_post_is_412_without_reading_the_body() {
     }
 }
 
+/// A form with an `Authorization` header is refused from the request head, before its body.
+#[tokio::test(flavor = "multi_thread")]
+async fn form_post_with_authorization_is_refused_without_reading_the_body() {
+    let (addr, _data_dir) = start().await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /nosuchbucketxyz HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: multipart/form-data; boundary=b\r\n\
+         Authorization: AWS4-HMAC-SHA256 Credential=AKIAX/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00\r\n\
+         Transfer-Encoding: chunked\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
+    assert_s3_error(&resp, "HTTP/1.1 400 Bad Request", "InvalidRequest");
+}
+
 /// A form POST to an object URL or the service root is refused unread, whatever the operation its
 /// query names (deviation `form-data-post-to-object`).
 #[tokio::test(flavor = "multi_thread")]

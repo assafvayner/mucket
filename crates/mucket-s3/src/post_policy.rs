@@ -43,8 +43,9 @@ fn exempt(name: &str) -> bool {
 /// expiration, every `eq` / `starts-with` condition (one on a field absent from the form fails,
 /// also with an empty prefix — research row 24; `bucket` is the URL bucket; `starts-with` on
 /// `content-type` applies to each `,`-separated element), then every
-/// field outside the exempt set needs a condition on its name (`AccessDenied`). Returns the
-/// intersection of the `content-length-range` conditions.
+/// field outside the exempt set needs a condition on its name, and so does `bucket` when the form
+/// has no such field (`AccessDenied`). Returns the intersection of the `content-length-range`
+/// conditions.
 pub(crate) fn check_policy(
     policy_b64: &str,
     fields: &[(String, String)],
@@ -114,9 +115,11 @@ pub(crate) fn check_policy(
             PostPolicyCondition::ContentLengthRange { .. } => false,
         })
     };
-    if let Some((name, _)) = fields
+    if let Some(name) = fields
         .iter()
-        .find(|(name, _)| !exempt(name) && !covered(name))
+        .map(|(name, _)| name.as_str())
+        .chain(["bucket"])
+        .find(|name| !exempt(name) && !covered(name))
     {
         return Err(denied(format!(
             "Invalid according to Policy: Extra input fields: {name}"
@@ -165,8 +168,15 @@ mod tests {
             .collect()
     }
 
-    fn check(conds: &str, fields: &[(&str, &str)]) -> S3Result<Option<SizeRange>> {
+    fn check_raw(conds: &str, fields: &[(&str, &str)]) -> S3Result<Option<SizeRange>> {
         check_policy(&policy(at(3600), conds), &f(fields), "bkt", at(0))
+    }
+
+    /// `check_raw` with a `{"bucket":"bkt"}` condition first.
+    fn check(conds: &str, fields: &[(&str, &str)]) -> S3Result<Option<SizeRange>> {
+        let rest = conds.strip_prefix('[').unwrap().trim_start();
+        let separator = if rest.starts_with(']') { "" } else { "," };
+        check_raw(&format!(r#"[{{"bucket":"bkt"}}{separator}{rest}"#), fields)
     }
 
     fn ok(conds: &str, fields: &[(&str, &str)]) -> Option<SizeRange> {
@@ -264,7 +274,6 @@ mod tests {
             "x-amz-security-token",
             "success_action_status",
             "content-type",
-            "bucket",
             "submit",
         ] {
             assert_denied(
@@ -290,10 +299,31 @@ mod tests {
     }
 
     #[test]
+    fn bucket_needs_a_condition() {
+        let extra = "Invalid according to Policy: Extra input fields: bucket";
+        assert_denied(
+            &check_raw(r#"[{"key":"a"}]"#, &[("key", "a")]).unwrap_err(),
+            extra,
+        );
+        assert_denied(
+            &check_raw(r#"[{"key":"a"}]"#, &[("key", "a"), ("bucket", "bkt")]).unwrap_err(),
+            extra,
+        );
+        assert_denied(&check_raw("[]", &[]).unwrap_err(), extra);
+        check_raw(r#"[["starts-with","$bucket",""]]"#, &[]).unwrap();
+        check_raw(r#"[{"bucket":"bkt"},{"key":"a"}]"#, &[("key", "a")]).unwrap();
+        // unverified: a form field without a condition is named before the bucket.
+        assert_denied(
+            &check_raw(r#"[{"key":"a"}]"#, &[("key", "a"), ("x-amz-meta-a", "1")]).unwrap_err(),
+            "Invalid according to Policy: Extra input fields: x-amz-meta-a",
+        );
+    }
+
+    #[test]
     fn expired_policy_is_refused() {
         let expired = "Invalid according to Policy: Policy expired.";
         let fields = f(&[("key", "a")]);
-        let conds = r#"[{"key":"a"}]"#;
+        let conds = r#"[{"bucket":"bkt"},{"key":"a"}]"#;
         assert_denied(
             &check_policy(&policy(at(0), conds), &fields, "bkt", at(0)).unwrap_err(),
             expired,

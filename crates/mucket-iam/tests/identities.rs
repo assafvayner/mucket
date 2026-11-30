@@ -297,6 +297,28 @@ async fn temp_key_requires_matching_token() {
             .await
             .unwrap_err(),
     );
+    assert_code(
+        &ids.form_caller(&c, &hdr(&other.token), &uri(""), now)
+            .await
+            .unwrap_err(),
+        S3ErrorCode::InvalidAccessKeyId,
+        StatusCode::FORBIDDEN,
+    );
+    assert!(
+        ids.form_caller(&c, &hdr(&session.token), &uri(""), now)
+            .await
+            .is_ok()
+    );
+    invalid(
+        ids.form_caller(
+            &creds(&alice.id, &alice.secret),
+            &hdr(&session.token),
+            &uri(""),
+            now,
+        )
+        .await
+        .unwrap_err(),
+    );
     let query = uri(&format!("?{}", percent_encoded(&session.token)));
     assert!(query.query().unwrap().contains('%'), "{query}");
     assert!(

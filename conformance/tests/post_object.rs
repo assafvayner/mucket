@@ -147,6 +147,7 @@ fn is(status: StatusCode) -> impl Fn(&RawResponse) -> bool {
     move |resp| resp.status == status
 }
 
+// source: observed on AWS 2026-11-30 run 2 (204: Location https://s3.us-east-1.amazonaws.com/<bucket>/dir%2Fa.txt)
 #[tokio::test]
 async fn post_object_signed() {
     let t = case("post_object_signed").await;
@@ -185,7 +186,10 @@ async fn post_object_signed() {
     assert!(resp.body.is_empty());
     assert_eq!(resp.header("etag"), Some(HELLO_ETAG));
     let location = resp.header("location").unwrap_or_default();
-    assert!(location.ends_with("/dir/a.txt"), "{location}");
+    assert!(
+        location.ends_with(&format!("/{bucket}/dir%2Fa.txt")),
+        "{location}"
+    );
     assert_eq!(&body[..], b"hello");
     assert_eq!(content_type.as_deref(), Some("text/plain"));
     assert_eq!(color.as_deref(), Some("blue"));
@@ -240,6 +244,8 @@ async fn post_success_action_status() {
     }
 }
 
+// source: observed on AWS 2026-11-30 run 2 (204: success_action_redirect not a URL, redirect valid)
+// unverified: an expired policy answers 403 AccessDenied without a Location
 #[tokio::test]
 async fn post_success_action_redirect() {
     let t = case("post_success_action_redirect").await;
@@ -313,15 +319,11 @@ async fn post_success_action_redirect() {
     assert_eq!(both.status, StatusCode::SEE_OTHER, "{:?}", both.body);
     assert_eq!(
         fallback.status,
-        StatusCode::SEE_OTHER,
+        StatusCode::NO_CONTENT,
         "{:?}",
         fallback.body
     );
-    assert!(
-        fallback
-            .header("location")
-            .is_some_and(|l| l.starts_with(target))
-    );
+    assert!(fallback.body.is_empty());
     assert_eq!(status_and_code(&failed), denied("AccessDenied"));
     assert_eq!(failed.header("location"), None);
 }
@@ -613,6 +615,8 @@ async fn raw_post(t: &Target, path: &str, body: String) -> RawResponse {
         .await
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: body with no part)
+// unverified: the message for a body with no part; the answers to the rows after it
 #[tokio::test]
 async fn post_malformed_requests() {
     let t = case("post_malformed_requests").await;
@@ -646,7 +650,7 @@ async fn post_malformed_requests() {
         "Bucket POST must contain a field named 'key'.  If it is specified, please check the order of the fields."
     );
     assert_eq!(status_and_code(&no_file), bad("InvalidArgument"));
-    assert_eq!(status_and_code(&junk), bad("MalformedPOSTRequest"));
+    assert_eq!(status_and_code(&junk), bad("InvalidArgument"));
     assert_eq!(too_large.status, StatusCode::BAD_REQUEST);
     let code = too_large.error_code().unwrap_or_default();
     assert!(code.starts_with("MaxPostPreDataLengthExceeded"), "{code}");
@@ -664,6 +668,8 @@ async fn post_malformed_requests() {
     );
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: form with an Authorization header)
+// unverified: the message; an Authorization header scoped to iam is refused the same way; query-string authentication is 400 InvalidArgument
 #[tokio::test]
 async fn post_with_request_credentials_is_refused() {
     let t = case("post_with_request_credentials_is_refused").await;
@@ -694,9 +700,9 @@ async fn post_with_request_credentials_is_refused() {
     );
     t.destroy_bucket(&bucket).await;
 
-    assert_eq!(status_and_code(&with_header), bad("InvalidArgument"));
+    assert_eq!(status_and_code(&with_header), bad("InvalidRequest"));
     assert_eq!(status_and_code(&with_query), bad("InvalidArgument"));
-    assert_eq!(status_and_code(&with_iam_header), bad("InvalidArgument"));
+    assert_eq!(status_and_code(&with_iam_header), bad("InvalidRequest"));
     assert_eq!(stored, (false, false));
 }
 
@@ -743,6 +749,8 @@ async fn post_into_versioned_bucket() {
     assert!(versions.iter().any(|v| v.version_id == v1 && !v.is_latest));
 }
 
+// source: observed on AWS 2026-11-30 run 2 (204: x-amz-checksum-algorithm SHA256 with a correct x-amz-checksum-crc32)
+// unverified: the supplied CRC32 is still verified, stored and returned, and no SHA-256 is
 #[tokio::test]
 async fn post_checksum_mismatch_is_bad_digest() {
     let t = case("post_checksum_mismatch_is_bad_digest").await;
@@ -784,10 +792,27 @@ async fn post_checksum_mismatch_is_bad_digest() {
     )
     .send()
     .await;
+    let mismatch_wrong = covered(
+        &t,
+        &bucket,
+        "c/algo-wrong",
+        &[
+            ("x-amz-checksum-algorithm", "SHA256"),
+            ("x-amz-checksum-crc32", "AAAAAA=="),
+        ],
+    )
+    .send()
+    .await;
+    let kept = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/c/algo"))
+        .header("x-amz-checksum-mode", "ENABLED")
+        .send()
+        .await;
     let stored = (
         exists(&t, &bucket, "c/wrong").await,
         exists(&t, &bucket, "c/md5").await,
-        exists(&t, &bucket, "c/algo").await,
+        exists(&t, &bucket, "c/algo-wrong").await,
     );
     t.destroy_bucket(&bucket).await;
 
@@ -797,13 +822,17 @@ async fn post_checksum_mismatch_is_bad_digest() {
     assert_eq!(status_and_code(&md5), bad("BadDigest"));
     assert_eq!(
         mismatch.status,
-        StatusCode::BAD_REQUEST,
+        StatusCode::NO_CONTENT,
         "{:?}",
         mismatch.body
     );
-    if !t.is_aws {
-        assert_eq!(mismatch.error_code().as_deref(), Some("InvalidRequest"));
-    }
+    assert!(mismatch.body.is_empty());
+    assert_eq!(mismatch.header("x-amz-checksum-crc32"), Some(HELLO_CRC32));
+    assert_eq!(mismatch.header("x-amz-checksum-sha256"), None);
+    assert_eq!(kept.status, StatusCode::OK);
+    assert_eq!(kept.header("x-amz-checksum-crc32"), Some(HELLO_CRC32));
+    assert_eq!(kept.header("x-amz-checksum-sha256"), None);
+    assert_eq!(status_and_code(&mismatch_wrong), bad("BadDigest"));
     assert_eq!(stored, (false, false, false));
 }
 
@@ -943,6 +972,8 @@ async fn post_is_authorized_as_put_object() {
     assert_eq!(stored, (false, false));
 }
 
+// source: observed on AWS 2026-11-30 run 2 (403 InvalidAccessKeyId: session A's signature with session B's token)
+// unverified: an expired session's form answers 400 ExpiredToken
 #[tokio::test]
 async fn post_with_temporary_credentials() {
     let t = case("post_with_temporary_credentials").await;
@@ -992,7 +1023,7 @@ async fn post_with_temporary_credentials() {
         with_token.body
     );
     assert_eq!(status_and_code(&without), denied("InvalidAccessKeyId"));
-    assert_eq!(status_and_code(&replaced), bad("InvalidToken"));
+    assert_eq!(status_and_code(&replaced), denied("InvalidAccessKeyId"));
     if let Some(expired) = expired {
         assert_eq!(status_and_code(&expired), bad("ExpiredToken"));
     }
@@ -1188,7 +1219,7 @@ async fn form_data_post_to_object_url_current_behavior() {
         )
     );
     assert!(uploads.uploads().is_empty());
-    assert_eq!(status_and_code(&bucket_query), bad("InvalidArgument"));
+    assert_eq!(status_and_code(&bucket_query), bad("InvalidRequest"));
     assert!(
         message(&bucket_query).starts_with("Only one auth mechanism allowed"),
         "{}",
@@ -1366,6 +1397,8 @@ async fn multipart_content_types_reach_s3() {
     assert!(!left);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: the region 'eu-west-3' is wrong; expecting 'us-east-1')
+// unverified: the answers to the rows after the region row
 #[tokio::test]
 async fn post_signing_field_checks() {
     let t = case("post_signing_field_checks").await;
@@ -1401,6 +1434,9 @@ async fn post_signing_field_checks() {
         let signature = form.value("x-amz-signature").unwrap().to_ascii_uppercase();
         form.set("x-amz-signature", &signature)
     };
+    let wrong_region = credential(2, other_region);
+    let wrong_credential = wrong_region.value("x-amz-credential").unwrap();
+    let wrong_region = wrong_region.send().await;
     let anonymous_with = |name: &str, value: &str| {
         base(&t, &bucket, "g/a")
             .field(name, value)
@@ -1421,11 +1457,6 @@ async fn post_signing_field_checks() {
             "service xyz",
             credential(3, "xyz").send().await,
             bad("InvalidArgument"),
-        ),
-        (
-            "region",
-            credential(2, other_region).send().await,
-            bad("AuthorizationHeaderMalformed"),
         ),
         (
             "date",
@@ -1478,45 +1509,77 @@ async fn post_signing_field_checks() {
     let stored = exists(&t, &bucket, "g/a").await;
     t.destroy_bucket(&bucket).await;
 
+    assert_eq!(
+        status_and_code(&wrong_region),
+        bad("InvalidArgument"),
+        "{:?}",
+        wrong_region.body
+    );
+    assert_eq!(
+        message(&wrong_region),
+        format!(
+            "the region '{other_region}' is wrong; expecting '{}'",
+            t.region
+        )
+    );
+    let detail = |name: &str| wrong_region.error_field(name);
+    assert_eq!(detail("ArgumentName").as_deref(), Some("X-Amz-Credential"));
+    assert_eq!(detail("ArgumentValue"), Some(wrong_credential));
+    assert_eq!(detail("Region").as_deref(), Some(t.region.as_str()));
     for (what, resp, expected) in &answers {
         assert_eq!(&status_and_code(resp), expected, "{what}: {:?}", resp.body);
     }
     assert!(!stored);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: POST only supports one key parameter per request.)
+// unverified: nothing is stored for two keys; a repeated policy or x-amz-signature field is joined with a comma and no longer matches (403 SignatureDoesNotMatch)
 #[tokio::test]
 async fn post_duplicated_fields() {
     let t = case("post_duplicated_fields").await;
     let bucket = t.fresh_bucket().await;
-    let signed = || {
-        base(&t, &bucket, "d1")
-            .field("key", "d2")
-            .signed(
-                conds(json!([{"bucket": bucket}, ["starts-with", "$key", "d"]])),
-                soon(),
-            )
-            .file("f", None, &b"hello"[..])
+    let signed = |keys: &[&str]| {
+        let mut form = t.post_form(&bucket);
+        for key in keys {
+            form = form.field("key", key);
+        }
+        form.signed(
+            conds(json!([{"bucket": bucket}, ["starts-with", "$key", "d"]])),
+            soon(),
+        )
+        .file("f", None, &b"hello"[..])
     };
-    let keys = signed().send().await;
-    let joined = exists(&t, &bucket, "d1,d2").await;
+    let keys = signed(&["d1", "d2"]).send().await;
+    let stored = (
+        exists(&t, &bucket, "d1").await,
+        exists(&t, &bucket, "d2").await,
+        exists(&t, &bucket, "d1,d2").await,
+    );
     let policy = {
-        let form = signed();
+        let form = signed(&["d1"]);
         let value = form.value("policy").unwrap();
         form.field("policy", &value).send().await
     };
     let signature = {
-        let form = signed();
+        let form = signed(&["d1"]);
         let value = form.value("x-amz-signature").unwrap();
         form.field("x-amz-signature", &value).send().await
     };
     t.destroy_bucket(&bucket).await;
 
-    assert_eq!(keys.status, StatusCode::NO_CONTENT, "{:?}", keys.body);
-    assert!(joined);
+    assert_eq!(status_and_code(&keys), bad("InvalidArgument"));
+    assert_eq!(
+        message(&keys),
+        "POST only supports one key parameter per request."
+    );
+    assert_eq!(keys.error_field("ArgumentName").as_deref(), Some("key"));
+    assert_eq!(keys.error_field("ArgumentValue").as_deref(), Some("2"));
+    assert_eq!(stored, (false, false, false));
     assert_eq!(status_and_code(&policy), denied("SignatureDoesNotMatch"));
     assert_eq!(status_and_code(&signature), denied("SignatureDoesNotMatch"));
 }
 
+// source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: Invalid according to Policy: Extra input fields: bucket)
 #[tokio::test]
 async fn post_policy_replay_across_buckets() {
     let t = case("post_policy_replay_across_buckets").await;
@@ -1546,13 +1609,12 @@ async fn post_policy_replay_across_buckets() {
         "{}",
         message(&with_condition)
     );
+    assert_eq!(status_and_code(&without_condition), denied("AccessDenied"));
     assert_eq!(
-        without_condition.status,
-        StatusCode::NO_CONTENT,
-        "{:?}",
-        without_condition.body
+        message(&without_condition),
+        "Invalid according to Policy: Extra input fields: bucket"
     );
-    assert_eq!(stored, (false, true));
+    assert_eq!(stored, (false, false));
 }
 
 #[tokio::test]
@@ -1704,6 +1766,8 @@ async fn post_storage_class_condition_denies() {
     assert!(!stored);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (204 without x-amz-version-id into a Suspended bucket)
+// unverified: the versions left behind and the latest object's Content-Type
 #[tokio::test]
 async fn post_into_suspended_bucket() {
     let t = case("post_into_suspended_bucket").await;
@@ -1727,7 +1791,7 @@ async fn post_into_suspended_bucket() {
     let kept = versioned.header("x-amz-version-id").unwrap_or_default();
     for resp in [&one, &two] {
         assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
-        assert_eq!(resp.header("x-amz-version-id"), Some("null"));
+        assert_eq!(resp.header("x-amz-version-id"), None);
     }
     let mut ids: Vec<&str> = versions.iter().map(|v| v.version_id.as_str()).collect();
     ids.sort_unstable();
