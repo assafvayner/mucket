@@ -1432,7 +1432,7 @@ ops = ["PutObject", "PutBucketVersioning", "DeleteObject", "ListObjectVersions"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-# unverified: the 400's code (InvalidArgument assumed); x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned
+# unverified: the 400's code (InvalidArgument assumed); on UploadPartCopy that 400 comes before the part-number check (InvalidArgument) and the upload lookup (NoSuchUpload); x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned
 # source: observed on AWS 2026-11-30 run 2 (400: x-amz-copy-source bkt/k?x=1&versionId=V)
 [copy_specific_source_version]
 ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning"]
@@ -1457,7 +1457,7 @@ ops = ["PutObject", "CopyObject", "GetObject", "PutBucketVersioning", "ListObjec
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectCOPY.html
-# unverified: 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed or empty versionId
+# unverified: that 404 carries the marker's x-amz-version-id, as GetObject's does; 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed or empty versionId
 # source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey with x-amz-delete-marker: true: copy from a key whose latest is a delete marker)
 [copy_source_delete_marker]
 ops = ["PutObject", "CopyObject", "DeleteObject", "HeadObject", "PutBucketVersioning", "ListObjectVersions"]
@@ -1912,6 +1912,11 @@ verified = false
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
 [user_missing_key_404_needs_list_bucket]
 ops = ["GetObject", "HeadObject", "GetObjectTagging", "GetObjectAttributes"]
+verified = false
+
+# unverified: GetObjectTagging of a key whose latest version is a delete marker is 403 AccessDenied, with no delete-marker headers, for a caller without s3:ListBucket (the GetObject rule, research 11); with s3:ListBucket it is the 405 AWS run 2 showed to the bucket owner
+[delete_marker_tagging_needs_list_bucket]
+ops = ["GetObjectTagging", "PutBucketVersioning", "PutObject", "DeleteObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html

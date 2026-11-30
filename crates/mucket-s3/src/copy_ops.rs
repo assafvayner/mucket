@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::time::SystemTime;
 
-use http::{HeaderMap, HeaderValue};
+use http::HeaderMap;
 use mucket_iam::ConditionKey;
 use mucket_store::{
     Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoreError,
@@ -152,17 +152,10 @@ fn parse_copy_source(header: &str) -> S3Result<SourceLocation> {
     })
 }
 
-/// The 404 for a copy source whose latest version is a delete marker.
-fn source_is_delete_marker() -> S3Error {
-    let mut err = s3_error!(NoSuchKey);
-    let mut headers = HeaderMap::new();
-    headers.insert("x-amz-delete-marker", HeaderValue::from_static("true"));
-    err.set_headers(headers);
-    err
-}
-
 /// Opens the copy source, if the caller may read it under the source bucket's policy, and
-/// evaluates `conds` against the opened version.
+/// evaluates `conds` against the opened version. A source whose latest version is a delete marker
+/// answers GetObject's 404 (`x-amz-delete-marker`, the marker's version id), hidden like any
+/// missing key.
 pub(crate) async fn open_copy_source(
     s3: &MucketS3,
     authz: &Authz,
@@ -196,9 +189,6 @@ pub(crate) async fn open_copy_source(
         .await
         .map_err(|e| {
             let err = match e {
-                StoreError::DeleteMarker {
-                    explicit: false, ..
-                } => source_is_delete_marker(),
                 StoreError::DeleteMarker { explicit: true, .. } => s3_error!(
                     InvalidRequest,
                     "The source of a copy request may not specifically refer to a delete marker by version id."
@@ -560,6 +550,7 @@ mod tests {
     use std::time::Duration;
 
     use futures_util::TryStreamExt as _;
+    use http::HeaderValue;
     use mucket_store::{Completion, Deletion, NewPart, StoreOptions, VersionSelector};
 
     use super::*;

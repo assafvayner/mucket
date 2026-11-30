@@ -601,7 +601,7 @@ async fn copy_source_key_encoding() {
     ];
     let mut results = Vec::new();
     for (i, (key, header, expected)) in cases.iter().enumerate() {
-        put_body(&t, &bucket, key, BODY).await;
+        put_body(&t, &bucket, key, key.as_bytes()).await;
         let dest = format!("dest{i}");
         let copy = t
             .raw()
@@ -609,24 +609,20 @@ async fn copy_source_key_encoding() {
             .header("x-amz-copy-source", header)
             .send()
             .await;
-        let head = t
+        let got = t
             .raw()
-            .request(Method::HEAD, &format!("/{bucket}/{dest}"))
+            .request(Method::GET, &format!("/{bucket}/{dest}"))
             .send()
             .await;
-        results.push((header.clone(), *expected, copy, head));
+        results.push((*key, header.clone(), *expected, copy, got));
     }
     t.destroy_bucket(&bucket).await;
 
-    for (header, expected, copy, head) in results {
+    for (key, header, expected, copy, got) in results {
         assert_eq!(copy.status, expected, "{header}");
-        assert_eq!(head.status, expected, "{header}");
+        assert_eq!(got.status, expected, "{header}");
         if expected == StatusCode::OK {
-            assert_eq!(
-                head.header("content-length"),
-                Some(BODY.len().to_string().as_str()),
-                "{header}"
-            );
+            assert_eq!(&got.body[..], key.as_bytes(), "{header} copies key {key:?}");
         }
     }
 }
@@ -1461,7 +1457,7 @@ fn sorted(mut listed: Vec<Listed>) -> Vec<Listed> {
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
 // source: observed on AWS 2026-11-30 run 2 (400: x-amz-copy-source bkt/k?x=1&versionId=V)
-// unverified: the 400's code (InvalidArgument assumed); x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned
+// unverified: the 400's code (InvalidArgument assumed); on UploadPartCopy that 400 comes before the part-number check (InvalidArgument) and the upload lookup (NoSuchUpload); x-amz-copy-source-version-id is sent without a source versionId when the source bucket is versioned
 #[tokio::test]
 async fn copy_specific_source_version() {
     let t = case("copy_specific_source_version").await;
@@ -1617,7 +1613,7 @@ async fn copy_restores_old_version_onto_same_key() {
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectCOPY.html
 // source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey with x-amz-delete-marker: true: copy from a key whose latest is a delete marker)
-// unverified: 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed or empty versionId
+// unverified: that 404 carries the marker's x-amz-version-id, as GetObject's does; 400 InvalidRequest for a delete marker's versionId; 404 NoSuchVersion for another key's version id; 400 InvalidArgument for a malformed or empty versionId
 #[tokio::test]
 async fn copy_source_delete_marker() {
     let t = case("copy_source_delete_marker").await;
@@ -1649,6 +1645,7 @@ async fn copy_source_delete_marker() {
 
     assert_error(&latest, StatusCode::NOT_FOUND, "NoSuchKey", "latest");
     assert_eq!(latest.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(latest.header("x-amz-version-id"), Some(marker.as_str()));
     assert_error(
         &by_marker,
         StatusCode::BAD_REQUEST,
