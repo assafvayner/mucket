@@ -2,7 +2,6 @@ use std::ops::Range;
 use std::time::SystemTime;
 
 use http::HeaderMap;
-use mucket_iam::ConditionKey;
 use mucket_store::{
     Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoreError,
     StoredChecksum, WriteCondition, Written,
@@ -151,7 +150,8 @@ fn parse_copy_source(header: &str) -> S3Result<SourceLocation> {
     })
 }
 
-/// Opens the copy source, if the caller may read it under the source bucket's policy, and
+/// Opens the copy source, if the caller may read it under the source bucket's policy (AWS puts no
+/// `s3:VersionId` in the source's request context, so a condition on it sees the key absent), and
 /// evaluates `conds` against the opened version. A source whose latest version is a delete marker
 /// answers GetObject's 404 (`x-amz-delete-marker`, the marker's version id), hidden like any
 /// missing key.
@@ -172,15 +172,11 @@ pub(crate) async fn open_copy_source(
     if let Some(expected_owner) = expected_owner {
         check_owner(expected_owner, &s3.account_id)?;
     }
-    let extra: Vec<_> = version_id
-        .map(|id| (ConditionKey::S3VersionId, id.to_owned()))
-        .into_iter()
-        .collect();
     authz.require(
         &bucket,
         copy_source_action(version_id.is_some()),
         Some(key),
-        &extra,
+        &[],
     )?;
     let (version, reader) = s3
         .store
@@ -547,10 +543,12 @@ pub(crate) async fn copy_object(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use futures_util::TryStreamExt as _;
     use http::HeaderValue;
+    use mucket_iam::{ACCOUNT_PLACEHOLDER, PeerInfo, Policy, PolicyKind};
     use mucket_store::{Completion, Deletion, NewPart, StoreOptions, VersionSelector};
 
     use super::*;
@@ -820,6 +818,75 @@ mod tests {
             left = walk(&src_dir);
         }
         assert!(left.is_empty(), "source blobs left behind: {left:?}");
+    }
+
+    /// A copy source's request context has no `s3:VersionId`: conditions on it see the key absent.
+    #[tokio::test]
+    async fn copy_source_version_conditions_see_no_version_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let account = "123456789012";
+        let s3 = MucketS3::new(
+            store.clone(),
+            S3Settings {
+                region: "us-east-1".to_owned(),
+                account_id: account.to_owned(),
+                default_public_access_block: false,
+            },
+        );
+        let src = store.create_bucket("src").await.unwrap();
+        store
+            .put_object(&src, "k", blob(&store, b"x").await, ObjectMeta::default())
+            .await
+            .unwrap();
+        let anonymous = Authz::anonymous(
+            PeerInfo {
+                addr: std::net::Ipv4Addr::LOCALHOST.into(),
+                secure: false,
+            },
+            Arc::from(account),
+        );
+        let source = SourceLocation {
+            bucket: "src".to_owned(),
+            key: "k".to_owned(),
+            version_id: Some("null".to_owned()),
+        };
+        let statement = |effect: &str, condition: &str| {
+            format!(
+                r#"{{"Effect":"{effect}","Principal":"*","Action":"s3:GetObjectVersion","Resource":"arn:aws:s3:::src/*"{condition}}}"#
+            )
+        };
+        let equals = r#","Condition":{"StringEquals":{"s3:VersionId":"null"}}"#;
+        let not_equals = r#","Condition":{"StringNotEquals":{"s3:VersionId":"null"}}"#;
+        for (statements, allowed) in [
+            (vec![statement("Allow", "")], true),
+            (vec![statement("Allow", equals)], false),
+            (
+                vec![statement("Allow", ""), statement("Deny", not_equals)],
+                false,
+            ),
+        ] {
+            let text = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{}]}}"#,
+                statements.join(",")
+            );
+            let policy = Policy::parse(&text, PolicyKind::Bucket { bucket: "src" }, account)
+                .unwrap()
+                .to_json(ACCOUNT_PLACEHOLDER);
+            let bucket = store.get_bucket("src").await.unwrap();
+            store
+                .set_bucket_policy(&bucket, Some(policy))
+                .await
+                .unwrap();
+            let opened = open_copy_source(&s3, &anonymous, &source, None, no_conditions()).await;
+            match opened {
+                Ok(_) => assert!(allowed, "{text}"),
+                Err(e) => {
+                    assert!(!allowed, "{text}: {e:?}");
+                    assert_eq!(*e.code(), s3s::S3ErrorCode::AccessDenied, "{text}");
+                }
+            }
+        }
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {
