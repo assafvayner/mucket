@@ -291,12 +291,15 @@ pub(crate) async fn put_object(
     Ok(S3Response::new(output))
 }
 
+/// S3 answers a GET 412 without `x-amz-version-id`, so its version id is passed apart from the
+/// one a 304 carries.
 fn check_preconditions<T>(
     req: &S3Request<T>,
     if_modified_since: Option<&Timestamp>,
     if_unmodified_since: Option<&Timestamp>,
     version: &ObjectVersion,
     version_id: Option<&str>,
+    failed_version_id: Option<&str>,
 ) -> S3Result<()> {
     let if_match = header_list(&req.headers, IF_MATCH);
     let if_none_match = header_list(&req.headers, IF_NONE_MATCH);
@@ -309,7 +312,7 @@ fn check_preconditions<T>(
     match conditionals.evaluate(&version.etag, &last_modified(version)) {
         Precondition::Proceed => Ok(()),
         Precondition::NotModified => Err(not_modified(version, version_id)?),
-        Precondition::Failed => Err(precondition_failed(version_id)?),
+        Precondition::Failed => Err(precondition_failed(failed_version_id)?),
     }
 }
 
@@ -368,13 +371,14 @@ pub(crate) async fn get_object(
         .get_object(&bucket, &req.input.key, &sel)
         .await
         .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
-    let version_id = version_header(bucket.versioning, &version.version_id, sel.is_explicit());
+    let version_id = version_header(bucket.versioning, &version.version_id, false);
     check_preconditions(
         &req,
         req.input.if_modified_since.as_ref(),
         req.input.if_unmodified_since.as_ref(),
         &version,
         version_id.as_deref(),
+        None,
     )?;
     let (range, part_checksum) = match part {
         Some(number) => (
@@ -492,6 +496,7 @@ pub(crate) async fn head_object(
         req.input.if_modified_since.as_ref(),
         req.input.if_unmodified_since.as_ref(),
         &version,
+        version_id.as_deref(),
         version_id.as_deref(),
     )?;
     let range = match &location {
@@ -739,7 +744,7 @@ pub(crate) async fn put_object_tagging(
         .await
         .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
     Ok(S3Response::new(PutObjectTaggingOutput {
-        version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
+        version_id: version_header(bucket.versioning, &version.version_id, false),
     }))
 }
 

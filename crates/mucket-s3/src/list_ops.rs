@@ -271,7 +271,6 @@ pub(crate) async fn list_object_versions(
     let input = req.input;
     check_list_object_versions(&input)?;
     let encode = parse_encoding(input.encoding_type.as_ref())?;
-    let max_keys = parse_max_keys(input.max_keys)?;
     let key_marker = input.key_marker.filter(|m| !m.is_empty());
     let version_id_marker = input.version_id_marker.filter(|m| !m.is_empty());
     check_version_id_marker(
@@ -284,6 +283,7 @@ pub(crate) async fn list_object_versions(
         .get_bucket(&input.bucket)
         .await
         .map_err(to_s3_error)?;
+    let max_keys = parse_max_keys(input.max_keys)?;
 
     let prefix = input.prefix.unwrap_or_default();
     let delimiter = input.delimiter.filter(|d| !d.is_empty());

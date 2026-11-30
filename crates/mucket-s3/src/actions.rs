@@ -347,9 +347,19 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> S3Result<Option<&'a 
         .map_err(|_| s3_error!(InvalidArgument, "invalid header: {name}: {first:?}"))
 }
 
+/// S3 refuses a negative `max-keys` on ListObjectVersions only after finding the bucket.
+pub(crate) fn check_versions_max_keys(uri: &Uri) -> S3Result<()> {
+    let pairs = query_pairs(uri);
+    if let Some(value) = single_query(&pairs, "max-keys")? {
+        parse_max_keys(Some(max_keys(value)?))?;
+    }
+    Ok(())
+}
+
 /// The S3 condition keys the request carries, each at most once. A value the operation itself
 /// would refuse (a repeated pair or header, an invalid `max-keys`) is refused here with the same
-/// error and in s3s's order, before authorization. `s3:max-keys` is the request's number, not the
+/// error and in s3s's order, before authorization; ListObjectVersions' negative `max-keys` is
+/// refused by [`check_versions_max_keys`] once the bucket is found. `s3:max-keys` is the request's number, not the
 /// page size the handler clamps it to.
 pub(crate) fn condition_extras(
     op: &str,
@@ -364,7 +374,9 @@ pub(crate) fn condition_extras(
             .map(max_keys)
             .transpose()?;
         let prefix = single_query(&pairs, "prefix")?;
-        if let Some(n) = max_keys {
+        if let Some(n) = max_keys
+            && op != "ListObjectVersions"
+        {
             parse_max_keys(Some(n))?;
         }
         if let Some(prefix) = prefix {
@@ -865,6 +877,29 @@ mod tests {
             first("/b?prefix=a&max-keys=-1"),
             "Argument maxKeys must be an integer between 0 and 2147483647"
         );
+    }
+
+    #[test]
+    fn versions_negative_max_keys_waits_for_the_bucket() {
+        let u = "/b?versions&max-keys=-1";
+        assert_eq!(
+            extras("ListObjectVersions", u),
+            owned(&[(ConditionKey::S3MaxKeys, "-1")])
+        );
+        assert_eq!(
+            *check_versions_max_keys(&uri(u)).unwrap_err().code(),
+            S3ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            extras_err(
+                "ListObjectVersions",
+                "/b?versions&max-keys=abc",
+                &HeaderMap::new()
+            ),
+            S3ErrorCode::InvalidArgument
+        );
+        check_versions_max_keys(&uri("/b?versions&max-keys=5000")).unwrap();
+        check_versions_max_keys(&uri("/b?versions")).unwrap();
     }
 
     #[test]

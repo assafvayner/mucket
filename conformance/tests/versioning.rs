@@ -174,7 +174,8 @@ async fn suspend_never_versioned_bucket() {
     assert_eq!(state.status(), Some(&BucketVersioningStatus::Suspended));
 }
 
-// unverified: AWS is assumed to answer 400 IllegalVersioningConfigurationException for a missing Status, 400 MalformedXML for an unknown, empty or lowercase (enabled) Status, and 400 MissingRequestBodyError (the code s3s gives) for an empty body
+// unverified: 400 MalformedXML for a lowercase (enabled) Status and 400 BadDigest for a wrong Content-MD5 (the rows before empty Status passed on AWS run 2)
+// source: observed on AWS 2026-11-30 run 2 (400 IllegalVersioningConfigurationException: empty Status)
 #[tokio::test]
 async fn versioning_invalid_configurations() {
     let t = case("versioning_invalid_configurations").await;
@@ -229,7 +230,7 @@ async fn versioning_invalid_configurations() {
     assert_error(
         &empty_status,
         StatusCode::BAD_REQUEST,
-        "MalformedXML",
+        "IllegalVersioningConfigurationException",
         "empty Status",
     );
     assert_error(
@@ -892,6 +893,8 @@ fn version(key: &str, version_id: &str, is_latest: bool, body: &[u8]) -> Listed 
 }
 
 // unverified: no x-amz-version-id in a never-versioned bucket; x-amz-version-id: null on a Suspended PUT
+// source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: GET ?versionId=null in a never-versioned bucket)
+// unverified: HEAD ?versionId=null in a never-versioned bucket answers x-amz-version-id: null; the rows after it
 #[tokio::test]
 async fn put_returns_version_ids_per_state() {
     let t = case("put_returns_version_ids_per_state").await;
@@ -938,10 +941,18 @@ async fn put_returns_version_ids_per_state() {
     assert_eq!(plain_get.header("x-amz-version-id"), None);
     assert_eq!(plain_head.status, StatusCode::OK);
     assert_eq!(plain_head.header("x-amz-version-id"), None);
-    for (name, resp) in [("GET", &plain_get_null), ("HEAD", &plain_head_null)] {
-        assert_eq!(resp.status, StatusCode::OK, "{name} ?versionId=null");
-        assert_eq!(resp.header("x-amz-version-id"), Some("null"), "{name}");
-    }
+    assert_eq!(plain_get_null.status, StatusCode::OK, "GET ?versionId=null");
+    assert_eq!(plain_get_null.header("x-amz-version-id"), None, "GET");
+    assert_eq!(
+        plain_head_null.status,
+        StatusCode::OK,
+        "HEAD ?versionId=null"
+    );
+    assert_eq!(
+        plain_head_null.header("x-amz-version-id"),
+        Some("null"),
+        "HEAD"
+    );
     for (name, resp) in [("GET", &plain_get_304), ("HEAD", &plain_head_304)] {
         assert_eq!(
             resp.status,
@@ -1157,10 +1168,11 @@ async fn version_id_errors() {
     }
 }
 
-// unverified: AWS's order of validation vs bucket lookup is not documented
+// source: observed on AWS 2026-11-30 run 2 (404: ListObjectVersions max-keys=-1 on a missing bucket)
+// unverified: the 404 code is NoSuchBucket; a malformed version-id-marker and versionId=abc on DeleteObject, GetObject and HeadObject are 400 InvalidArgument before the bucket lookup
 #[tokio::test]
-async fn version_validation_precedes_bucket_lookup() {
-    let t = case("version_validation_precedes_bucket_lookup").await;
+async fn version_arguments_on_a_missing_bucket() {
+    let t = case("version_arguments_on_a_missing_bucket").await;
     let missing = random_bucket_name();
     let mut results = Vec::new();
     for (name, method, path) in [
@@ -1191,7 +1203,9 @@ async fn version_validation_precedes_bucket_lookup() {
     }
 
     for (name, method, resp) in results {
-        if method == Method::HEAD {
+        if name.contains("max-keys") {
+            assert_error(&resp, StatusCode::NOT_FOUND, "NoSuchBucket", name);
+        } else if method == Method::HEAD {
             assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{name}");
         } else {
             assert_error(&resp, StatusCode::BAD_REQUEST, "InvalidArgument", name);
@@ -1199,8 +1213,9 @@ async fn version_validation_precedes_bucket_lookup() {
     }
 }
 
-// unverified: 304 and 412 answers to GET and HEAD carry x-amz-version-id under the same rule as a 200
+// unverified: a HEAD 412 carries x-amz-version-id under the same rule as a 200
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
+// source: observed on AWS 2026-11-30 run 2 (412 PreconditionFailed without x-amz-version-id: GET ?versionId=<v1> with a failing If-Match; the 304s carried it)
 #[tokio::test]
 async fn metadata_is_per_version() {
     let t = case("metadata_is_per_version").await;
@@ -1309,10 +1324,13 @@ async fn metadata_is_per_version() {
         "PreconditionFailed",
         "GET If-Match",
     );
+    assert_eq!(failed.header("x-amz-version-id"), None, "GET");
     assert_eq!(head_failed.status, StatusCode::PRECONDITION_FAILED);
-    for (name, resp) in [("GET", &failed), ("HEAD", &head_failed)] {
-        assert_eq!(resp.header("x-amz-version-id"), Some(v1.as_str()), "{name}");
-    }
+    assert_eq!(
+        head_failed.header("x-amz-version-id"),
+        Some(v1.as_str()),
+        "HEAD"
+    );
 }
 
 async fn list_v2_pages(t: &Target, bucket: &str, max_keys: Option<i32>) -> Vec<Vec<(String, i64)>> {

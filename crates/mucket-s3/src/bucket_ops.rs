@@ -289,7 +289,13 @@ pub(crate) async fn put_bucket_versioning(
         .await
         .map_err(to_s3_error)?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
-    let enabled = match req.input.versioning_configuration.status.as_ref() {
+    let status = req
+        .input
+        .versioning_configuration
+        .status
+        .as_ref()
+        .filter(|s| !s.as_str().is_empty());
+    let enabled = match status {
         None => {
             return Err(s3_error!(
                 IllegalVersioningConfigurationException,

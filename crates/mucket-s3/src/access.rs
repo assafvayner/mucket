@@ -17,8 +17,8 @@ use s3s::{S3Error, S3ErrorCode, S3Request, S3Result, s3_error};
 
 use crate::acl::acl_not_supported;
 use crate::actions::{
-    ActionRule, Scope, bucket_arn, condition_extras, has_tagging, has_version_id, object_arn,
-    request_actions, rule,
+    ActionRule, Scope, bucket_arn, check_versions_max_keys, condition_extras, has_tagging,
+    has_version_id, object_arn, request_actions, rule,
 };
 use crate::error::to_s3_error;
 use crate::list_ops::check_version_id_marker;
@@ -165,6 +165,9 @@ impl Access {
                 return Err(s3_error!(InternalError));
             }
         };
+        if op == "ListObjectVersions" {
+            check_versions_max_keys(uri)?;
+        }
         if bucket.is_some() && !anonymous {
             check_expected_owner(
                 headers.get_all(EXPECTED_BUCKET_OWNER),

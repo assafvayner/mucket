@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use http::header::HOST;
 use mucket_iam::Caller;
 use mucket_store::{
-    Bucket, ChecksumKind, Completion, NewPart, PartInfo, RetriedCompletion, StoreError,
-    StoredChecksum, Upload, UploadListQuery, Written,
+    Bucket, ChecksumKind, Completion, NULL_VERSION_ID, NewPart, PartInfo, RetriedCompletion,
+    StoreError, StoredChecksum, Upload, UploadListQuery, Written,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use s3s::crypto::{Checksum as _, Md5};
@@ -31,7 +31,6 @@ use crate::unsupported::{
     check_abort_multipart_upload, check_complete_multipart_upload, check_create_multipart_upload,
     check_list_multipart_uploads, check_list_parts, check_upload_part,
 };
-use crate::versions::version_header;
 use crate::{MucketS3, OWNER_DISPLAY_NAME};
 
 const MAX_PART_NUMBER: u32 = 10_000;
@@ -462,12 +461,10 @@ fn location(host: Option<&str>, bucket: &str, key: &str) -> String {
     }
 }
 
+/// S3 answers a Complete that wrote the null version without `x-amz-version-id`.
 fn completed_output(
     bucket: &Bucket,
-    Written {
-        version,
-        versioning,
-    }: Written,
+    Written { version, .. }: Written,
     location: String,
 ) -> S3Result<CompleteMultipartUploadOutput> {
     let mut output = CompleteMultipartUploadOutput {
@@ -475,7 +472,7 @@ fn completed_output(
         key: Some(version.key),
         location: Some(location),
         e_tag: Some(ETag::Strong(version.etag)),
-        version_id: version_header(versioning, &version.version_id, false),
+        version_id: (version.version_id != NULL_VERSION_ID).then_some(version.version_id),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
         ..Default::default()
     };

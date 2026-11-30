@@ -1955,7 +1955,8 @@ fn sorted(mut listed: Vec<conformance::Listed>) -> Vec<conformance::Listed> {
     listed
 }
 
-// unverified: Complete writes a version as PutObject does in each state: no x-amz-version-id in a never-versioned bucket, a new id when Enabled, null (replacing only the null version) when Suspended
+// unverified: Complete writes a version as PutObject does in each state: no x-amz-version-id in a never-versioned bucket, a new id when Enabled; when Suspended it replaces only the null version; the second Suspended Complete also answers no x-amz-version-id
+// source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: first Complete into a Suspended bucket)
 #[tokio::test]
 async fn complete_creates_a_version_per_state() {
     let t = case("complete_creates_a_version_per_state").await;
@@ -2004,7 +2005,7 @@ async fn complete_creates_a_version_per_state() {
     );
     for (what, resp) in [("first null", &null_one), ("second null", &null_two)] {
         assert_eq!(resp.status, StatusCode::OK, "{what}");
-        assert_eq!(resp.header("x-amz-version-id"), Some("null"), "{what}");
+        assert_eq!(resp.header("x-amz-version-id"), None, "{what}");
     }
     assert_eq!(
         sorted(after_suspended),
@@ -2018,7 +2019,8 @@ async fn complete_creates_a_version_per_state() {
     assert_eq!(body, b"4");
 }
 
-// unverified: a retried Complete answers the ETag and version id of the version the first Complete created, even after a newer version, and creates no version; its x-amz-version-id presence follows the bucket's current state, so a retry after versioning was enabled answers null where the first answer had no header
+// unverified: a retried Complete answers the ETag and version id of the version the first Complete created, even after a newer version, and creates no version
+// source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: retried Complete of a null version after versioning was enabled)
 #[tokio::test]
 async fn retried_complete_in_versioned_bucket() {
     let t = case("retried_complete_in_versioned_bucket").await;
@@ -2075,7 +2077,7 @@ async fn retried_complete_in_versioned_bucket() {
         completed_etag(&after_enable),
         completed_etag(&before_enable)
     );
-    assert_eq!(after_enable.header("x-amz-version-id"), Some("null"));
+    assert_eq!(after_enable.header("x-amz-version-id"), None);
 }
 
 // unverified: partNumber with versionId reads that part of that version
