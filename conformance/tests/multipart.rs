@@ -1302,7 +1302,7 @@ fn common_prefixes(listed: &Listed) -> Vec<&str> {
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
 // source: observed on AWS 2026-11-30 run 2 (200 with NextKeyMarker b, the last listed key, on an untruncated page)
-// unverified: NextUploadIdMarker is the last listed upload's id
+// unverified: NextUploadIdMarker is absent on an untruncated page
 #[tokio::test]
 async fn list_uploads_order_and_shape() {
     let t = case("list_uploads_order_and_shape").await;
@@ -1321,7 +1321,7 @@ async fn list_uploads_order_and_shape() {
         [
             ("a".to_owned(), a1),
             ("a".to_owned(), a2),
-            ("b".to_owned(), b.clone())
+            ("b".to_owned(), b)
         ]
     );
     for upload in listed.uploads() {
@@ -1334,7 +1334,7 @@ async fn list_uploads_order_and_shape() {
     assert_eq!(listed.max_uploads(), Some(1000));
     assert_eq!(listed.is_truncated(), Some(false));
     assert_eq!(listed.next_key_marker(), Some("b"));
-    assert_eq!(listed.next_upload_id_marker(), Some(b.as_str()));
+    assert_eq!(listed.next_upload_id_marker(), None);
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
@@ -1382,7 +1382,7 @@ async fn list_uploads_pagination() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (200 with an empty NextKeyMarker on an empty max-uploads=0 page)
-// unverified: NextUploadIdMarker is empty too
+// unverified: NextUploadIdMarker is absent on that page
 #[tokio::test]
 async fn list_uploads_max_uploads_zero() {
     let t = case("list_uploads_max_uploads_zero").await;
@@ -1396,7 +1396,7 @@ async fn list_uploads_max_uploads_zero() {
     assert_eq!(listed.max_uploads(), Some(0));
     assert_eq!(listed.is_truncated(), Some(false));
     assert_eq!(listed.next_key_marker(), Some(""));
-    assert_eq!(listed.next_upload_id_marker(), Some(""));
+    assert_eq!(listed.next_upload_id_marker(), None);
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html

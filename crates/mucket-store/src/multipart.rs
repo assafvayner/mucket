@@ -73,8 +73,9 @@ pub struct UploadListPage {
     pub uploads: Vec<Upload>,
     pub common_prefixes: Vec<String>,
     pub is_truncated: bool,
-    /// The last listed entry, truncated or not; `None` for an empty page.
+    /// The last listed entry's key, truncated or not; `None` for an empty page.
     pub next_key_marker: Option<String>,
+    /// The last listed upload's id, on a truncated page only.
     pub next_upload_id_marker: Option<String>,
 }
 
@@ -597,10 +598,9 @@ impl Store {
                     }
                 }
                 if !page.is_truncated
-                    && let Some((key, id)) = last
+                    && let Some((key, _)) = last
                 {
                     page.next_key_marker = Some(key);
-                    page.next_upload_id_marker = id;
                 }
                 Ok(page)
             })

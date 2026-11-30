@@ -16,7 +16,7 @@ use s3s::dto::{
     ListMultipartUploadsInput, ListMultipartUploadsOutput, ListPartsInput, ListPartsOutput,
     MultipartUpload, Part, UploadPartInput, UploadPartOutput,
 };
-use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
+use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 
 use crate::access::authz;
 use crate::checksum::{self, Algo, HeaderChecksums, set_output_checksum};
@@ -168,16 +168,10 @@ pub(crate) async fn upload_part(
         (Some(expected), Some((claimed, _))) if expected != *claimed => {
             return Err(checksum::type_mismatch(Some(expected), *claimed));
         }
-        (Some(expected), None)
-            if upload
-                .checksum
-                .as_ref()
-                .is_some_and(|(_, kind)| *kind == ChecksumKind::Composite) =>
-        {
+        (Some(Algo::Sha256), None) => {
             return Err(s3_error!(
                 InvalidRequest,
-                "The upload was created using a {} checksum. The part request must include the checksum.",
-                expected.s3_name().to_ascii_lowercase()
+                "The upload was created using a sha256 checksum. The part request must include the checksum."
             ));
         }
         _ => {}
@@ -294,14 +288,17 @@ pub(crate) async fn list_parts(
         .await
         .map_err(to_s3_error)?;
     let algo = upload_algorithm(&upload)?;
-    let next_marker = parts.last().map_or(0, |p| p.part_number as i32);
+    let next_marker = parts
+        .last()
+        .map(|p| p.part_number as i32)
+        .or((max_parts == 0).then_some(0));
     let owner = bucket_owner(s3);
     Ok(S3Response::new(ListPartsOutput {
         bucket: Some(input.bucket),
         key: Some(input.key),
         upload_id: Some(input.upload_id),
         part_number_marker: Some(marker),
-        next_part_number_marker: Some(next_marker),
+        next_part_number_marker: next_marker,
         max_parts: Some(max_parts),
         is_truncated: Some(truncated),
         checksum_algorithm: algo.map(|a| ChecksumAlgorithm::from_static(a.s3_name())),
@@ -380,7 +377,7 @@ pub(crate) async fn list_multipart_uploads(
     let text = |s: String| if encode { url_encode(&s) } else { s };
     let (next_key_marker, next_upload_id_marker) = match page.next_key_marker {
         Some(key) => (text(key), page.next_upload_id_marker),
-        None => (String::new(), Some(String::new())),
+        None => (String::new(), None),
     };
     Ok(S3Response::new(ListMultipartUploadsOutput {
         bucket: Some(input.bucket),
@@ -605,12 +602,15 @@ impl CompleteClaims {
         })
     }
 
-    fn check_kind(&self, kind: ChecksumKind) -> S3Result<()> {
+    /// A claimed type other than the upload's is `code`.
+    fn check_kind(&self, kind: ChecksumKind, code: S3ErrorCode) -> S3Result<()> {
         match self.kind {
-            Some(claimed) if claimed != kind => Err(s3_error!(
-                InvalidRequest,
-                "The upload was created using the {} checksum mode. The complete request must use the same checksum mode.",
-                kind.as_str()
+            Some(claimed) if claimed != kind => Err(S3Error::with_message(
+                code,
+                format!(
+                    "The upload was created using the {} checksum mode. The complete request must use the same checksum mode.",
+                    kind.as_str()
+                ),
             )),
             _ => Ok(()),
         }
@@ -687,10 +687,10 @@ fn verify_claims(
             if claims.parts.iter().any(Option::is_some) {
                 return Err(s3_error!(InvalidPart));
             }
-            claims.check_kind(ChecksumKind::FullObject)?;
+            claims.check_kind(ChecksumKind::FullObject, S3ErrorCode::BadDigest)?;
         }
         Some((algo, kind)) => {
-            claims.check_kind(kind)?;
+            claims.check_kind(kind, S3ErrorCode::InvalidRequest)?;
             for (claim, (number, stored)) in claims.parts.iter().zip(parts) {
                 match claim {
                     None if kind == ChecksumKind::Composite => {
@@ -1085,7 +1085,7 @@ mod tests {
         assert_eq!(code(decide(None, &refs, &part)), "InvalidPart");
         let mut composite = claims(vec![None, None]);
         composite.kind = Some(ChecksumKind::Composite);
-        assert_eq!(code(decide(None, &refs, &composite)), "InvalidRequest");
+        assert_eq!(code(decide(None, &refs, &composite)), "BadDigest");
         composite.kind = Some(ChecksumKind::FullObject);
         assert!(decide(None, &refs, &composite).is_ok());
     }

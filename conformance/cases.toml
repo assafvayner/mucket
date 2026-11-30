@@ -621,7 +621,7 @@ verified = true
 [delete_objects_key_too_long_fails_the_request]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = false
-deviation = "key-too-long-detail: Mucket's KeyTooLongError bodies carry Code and Message only; AWS adds Size and MaxSizeAllowed elements"
+deviation = "key-too-long-detail: Mucket's DeleteObjects KeyTooLongError body carries Code and Message only; AWS adds Size and MaxSizeAllowed elements"
 
 [delete_objects_unsupported_inputs_are_501]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
@@ -735,7 +735,7 @@ ops = ["CreateMultipartUpload", "UploadPart", "DeleteBucket"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
-# unverified: NextUploadIdMarker is the last listed upload's id
+# unverified: NextUploadIdMarker is absent on an untruncated page
 # source: observed on AWS 2026-11-30 run 2 (200 with NextKeyMarker b, the last listed key, on an untruncated page)
 [list_uploads_order_and_shape]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
@@ -747,7 +747,7 @@ verified = false
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = true
 
-# unverified: NextUploadIdMarker is empty too
+# unverified: NextUploadIdMarker is absent on that page
 # source: observed on AWS 2026-11-30 run 2 (200 with an empty NextKeyMarker on an empty max-uploads=0 page)
 [list_uploads_max_uploads_zero]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
@@ -903,14 +903,14 @@ verified = true
 ops = ["CreateMultipartUpload", "ListMultipartUploads"]
 verified = true
 
-# unverified: the InvalidRequest code of the 400 for a part without a checksum; no part is stored
+# unverified: the InvalidRequest code of the 400 for a part without a checksum; no part is stored; CRC32/CRC32C COMPOSITE and SHA1 uploads (Mucket accepts such a part there and computes its checksum)
 # source: observed on AWS 2026-11-30 run 2 (400: UploadPart without a checksum in a SHA256 COMPOSITE upload)
 [part_checksum_algorithm_mismatch]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts"]
 verified = false
 
 # source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py (test_multipart_checksum_sha256: a wrong composite header is BadDigest)
-# unverified: BadDigest for a wrong full-object checksum header; the sources above document BadDigest for a wrong composite header (s3-tests); the InvalidRequest message
+# unverified: BadDigest for a wrong full-object checksum header; the sources above document BadDigest for a wrong composite header (s3-tests); the InvalidRequest message; a COMPOSITE claim on an upload without an algorithm (Mucket keeps BadDigest)
 # source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: Complete with x-amz-checksum-type FULL_OBJECT for a COMPOSITE upload)
 [complete_checks_checksums]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]

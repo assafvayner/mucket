@@ -730,7 +730,7 @@ async fn list_uploads_orders_and_pages() {
     assert!(all.uploads.iter().all(|u| u.initiator == initiator()));
     assert!(!all.is_truncated);
     assert_eq!(all.next_key_marker.as_deref(), Some("x/2"));
-    assert_eq!(all.next_upload_id_marker.as_ref(), Some(&ids[4]));
+    assert_eq!(all.next_upload_id_marker, None);
 
     let mut seen = Vec::new();
     let (mut key_marker, mut id_marker) = (None, None);

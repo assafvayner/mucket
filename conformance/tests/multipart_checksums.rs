@@ -390,7 +390,8 @@ async fn invalid_algorithm_and_type_combinations() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (400: a part without a checksum in a SHA256 COMPOSITE upload)
-// unverified: the InvalidRequest code of that 400; no part is stored
+// unverified: the InvalidRequest code of that 400; no part is stored; CRC32/CRC32C COMPOSITE and
+// SHA1 uploads (Mucket accepts such a part there and computes its checksum)
 #[tokio::test]
 async fn part_checksum_algorithm_mismatch() {
     let t = case("part_checksum_algorithm_mismatch").await;
@@ -427,7 +428,7 @@ async fn part_checksum_algorithm_mismatch() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: Complete with x-amz-checksum-type FULL_OBJECT for a COMPOSITE upload)
-// unverified: the rows after it
+// unverified: the rows after it; a COMPOSITE claim on an upload without an algorithm (Mucket keeps BadDigest)
 #[tokio::test]
 async fn complete_checks_checksums() {
     let t = case("complete_checks_checksums").await;

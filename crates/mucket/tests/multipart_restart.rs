@@ -585,7 +585,9 @@ async fn completed_upload_survives_sigkill() {
 
 /// A Complete retried after a SIGKILL answers from the committed version and its part manifest
 /// alone: the identical list succeeds without its checksum claims being checked and without a
-/// checksum in the answer, any other list is `NoSuchUpload`, also one naming the freed part.
+/// checksum in the answer, any other list is `NoSuchUpload`, also one naming the freed part. The
+/// kill is simulated between the commit and the unlink of the unlisted part's blob: that blob is
+/// put back before the restart, changes no answer, and startup GC removes it once aged.
 #[tokio::test]
 async fn retried_complete_after_sigkill_answers_from_durable_state() {
     let tmp = tempfile::tempdir().unwrap();
@@ -599,15 +601,35 @@ async fn retried_complete_after_sigkill_answers_from_durable_state() {
     let (e1, c1) = upload_part_crc32(&client, &id, 1, &p1).await;
     let (e2, c2) = upload_part_crc32(&client, &id, 2, &p2).await;
     let (e3, c3) = upload_part_crc32(&client, &id, 3, &p3).await;
+    let uploaded = blob_files(&settings.data_dir);
     let listed = [(1, e1.as_str(), c1.as_str()), (2, &e2, &c2)];
     let (etag, checksum) = complete_crc32(&client, &id, &listed).await.unwrap();
     assert_eq!(checksum, Some(composite_crc32(&[&p1, &p2])));
     drop(client);
 
-    let second = restart(&settings, first, Signal::SIGKILL, tmp.path(), "second").await;
-    let client = settings.client(&second);
     let blobs = blob_files(&settings.data_dir);
     assert_eq!(blobs.len(), 2, "part 3's blob is freed: {blobs:?}");
+    let freed: Vec<&PathBuf> = uploaded.iter().filter(|f| !blobs.contains(f)).collect();
+    let [freed] = freed[..] else {
+        panic!("one freed blob expected: {uploaded:?} vs {blobs:?}");
+    };
+    first.signal(Signal::SIGKILL);
+    let status = first.wait_exit(Duration::from_secs(10)).await;
+    assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+    drop(first);
+    fs::write(freed, &p3).unwrap();
+
+    let mut second = settings.start(tmp.path(), "second");
+    second.wait_healthy().await;
+    let gc = second
+        .wait_for_log("garbage collection finished", Duration::from_secs(30))
+        .await;
+    assert!(
+        gc.contains("blobs_removed=0"),
+        "a young orphan is kept: {gc}"
+    );
+    assert!(freed.exists());
+    let client = settings.client(&second);
 
     assert_eq!(
         complete_crc32(&client, &id, &listed).await,
@@ -631,7 +653,41 @@ async fn retried_complete_after_sigkill_answers_from_durable_state() {
         Err(no_such_upload)
     );
 
-    assert_eq!(blob_files(&settings.data_dir), blobs);
+    let mut with_orphan = blobs.clone();
+    with_orphan.push(freed.clone());
+    with_orphan.sort();
+    let mut now = blob_files(&settings.data_dir);
+    now.sort();
+    assert_eq!(now, with_orphan);
+    assert_eq!(
+        get(&client).await,
+        (6 * MIB as i64, etag.clone(), md5_hex(&[&p1, &p2]))
+    );
+    drop(client);
+
+    let aged = SystemTime::now() - Duration::from_secs(2 * 3600);
+    File::options()
+        .write(true)
+        .open(freed)
+        .unwrap()
+        .set_modified(aged)
+        .unwrap();
+    let mut third = restart(&settings, second, Signal::SIGKILL, tmp.path(), "third").await;
+    let gc = third
+        .wait_for_log("garbage collection finished", Duration::from_secs(30))
+        .await;
+    assert!(gc.contains("blobs_removed=1"), "{gc}");
+    assert!(!freed.exists(), "orphan blob survived GC: {gc}");
+    let mut remaining = blob_files(&settings.data_dir);
+    remaining.sort();
+    let mut kept = blobs;
+    kept.sort();
+    assert_eq!(remaining, kept);
+    let client = settings.client(&third);
+    assert_eq!(
+        complete_crc32(&client, &id, &listed).await,
+        Ok((etag.clone(), None))
+    );
     assert_eq!(
         get(&client).await,
         (6 * MIB as i64, etag, md5_hex(&[&p1, &p2]))
