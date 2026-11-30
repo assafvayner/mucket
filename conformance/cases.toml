@@ -714,7 +714,7 @@ verified = true
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
 verified = true
 
-# unverified: S3 behavior for max-parts=0 is assumed to match ListObjects max-keys=0 (empty page, not truncated)
+# source: observed on AWS 2026-11-30 run 2 (200 with NextPartNumberMarker 0 on an empty max-parts=0 page)
 [list_parts_max_parts_zero]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
 verified = false
@@ -725,6 +725,8 @@ ops = ["CreateMultipartUpload", "UploadPart", "DeleteBucket"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+# unverified: NextUploadIdMarker is the last listed upload's id
+# source: observed on AWS 2026-11-30 run 2 (200 with NextKeyMarker b, the last listed key, on an untruncated page)
 [list_uploads_order_and_shape]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
@@ -735,7 +737,8 @@ verified = false
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = true
 
-# unverified: S3 behavior for max-uploads=0 is assumed to match ListObjects max-keys=0 (empty page, not truncated)
+# unverified: NextUploadIdMarker is empty too
+# source: observed on AWS 2026-11-30 run 2 (200 with an empty NextKeyMarker on an empty max-uploads=0 page)
 [list_uploads_max_uploads_zero]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
@@ -786,6 +789,8 @@ ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadOb
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+# unverified: the order rule beyond this row (a missing part before a small one); the empty-body row
+# source: observed on AWS 2026-11-30 run 2 (400 EntityTooSmall: a 1 MiB part 1 listed before a never-uploaded part 7)
 [complete_validation]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts"]
 verified = false
@@ -805,8 +810,9 @@ verified = true
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObject", "PutObject"]
 verified = true
 
-# unverified: AWS behaviour for a retry listing other parts than the completed ones is unknown
-[complete_retry_with_other_parts_is_invalid_part]
+# unverified: the retry listing the same parts after it
+# source: observed on AWS 2026-11-30 run 2 (404 NoSuchUpload: a retry listing a subset of the completed parts)
+[complete_retry_with_other_parts_is_no_such_upload]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false
 
@@ -857,10 +863,14 @@ verified = true
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "HeadObject"]
 verified = true
 
+# unverified: the retried Complete has no x-amz-checksum-type either; the rows after it
+# source: observed on AWS 2026-11-30 run 2 (200 without x-amz-checksum-crc32 on the retried Complete)
 [composite_crc32]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "CompleteMultipartUpload", "HeadObject", "GetObject", "ListObjectsV2"]
 verified = false
 
+# unverified: the retried Complete has no x-amz-checksum-type either; the rows after it
+# source: observed on AWS 2026-11-30 run 2 (200 without x-amz-checksum-sha256 on the retried Complete)
 [composite_sha256]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "CompleteMultipartUpload", "HeadObject", "GetObject", "ListObjectsV2"]
 verified = false
@@ -883,14 +893,15 @@ verified = true
 ops = ["CreateMultipartUpload", "ListMultipartUploads"]
 verified = true
 
-# unverified: InvalidRequest for a part checksum in another algorithm than the upload's, and a server-computed checksum for a part sent without one
+# unverified: the InvalidRequest code of the 400 for a part without a checksum; no part is stored
+# source: observed on AWS 2026-11-30 run 2 (400: UploadPart without a checksum in a SHA256 COMPOSITE upload)
 [part_checksum_algorithm_mismatch]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts"]
 verified = false
 
 # source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py (test_multipart_checksum_sha256: a wrong composite header is BadDigest)
-# source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
-# unverified: BadDigest for a wrong full-object checksum header; the sources above document BadDigest for a wrong composite header (s3-tests) and for an x-amz-checksum-type other than the upload's (CompleteMultipartUpload API)
+# unverified: BadDigest for a wrong full-object checksum header; the sources above document BadDigest for a wrong composite header (s3-tests); the InvalidRequest message
+# source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: Complete with x-amz-checksum-type FULL_OBJECT for a COMPOSITE upload)
 [complete_checks_checksums]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false
@@ -1009,13 +1020,14 @@ verified = false
 ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning"]
 verified = true
 
-# unverified: InvalidPart for a wrong part checksum; InvalidRequest for a missing part checksum in a COMPOSITE upload; InvalidRequest "expected checksum Type: null" for a part checksum in an upload created without an algorithm
+# source: observed on AWS 2026-11-30 run 2 (400 InvalidPart: a part checksum in a Complete of an upload created without an algorithm)
 [complete_part_checksum_claims]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false
 
-# unverified: a retried Complete answers InvalidPart for a wrong part checksum, InvalidRequest for a missing one or an object checksum in another algorithm, and 200 with the same checksum fields for identical claims
-[complete_retry_checks_checksums]
+# unverified: 200 for a missing part checksum and for an object checksum in another algorithm; no checksum in the answer to the identical retry
+# source: observed on AWS 2026-11-30 run 2 (200: a retried Complete with a wrong part checksum)
+[complete_retry_skips_checksum_claims]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"]
 verified = false
 

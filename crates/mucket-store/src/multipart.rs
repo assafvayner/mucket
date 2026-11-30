@@ -73,6 +73,7 @@ pub struct UploadListPage {
     pub uploads: Vec<Upload>,
     pub common_prefixes: Vec<String>,
     pub is_truncated: bool,
+    /// The last listed entry, truncated or not; `None` for an empty page.
     pub next_key_marker: Option<String>,
     pub next_upload_id_marker: Option<String>,
 }
@@ -140,14 +141,6 @@ fn fetch_uploads(
         out.push(upload_from_row(&id, &key, row)?);
     }
     Ok(out)
-}
-
-/// What a retried Complete answers from: the version the upload produced and its manifest's
-/// part checksum values (the upload's algorithm; `None` when it had none), in part order.
-#[derive(Clone, Debug)]
-pub struct RetriedCompletion {
-    pub version: ObjectVersion,
-    pub part_checksums: Vec<Option<String>>,
 }
 
 pub struct NewPart {
@@ -247,6 +240,27 @@ fn stored_parts(
         })?
         .collect::<Result<_, _>>()?;
     Ok(parts)
+}
+
+/// Checks the listed `(part number, ETag)` pairs in request order, as S3 does: a part that is not
+/// stored with that ETag is `InvalidPart`, one below `min_part_size` that is not the last listed is
+/// `EntityTooSmall`, whichever comes first.
+fn check_listed_parts(
+    listed: &[(u32, String)],
+    stored: &HashMap<u32, StoredPart>,
+    min_part_size: u64,
+) -> Result<(), StoreError> {
+    let last = listed.len().checked_sub(1).ok_or(StoreError::InvalidPart)?;
+    for (i, (number, etag)) in listed.iter().enumerate() {
+        let part = stored
+            .get(number)
+            .filter(|p| p.etag == *etag)
+            .ok_or(StoreError::InvalidPart)?;
+        if i < last && part.size < min_part_size {
+            return Err(StoreError::EntityTooSmall);
+        }
+    }
+    Ok(())
 }
 
 /// The upload `upload_id` if it belongs to `key` in the bucket, else `NoSuchUpload`.
@@ -582,6 +596,12 @@ impl Store {
                         None => {}
                     }
                 }
+                if !page.is_truncated
+                    && let Some((key, id)) = last
+                {
+                    page.next_key_marker = Some(key);
+                    page.next_upload_id_marker = id;
+                }
                 Ok(page)
             })
             .await?;
@@ -749,18 +769,7 @@ impl Store {
                 if listed.windows(2).any(|w| w[0].0 >= w[1].0) {
                     return Err(StoreError::InvalidPartOrder);
                 }
-                for (number, etag) in listed {
-                    if stored.get(number).is_none_or(|p| p.etag != *etag) {
-                        return Err(StoreError::InvalidPart);
-                    }
-                }
-                let (_, init) = listed.split_last().ok_or(StoreError::InvalidPart)?;
-                if init
-                    .iter()
-                    .any(|(n, _)| stored[n].size < completion.min_part_size)
-                {
-                    return Err(StoreError::EntityTooSmall);
-                }
+                check_listed_parts(listed, &stored, completion.min_part_size)?;
                 let key_bytes = key_owned.as_bytes();
                 check_condition(&tx, bucket_id, key_bytes, &completion.cond)?;
 
@@ -852,41 +861,30 @@ impl Store {
         Ok(version)
     }
 
-    /// The version a previous Complete of `upload_id` produced, for a retried Complete listing
-    /// `parts`: `None` if no version of the upload is left, `InvalidPart` if that version was
-    /// completed from other parts.
+    /// The version a previous Complete of `upload_id` produced from exactly the listed `parts`,
+    /// for a retried Complete; `None` if no version of the upload is left or it was completed
+    /// from other parts. Reads the committed version and its part manifest only.
     pub async fn retried_completion(
         &self,
         bucket: &Bucket,
         key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
-    ) -> Result<Option<RetriedCompletion>, StoreError> {
+    ) -> Result<Option<ObjectVersion>, StoreError> {
         let Some((version, completed)) = self.completed(bucket, key, upload_id).await? else {
             return Ok(None);
         };
-        if completed.len() != parts.len()
-            || completed
-                .iter()
-                .zip(parts)
-                .any(|((n, etag, _), (listed_n, listed_etag))| n != listed_n || etag != listed_etag)
-        {
-            return Err(StoreError::InvalidPart);
-        }
-        Ok(Some(RetriedCompletion {
-            version,
-            part_checksums: completed.into_iter().map(|(_, _, c)| c).collect(),
-        }))
+        Ok((completed == parts).then_some(version))
     }
 
     /// The version of `key` produced by `upload_id`, current or not, with its manifest's
-    /// `(part number, ETag, checksum value)` list.
+    /// `(part number, ETag)` list.
     async fn completed(
         &self,
         bucket: &Bucket,
         key: &str,
         upload_id: &str,
-    ) -> Result<Option<(ObjectVersion, Vec<(u32, String, Option<String>)>)>, StoreError> {
+    ) -> Result<Option<(ObjectVersion, Vec<(u32, String)>)>, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let key = key.to_owned();
@@ -910,10 +908,10 @@ impl Store {
                 };
                 let parts = tx
                     .prepare_cached(
-                        "SELECT part_number, etag, checksum_value FROM version_parts \
+                        "SELECT part_number, etag FROM version_parts \
                          WHERE seq = ?1 ORDER BY part_number",
                     )?
-                    .query_map([stored.seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .query_map([stored.seq], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Some((version, parts)))
             })

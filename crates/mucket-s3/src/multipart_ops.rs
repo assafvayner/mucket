@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use http::header::HOST;
 use mucket_iam::Caller;
 use mucket_store::{
-    Bucket, ChecksumKind, Completion, NULL_VERSION_ID, NewPart, PartInfo, RetriedCompletion,
-    StoreError, StoredChecksum, Upload, UploadListQuery, Written,
+    Bucket, ChecksumKind, Completion, NULL_VERSION_ID, NewPart, PartInfo, StoreError,
+    StoredChecksum, Upload, UploadListQuery, Written,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use s3s::crypto::{Checksum as _, Md5};
@@ -164,10 +164,23 @@ pub(crate) async fn upload_part(
         .await
         .map_err(to_s3_error)?;
     let upload_algo = upload_algorithm(&upload)?;
-    if let (Some(expected), Some((claimed, _))) = (upload_algo, &requested)
-        && expected != *claimed
-    {
-        return Err(checksum::type_mismatch(Some(expected), *claimed));
+    match (upload_algo, &requested) {
+        (Some(expected), Some((claimed, _))) if expected != *claimed => {
+            return Err(checksum::type_mismatch(Some(expected), *claimed));
+        }
+        (Some(expected), None)
+            if upload
+                .checksum
+                .as_ref()
+                .is_some_and(|(_, kind)| *kind == ChecksumKind::Composite) =>
+        {
+            return Err(s3_error!(
+                InvalidRequest,
+                "The upload was created using a {} checksum. The part request must include the checksum.",
+                expected.s3_name().to_ascii_lowercase()
+            ));
+        }
+        _ => {}
     }
     let Ingested {
         blob,
@@ -281,14 +294,14 @@ pub(crate) async fn list_parts(
         .await
         .map_err(to_s3_error)?;
     let algo = upload_algorithm(&upload)?;
-    let next_marker = parts.last().map(|p| p.part_number as i32);
+    let next_marker = parts.last().map_or(0, |p| p.part_number as i32);
     let owner = bucket_owner(s3);
     Ok(S3Response::new(ListPartsOutput {
         bucket: Some(input.bucket),
         key: Some(input.key),
         upload_id: Some(input.upload_id),
         part_number_marker: Some(marker),
-        next_part_number_marker: next_marker,
+        next_part_number_marker: Some(next_marker),
         max_parts: Some(max_parts),
         is_truncated: Some(truncated),
         checksum_algorithm: algo.map(|a| ChecksumAlgorithm::from_static(a.s3_name())),
@@ -365,14 +378,18 @@ pub(crate) async fn list_multipart_uploads(
         .await
         .map_err(to_s3_error)?;
     let text = |s: String| if encode { url_encode(&s) } else { s };
+    let (next_key_marker, next_upload_id_marker) = match page.next_key_marker {
+        Some(key) => (text(key), page.next_upload_id_marker),
+        None => (String::new(), Some(String::new())),
+    };
     Ok(S3Response::new(ListMultipartUploadsOutput {
         bucket: Some(input.bucket),
         prefix: Some(text(prefix)),
         delimiter: delimiter.map(text),
         key_marker: Some(text(key_marker.unwrap_or_default())),
         upload_id_marker: Some(upload_id_marker.unwrap_or_default()),
-        next_key_marker: page.next_key_marker.map(text),
-        next_upload_id_marker: page.next_upload_id_marker,
+        next_key_marker: Some(next_key_marker),
+        next_upload_id_marker,
         max_uploads: Some(max_uploads),
         is_truncated: Some(page.is_truncated),
         encoding_type: input.encoding_type,
@@ -461,11 +478,13 @@ fn location(host: Option<&str>, bucket: &str, key: &str) -> String {
     }
 }
 
-/// S3 answers a Complete that wrote the null version without `x-amz-version-id`.
+/// S3 answers a Complete that wrote the null version without `x-amz-version-id`, and a retried
+/// Complete without the object checksum.
 fn completed_output(
     bucket: &Bucket,
     Written { version, .. }: Written,
     location: String,
+    with_checksum: bool,
 ) -> S3Result<CompleteMultipartUploadOutput> {
     let mut output = CompleteMultipartUploadOutput {
         bucket: Some(bucket.name.clone()),
@@ -476,66 +495,35 @@ fn completed_output(
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
         ..Default::default()
     };
-    if let Some(stored) = version.meta.checksum {
+    if let Some(stored) = version.meta.checksum.filter(|_| with_checksum) {
         let algo = known_algo(&stored.algo)?;
         set_output_checksum!(output, algo, stored.value, stored.kind);
     }
     Ok(output)
 }
 
-/// The object a previous Complete of this upload produced from the same parts, for a retried
-/// Complete. The request's checksum claims are checked against that object and its part
-/// manifest exactly as a first Complete checks them.
+/// The answer to a retried Complete: the version a previous Complete of this upload produced
+/// from exactly the listed parts, as committed. As S3 does, its checksum claims are not checked
+/// and any other part list is `NoSuchUpload`, the upload being gone.
 async fn retried(
     s3: &MucketS3,
     bucket: &Bucket,
     key: &str,
     upload_id: &str,
     parts: &[(u32, String)],
-    claims: &CompleteClaims,
-) -> S3Result<Written> {
-    let RetriedCompletion {
-        version,
-        part_checksums,
-    } = s3
+    location: String,
+) -> S3Result<CompleteMultipartUploadOutput> {
+    let version = s3
         .store
         .retried_completion(bucket, key, upload_id, parts)
         .await
         .map_err(to_s3_error)?
         .ok_or_else(|| s3_error!(NoSuchUpload))?;
-    let object = version.meta.checksum.as_ref().ok_or_else(|| {
-        S3Error::internal_error(std::io::Error::other(format!(
-            "multipart object {key:?} has no stored checksum"
-        )))
-    })?;
-    let upload = upload_from_manifest(object, &part_checksums)?;
-    let manifest: Vec<(u32, Option<&str>)> = parts
-        .iter()
-        .zip(&part_checksums)
-        .map(|((n, _), value)| (*n, value.as_deref()))
-        .collect();
-    verify_claims(upload, &manifest, object, claims)?;
-    Ok(Written {
+    let written = Written {
         version,
         versioning: bucket.versioning,
-    })
-}
-
-/// The algorithm and type a completed upload was created with, recovered from its object
-/// checksum and part manifest: parts carry a checksum exactly when the upload had an algorithm.
-fn upload_from_manifest(
-    object: &StoredChecksum,
-    part_checksums: &[Option<String>],
-) -> S3Result<Option<(Algo, ChecksumKind)>> {
-    if part_checksums.iter().all(Option::is_none) {
-        return Ok(None);
-    }
-    if part_checksums.iter().any(Option::is_none) {
-        return Err(S3Error::internal_error(std::io::Error::other(
-            "part manifest mixes parts with and without checksums",
-        )));
-    }
-    Ok(Some((known_algo(&object.algo)?, object.kind)))
+    };
+    completed_output(bucket, written, location, false)
 }
 
 /// The checksum named among `fields`, if any; more than one is `InvalidRequest`.
@@ -620,7 +608,7 @@ impl CompleteClaims {
     fn check_kind(&self, kind: ChecksumKind) -> S3Result<()> {
         match self.kind {
             Some(claimed) if claimed != kind => Err(s3_error!(
-                BadDigest,
+                InvalidRequest,
                 "The upload was created using the {} checksum mode. The complete request must use the same checksum mode.",
                 kind.as_str()
             )),
@@ -686,9 +674,8 @@ fn object_checksum(
 
 /// Checks a Complete request's checksum claims against the upload's algorithm and type, the
 /// listed parts' stored checksums (`(part number, value)`, request order) and the object
-/// checksum. The first Complete and a retried one both decide through this function. For an
-/// upload created without an algorithm, object headers in algorithms other than CRC64NVME are
-/// accepted unchecked, as S3 does.
+/// checksum. For an upload created without an algorithm, a part checksum is `InvalidPart` and
+/// object headers in algorithms other than CRC64NVME are accepted unchecked, as S3 does.
 fn verify_claims(
     upload: Option<(Algo, ChecksumKind)>,
     parts: &[(u32, Option<&str>)],
@@ -697,8 +684,8 @@ fn verify_claims(
 ) -> S3Result<()> {
     match upload {
         None => {
-            if let Some((claimed, _)) = claims.parts.iter().flatten().next() {
-                return Err(checksum::type_mismatch(None, *claimed));
+            if claims.parts.iter().any(Option::is_some) {
+                return Err(s3_error!(InvalidPart));
             }
             claims.check_kind(ChecksumKind::FullObject)?;
         }
@@ -782,28 +769,12 @@ pub(crate) async fn complete_multipart_upload(
     {
         Ok((upload, parts, _)) => (upload, parts),
         Err(StoreError::NoSuchUpload) => {
-            let written = retried(s3, &bucket, key, id, &listed, &claims).await?;
-            let output = completed_output(&bucket, written, location)?;
+            let output = retried(s3, &bucket, key, id, &listed, location).await?;
             return Ok(S3Response::new(output));
         }
         Err(e) => return Err(to_s3_error(e)),
     };
-    let by_number: HashMap<u32, &PartInfo> = stored.iter().map(|p| (p.part_number, p)).collect();
-    let parts = listed
-        .iter()
-        .map(|(n, etag)| {
-            by_number
-                .get(n)
-                .copied()
-                .filter(|p| p.etag == *etag)
-                .ok_or_else(|| s3_error!(InvalidPart))
-        })
-        .collect::<S3Result<Vec<&PartInfo>>>()?;
-    if let Some((_, init)) = parts.split_last()
-        && init.iter().any(|p| p.size < MIN_PART_SIZE)
-    {
-        return Err(s3_error!(EntityTooSmall));
-    }
+    let parts = resolve_parts(&listed, &stored)?;
     let total: u64 = parts.iter().map(|p| p.size).sum();
     if total > MAX_OBJECT_SIZE {
         return Err(s3_error!(EntityTooLarge));
@@ -827,15 +798,38 @@ pub(crate) async fn complete_multipart_upload(
         cond,
         min_part_size: MIN_PART_SIZE,
     };
-    let written = match s3.store.complete_upload(&bucket, key, id, completion).await {
-        Ok(written) => written,
+    let output = match s3.store.complete_upload(&bucket, key, id, completion).await {
+        Ok(written) => completed_output(&bucket, written, location, true)?,
         Err(StoreError::NoSuchUpload) => {
-            retried(s3, &bucket, key, id, &retry_parts, &claims).await?
+            retried(s3, &bucket, key, id, &retry_parts, location).await?
         }
         Err(e) => return Err(to_s3_error(e)),
     };
-    let output = completed_output(&bucket, written, location)?;
     Ok(S3Response::new(output))
+}
+
+/// The stored parts the request lists, checked in request order as S3 does: a part that is not
+/// stored with that ETag is `InvalidPart`, a part under 5 MiB that is not the last listed
+/// `EntityTooSmall`, whichever comes first.
+fn resolve_parts<'a>(
+    listed: &[(u32, String)],
+    stored: &'a [PartInfo],
+) -> S3Result<Vec<&'a PartInfo>> {
+    let by_number: HashMap<u32, &PartInfo> = stored.iter().map(|p| (p.part_number, p)).collect();
+    let last = listed.len().saturating_sub(1);
+    let mut parts = Vec::with_capacity(listed.len());
+    for (i, (n, etag)) in listed.iter().enumerate() {
+        let part = by_number
+            .get(n)
+            .copied()
+            .filter(|p| p.etag == *etag)
+            .ok_or_else(|| s3_error!(InvalidPart))?;
+        if i < last && part.size < MIN_PART_SIZE {
+            return Err(s3_error!(EntityTooSmall));
+        }
+        parts.push(part);
+    }
+    Ok(parts)
 }
 
 #[cfg(test)]
@@ -953,30 +947,13 @@ mod tests {
         result.map_err(|e| e.code().as_str().to_owned())
     }
 
-    /// Decides `claims` on the first-Complete path and on the retry path (upload and manifest
-    /// recovered from the stored values), asserts both agree, and returns the object checksum
-    /// value or the error code.
+    /// The object checksum value a first Complete decides for `claims`, or the error code.
     fn decide(
         upload: Option<(Algo, ChecksumKind)>,
         parts: &[&PartInfo],
         claims: &CompleteClaims,
     ) -> Result<String, String> {
-        let first = outcome(completed_checksum(upload, parts, claims).map(|c| c.value));
-        let object = object_checksum(upload, parts).unwrap();
-        let part_checksums: Vec<Option<String>> =
-            parts.iter().map(|p| p.checksum.clone()).collect();
-        let recovered = upload_from_manifest(&object, &part_checksums).unwrap();
-        assert_eq!(recovered, upload);
-        let manifest: Vec<(u32, Option<&str>)> = parts
-            .iter()
-            .zip(&part_checksums)
-            .map(|(p, c)| (p.part_number, c.as_deref()))
-            .collect();
-        let retry = outcome(
-            verify_claims(recovered, &manifest, &object, claims).map(|()| object.value.clone()),
-        );
-        assert_eq!(first, retry, "first Complete and retry disagree");
-        first
+        outcome(completed_checksum(upload, parts, claims).map(|c| c.value))
     }
 
     fn code(result: Result<String, String>) -> String {
@@ -1067,7 +1044,7 @@ mod tests {
             });
             assert_eq!(
                 code(decide(Some((algo, kind)), &refs, &mode)),
-                "BadDigest",
+                "InvalidRequest",
                 "{what}"
             );
         }
@@ -1105,16 +1082,16 @@ mod tests {
         assert_eq!(code(decide(None, &refs, &wrong)), "BadDigest");
 
         let part = claims(vec![Some((Algo::Crc32, "AAAAAA==")), None]);
-        assert_eq!(code(decide(None, &refs, &part)), "InvalidRequest");
+        assert_eq!(code(decide(None, &refs, &part)), "InvalidPart");
         let mut composite = claims(vec![None, None]);
         composite.kind = Some(ChecksumKind::Composite);
-        assert_eq!(code(decide(None, &refs, &composite)), "BadDigest");
+        assert_eq!(code(decide(None, &refs, &composite)), "InvalidRequest");
         composite.kind = Some(ChecksumKind::FullObject);
         assert!(decide(None, &refs, &composite).is_ok());
     }
 
     #[test]
-    fn foreign_object_header_is_a_type_mismatch_on_both_paths() {
+    fn foreign_object_header_is_a_type_mismatch() {
         let stored = parts(Some(Algo::Crc32));
         let refs: Vec<&PartInfo> = stored.iter().collect();
         let values: Vec<&str> = stored

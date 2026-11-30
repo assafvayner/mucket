@@ -443,6 +443,7 @@ async fn delete_bucket_with_upload_in_progress() {
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200 with NextPartNumberMarker 0 on an empty max-parts=0 page)
 #[tokio::test]
 async fn list_parts_max_parts_zero() {
     let t = case("list_parts_max_parts_zero").await;
@@ -465,7 +466,7 @@ async fn list_parts_max_parts_zero() {
     assert!(listed.parts().is_empty());
     assert_eq!(listed.max_parts(), Some(0));
     assert_eq!(listed.is_truncated(), Some(false));
-    assert_eq!(listed.next_part_number_marker(), None);
+    assert_eq!(listed.next_part_number_marker(), Some("0"));
 }
 
 #[tokio::test]
@@ -800,6 +801,8 @@ async fn create_metadata_applies_to_object() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
+// source: observed on AWS 2026-11-30 run 2 (400 EntityTooSmall: a 1 MiB part 1 listed before a never-uploaded part 7)
+// unverified: the order rule beyond this row (a missing part before a small one); the empty-body row
 #[tokio::test]
 async fn complete_validation() {
     let t = case("complete_validation").await;
@@ -827,9 +830,9 @@ async fn complete_validation() {
         ),
         ("wrong etag", vec![(1, wrong.as_str())], "InvalidPart"),
         (
-            "never uploaded",
+            "small part before a never-uploaded one",
             vec![(1, e1.as_str()), (7, e2.as_str())],
-            "InvalidPart",
+            "EntityTooSmall",
         ),
     ] {
         let r = complete_raw(&t, &bucket, "k", &id, complete_xml(&parts)).await;
@@ -919,10 +922,11 @@ async fn complete_is_idempotent_for_retries() {
     );
 }
 
-// unverified: AWS behaviour for a retry listing other parts than the completed ones is unknown
+// source: observed on AWS 2026-11-30 run 2 (404 NoSuchUpload: a retry listing a subset of the completed parts)
+// unverified: the retry listing the same parts after it
 #[tokio::test]
-async fn complete_retry_with_other_parts_is_invalid_part() {
-    let t = case("complete_retry_with_other_parts_is_invalid_part").await;
+async fn complete_retry_with_other_parts_is_no_such_upload() {
+    let t = case("complete_retry_with_other_parts_is_no_such_upload").await;
     let bucket = t.fresh_bucket().await;
     let parts = [filled(5 * MIB, b'a'), b"b".to_vec()];
     let id = create(&t, &bucket, "k").await;
@@ -943,7 +947,7 @@ async fn complete_retry_with_other_parts_is_invalid_part() {
     assert_eq!(done.unwrap().e_tag(), Some(expected.as_str()));
     assert_eq!(
         failure(&subset),
-        (Some(400), Some("InvalidPart".to_owned()))
+        (Some(404), Some("NoSuchUpload".to_owned()))
     );
     assert_eq!(same.unwrap().e_tag(), Some(expected.as_str()));
 }
@@ -1297,6 +1301,8 @@ fn common_prefixes(listed: &Listed) -> Vec<&str> {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
+// source: observed on AWS 2026-11-30 run 2 (200 with NextKeyMarker b, the last listed key, on an untruncated page)
+// unverified: NextUploadIdMarker is the last listed upload's id
 #[tokio::test]
 async fn list_uploads_order_and_shape() {
     let t = case("list_uploads_order_and_shape").await;
@@ -1315,7 +1321,7 @@ async fn list_uploads_order_and_shape() {
         [
             ("a".to_owned(), a1),
             ("a".to_owned(), a2),
-            ("b".to_owned(), b)
+            ("b".to_owned(), b.clone())
         ]
     );
     for upload in listed.uploads() {
@@ -1327,8 +1333,8 @@ async fn list_uploads_order_and_shape() {
     assert_eq!(listed.bucket(), Some(bucket.as_str()));
     assert_eq!(listed.max_uploads(), Some(1000));
     assert_eq!(listed.is_truncated(), Some(false));
-    assert_eq!(listed.next_key_marker(), None);
-    assert_eq!(listed.next_upload_id_marker(), None);
+    assert_eq!(listed.next_key_marker(), Some("b"));
+    assert_eq!(listed.next_upload_id_marker(), Some(b.as_str()));
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
@@ -1375,7 +1381,8 @@ async fn list_uploads_pagination() {
     assert_eq!(capped.max_uploads(), Some(1000));
 }
 
-// unverified: S3 behavior for max-uploads=0 is assumed to match ListObjects max-keys=0 (empty page, not truncated)
+// source: observed on AWS 2026-11-30 run 2 (200 with an empty NextKeyMarker on an empty max-uploads=0 page)
+// unverified: NextUploadIdMarker is empty too
 #[tokio::test]
 async fn list_uploads_max_uploads_zero() {
     let t = case("list_uploads_max_uploads_zero").await;
@@ -1388,7 +1395,8 @@ async fn list_uploads_max_uploads_zero() {
     assert!(listed.uploads().is_empty());
     assert_eq!(listed.max_uploads(), Some(0));
     assert_eq!(listed.is_truncated(), Some(false));
-    assert_eq!(listed.next_key_marker(), None);
+    assert_eq!(listed.next_key_marker(), Some(""));
+    assert_eq!(listed.next_upload_id_marker(), Some(""));
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html

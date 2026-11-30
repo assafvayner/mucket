@@ -579,7 +579,62 @@ async fn completed_upload_survives_sigkill() {
     assert_eq!(code(&gone), Some("NoSuchUpload"), "{gone:?}");
     assert_eq!(
         complete_crc32(&client, &id, &listed).await.unwrap(),
-        (etag, checksum)
+        (etag, None)
+    );
+}
+
+/// A Complete retried after a SIGKILL answers from the committed version and its part manifest
+/// alone: the identical list succeeds without its checksum claims being checked and without a
+/// checksum in the answer, any other list is `NoSuchUpload`, also one naming the freed part.
+#[tokio::test]
+async fn retried_complete_after_sigkill_answers_from_durable_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = Settings::new(tmp.path().join("data"));
+    let (p1, p2, p3) = (pattern(5 * MIB, 1), pattern(MIB, 2), pattern(MIB, 3));
+
+    let mut first = settings.start(tmp.path(), "first");
+    first.wait_healthy().await;
+    let client = settings.client(&first);
+    let id = create_upload_with(&client, Some(ChecksumAlgorithm::Crc32)).await;
+    let (e1, c1) = upload_part_crc32(&client, &id, 1, &p1).await;
+    let (e2, c2) = upload_part_crc32(&client, &id, 2, &p2).await;
+    let (e3, c3) = upload_part_crc32(&client, &id, 3, &p3).await;
+    let listed = [(1, e1.as_str(), c1.as_str()), (2, &e2, &c2)];
+    let (etag, checksum) = complete_crc32(&client, &id, &listed).await.unwrap();
+    assert_eq!(checksum, Some(composite_crc32(&[&p1, &p2])));
+    drop(client);
+
+    let second = restart(&settings, first, Signal::SIGKILL, tmp.path(), "second").await;
+    let client = settings.client(&second);
+    let blobs = blob_files(&settings.data_dir);
+    assert_eq!(blobs.len(), 2, "part 3's blob is freed: {blobs:?}");
+
+    assert_eq!(
+        complete_crc32(&client, &id, &listed).await,
+        Ok((etag.clone(), None))
+    );
+    let wrong = [(1, e1.as_str(), "AAAAAA=="), (2, &e2, "AAAAAA==")];
+    assert_eq!(
+        complete_crc32(&client, &id, &wrong).await,
+        Ok((etag.clone(), None))
+    );
+    let no_such_upload = "NoSuchUpload".to_owned();
+    let with_freed = [listed[0], listed[1], (3, &e3, &c3)];
+    for other in [&listed[..1], &with_freed] {
+        assert_eq!(
+            complete_crc32(&client, &id, other).await,
+            Err(no_such_upload.clone())
+        );
+    }
+    assert_eq!(
+        complete(&client, &id, &[(1, &e1), (3, &e3)]).await,
+        Err(no_such_upload)
+    );
+
+    assert_eq!(blob_files(&settings.data_dir), blobs);
+    assert_eq!(
+        get(&client).await,
+        (6 * MIB as i64, etag, md5_hex(&[&p1, &p2]))
     );
 }
 

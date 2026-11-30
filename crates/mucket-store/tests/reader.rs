@@ -362,12 +362,7 @@ async fn retried_completion_finds_the_upload() {
     let listed = completion(&[&parts[0]]).parts;
     let found = |key: &'static str| {
         let (s, b, id, listed) = (&s, &b, &id, &listed);
-        async move {
-            s.retried_completion(b, key, id, listed)
-                .await
-                .unwrap()
-                .map(|r| r.version)
-        }
+        async move { s.retried_completion(b, key, id, listed).await.unwrap() }
     };
     assert!(found("k").await.is_none());
     let v = s
@@ -672,8 +667,7 @@ async fn retried_completion_must_list_the_completed_parts() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(same.version.etag, done.etag);
-    assert_eq!(same.part_checksums, [None, None]);
+    assert_eq!(same.etag, done.etag);
     let mut wrong_etag = listed.clone();
     wrong_etag[1].1 = "0".repeat(32);
     for (what, parts) in [
@@ -685,10 +679,10 @@ async fn retried_completion_must_list_the_completed_parts() {
         ),
     ] {
         assert!(
-            matches!(
-                s.retried_completion(&b, "k", &id, &parts).await,
-                Err(StoreError::InvalidPart)
-            ),
+            s.retried_completion(&b, "k", &id, &parts)
+                .await
+                .unwrap()
+                .is_none(),
             "{what}"
         );
     }

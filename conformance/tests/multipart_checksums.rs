@@ -190,6 +190,8 @@ fn part_checksums(parts: &[Part], algo: &ChecksumAlgorithm) -> Vec<Option<String
     parts.iter().map(|p| checksum_of!(p, algo)).collect()
 }
 
+// source: observed on AWS 2026-11-30 run 2 (200 without x-amz-checksum-crc32 / x-amz-checksum-sha256 on the retried Complete)
+// unverified: the retried Complete has no x-amz-checksum-type either; the rows after it
 async fn composite_round_trip(name: &str, algo: ChecksumAlgorithm) {
     let t = case(name).await;
     let bucket = t.fresh_bucket().await;
@@ -257,8 +259,8 @@ async fn composite_round_trip(name: &str, algo: ChecksumAlgorithm) {
     assert!(expected.ends_with("-2"), "{expected}");
     assert_eq!(checksum_of!(done, &algo), Some(expected.clone()));
     assert_eq!(done.checksum_type(), Some(&ChecksumType::Composite));
-    assert_eq!(checksum_of!(retried, &algo), Some(expected.clone()));
-    assert_eq!(retried.checksum_type(), Some(&ChecksumType::Composite));
+    assert_eq!(checksum_of!(retried, &algo), None);
+    assert_eq!(retried.checksum_type(), None);
     assert_eq!(retried.e_tag(), done.e_tag());
     assert_eq!(checksum_of!(head, &algo), Some(expected.clone()));
     assert_eq!(head.checksum_type(), Some(&ChecksumType::Composite));
@@ -387,6 +389,8 @@ async fn invalid_algorithm_and_type_combinations() {
     assert!(uploads.uploads().is_empty());
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400: a part without a checksum in a SHA256 COMPOSITE upload)
+// unverified: the InvalidRequest code of that 400; no part is stored
 #[tokio::test]
 async fn part_checksum_algorithm_mismatch() {
     let t = case("part_checksum_algorithm_mismatch").await;
@@ -403,7 +407,6 @@ async fn part_checksum_algorithm_mismatch() {
         .body("x")
         .send()
         .await;
-    // unverified: a part without a checksum in an upload with an algorithm gets one computed
     let unclaimed = t.raw().request(Method::PUT, &path).body("x").send().await;
     let listed = t
         .client
@@ -418,18 +421,13 @@ async fn part_checksum_algorithm_mismatch() {
 
     assert_eq!(mismatch.status, StatusCode::BAD_REQUEST);
     assert_eq!(mismatch.error_code().as_deref(), Some("InvalidRequest"));
-    assert_eq!(unclaimed.status, StatusCode::OK);
-    let sha = digest_of(&ChecksumAlgorithm::Sha256, b"x");
-    assert_eq!(
-        unclaimed.header("x-amz-checksum-sha256"),
-        Some(sha.as_str())
-    );
-    assert_eq!(
-        part_checksums(listed.parts(), &ChecksumAlgorithm::Sha256),
-        [Some(sha)]
-    );
+    assert_eq!(unclaimed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(unclaimed.error_code().as_deref(), Some("InvalidRequest"));
+    assert!(listed.parts().is_empty());
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: Complete with x-amz-checksum-type FULL_OBJECT for a COMPOSITE upload)
+// unverified: the rows after it
 #[tokio::test]
 async fn complete_checks_checksums() {
     let t = case("complete_checks_checksums").await;
@@ -489,7 +487,7 @@ async fn complete_checks_checksums() {
         .await;
     t.destroy_bucket(&bucket).await;
 
-    assert_eq!(failure(&wrong_type), bad("BadDigest"), "checksum type");
+    assert_eq!(failure(&wrong_type), bad("InvalidRequest"), "checksum type");
     assert_eq!(failure(&wrong_full), bad("BadDigest"), "full-object header");
     assert_eq!(
         failure(&wrong_composite),
@@ -502,8 +500,7 @@ async fn complete_checks_checksums() {
     assert_eq!(right.checksum_type(), Some(&ChecksumType::Composite));
 }
 
-// unverified: InvalidPart for a wrong part checksum, InvalidRequest for a missing one in a
-// COMPOSITE upload and for a part checksum in an upload created without an algorithm
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidPart for a wrong part checksum; 400 InvalidRequest for a missing one in a COMPOSITE upload; 400 InvalidPart for a part checksum in an upload created without an algorithm)
 #[tokio::test]
 async fn complete_part_checksum_claims() {
     let t = case("complete_part_checksum_claims").await;
@@ -559,15 +556,17 @@ async fn complete_part_checksum_claims() {
     );
     assert_eq!(
         failure(&plain_with_part_checksum),
-        bad("InvalidRequest"),
+        bad("InvalidPart"),
         "part checksum without upload algorithm"
     );
 }
 
-// unverified: a retried Complete is held to the same checksum claims as the first one
+// source: observed on AWS 2026-11-30 run 2 (200 for a retried Complete with a wrong part checksum)
+// unverified: 200 for a missing part checksum and for an object checksum in another algorithm;
+// no checksum in the answer to the identical retry
 #[tokio::test]
-async fn complete_retry_checks_checksums() {
-    let t = case("complete_retry_checks_checksums").await;
+async fn complete_retry_skips_checksum_claims() {
+    let t = case("complete_retry_skips_checksum_claims").await;
     let bucket = t.fresh_bucket().await;
     let crc32 = ChecksumAlgorithm::Crc32;
     let id = create_id(&t, &bucket, Some(crc32.clone()), None).await;
@@ -593,26 +592,18 @@ async fn complete_retry_checks_checksums() {
     let same = complete(&t, &bucket, &id, right()).send().await;
     t.destroy_bucket(&bucket).await;
 
-    assert_eq!(
-        failure(&wrong_part),
-        bad("InvalidPart"),
-        "wrong part checksum"
-    );
-    assert_eq!(
-        failure(&missing_part),
-        bad("InvalidRequest"),
-        "composite part without checksum"
-    );
-    assert_eq!(
-        failure(&foreign_header),
-        bad("InvalidRequest"),
-        "object checksum in another algorithm"
-    );
+    for (what, retry) in [
+        ("wrong part checksum", &wrong_part),
+        ("composite part without checksum", &missing_part),
+        ("object checksum in another algorithm", &foreign_header),
+    ] {
+        assert_eq!(failure(retry), (Some(200), None), "{what}");
+    }
     let same = same.unwrap();
     let expected = composite_of(&crc32, &[&value]);
     assert_eq!(first.checksum_crc32(), Some(expected.as_str()));
-    assert_eq!(same.checksum_crc32(), first.checksum_crc32());
-    assert_eq!(same.checksum_type(), first.checksum_type());
+    assert_eq!(same.checksum_crc32(), None);
+    assert_eq!(same.checksum_type(), None);
     assert_eq!(same.e_tag(), first.e_tag());
 }
 

@@ -498,6 +498,18 @@ async fn complete_validation_leaves_upload_intact() {
             4,
             "EntityTooSmall",
         ),
+        (
+            "small part before an unknown one",
+            vec![(2, e2), (7, e3)],
+            4,
+            "EntityTooSmall",
+        ),
+        (
+            "unknown part before a small one",
+            vec![(1, wrong.as_str()), (2, e2), (3, e3)],
+            4,
+            "InvalidPart",
+        ),
     ] {
         let err = s
             .complete_upload(&b, "k", id, completion(&listed, min))
@@ -592,7 +604,7 @@ async fn completed_object_survives_reopen() {
         s.retried_completion(&b, "k", &id, &listed)
             .await
             .unwrap()
-            .map(|r| r.version.etag),
+            .map(|v| v.etag),
         Some("combined-etag".to_owned())
     );
     assert_eq!(s.gc().await.unwrap().blobs_removed, 0);
@@ -655,8 +667,7 @@ async fn reopen_between_every_step_preserves_state() {
         .retried_completion(&b, "k", &id, &[(1, p1.etag.clone()), (2, p2b.etag.clone())])
         .await
         .unwrap()
-        .unwrap()
-        .version;
+        .unwrap();
     assert_eq!(completed.etag, done.etag);
     assert!(matches!(
         s.list_parts(&b, "k", &id, 0, 1000).await,
@@ -718,7 +729,8 @@ async fn list_uploads_orders_and_pages() {
     assert_eq!(listed, [&ids[1], &ids[2], &ids[0], &ids[3], &ids[4]]);
     assert!(all.uploads.iter().all(|u| u.initiator == initiator()));
     assert!(!all.is_truncated);
-    assert!(all.next_key_marker.is_none() && all.next_upload_id_marker.is_none());
+    assert_eq!(all.next_key_marker.as_deref(), Some("x/2"));
+    assert_eq!(all.next_upload_id_marker.as_ref(), Some(&ids[4]));
 
     let mut seen = Vec::new();
     let (mut key_marker, mut id_marker) = (None, None);
@@ -946,11 +958,7 @@ async fn part_checksums_survive_reopen_into_manifest() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(retried.version.meta.checksum, Some(object));
-    assert_eq!(
-        retried.part_checksums,
-        [Some("AAAAAQ==".to_owned()), Some("AAAAAg==".to_owned())]
-    );
+    assert_eq!(retried.meta.checksum, Some(object));
     let conn = rusqlite::Connection::open(d.path().join("meta.sqlite")).unwrap();
     let manifest: Vec<(u32, Option<String>)> = conn
         .prepare("SELECT part_number, checksum_value FROM version_parts ORDER BY part_number")
@@ -1185,7 +1193,7 @@ async fn retried_completion_finds_noncurrent_version() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(r.version.version_id, v.version_id);
+    assert_eq!(r.version_id, v.version_id);
 
     let plain = s.create_bucket("plain").await.unwrap();
     let (id, _, listed) = complete_two(&s, &plain, "k", [b"a", b"b"]).await;
