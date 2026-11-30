@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::header::{
-    CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ORIGIN, TRANSFER_ENCODING,
+    CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, ORIGIN, TRANSFER_ENCODING,
 };
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body::Body as _;
@@ -54,6 +54,7 @@ use crate::website_listener::WebsiteHttpService;
 use crate::write_stall::{WRITE_STALL_TIMEOUT, WriteStallIo};
 
 const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
+const EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
 const HEALTH_PATH: &str = "/-/health";
 const REQUEST_ID_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -611,6 +612,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         );
         let peer = peer_info(self.peer, req.headers(), self.trust_forwarded_proto);
         req.extensions_mut().insert(peer);
+        fold_repeated(req.headers_mut(), EXPECTED_BUCKET_OWNER);
         let is_preflight = req.method() == Method::OPTIONS;
         let query = (!is_preflight && !is_post_form(req.method(), req.headers()))
             .then(|| query_service(req.headers()))
@@ -957,6 +959,24 @@ async fn read_limited(
     Ok(buf.into())
 }
 
+/// A header given more than once becomes one comma-separated value: s3s refuses a repeated header
+/// its operations parse, while SigV4 canonicalizes both forms alike. A value that cannot be joined
+/// is left repeated.
+fn fold_repeated(headers: &mut HeaderMap, name: &'static str) {
+    let values: Vec<&str> = headers
+        .get_all(name)
+        .iter()
+        .map(|v| v.to_str().map(str::trim))
+        .collect::<Result<_, _>>()
+        .unwrap_or_default();
+    if values.len() < 2 {
+        return;
+    }
+    if let Ok(joined) = HeaderValue::try_from(values.join(",")) {
+        headers.insert(HeaderName::from_static(name), joined);
+    }
+}
+
 /// HTTP/1.1 framing without a body: no `Transfer-Encoding` and no or a zero `Content-Length`.
 fn declares_no_body(headers: &HeaderMap) -> bool {
     !headers.contains_key(TRANSFER_ENCODING)
@@ -1066,6 +1086,25 @@ pub(crate) fn header_value(value: String) -> HeaderValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_header_values_are_folded() {
+        let fold = |values: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(EXPECTED_BUCKET_OWNER, HeaderValue::from_static(value));
+            }
+            fold_repeated(&mut headers, EXPECTED_BUCKET_OWNER);
+            headers
+                .get_all(EXPECTED_BUCKET_OWNER)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(fold(&[]).is_empty());
+        assert_eq!(fold(&["1"]), ["1"]);
+        assert_eq!(fold(&["1", " 2 ", ""]), ["1,2,"]);
+    }
 
     #[test]
     fn startup_errors_print_their_cause_once() {

@@ -1710,15 +1710,18 @@ verified = true
 ops = ["GetBucketLocation", "PutObject", "GetObject", "HeadObject", "ListObjectsV2", "DeleteObject", "PutObjectTagging", "GetBucketVersioning", "CreateMultipartUpload", "AbortMultipartUpload", "DeleteObjects", "ListObjectVersions", "GetBucketPolicy"]
 verified = true
 
-# unverified: an empty value is 400 InvalidBucketOwnerAWSAccountID like abc, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
+# unverified: of a repeated header the first value decides, so one led by another account is 403; a missing bucket answers NoSuchBucket before the owner check
 # source: observed on AWS 2026-11-30 run 2 (400 InvalidBucketOwnerAWSAccountID: value abc)
+# source: observed on AWS 2026-11-30 run 3 (400 InvalidBucketOwnerAWSAccountID: empty value)
+# source: observed on AWS 2026-11-30 run 3 (200: the account id, then another account)
 [expected_bucket_owner_edge_values]
 ops = ["GetBucketLocation"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
-# unverified: ListBuckets ignores the header; CreateBucket with an empty value is 400 InvalidBucketOwnerAWSAccountID; an anonymous CreateBucket is 403 AccessDenied whichever account the header names
+# unverified: CreateBucket with an empty value is 400 InvalidBucketOwnerAWSAccountID; an anonymous CreateBucket is 403 AccessDenied whichever account the header names
 # source: observed on AWS 2026-11-30 run 2 (404 NoSuchBucket: CreateBucket with another account as expected owner)
+# source: observed on AWS 2026-11-30 run 3 (404 NoSuchBucket: ListBuckets with another account as expected owner)
 [expected_bucket_owner_on_create_bucket_and_list_buckets]
 ops = ["CreateBucket", "ListBuckets"]
 verified = false

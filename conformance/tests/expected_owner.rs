@@ -315,8 +315,10 @@ async fn expected_bucket_owner_mismatch_is_403() {
     assert_eq!(keys, ["mp"], "uploads after the mismatched requests");
 }
 
-// unverified: an empty value is 400 InvalidBucketOwnerAWSAccountID like abc, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
+// unverified: of a repeated header the first value decides, so one led by another account is 403; a missing bucket answers NoSuchBucket before the owner check
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidBucketOwnerAWSAccountID: value abc)
+// source: observed on AWS 2026-11-30 run 3 (400 InvalidBucketOwnerAWSAccountID: empty value)
+// source: observed on AWS 2026-11-30 run 3 (200: the account id, then another account)
 #[tokio::test]
 async fn expected_bucket_owner_edge_values() {
     let t = case("expected_bucket_owner_edge_values").await;
@@ -372,16 +374,23 @@ async fn expected_bucket_owner_edge_values() {
         empty.error_code().as_deref(),
         Some("InvalidBucketOwnerAWSAccountID")
     );
-    for (values, resp) in &repeated {
-        assert_denied(resp, values);
-    }
+    let (first_matches, first_wrong) = (&repeated[0], &repeated[1]);
+    assert_eq!(
+        first_matches.1.status,
+        StatusCode::OK,
+        "{}: {:?}",
+        first_matches.0,
+        first_matches.1.body
+    );
+    assert_denied(&first_wrong.1, &first_wrong.0);
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
     assert_eq!(missing.error_code().as_deref(), Some("NoSuchBucket"));
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
-// unverified: ListBuckets ignores the header; CreateBucket with an empty value is 400 InvalidBucketOwnerAWSAccountID; an anonymous CreateBucket is 403 AccessDenied whichever account the header names
+// unverified: CreateBucket with an empty value is 400 InvalidBucketOwnerAWSAccountID; an anonymous CreateBucket is 403 AccessDenied whichever account the header names
 // source: observed on AWS 2026-11-30 run 2 (404 NoSuchBucket: CreateBucket with another account as expected owner)
+// source: observed on AWS 2026-11-30 run 3 (404 NoSuchBucket: ListBuckets with another account as expected owner)
 #[tokio::test]
 async fn expected_bucket_owner_on_create_bucket_and_list_buckets() {
     let t = case("expected_bucket_owner_on_create_bucket_and_list_buckets").await;
@@ -444,7 +453,13 @@ async fn expected_bucket_owner_on_create_bucket_and_list_buckets() {
         create.error_field("Message").as_deref(),
         Some("The specified bucket does not exist")
     );
-    assert_eq!(list.status, StatusCode::OK, "{:?}", list.body);
+    assert_eq!(list.status, StatusCode::NOT_FOUND, "{:?}", list.body);
+    assert_eq!(list.error_code().as_deref(), Some("NoSuchBucket"));
+    assert_eq!(
+        list.error_field("Message").as_deref(),
+        Some("The specified bucket does not exist")
+    );
+    assert_eq!(list.error_field("BucketName"), None);
     assert_eq!(empty.status, StatusCode::BAD_REQUEST, "{:?}", empty.body);
     assert_eq!(
         empty.error_code().as_deref(),

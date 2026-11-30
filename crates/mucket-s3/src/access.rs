@@ -208,7 +208,8 @@ impl Access {
         let extra = condition_extras(op, uri, headers, repeats)?;
         // Signed callers get query and expected-owner errors before authorization, as S3 orders
         // them; anonymous callers get them only after, so no answer is an oracle on a bucket's
-        // owner or contents. CreateBucket has no owner to compare until it is authorized.
+        // owner or contents. CreateBucket and ListBuckets have no bucket owner to compare: theirs
+        // is checked once they are authorized and a mismatch answers NoSuchBucket.
         if !anonymous {
             self.validate_query(rule, uri)?;
         }
@@ -291,7 +292,7 @@ impl Access {
         let owners = headers.get_all(EXPECTED_BUCKET_OWNER);
         if bucket.is_some() && anonymous {
             check_expected_owner(owners, self.identities.account_id())?;
-        } else if op == "CreateBucket" {
+        } else if matches!(op, "CreateBucket" | "ListBuckets") {
             check_expected_owner(owners, self.identities.account_id()).map_err(|e| {
                 if *e.code() == S3ErrorCode::AccessDenied {
                     s3_error!(NoSuchBucket, "The specified bucket does not exist")
@@ -626,23 +627,25 @@ pub(crate) fn authz<T>(req: &S3Request<T>) -> S3Result<&Authz> {
     })
 }
 
-/// Every value of an expected-owner header must be this account; S3 answers a value that is not an
+/// The first value of an expected-owner header must be this account, as S3 reads a repeated one
+/// (the server folds repeated values into one, comma-separated); S3 answers a value that is not an
 /// account id as invalid and a mismatch as a denial.
 pub(crate) fn check_expected_owner(
     values: GetAll<'_, HeaderValue>,
     account_id: &str,
 ) -> S3Result<()> {
-    for value in values {
-        let value = value.to_str().unwrap_or_default();
-        if !(value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit())) {
-            return Err(s3_error!(
-                InvalidBucketOwnerAWSAccountID,
-                "The value of the expected bucket owner parameter must be an AWS Account ID... [{value}]"
-            ));
-        }
-        check_owner(value, account_id)?;
+    let Some(value) = values.iter().next() else {
+        return Ok(());
+    };
+    let value = value.to_str().unwrap_or_default();
+    let value = value.split_once(',').map_or(value, |(first, _)| first);
+    if !(value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(s3_error!(
+            InvalidBucketOwnerAWSAccountID,
+            "The value of the expected bucket owner parameter must be an AWS Account ID... [{value}]"
+        ));
     }
-    Ok(())
+    check_owner(value, account_id)
 }
 
 pub(crate) fn check_owner(value: &str, account_id: &str) -> S3Result<()> {
@@ -1142,9 +1145,26 @@ mod tests {
         run("CreateBucket", path("fresh", None), "/fresh", ACCOUNT)
             .await
             .unwrap();
-        run("ListBuckets", S3Path::root(), "/", "999999999999")
+        assert_eq!(
+            code(run("ListBuckets", S3Path::root(), "/", "999999999999").await),
+            Some(S3ErrorCode::NoSuchBucket)
+        );
+        run("ListBuckets", S3Path::root(), "/", ACCOUNT)
             .await
             .unwrap();
+        for value in ["999999999999", "abc"] {
+            assert!(denied(
+                f.run(
+                    "ListBuckets",
+                    &S3Path::root(),
+                    None,
+                    "/",
+                    &owner(value),
+                    &mut peer([10, 0, 0, 9], false),
+                )
+                .await
+            ));
+        }
     }
 
     #[tokio::test]
@@ -2781,7 +2801,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expected_owner_needs_every_value_to_match() {
+    async fn expected_owner_first_value_decides() {
         let f = fixture().await;
         let r = Some(root());
         let object = path("b", Some("k"));
@@ -2793,21 +2813,27 @@ mod tests {
             }
         };
         get(&[(EXPECTED_BUCKET_OWNER, ACCOUNT)]).await.unwrap();
-        get(&[
-            (EXPECTED_BUCKET_OWNER, ACCOUNT),
-            (EXPECTED_BUCKET_OWNER, ACCOUNT),
-        ])
-        .await
-        .unwrap();
         for values in [
             &[
                 (EXPECTED_BUCKET_OWNER, ACCOUNT),
-                (EXPECTED_BUCKET_OWNER, "999999999999"),
+                (EXPECTED_BUCKET_OWNER, ACCOUNT),
             ][..],
+            &[
+                (EXPECTED_BUCKET_OWNER, ACCOUNT),
+                (EXPECTED_BUCKET_OWNER, "999999999999"),
+            ],
+        ] {
+            get(values).await.unwrap();
+        }
+        get(&[(EXPECTED_BUCKET_OWNER, "123456789012,999999999999")])
+            .await
+            .unwrap();
+        for values in [
             &[
                 (EXPECTED_BUCKET_OWNER, "999999999999"),
                 (EXPECTED_BUCKET_OWNER, ACCOUNT),
-            ],
+            ][..],
+            &[(EXPECTED_BUCKET_OWNER, "999999999999,123456789012")],
         ] {
             assert!(denied(get(values).await), "{values:?}");
         }
