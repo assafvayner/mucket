@@ -28,8 +28,8 @@ use mucket_s3::addressing::{RequestTarget, request_target};
 use mucket_s3::cors::{grant_for, preflight, preflight_response, probe};
 use mucket_s3::http_error::error_response;
 use mucket_s3::{
-    ANONYMOUS_BODY_TIMEOUT, Access, BodyDeadline, BodyDigestSlot, BodyHasher, MucketS3,
-    PostService, S3Settings, StatusOverride, WebsiteService,
+    ANONYMOUS_BODY_BUDGET, ANONYMOUS_BODY_TIMEOUT, Access, BodyDeadline, BodyDigestSlot,
+    BodyHasher, MucketS3, PostService, S3Settings, StatusOverride, WebsiteService,
 };
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
@@ -48,7 +48,7 @@ use tracing::Instrument as _;
 use crate::body_digest::DigestBody;
 use crate::budget::{connection_budget, container_memory_limit};
 use crate::config::{Config, MaxConnections};
-use crate::idle_body::{BODY_IDLE_TIMEOUT, IdleFlag, IdleTimeoutBody};
+use crate::idle_body::{BODY_IDLE_TIMEOUT, IdleTimeoutBody};
 use crate::request_id::{rewrap_query_error, stamp_error_body};
 use crate::website_listener::WebsiteHttpService;
 use crate::write_stall::{WRITE_STALL_TIMEOUT, WriteStallIo};
@@ -129,6 +129,8 @@ pub struct Server {
     memory_limit: Option<u64>,
     socket_buffers: SocketBuffers,
     website_socket_buffers: SocketBuffers,
+    anonymous_budget: Arc<Semaphore>,
+    anonymous_budget_size: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,9 +180,10 @@ impl Server {
             account_id: config.account_id,
             default_public_access_block: config.default_public_access_block,
         };
+        let anonymous_budget = Arc::new(Semaphore::new(ANONYMOUS_BODY_BUDGET));
         let post = Arc::new(PostService::new(
             MucketS3::new(store.clone(), settings.clone()),
-            Access::new(identities.clone(), store.clone()),
+            Access::new(identities.clone(), store.clone(), anonymous_budget.clone()),
             identities.clone(),
         ));
         let mut builder = S3ServiceBuilder::new(MucketS3::new(store.clone(), settings));
@@ -188,7 +191,11 @@ impl Server {
             region,
         )))));
         builder.set_auth(Auth(identities.clone()));
-        builder.set_access(Access::new(identities.clone(), store.clone()));
+        builder.set_access(Access::new(
+            identities.clone(),
+            store.clone(),
+            anonymous_budget.clone(),
+        ));
         builder.set_route(QueryRoute::new(identities.clone()));
         let host = match &config.domain {
             Some(domain) => {
@@ -256,6 +263,8 @@ impl Server {
             memory_limit,
             socket_buffers,
             website_socket_buffers,
+            anonymous_budget,
+            anonymous_budget_size: ANONYMOUS_BODY_BUDGET,
         })
     }
 
@@ -291,6 +300,8 @@ impl Server {
             memory_limit,
             socket_buffers,
             website_socket_buffers,
+            anonymous_budget: _,
+            anonymous_budget_size: _,
         } = self;
         let mut http = ConnBuilder::new();
         http.timer(TokioTimer::new())
@@ -435,6 +446,20 @@ impl Server {
     #[doc(hidden)]
     pub fn set_anonymous_body_timeout(&mut self, timeout: Duration) {
         self.service.anonymous_body_timeout = timeout;
+    }
+
+    /// Overrides how many anonymous DeleteObjects body bytes may be held at once; call before
+    /// serving.
+    #[doc(hidden)]
+    pub fn set_anonymous_body_budget(&mut self, bytes: usize) {
+        if bytes < self.anonymous_budget_size {
+            self.anonymous_budget
+                .forget_permits(self.anonymous_budget_size - bytes);
+        } else {
+            self.anonymous_budget
+                .add_permits(bytes - self.anonymous_budget_size);
+        }
+        self.anonymous_budget_size = bytes;
     }
 
     /// Overrides how long a response write may make no progress before its connection is closed.
@@ -595,15 +620,11 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         }
         let query_body_timeout = self.query_body_timeout;
         let body_idle_timeout = self.body_idle_timeout;
-        let idle = IdleFlag::default();
-        let deadline = BodyDeadline::new(self.anonymous_body_timeout);
-        req.extensions_mut().insert(deadline.clone());
+        let idle = BodyDeadline::new(self.anonymous_body_timeout);
+        req.extensions_mut().insert(idle.clone());
         let watched = {
             let idle = idle.clone();
-            move |body: Incoming| {
-                IdleTimeoutBody::new(body, body_idle_timeout, idle.clone())
-                    .with_deadline(deadline.clone())
-            }
+            move |body: Incoming| IdleTimeoutBody::new(body, body_idle_timeout, idle.clone())
         };
         let s3 = self.s3.clone();
         let post = self.post.clone();

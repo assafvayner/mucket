@@ -4,8 +4,6 @@
 use std::error::Error as StdError;
 use std::future::Future as _;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -15,20 +13,6 @@ use mucket_s3::BodyDeadline;
 use tokio::time::{Instant, Sleep};
 
 pub(crate) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Set once an `IdleTimeoutBody` gave up waiting for its client.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct IdleFlag(Arc<AtomicBool>);
-
-impl IdleFlag {
-    pub(crate) fn timed_out(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-
-    fn set(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 #[error("request body idle for {0:?}")]
@@ -49,35 +33,29 @@ pub(crate) struct IdleTimeoutBody<B> {
     timeout: Duration,
     sleep: Option<Pin<Box<Sleep>>>,
     armed: bool,
-    flag: IdleFlag,
     done: bool,
-    deadline: Option<BodyDeadline>,
+    state: BodyDeadline,
     deadline_sleep: Option<Pin<Box<Sleep>>>,
 }
 
 impl<B> IdleTimeoutBody<B> {
-    pub(crate) fn new(inner: B, timeout: Duration, flag: IdleFlag) -> Self {
+    /// Also fails once `state`'s deadline, when armed, has passed, however steadily the body
+    /// arrives; either failure marks `state` timed out.
+    pub(crate) fn new(inner: B, timeout: Duration, state: BodyDeadline) -> Self {
         Self {
             inner,
             timeout,
             sleep: None,
             armed: false,
-            flag,
             done: false,
-            deadline: None,
+            state,
             deadline_sleep: None,
         }
     }
 
-    /// Also fails once `deadline`, when armed, has passed, however steadily the body arrives.
-    pub(crate) fn with_deadline(mut self, deadline: BodyDeadline) -> Self {
-        self.deadline = Some(deadline);
-        self
-    }
-
     /// Whether the armed deadline has passed; registers a wake-up for it otherwise.
     fn late(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(at) = self.deadline.as_ref().and_then(BodyDeadline::deadline) else {
+        let Some(at) = self.state.deadline() else {
             return false;
         };
         let sleep = self
@@ -88,7 +66,7 @@ impl<B> IdleTimeoutBody<B> {
 
     fn fail(&mut self, error: BoxError) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         self.done = true;
-        self.flag.set();
+        self.state.set_timed_out();
         Poll::Ready(Some(Err(error)))
     }
 
@@ -230,7 +208,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn frames_pass_through_unchanged() {
         let inner = Scripted::new(&[(0, b"a"), (0, b"bc"), (0, b"def")], true);
-        let flag = IdleFlag::default();
+        let flag = BodyDeadline::new(Duration::from_secs(10));
         let mut body = IdleTimeoutBody::new(inner, Duration::from_secs(1), flag.clone());
         assert_eq!(body.size_hint().exact(), Some(6));
         assert!(!body.is_end_stream());
@@ -246,7 +224,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn pending_longer_than_the_timeout_errors_once_and_sets_the_flag() {
         let inner = Scripted::new(&[(0, b"x")], false);
-        let flag = IdleFlag::default();
+        let flag = BodyDeadline::new(Duration::from_secs(10));
         let mut body = IdleTimeoutBody::new(inner, Duration::from_secs(1), flag.clone());
         assert_eq!(next(&mut body).await.unwrap().unwrap(), &b"x"[..]);
         let started = Instant::now();
@@ -261,7 +239,7 @@ mod tests {
     async fn a_frame_before_the_deadline_rearms_the_clock() {
         let frames: Vec<(u64, &'static [u8])> = (1..=10).map(|i| (i * 900, &b"f"[..])).collect();
         let inner = Scripted::new(&frames, true);
-        let flag = IdleFlag::default();
+        let flag = BodyDeadline::new(Duration::from_secs(10));
         let mut body = IdleTimeoutBody::new(inner, Duration::from_secs(1), flag.clone());
         let mut delivered = 0;
         while let Some(frame) = next(&mut body).await {
@@ -275,7 +253,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn busy_consumer_is_not_a_timeout() {
         let inner = Scripted::new(&[(0, b"a"), (0, b"b"), (0, b"c"), (0, b"d")], true);
-        let flag = IdleFlag::default();
+        let flag = BodyDeadline::new(Duration::from_secs(10));
         let mut body = IdleTimeoutBody::new(inner, Duration::from_secs(1), flag.clone());
         let mut delivered = 0;
         while let Some(frame) = next(&mut body).await {
@@ -290,7 +268,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_first_frame_is_under_the_clock_too() {
         let inner = Scripted::new(&[], false);
-        let flag = IdleFlag::default();
+        let flag = BodyDeadline::new(Duration::from_secs(10));
         let mut body = IdleTimeoutBody::new(inner, Duration::from_secs(1), flag.clone());
         let started = Instant::now();
         assert!(next(&mut body).await.unwrap().is_err());
@@ -302,13 +280,12 @@ mod tests {
     async fn an_armed_deadline_cuts_a_moving_body() {
         let frames: Vec<(u64, &'static [u8])> = (1..=10).map(|i| (i * 300, &b"f"[..])).collect();
         let deadline = BodyDeadline::new(Duration::from_secs(1));
-        let flag = IdleFlag::default();
+        let flag = deadline.clone();
         let mut body = IdleTimeoutBody::new(
             Scripted::new(&frames, true),
             Duration::from_secs(5),
-            flag.clone(),
-        )
-        .with_deadline(deadline.clone());
+            deadline.clone(),
+        );
         assert_eq!(next(&mut body).await.unwrap().unwrap(), &b"f"[..]);
         deadline.arm_for_tests();
         let started = Instant::now();
@@ -329,13 +306,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unarmed_deadline_changes_nothing() {
         let frames: Vec<(u64, &'static [u8])> = (1..=10).map(|i| (i * 900, &b"f"[..])).collect();
-        let flag = IdleFlag::default();
+        let flag = BodyDeadline::new(Duration::from_millis(1));
         let mut body = IdleTimeoutBody::new(
             Scripted::new(&frames, true),
             Duration::from_secs(1),
             flag.clone(),
-        )
-        .with_deadline(BodyDeadline::new(Duration::from_millis(1)));
+        );
         let mut delivered = 0;
         while let Some(frame) = next(&mut body).await {
             frame.unwrap();

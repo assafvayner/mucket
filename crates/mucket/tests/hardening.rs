@@ -1283,8 +1283,12 @@ async fn stalled_reader_is_closed_and_frees_its_slot() {
 
 /// The head of an unsigned DeleteObjects of `BUCKET` declaring `length` body bytes.
 fn anonymous_delete_objects_head(addr: SocketAddr, length: usize) -> Vec<u8> {
+    anonymous_delete_objects_head_with_md5(addr, length, "1B2M2Y8AsgTpgAmY7PhCfg==")
+}
+
+fn anonymous_delete_objects_head_with_md5(addr: SocketAddr, length: usize, md5: &str) -> Vec<u8> {
     format!(
-        "POST /{BUCKET}?delete HTTP/1.1\r\nHost: {addr}\r\nContent-MD5: 1B2M2Y8AsgTpgAmY7PhCfg==\r\nContent-Length: {length}\r\n\r\n"
+        "POST /{BUCKET}?delete HTTP/1.1\r\nHost: {addr}\r\nContent-MD5: {md5}\r\nContent-Length: {length}\r\n\r\n"
     )
     .into_bytes()
 }
@@ -1344,5 +1348,112 @@ async fn oversized_anonymous_delete_objects_body_is_refused_unread() {
     assert!(
         body.contains("<Code>MaxMessageLengthExceeded</Code>"),
         "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn anonymous_delete_objects_bodies_share_one_budget() {
+    const BODY_MD5: &str = "5DKh5iefM5MSKvRILIuFwQ==";
+    let body = b"<Delete><Object><Key>k</Key></Object></Delete>";
+    let (addr, _data_dir, client) = start_with_bucket(|s| {
+        s.set_anonymous_body_budget(2 * body.len());
+        s.set_anonymous_body_timeout(Duration::from_millis(1500));
+    })
+    .await;
+    client
+        .put_object()
+        .bucket(BUCKET)
+        .key("k")
+        .body(b"x".to_vec().into())
+        .send()
+        .await
+        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(&anonymous_delete_objects_head_with_md5(
+                addr,
+                body.len(),
+                BODY_MD5,
+            ))
+            .await
+            .unwrap();
+        stream.write_all(&body[..1]).await.unwrap();
+        held.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut excess = TcpStream::connect(addr).await.unwrap();
+    excess
+        .write_all(&anonymous_delete_objects_head_with_md5(
+            addr,
+            body.len(),
+            BODY_MD5,
+        ))
+        .await
+        .unwrap();
+    let refused = common::read_response(&mut excess, Duration::from_secs(1)).await;
+    assert_eq!(refused.status_line, "HTTP/1.1 503 Service Unavailable");
+    let refused = String::from_utf8_lossy(&refused.body);
+    assert!(refused.contains("<Code>SlowDown</Code>"), "{refused}");
+
+    let mut stalled = held.pop().unwrap();
+    let mut completed = held.pop().unwrap();
+    completed.write_all(&body[1..]).await.unwrap();
+    let done = common::read_response(&mut completed, Duration::from_secs(3)).await;
+    assert_eq!(done.status_line, "HTTP/1.1 200 OK", "{:?}", done.body);
+    let timed_out = common::read_response(&mut stalled, Duration::from_secs(3)).await;
+    assert_request_timeout(&timed_out);
+    drop(stalled);
+
+    let mut after = TcpStream::connect(addr).await.unwrap();
+    after
+        .write_all(&anonymous_delete_objects_head_with_md5(
+            addr,
+            body.len(),
+            BODY_MD5,
+        ))
+        .await
+        .unwrap();
+    after.write_all(body).await.unwrap();
+    let accepted = common::read_response(&mut after, Duration::from_secs(3)).await;
+    assert_eq!(
+        accepted.status_line, "HTTP/1.1 200 OK",
+        "{:?}",
+        accepted.body
+    );
+
+    for _ in 0..2 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(&anonymous_delete_objects_head_with_md5(
+                addr,
+                body.len(),
+                BODY_MD5,
+            ))
+            .await
+            .unwrap();
+        stream.write_all(&body[..1]).await.unwrap();
+        held.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    held.clear();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut reconnected = TcpStream::connect(addr).await.unwrap();
+    reconnected
+        .write_all(&anonymous_delete_objects_head_with_md5(
+            addr,
+            body.len(),
+            BODY_MD5,
+        ))
+        .await
+        .unwrap();
+    reconnected.write_all(body).await.unwrap();
+    let accepted = common::read_response(&mut reconnected, Duration::from_secs(3)).await;
+    assert_eq!(
+        accepted.status_line, "HTTP/1.1 200 OK",
+        "{:?}",
+        accepted.body
     );
 }

@@ -1,6 +1,6 @@
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use http::header::GetAll;
@@ -14,6 +14,7 @@ use s3s::access::{S3Access, S3AccessContext};
 use s3s::auth::Credentials;
 use s3s::path::S3Path;
 use s3s::{S3Error, S3ErrorCode, S3Request, S3Result, s3_error};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::acl::acl_not_supported;
 use crate::actions::{
@@ -38,25 +39,34 @@ const DELETE_OBJECTS_CAP: u64 = 8 * 1024 * 1024;
 pub const ANONYMOUS_DELETE_OBJECTS_CAP: u64 = 2 * 1024 * 1024;
 /// How long an anonymous DeleteObjects may take to deliver its whole body.
 pub const ANONYMOUS_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The bytes of anonymous DeleteObjects bodies all requests together may hold before their entries
+/// are decided: the per-request cap alone lets every connection buffer 2 MiB without credentials.
+pub const ANONYMOUS_BODY_BUDGET: usize = 16 * 1024 * 1024;
 
-/// A whole-body deadline the server attaches to every request body; `Access::decide` arms it for a
-/// body it lets be read before the request's entries are decided (anonymous DeleteObjects).
+/// The per-request body state the server attaches to every request body: a whole-body deadline
+/// `Access::decide` arms for a body it lets be read before the request's entries are decided
+/// (anonymous DeleteObjects), and whether the body timed out.
 #[derive(Clone, Debug)]
-pub struct BodyDeadline {
+pub struct BodyDeadline(Arc<BodyState>);
+
+#[derive(Debug)]
+struct BodyState {
     timeout: Duration,
-    at: Arc<OnceLock<tokio::time::Instant>>,
+    at: OnceLock<tokio::time::Instant>,
+    timed_out: AtomicBool,
 }
 
 impl BodyDeadline {
     pub fn new(timeout: Duration) -> Self {
-        Self {
+        Self(Arc::new(BodyState {
             timeout,
-            at: Arc::new(OnceLock::new()),
-        }
+            at: OnceLock::new(),
+            timed_out: AtomicBool::new(false),
+        }))
     }
 
     fn arm(&self) {
-        let _ = self.at.set(tokio::time::Instant::now() + self.timeout);
+        let _ = self.0.at.set(tokio::time::Instant::now() + self.0.timeout);
     }
 
     #[doc(hidden)]
@@ -66,13 +76,29 @@ impl BodyDeadline {
 
     /// When the body must have arrived, once armed.
     pub fn deadline(&self) -> Option<tokio::time::Instant> {
-        self.at.get().copied()
+        self.0.at.get().copied()
     }
+
+    /// Whether the body gave up waiting for its client.
+    pub fn timed_out(&self) -> bool {
+        self.0.timed_out.load(Ordering::Acquire)
+    }
+
+    pub fn set_timed_out(&self) {
+        self.0.timed_out.store(true, Ordering::Release);
+    }
+}
+
+/// Part of `ANONYMOUS_BODY_BUDGET`, held in the request's extensions until the request is dropped.
+#[derive(Clone, Debug)]
+struct BudgetHold {
+    _permit: Arc<OwnedSemaphorePermit>,
 }
 
 pub struct Access {
     identities: Arc<Identities>,
     store: Store,
+    anonymous_budget: Arc<Semaphore>,
 }
 
 /// The request's authorization facts, left in the extensions for the decisions a handler makes
@@ -97,8 +123,17 @@ struct ParsedPolicy {
 }
 
 impl Access {
-    pub fn new(identities: Arc<Identities>, store: Store) -> Self {
-        Self { identities, store }
+    /// `anonymous_budget` holds `ANONYMOUS_BODY_BUDGET` permits, one per byte.
+    pub fn new(
+        identities: Arc<Identities>,
+        store: Store,
+        anonymous_budget: Arc<Semaphore>,
+    ) -> Self {
+        Self {
+            identities,
+            store,
+            anonymous_budget,
+        }
     }
 
     pub(crate) async fn decide(
@@ -210,11 +245,7 @@ impl Access {
                 Err(_) => return Err(s3_error!(AccessDenied)),
             },
         };
-        if rule.deferred {
-            if anonymous && restrict_public {
-                return Err(s3_error!(AccessDenied));
-            }
-        } else {
+        if !rule.deferred {
             let context = authz.context(extra);
             for &action in &actions {
                 let access = PolicyAccess {
@@ -257,9 +288,17 @@ impl Access {
         }
         require_declared_length(op, headers)?;
         if anonymous && rule.deferred {
-            if declared_length(headers).is_some_and(|len| len > ANONYMOUS_DELETE_OBJECTS_CAP) {
+            let length = declared_length(headers).unwrap_or(0);
+            if length > ANONYMOUS_DELETE_OBJECTS_CAP {
                 return Err(too_big());
             }
+            let permit = u32::try_from(length)
+                .ok()
+                .and_then(|n| self.anonymous_budget.clone().try_acquire_many_owned(n).ok())
+                .ok_or_else(|| s3_error!(SlowDown, "Please reduce your request rate."))?;
+            extensions.insert(BudgetHold {
+                _permit: Arc::new(permit),
+            });
             if let Some(deadline) = extensions.get::<BodyDeadline>() {
                 deadline.arm();
             }
@@ -736,7 +775,11 @@ mod tests {
         ));
         Fixture {
             _dir: dir,
-            access: Access::new(identities, store.clone()),
+            access: Access::new(
+                identities,
+                store.clone(),
+                Arc::new(Semaphore::new(ANONYMOUS_BODY_BUDGET)),
+            ),
             store,
             alice: creds(&id, &secret),
         }
@@ -1667,10 +1710,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            delete(None).await.unwrap_err().code(),
-            &S3ErrorCode::AccessDenied
-        );
+        assert_eq!(delete(None).await.unwrap(), Caller::Anonymous);
     }
 
     #[tokio::test]
@@ -2520,6 +2560,50 @@ mod tests {
         .await
         .unwrap();
         assert!(ext.get::<BodyDeadline>().unwrap().deadline().is_none());
+    }
+
+    #[tokio::test]
+    async fn anonymous_delete_objects_bodies_share_one_budget() {
+        let f = fixture().await;
+        f.access
+            .anonymous_budget
+            .forget_permits(ANONYMOUS_BODY_BUDGET - 3 * 1024 * 1024);
+        let bucket = path("b", None);
+        let delete = |credentials: Option<Credentials>| {
+            let (f, bucket) = (&f, &bucket);
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_LENGTH,
+                    HeaderValue::from_static("2097152"),
+                );
+                let mut ext = peer([10, 0, 0, 9], false);
+                ext.insert(BodyDeadline::new(Duration::from_secs(10)));
+                let result = f
+                    .run(
+                        "DeleteObjects",
+                        bucket,
+                        credentials.as_ref(),
+                        "/b?delete",
+                        &headers,
+                        &mut ext,
+                    )
+                    .await;
+                let deadline = ext.get::<BodyDeadline>().unwrap().deadline();
+                (result, deadline, ext)
+            }
+        };
+        let (result, deadline, held) = delete(None).await;
+        result.unwrap();
+        assert!(deadline.is_some());
+        let (result, deadline, _) = delete(None).await;
+        assert_eq!(code(result), Some(S3ErrorCode::SlowDown));
+        assert!(deadline.is_none());
+        let (result, _, _) = delete(Some(root())).await;
+        result.unwrap();
+        drop(held);
+        let (result, _, _) = delete(None).await;
+        result.unwrap();
     }
 
     #[tokio::test]

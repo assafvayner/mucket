@@ -71,7 +71,10 @@ use s3s::dto::{
 };
 use s3s::{S3Request, S3Response, S3Result};
 
-pub use access::{ANONYMOUS_BODY_TIMEOUT, ANONYMOUS_DELETE_OBJECTS_CAP, Access, BodyDeadline};
+pub use access::{
+    ANONYMOUS_BODY_BUDGET, ANONYMOUS_BODY_TIMEOUT, ANONYMOUS_DELETE_OBJECTS_CAP, Access,
+    BodyDeadline,
+};
 pub use checksum::{BodyDigest, BodyDigestSlot, BodyHasher, digest_body};
 pub use error::to_s3_error;
 pub use op_table::{OP_TABLE, Support, support};
