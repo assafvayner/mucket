@@ -1639,7 +1639,8 @@ fn delete_result(body: &[u8]) -> (Vec<String>, Vec<(String, String)>) {
     (deleted, errors)
 }
 
-// unverified: anonymous DeleteObjects without any public grant for s3:DeleteObject* is refused as a whole before the body is read (403); under a grant each entry is decided on its own
+// unverified: under a public grant each entry is decided on its own
+// source: observed on AWS 2026-11-30 run 2 (200 AccessDenied: anonymous DeleteObjects without a bucket policy)
 #[tokio::test]
 async fn anonymous_delete_objects() {
     let t = case("anonymous_delete_objects").await;
@@ -1673,10 +1674,17 @@ async fn anonymous_delete_objects() {
     );
     t.destroy_bucket(&bucket).await;
 
+    assert_eq!(no_policy.status, StatusCode::OK, "{:?}", no_policy.body);
+    assert_eq!(
+        delete_result(&no_policy.body),
+        (
+            vec![],
+            vec![("drop/x".to_owned(), "AccessDenied".to_owned())]
+        )
+    );
     assert!(
-        denied(&no_policy),
-        "{} {:?}",
-        no_policy.status,
+        String::from_utf8_lossy(&no_policy.body).contains("<Message>Access Denied</Message>"),
+        "{:?}",
         no_policy.body
     );
     assert_eq!(
@@ -2473,8 +2481,10 @@ async fn multipart_initiator() {
     }
 }
 
-// unverified: an anonymous caller's upload (allowed by a bucket policy naming "*") reports the
-// bucket owner's canonical id as its Initiator ID
+const ANONYMOUS_UPLOAD: &str =
+    "Anonymous users cannot initiate multipart uploads.  Please authenticate.";
+
+// source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: anonymous CreateMultipartUpload under a bucket policy naming "*")
 #[tokio::test]
 async fn multipart_initiator_anonymous() {
     let t = case("multipart_initiator_anonymous").await;
@@ -2487,42 +2497,33 @@ async fn multipart_initiator_anonymous() {
                 .request(Method::POST, &format!("/{bucket}/mp?uploads"))
                 .unsigned()
         },
-        is(StatusCode::OK),
+        |r| r.error_field("Message").as_deref() == Some(ANONYMOUS_UPLOAD),
     )
     .await;
-    let upload = String::from_utf8_lossy(&created.body)
-        .split("<UploadId>")
-        .nth(1)
-        .and_then(|rest| rest.split("</UploadId>").next())
-        .map(str::to_owned);
-    let parts = match &upload {
-        Some(id) => Some(
-            t.client
-                .list_parts()
-                .bucket(&bucket)
-                .key("mp")
-                .upload_id(id)
-                .send()
-                .await
-                .unwrap(),
-        ),
-        None => None,
-    };
-    if let Some(id) = &upload {
+    let uploads = t
+        .client
+        .list_multipart_uploads()
+        .bucket(&bucket)
+        .send()
+        .await
+        .expect("ListMultipartUploads");
+    for upload in uploads.uploads() {
         t.client
             .abort_multipart_upload()
             .bucket(&bucket)
-            .key("mp")
-            .upload_id(id)
+            .key(upload.key().unwrap_or_default())
+            .upload_id(upload.upload_id().unwrap_or_default())
             .send()
             .await
             .unwrap();
     }
     t.destroy_bucket(&bucket).await;
 
-    assert_eq!(created.status, StatusCode::OK, "{:?}", created.body);
-    let parts = parts.expect("upload id in the answer");
-    let owner = parts.owner().and_then(|o| o.id());
-    assert!(owner.is_some());
-    assert_eq!(parts.initiator().and_then(|i| i.id()), owner);
+    assert_eq!(created.status, StatusCode::FORBIDDEN, "{:?}", created.body);
+    assert_eq!(created.error_code().as_deref(), Some("AccessDenied"));
+    assert_eq!(
+        created.error_field("Message").as_deref(),
+        Some(ANONYMOUS_UPLOAD)
+    );
+    assert!(uploads.uploads().is_empty(), "{uploads:?}");
 }

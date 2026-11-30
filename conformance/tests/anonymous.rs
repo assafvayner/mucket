@@ -602,7 +602,8 @@ async fn missing_reads(
     ]
 }
 
-// unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to HEAD of a part, GetObjectAttributes, the three object-tagging operations and a missing version; s3:ListBucket is decided without s3:prefix, so a caller whose ListBucket grant is conditioned on a prefix gets 403 for a missing key under that prefix
+// unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to HEAD of a part, the three object-tagging operations and a missing version; s3:ListBucket is decided without s3:prefix, so a caller whose ListBucket grant is conditioned on a prefix gets 403 for a missing key under that prefix
+// source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: anonymous GetObjectAttributes, "Request has no authentication!")
 #[tokio::test]
 async fn missing_key_hidden_on_every_read() {
     let t = case("missing_key_hidden_on_every_read").await;
@@ -640,6 +641,15 @@ async fn missing_key_hidden_on_every_read() {
         assert_denied(resp, name);
     }
     for (name, resp) in &shown {
+        if *name == "GetObjectAttributes" {
+            assert_status(resp, StatusCode::FORBIDDEN, name);
+            assert_eq!(
+                resp.error_field("Message").as_deref(),
+                Some("Request has no authentication!"),
+                "{name}"
+            );
+            continue;
+        }
         assert_status(resp, StatusCode::NOT_FOUND, name);
         if !resp.body.is_empty() {
             let expected = if name.ends_with("versionId") {
@@ -652,7 +662,8 @@ async fn missing_key_hidden_on_every_read() {
     }
 }
 
-// unverified: AWS's order of validation vs authorization is not documented
+// unverified: AWS's order of validation vs authorization is not documented: an invalid max-keys or a repeated prefix is answered 400 before the anonymous denial
+// source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: anonymous GetObject with versionId=abc)
 #[tokio::test]
 async fn invalid_query_precedes_authorization() {
     let t = case("invalid_query_precedes_authorization").await;
@@ -679,7 +690,7 @@ async fn invalid_query_precedes_authorization() {
     t.destroy_bucket(&bucket).await;
 
     let expected = [
-        (StatusCode::BAD_REQUEST, "InvalidArgument"),
+        (StatusCode::FORBIDDEN, "AccessDenied"),
         (StatusCode::BAD_REQUEST, "InvalidArgument"),
         (StatusCode::BAD_REQUEST, "InvalidRequest"),
         (StatusCode::FORBIDDEN, "AccessDenied"),
@@ -808,7 +819,8 @@ async fn unsigned_transfer_chunked_put(t: &Target, path: &str) -> String {
     String::from_utf8_lossy(&response).into_owned()
 }
 
-// unverified: an unsigned PutObject or UploadPart without Content-Length is answered 411 MissingContentLength, as a signed one is
+// unverified: an unsigned UploadPart without Content-Length is answered 411 MissingContentLength, as a signed one is
+// source: observed on AWS 2026-11-30 run 2 (501 NotImplemented: unsigned PutObject framed with Transfer-Encoding: chunked)
 #[tokio::test]
 async fn anonymous_upload_without_length() {
     let t = case("anonymous_upload_without_length").await;
@@ -860,13 +872,19 @@ async fn anonymous_upload_without_length() {
         .unwrap();
     t.destroy_bucket(&bucket).await;
 
-    for (name, response) in [("PutObject", &put), ("UploadPart", &part)] {
-        assert!(response.starts_with("HTTP/1.1 411"), "{name}: {response}");
-        assert!(
-            response.contains("<Code>MissingContentLength</Code>"),
-            "{name}: {response}"
-        );
-    }
+    assert!(put.starts_with("HTTP/1.1 501"), "PutObject: {put}");
+    assert!(
+        put.contains("<Code>NotImplemented</Code>")
+            && put.contains(
+                "<Message>A header you provided implies functionality that is not implemented</Message>"
+            ),
+        "PutObject: {put}"
+    );
+    assert!(part.starts_with("HTTP/1.1 411"), "UploadPart: {part}");
+    assert!(
+        part.contains("<Code>MissingContentLength</Code>"),
+        "UploadPart: {part}"
+    );
     assert!(stored.is_err(), "the refused PutObject stored an object");
     assert!(
         parts.parts().is_empty(),

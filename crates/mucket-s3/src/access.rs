@@ -5,9 +5,8 @@ use std::time::SystemTime;
 use http::header::GetAll;
 use http::{Extensions, HeaderMap, HeaderValue, Uri};
 use mucket_iam::{
-    Access as PolicyAccess, Caller, ConditionKey, Context, Decision, Effect, Identities, Outcome,
-    PeerInfo, Policy, PolicyType, PrincipalRef, Principals, ROOT_EXEMPT_ACTIONS, Selector,
-    authorize_outcome, is_public, wildcard_match_ignore_ascii_case,
+    Access as PolicyAccess, Caller, ConditionKey, Context, Decision, Identities, Outcome, PeerInfo,
+    Policy, PolicyType, ROOT_EXEMPT_ACTIONS, authorize_outcome, is_public,
 };
 use mucket_store::{Bucket, Store};
 use s3s::access::{S3Access, S3AccessContext};
@@ -33,7 +32,6 @@ const ALL_BUCKETS: &str = "arn:aws:s3:::*";
 /// 1,000 entries of a 1,024-byte key, every byte up to 5 bytes once XML-escaped, plus version ids
 /// and markup; DeleteObjects' real maximum is undocumented.
 const DELETE_OBJECTS_CAP: u64 = 8 * 1024 * 1024;
-const DEFERRED_ACTIONS: [&str; 2] = ["s3:DeleteObject", "s3:DeleteObjectVersion"];
 
 pub struct Access {
     identities: Arc<Identities>,
@@ -118,7 +116,10 @@ impl Access {
             }
         };
         let extra = condition_extras(op, uri, headers)?;
-        self.validate_query(rule, uri)?;
+        let anonymous = caller == Caller::Anonymous;
+        if !anonymous {
+            self.validate_query(rule, uri)?;
+        }
         let bucket = match (rule.needs_bucket, bucket_name) {
             (false, _) => None,
             (true, Some(name)) => Some(self.store.get_bucket(name).await.map_err(to_s3_error)?),
@@ -170,9 +171,7 @@ impl Access {
             },
         };
         if rule.deferred {
-            if *authz.caller == Caller::Anonymous
-                && (restrict_public || !policy.as_deref().is_some_and(may_allow_anyone_to_delete))
-            {
+            if anonymous && restrict_public {
                 return Err(s3_error!(AccessDenied));
             }
         } else {
@@ -191,15 +190,28 @@ impl Access {
                 }
             }
         }
-        if *authz.caller == Caller::Anonymous && root_exempt(rule, &actions) {
+        if anonymous {
+            self.validate_query(rule, uri)?;
+            refuse_anonymous(op)?;
+        }
+        if anonymous && root_exempt(rule, &actions) {
             return Err(s3_error!(
                 MethodNotAllowed,
                 "The specified method is not allowed against this resource."
             ));
         }
         require_declared_length(op, headers)?;
-        if *authz.caller == Caller::Anonymous {
+        if anonymous {
             check_unsigned_streaming(headers)?;
+            if op == "PutObject"
+                && headers.get(http::header::CONTENT_LENGTH).is_none()
+                && headers.contains_key(http::header::TRANSFER_ENCODING)
+            {
+                return Err(s3_error!(
+                    NotImplemented,
+                    "A header you provided implies functionality that is not implemented"
+                ));
+            }
             if matches!(op, "PutObject" | "UploadPart") && declared_length(headers).is_none() {
                 return Err(s3_error!(MissingContentLength));
             }
@@ -572,21 +584,16 @@ fn root_exempt(rule: &ActionRule, actions: &[&str]) -> bool {
         })
 }
 
-/// Whether some `Allow` statement naming `*` could grant a DeleteObjects entry; conditions and
-/// resources are left to the per-entry decision.
-fn may_allow_anyone_to_delete(policy: &Policy) -> bool {
-    policy.statements.iter().any(|statement| {
-        statement.effect == Effect::Allow
-            && matches!(&statement.principals, Some(Principals::Is(list)) if list.contains(&PrincipalRef::Anyone))
-            && DEFERRED_ACTIONS.iter().any(|action| match &statement.actions {
-                Selector::Is(patterns) => patterns
-                    .iter()
-                    .any(|p| wildcard_match_ignore_ascii_case(p, action)),
-                Selector::IsNot(patterns) => !patterns
-                    .iter()
-                    .any(|p| wildcard_match_ignore_ascii_case(p, action)),
-            })
-    })
+/// Operations S3 refuses to every anonymous caller, whatever the bucket policy grants.
+fn refuse_anonymous(op: &str) -> S3Result<()> {
+    match op {
+        "CreateMultipartUpload" => Err(s3_error!(
+            AccessDenied,
+            "Anonymous users cannot initiate multipart uploads.  Please authenticate."
+        )),
+        "GetObjectAttributes" => Err(s3_error!(AccessDenied, "Request has no authentication!")),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -821,15 +828,29 @@ mod tests {
                 Some(S3ErrorCode::NoSuchBucket)
             );
         }
-        for credentials in [Some(&r), None] {
-            assert_eq!(
-                code(
-                    f.at("GetObject", &missing, credentials, "/nope/k?versionId=abc")
-                        .await
-                ),
-                Some(S3ErrorCode::InvalidArgument)
-            );
-        }
+        assert_eq!(
+            code(
+                f.at("GetObject", &missing, Some(&r), "/nope/k?versionId=abc")
+                    .await
+            ),
+            Some(S3ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            code(
+                f.at("GetObject", &missing, None, "/nope/k?versionId=abc")
+                    .await
+            ),
+            Some(S3ErrorCode::NoSuchBucket)
+        );
+        assert!(denied(
+            f.at(
+                "GetObject",
+                &path("b", Some("k")),
+                None,
+                "/b/k?versionId=abc"
+            )
+            .await
+        ));
         assert!(denied(
             f.at("ListBuckets", &S3Path::root(), None, "/").await
         ));
@@ -1064,9 +1085,13 @@ mod tests {
             );
             headers
         };
-        for (op, uri) in [
-            ("PutObject", "/b/k"),
-            ("UploadPart", "/b/k?partNumber=1&uploadId=u"),
+        for (op, uri, refusal) in [
+            ("PutObject", "/b/k", S3ErrorCode::NotImplemented),
+            (
+                "UploadPart",
+                "/b/k?partNumber=1&uploadId=u",
+                S3ErrorCode::MissingContentLength,
+            ),
         ] {
             let result = f
                 .run(
@@ -1078,11 +1103,7 @@ mod tests {
                     &mut peer([10, 0, 0, 9], false),
                 )
                 .await;
-            assert_eq!(
-                code(result),
-                Some(S3ErrorCode::MissingContentLength),
-                "{op}"
-            );
+            assert_eq!(code(result), Some(refusal), "{op}");
             f.run(
                 op,
                 &path("b", Some("k")),
@@ -1438,6 +1459,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn some_operations_refuse_every_anonymous_caller() {
+        let f = fixture().await;
+        f.set_policy(&policy(&[allow(
+            r#""*""#,
+            r#"["s3:PutObject","s3:GetObject","s3:GetObjectAttributes"]"#,
+            r#""arn:aws:s3:::b/*""#,
+            "",
+        )]))
+        .await;
+        let object = path("b", Some("k"));
+        for (op, uri, message) in [
+            (
+                "CreateMultipartUpload",
+                "/b/k?uploads",
+                "Anonymous users cannot initiate multipart uploads.  Please authenticate.",
+            ),
+            (
+                "GetObjectAttributes",
+                "/b/k?attributes",
+                "Request has no authentication!",
+            ),
+        ] {
+            let err = f.at(op, &object, None, uri).await.unwrap_err();
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "{op}");
+            assert_eq!(err.message(), Some(message), "{op}");
+            f.at(op, &object, Some(&root()), uri).await.unwrap();
+        }
+        f.at("GetObject", &object, None, "/b/k").await.unwrap();
+    }
+
+    #[tokio::test]
     async fn deferred_ops_skip_the_decision() {
         let f = fixture().await;
         let bucket = path("b", None);
@@ -1462,10 +1514,7 @@ mod tests {
             delete(Some(f.alice.clone())).await.unwrap(),
             Caller::User { .. }
         ));
-        assert_eq!(
-            delete(None).await.unwrap_err().code(),
-            &S3ErrorCode::AccessDenied
-        );
+        assert_eq!(delete(None).await.unwrap(), Caller::Anonymous);
         f.set_policy(&policy(&[allow(
             r#""*""#,
             r#""s3:GetObject""#,
@@ -1473,10 +1522,7 @@ mod tests {
             "",
         )]))
         .await;
-        assert_eq!(
-            delete(None).await.unwrap_err().code(),
-            &S3ErrorCode::AccessDenied
-        );
+        assert_eq!(delete(None).await.unwrap(), Caller::Anonymous);
         for action in [r#""s3:DeleteObject""#, r#""s3:Delete*""#, r#""*""#] {
             f.set_policy(&policy(&[allow(
                 r#""*""#,

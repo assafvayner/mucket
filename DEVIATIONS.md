@@ -7,12 +7,13 @@
 - Conformance cases: 485
 - Verified against AWS S3: 295
 - Not yet verified: 190
-- Expectation from a cited source (`# source:`): 196
-- Expectation chosen while planning (`# unverified:`): 162
-- No annotation: 127
+- Expectation from a cited source (`# source:`): 202
+- Expectation chosen while planning (`# unverified:`): 157
+- No annotation: 126
 
 ## Behaviour that differs from AWS S3
 
+- `anonymous-list-buckets-redirect`: Mucket answers an unsigned ListBuckets (GET /) with 403 AccessDenied; AWS answers it with a 307 redirect away from the S3 API (1 case)
 - `anonymous-streaming-upload-unsupported`: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload (2 cases)
 - `bucket-encryption-sse-s3-only`: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256, an EncryptionType other than SSE-C, or a BlockedEncryptionTypes without an EncryptionType; AWS applies them (2 cases)
 - `bucket-policy-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-confirm-remove-self-bucket-access on PutBucketPolicy; AWS applies it (1 case)

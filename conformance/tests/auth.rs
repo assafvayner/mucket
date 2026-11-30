@@ -24,10 +24,15 @@ async fn health_endpoint() {
     assert_eq!(&resp.body[..], b"ok");
 }
 
+// source: observed on AWS 2026-11-30 run 2 (307)
 #[tokio::test]
 async fn unsigned_request_is_denied() {
     let t = case("unsigned_request_is_denied").await;
     let resp = t.raw().request(Method::GET, "/").unsigned().send().await;
+    if t.is_aws {
+        assert_eq!(resp.status, StatusCode::TEMPORARY_REDIRECT);
+        return;
+    }
     assert_eq!(resp.status, StatusCode::FORBIDDEN);
     assert_eq!(resp.error_code().as_deref(), Some("AccessDenied"));
 }
