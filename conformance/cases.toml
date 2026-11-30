@@ -762,8 +762,8 @@ ops = ["CreateMultipartUpload", "UploadPart", "DeleteBucket"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
-# unverified: NextUploadIdMarker is absent on an untruncated page
 # source: observed on AWS 2026-11-30 run 2 (200 with NextKeyMarker b, the last listed key, on an untruncated page)
+# source: observed on AWS 2026-11-30 run 3 (200 with NextUploadIdMarker the last listed upload's id on an untruncated page)
 [list_uploads_order_and_shape]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
@@ -774,8 +774,8 @@ verified = false
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = true
 
-# unverified: NextUploadIdMarker is absent on that page
 # source: observed on AWS 2026-11-30 run 2 (200 with an empty NextKeyMarker on an empty max-uploads=0 page)
+# source: observed on AWS 2026-11-30 run 3 (200 with an empty NextUploadIdMarker on an empty max-uploads=0 page)
 [list_uploads_max_uploads_zero]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
@@ -799,8 +799,9 @@ ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
-# unverified: KeyMarker, Upload Key, NextKeyMarker, Delimiter and CommonPrefixes use the same encoder as Prefix
+# unverified: KeyMarker, Upload Key, NextKeyMarker, Delimiter and CommonPrefixes use the same encoder as Prefix; NextUploadIdMarker is empty on a CommonPrefix-only page
 # source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
+# source: observed on AWS 2026-11-30 run 3 (200 with an empty NextKeyMarker on a page whose only entry is a CommonPrefix)
 [list_uploads_encoding_type_url]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false

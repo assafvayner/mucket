@@ -1317,7 +1317,7 @@ fn common_prefixes(listed: &Listed) -> Vec<&str> {
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
 // source: observed on AWS 2026-11-30 run 2 (200 with NextKeyMarker b, the last listed key, on an untruncated page)
-// unverified: NextUploadIdMarker is absent on an untruncated page
+// source: observed on AWS 2026-11-30 run 3 (200 with NextUploadIdMarker the last listed upload's id on an untruncated page)
 #[tokio::test]
 async fn list_uploads_order_and_shape() {
     let t = case("list_uploads_order_and_shape").await;
@@ -1336,7 +1336,7 @@ async fn list_uploads_order_and_shape() {
         [
             ("a".to_owned(), a1),
             ("a".to_owned(), a2),
-            ("b".to_owned(), b)
+            ("b".to_owned(), b.clone())
         ]
     );
     for upload in listed.uploads() {
@@ -1349,7 +1349,7 @@ async fn list_uploads_order_and_shape() {
     assert_eq!(listed.max_uploads(), Some(1000));
     assert_eq!(listed.is_truncated(), Some(false));
     assert_eq!(listed.next_key_marker(), Some("b"));
-    assert_eq!(listed.next_upload_id_marker(), None);
+    assert_eq!(listed.next_upload_id_marker(), Some(b.as_str()));
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
@@ -1397,7 +1397,7 @@ async fn list_uploads_pagination() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (200 with an empty NextKeyMarker on an empty max-uploads=0 page)
-// unverified: NextUploadIdMarker is absent on that page
+// source: observed on AWS 2026-11-30 run 3 (200 with an empty NextUploadIdMarker on that page)
 #[tokio::test]
 async fn list_uploads_max_uploads_zero() {
     let t = case("list_uploads_max_uploads_zero").await;
@@ -1411,7 +1411,7 @@ async fn list_uploads_max_uploads_zero() {
     assert_eq!(listed.max_uploads(), Some(0));
     assert_eq!(listed.is_truncated(), Some(false));
     assert_eq!(listed.next_key_marker(), Some(""));
-    assert_eq!(listed.next_upload_id_marker(), None);
+    assert_eq!(listed.next_upload_id_marker(), Some(""));
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
@@ -1493,7 +1493,9 @@ async fn list_uploads_delimiter_skips_prefix_at_key_marker() {
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
 // source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
-// unverified: KeyMarker, Upload Key, NextKeyMarker, Delimiter and CommonPrefixes use the same encoder as Prefix
+// source: observed on AWS 2026-11-30 run 3 (200 with an empty NextKeyMarker on a page whose only entry is a CommonPrefix)
+// unverified: KeyMarker, Upload Key, NextKeyMarker, Delimiter and CommonPrefixes use the same encoder as Prefix;
+// NextUploadIdMarker is empty on the CommonPrefix-only page, as on the empty page
 #[tokio::test]
 async fn list_uploads_encoding_type_url() {
     let t = case("list_uploads_encoding_type_url").await;
@@ -1541,8 +1543,8 @@ async fn list_uploads_encoding_type_url() {
 
     assert_eq!(grouped.delimiter(), Some("%C3%BC"));
     assert_eq!(common_prefixes(&grouped), ["sp+ace/%C3%BC"]);
-    assert_eq!(grouped.next_key_marker(), Some("sp+ace/%C3%BC"));
-    assert_eq!(grouped.next_upload_id_marker(), None);
+    assert_eq!(grouped.next_key_marker(), Some(""));
+    assert_eq!(grouped.next_upload_id_marker(), Some(""));
 }
 
 #[tokio::test]

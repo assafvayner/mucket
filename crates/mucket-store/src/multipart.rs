@@ -75,7 +75,8 @@ pub struct UploadListPage {
     pub is_truncated: bool,
     /// The last listed entry's key, truncated or not; `None` for an empty page.
     pub next_key_marker: Option<String>,
-    /// The last listed upload's id, on a truncated page only.
+    /// The last listed entry's upload id, truncated or not; `None` when that entry is a common
+    /// prefix or the page is empty.
     pub next_upload_id_marker: Option<String>,
 }
 
@@ -583,10 +584,6 @@ impl Store {
                         };
                         if emitted == max {
                             page.is_truncated = true;
-                            if let Some((key, id)) = last.take() {
-                                page.next_key_marker = Some(key);
-                                page.next_upload_id_marker = id;
-                            }
                             break 'scan;
                         }
                         emitted += 1;
@@ -623,10 +620,9 @@ impl Store {
                         None => {}
                     }
                 }
-                if !page.is_truncated
-                    && let Some((key, _)) = last
-                {
+                if let Some((key, id)) = last {
                     page.next_key_marker = Some(key);
+                    page.next_upload_id_marker = id;
                 }
                 Ok(page)
             })
