@@ -363,21 +363,6 @@ pub(crate) async fn copy_object(
         },
     )
     .await?;
-    if tagging == Directive::Copy
-        && !source.version.meta.tags.is_empty()
-        && !may_read_tags(
-            &authz,
-            &source.bucket,
-            &source.version.key,
-            copy_source_location(&input.copy_source)?.2,
-        )
-    {
-        return Err(s3_error!(AccessDenied));
-    }
-    if tagging == Directive::Copy && !source.version.meta.tags.is_empty() {
-        authz.require(&bucket, "s3:PutObjectTagging", Some(&input.key), &[])?;
-    }
-    check_copy_source_size(source.version.size)?;
     let unchanged = metadata == Directive::Copy
         && input.storage_class.is_none()
         && input.server_side_encryption.is_none()
@@ -393,6 +378,21 @@ pub(crate) async fn copy_object(
             "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes."
         ));
     }
+    if tagging == Directive::Copy
+        && !source.version.meta.tags.is_empty()
+        && !may_read_tags(
+            &authz,
+            &source.bucket,
+            &source.version.key,
+            copy_source_location(&input.copy_source)?.2,
+        )
+    {
+        return Err(s3_error!(AccessDenied));
+    }
+    if tagging == Directive::Copy && !source.version.meta.tags.is_empty() {
+        authz.require(&bucket, "s3:PutObjectTagging", Some(&input.key), &[])?;
+    }
+    check_copy_source_size(source.version.size)?;
 
     let algo = match requested {
         Some(algo) => algo,

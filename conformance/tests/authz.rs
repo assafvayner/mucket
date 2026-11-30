@@ -1984,7 +1984,8 @@ async fn copy_of_tags_needs_tag_read_on_source() {
     assert_eq!(deny_left, (false, false));
 }
 
-// unverified: a copy of a tagged source onto itself without tag read on the source answers 403 AccessDenied before the self-copy 400 InvalidRequest; with tag read (and tag write) it answers the 400; neither changes the object
+// unverified: with tag read (and tag write) a copy of a tagged source onto itself also answers the self-copy 400 InvalidRequest; neither changes the object
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: self-copy of a tagged source without tag read)
 #[tokio::test]
 async fn self_copy_of_tagged_source_without_tag_read() {
     let t = case("self_copy_of_tagged_source_without_tag_read").await;
@@ -2050,7 +2051,7 @@ async fn self_copy_of_tagged_source_without_tag_read() {
     assert_eq!(tags, Ok(vec![("a".to_owned(), "1".to_owned())]));
     assert_eq!(warmup, Ok(()));
     assert!(
-        sdk_denied(&without_tag_read),
+        matches!(&without_tag_read, Err(f) if f.is(400, "InvalidRequest")),
         "without tag read: {without_tag_read:?}"
     );
     assert!(
