@@ -236,13 +236,18 @@ pub struct Policy {
     pub statements: Vec<Statement>,
 }
 
+/// A refused policy: the message, and for some refusals the offending value S3 reports in a
+/// `Detail` element.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct PolicyError(pub String);
+pub struct PolicyError(pub String, pub Option<String>);
 
 fn fail<T>(message: impl Into<String>) -> Result<T, PolicyError> {
-    Err(PolicyError(message.into()))
+    Err(PolicyError(message.into(), None))
 }
+
+/// Actions S3 refuses in a bucket policy, which applies to an existing bucket.
+const NOT_IN_BUCKET_POLICY: &[&str] = &["s3:CreateBucket"];
 
 fn shown(value: &Json) -> String {
     match value {
@@ -641,6 +646,16 @@ fn parse_statement(
             if !trust_ok || !list.iter().all(|a| valid_action(a, kind)) {
                 return fail(BAD_ACTION);
             }
+            if matches!(kind, PolicyKind::Bucket { .. })
+                && actions.1
+                && let Some(action) = list.iter().find(|a| {
+                    NOT_IN_BUCKET_POLICY
+                        .iter()
+                        .any(|refused| a.eq_ignore_ascii_case(refused))
+                })
+            {
+                return Err(PolicyError(BAD_ACTION.to_owned(), Some(action.clone())));
+            }
             if actions.1 {
                 Selector::Is(list)
             } else {
@@ -1003,6 +1018,29 @@ mod tests {
             let p = bucket(&with_condition("StringEquals", name, r#""x""#)).unwrap();
             assert_eq!(p.statements[0].conditions[0].key, key);
         }
+    }
+
+    #[test]
+    fn bucket_policies_refuse_create_bucket() {
+        let granting = |action: &str| {
+            doc(&format!(
+                r#""Effect":"Allow","Principal":"*","Action":["s3:GetObject","{action}"],"Resource":"arn:aws:s3:::b/*""#
+            ))
+        };
+        for action in ["s3:CreateBucket", "S3:createbucket"] {
+            let err = bucket(&granting(action)).unwrap_err();
+            assert_eq!(err.0, "Policy has invalid action");
+            assert_eq!(err.1.as_deref(), Some(action));
+        }
+        for allowed in ["s3:*", "s3:Create*", "s3:ListBucket"] {
+            assert!(bucket(&granting(allowed)).is_ok(), "{allowed}");
+        }
+        assert!(
+            identity(&doc(
+                r#""Effect":"Allow","Action":"s3:CreateBucket","Resource":"*""#
+            ))
+            .is_ok()
+        );
     }
 
     #[test]

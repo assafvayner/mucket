@@ -659,7 +659,7 @@ pub(crate) fn parse_document(
             format!("Maximum policy size of {MAX_IAM_POLICY_BYTES} bytes exceeded"),
         ));
     }
-    Policy::parse(text, kind, account_id).map_err(|PolicyError(message)| {
+    Policy::parse(text, kind, account_id).map_err(|PolicyError(message, _)| {
         QueryError::new(StatusCode::BAD_REQUEST, "MalformedPolicyDocument", message)
     })
 }

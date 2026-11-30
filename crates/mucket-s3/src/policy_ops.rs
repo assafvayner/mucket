@@ -1,6 +1,7 @@
 use http::StatusCode;
 use mucket_iam::{
-    ACCOUNT_PLACEHOLDER, MAX_BUCKET_POLICY_BYTES, Policy, PolicyKind, is_public, missing_principal,
+    ACCOUNT_PLACEHOLDER, MAX_BUCKET_POLICY_BYTES, Policy, PolicyError, PolicyKind, is_public,
+    missing_principal,
 };
 use mucket_store::{Bucket, PublicAccessBlock, Store};
 use s3s::dto::{
@@ -14,6 +15,7 @@ use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
+use crate::http_error::with_elements;
 use crate::unsupported::check_put_bucket_policy;
 use crate::{MucketS3, StatusOverride};
 
@@ -43,7 +45,13 @@ pub(crate) async fn put_bucket_policy(
         },
         &s3.account_id,
     )
-    .map_err(|e| S3Error::with_message(S3ErrorCode::MalformedPolicy, e.0))?;
+    .map_err(|PolicyError(message, detail)| {
+        let err = S3Error::with_message(S3ErrorCode::MalformedPolicy, message);
+        match detail {
+            Some(detail) => with_elements(err, &[("Detail", &detail)]),
+            None => err,
+        }
+    })?;
     check_principals_exist(&s3.store, &policy).await?;
     if bucket
         .public_access_block

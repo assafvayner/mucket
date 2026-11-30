@@ -71,6 +71,9 @@ struct Row {
     cond: Cond,
     /// A bucket-policy `Deny` of `s3:GetObject` for everyone but the user and the account.
     not_principal_deny: bool,
+    /// The grant is an action bucket policies refuse: its PutBucketPolicy answers 400
+    /// MalformedPolicy naming the action, and the row runs under the `harmless` policy alone.
+    refused_grant: bool,
     expect: (u16, Option<&'static str>),
 }
 
@@ -82,10 +85,10 @@ fn rows() -> Vec<Row> {
     use On::{Bucket as B, Empty as E, New as N, Objects as O};
     use Op::*;
     use Who::{Anonymous as A, Session as S, User as U};
-    let row = |who, op, grant, on, expect| Row { who, op, grant, on, cond: C::None, not_principal_deny: false, expect };
-    let cond = |who, op, grant, on, cond, expect| Row { who, op, grant, on, cond, not_principal_deny: false, expect };
+    let row = |who, op, grant, on, expect| Row { who, op, grant, on, cond: C::None, not_principal_deny: false, refused_grant: false, expect };
+    let cond = |who, op, grant, on, cond, expect| Row { who, op, grant, on, cond, not_principal_deny: false, refused_grant: false, expect };
     let not_principal = |who, expect| Row {
-        who, op: GetObject, grant: r#""s3:GetObject""#, on: O, cond: C::None, not_principal_deny: true, expect,
+        who, op: GetObject, grant: r#""s3:GetObject""#, on: O, cond: C::None, not_principal_deny: true, refused_grant: false, expect,
     };
     let mut rows = Vec::new();
     for who in [U, S, A] {
@@ -125,7 +128,7 @@ fn rows() -> Vec<Row> {
         row(U, CreateBucket, r#""s3:ListBucket""#, N, DENIED),
         row(S, CreateBucket, r#""s3:CreateBucket""#, N, (200, None)),
         row(S, CreateBucket, r#""s3:ListBucket""#, N, DENIED),
-        row(A, CreateBucket, r#""s3:CreateBucket""#, B, DENIED),
+        Row { refused_grant: true, ..row(A, CreateBucket, r#""s3:CreateBucket""#, B, DENIED) },
         row(U, DeleteBucket, r#""s3:DeleteBucket""#, E, (204, None)),
         row(U, DeleteBucket, r#""s3:ListBucket""#, E, DENIED),
         row(S, DeleteBucket, r#""s3:DeleteBucket""#, E, (204, None)),
@@ -467,6 +470,7 @@ async fn fixture(t: &Target, row: &Row) -> Ctx {
 // actions, not s3:PutObject; an anonymous stub read (GetBucketAcl) follows a "*" grant of its action;
 // GetObjectAttributes with a versionId is refused to anonymous callers as without one (run 2 saw
 // anonymous GetObjectAttributes and CreateMultipartUpload refused under a "*" grant).
+// source: observed on AWS 2026-11-30 run 3 (400 MalformedPolicy: a bucket policy granting s3:CreateBucket, Detail s3:CreateBucket)
 #[tokio::test]
 async fn authorization_matrix() {
     let t = case("authorization_matrix").await;
@@ -514,9 +518,16 @@ async fn authorization_matrix() {
                 t.allow_public_policies(&ctx.bucket).await;
             }
         }
-        let put_policy = t
+        let mut put_policy = t
             .put_public_policy(&ctx.bucket, &document(&bucket_statements))
             .await;
+        let mut refused_policy = None;
+        if row.refused_grant {
+            refused_policy = Some(put_policy);
+            put_policy = t
+                .put_public_policy(&ctx.bucket, &document(&[harmless(&ctx.bucket)]))
+                .await;
+        }
         let before = snapshot(&t, &ctx).await;
         let creds = match row.who {
             Who::User => Some(&user.creds),
@@ -550,6 +561,24 @@ async fn authorization_matrix() {
         );
         if put_policy.status != StatusCode::NO_CONTENT {
             failures.push(format!("{what}: bucket policy {:?}", put_policy.body));
+        }
+        if let Some(refused) = refused_policy {
+            let answer = (
+                refused.status.as_u16(),
+                refused.error_code(),
+                refused.error_field("Message"),
+                refused.error_field("Detail"),
+            );
+            let action = row.grant.trim_matches('"').to_owned();
+            let want = (
+                400,
+                Some("MalformedPolicy".to_owned()),
+                Some("Policy has invalid action".to_owned()),
+                Some(action),
+            );
+            if answer != want {
+                failures.push(format!("{what}: refused bucket policy {answer:?}"));
+            }
         }
         match got {
             Ok(_) => {}
