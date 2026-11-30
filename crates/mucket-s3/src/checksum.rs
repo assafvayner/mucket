@@ -2,11 +2,11 @@ use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use http::{HeaderMap, HeaderName};
+use http::{HeaderMap, HeaderName, StatusCode};
 use mucket_store::ChecksumKind;
 use s3s::crypto::{Checksum as _, Crc32, Crc32c, Crc64Nvme, Md5, Sha1, Sha256};
 use s3s::dto::{PutObjectInput, UploadPartInput};
-use s3s::{S3Result, s3_error};
+use s3s::{S3Error, S3ErrorCode, S3Result, s3_error};
 
 const SDK_CHECKSUM_ALGORITHM: HeaderName = HeaderName::from_static("x-amz-sdk-checksum-algorithm");
 const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
@@ -456,8 +456,17 @@ fn check_sdk_algorithm(sdk: Option<Algo>, claimed: Option<Algo>) -> S3Result<()>
     }
 }
 
+/// S3's answer to a trailer section that does not match `x-amz-trailer`.
+fn malformed_trailer(message: String) -> S3Error {
+    let mut err =
+        S3Error::with_message(S3ErrorCode::Custom("MalformedTrailerError".into()), message);
+    err.set_status_code(StatusCode::BAD_REQUEST);
+    err
+}
+
 /// The value the request claims once the body has been read: from its headers, or from the
-/// trailer it declared. Trailers that were not declared are rejected.
+/// trailer it declared. A trailer that was not declared, or a declared one that is missing, is
+/// `MalformedTrailerError`.
 pub fn claimed(
     requested: Option<&(Algo, Option<String>)>,
     trailers: Option<&HeaderMap>,
@@ -471,10 +480,9 @@ pub fn claimed(
             .keys()
             .find(|name| expected_trailer.is_none_or(|a| name.as_str() != a.header_name()))
     {
-        return Err(s3_error!(
-            InvalidRequest,
+        return Err(malformed_trailer(format!(
             "Trailer {name} was not declared in x-amz-trailer."
-        ));
+        )));
     }
     match requested {
         None => Ok(None),
@@ -484,11 +492,10 @@ pub fn claimed(
                 .into_iter()
                 .flat_map(|t| t.get_all(algo.header_name()));
             let value = values.next().ok_or_else(|| {
-                s3_error!(
-                    InvalidRequest,
+                malformed_trailer(format!(
                     "The {} trailer declared in x-amz-trailer is missing.",
                     algo.header_name()
-                )
+                ))
             })?;
             if values.next().is_some() {
                 return Err(multiple_checksums());
@@ -1001,10 +1008,13 @@ mod tests {
             claimed(Some(&requested), Some(&good)).unwrap().as_deref(),
             Some("DUoRhQ==")
         );
-        assert_eq!(code(claimed(Some(&requested), None)), "InvalidRequest");
+        assert_eq!(
+            code(claimed(Some(&requested), None)),
+            "MalformedTrailerError"
+        );
         assert_eq!(
             code(claimed(Some(&requested), Some(&HeaderMap::new()))),
-            "InvalidRequest"
+            "MalformedTrailerError"
         );
         let extra = headers(&[
             ("x-amz-checksum-crc32", "DUoRhQ=="),
@@ -1012,7 +1022,7 @@ mod tests {
         ]);
         assert_eq!(
             code(claimed(Some(&requested), Some(&extra))),
-            "InvalidRequest"
+            "MalformedTrailerError"
         );
         let malformed = headers(&[("x-amz-checksum-crc32", "AAAA")]);
         assert_eq!(
@@ -1024,11 +1034,11 @@ mod tests {
     #[test]
     fn undeclared_trailers_are_rejected() {
         let trailer = headers(&[("x-amz-checksum-crc32", "DUoRhQ==")]);
-        assert_eq!(code(claimed(None, Some(&trailer))), "InvalidRequest");
+        assert_eq!(code(claimed(None, Some(&trailer))), "MalformedTrailerError");
         let from_header = (Algo::Crc32, Some("DUoRhQ==".to_owned()));
         assert_eq!(
             code(claimed(Some(&from_header), Some(&trailer))),
-            "InvalidRequest"
+            "MalformedTrailerError"
         );
         assert_eq!(
             claimed(Some(&from_header), None).unwrap().as_deref(),

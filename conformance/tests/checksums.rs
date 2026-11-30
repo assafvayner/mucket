@@ -388,6 +388,8 @@ async fn malformed_checksum_value_is_rejected() {
     assert_eq!(head, StatusCode::NOT_FOUND);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 MalformedTrailerError: x-amz-trailer declared, no trailer sent)
+// unverified: no object is stored
 #[tokio::test]
 async fn declared_trailer_missing_is_rejected() {
     let t = case("declared_trailer_missing_is_rejected").await;
@@ -399,10 +401,12 @@ async fn declared_trailer_missing_is_rejected() {
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.status, StatusCode::BAD_REQUEST);
-    assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
+    assert_eq!(put.error_code().as_deref(), Some("MalformedTrailerError"));
     assert_eq!(head, StatusCode::NOT_FOUND);
 }
 
+// source: observed on AWS 2026-11-30 run 2 (400 MalformedTrailerError: a trailer not declared in x-amz-trailer)
+// unverified: no object is stored
 #[tokio::test]
 async fn undeclared_trailer_is_rejected() {
     let t = case("undeclared_trailer_is_rejected").await;
@@ -420,7 +424,7 @@ async fn undeclared_trailer_is_rejected() {
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(put.status, StatusCode::BAD_REQUEST);
-    assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
+    assert_eq!(put.error_code().as_deref(), Some("MalformedTrailerError"));
     assert_eq!(head, StatusCode::NOT_FOUND);
 }
 

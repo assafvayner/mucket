@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -582,19 +582,14 @@ pub(crate) async fn delete_objects(
     if delete.objects.is_empty() || delete.objects.len() > MAX_DELETE_KEYS {
         return Err(s3_error!(MalformedXML));
     }
+    if delete.objects.iter().any(|o| o.key.len() > MAX_KEY_LEN) {
+        return Err(s3_error!(KeyTooLongError, "Your key is too long"));
+    }
     let quiet = delete.quiet.unwrap_or(false);
-    let checked: Vec<Result<VersionSelector, DeleteError>> = delete
-        .objects
+    let objects = distinct_entries(delete.objects);
+    let checked: Vec<Result<VersionSelector, DeleteError>> = objects
         .iter()
         .map(|object| {
-            if object.key.len() > MAX_KEY_LEN {
-                return Err(DeleteError {
-                    code: Some(S3ErrorCode::KeyTooLongError.as_str().to_owned()),
-                    key: Some(object.key.clone()),
-                    message: Some("Your key is too long".to_owned()),
-                    version_id: None,
-                });
-            }
             selector(&s3.store, object.version_id.as_deref()).map_err(|_| DeleteError {
                 code: Some(S3ErrorCode::NoSuchVersion.as_str().to_owned()),
                 key: Some(object.key.clone()),
@@ -603,9 +598,8 @@ pub(crate) async fn delete_objects(
             })
         })
         .collect();
-    let checked = authorize_entries(&authz, &bucket, &delete.objects, checked)?;
-    let targets: Vec<(String, VersionSelector)> = delete
-        .objects
+    let checked = authorize_entries(&authz, &bucket, &objects, checked)?;
+    let targets: Vec<(String, VersionSelector)> = objects
         .iter()
         .zip(&checked)
         .filter_map(|(object, check)| Some((object.key.clone(), check.as_ref().ok()?.clone())))
@@ -619,7 +613,7 @@ pub(crate) async fn delete_objects(
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
     let mut removed = removed.into_iter();
-    for (object, check) in delete.objects.into_iter().zip(checked) {
+    for (object, check) in objects.into_iter().zip(checked) {
         if let Err(error) = check {
             errors.push(error);
             continue;
@@ -657,6 +651,16 @@ pub(crate) async fn delete_objects(
         errors: (!errors.is_empty()).then_some(errors),
         request_charged: None,
     }))
+}
+
+/// The entries of a DeleteObjects request with repeated `(key, VersionId)` pairs dropped, in
+/// first-occurrence order, as S3 answers them: one result and one deletion per distinct pair.
+fn distinct_entries(objects: Vec<ObjectIdentifier>) -> Vec<ObjectIdentifier> {
+    let mut seen = HashSet::new();
+    objects
+        .into_iter()
+        .filter(|o| seen.insert((o.key.clone(), o.version_id.clone())))
+        .collect()
 }
 
 /// Each entry that passed validation needs `s3:DeleteObject`, or `s3:DeleteObjectVersion` when it

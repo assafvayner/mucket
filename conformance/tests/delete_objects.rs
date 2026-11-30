@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
 use aws_sdk_s3::types::{BucketVersioningStatus, Delete, ObjectIdentifier};
 use base64::Engine as _;
@@ -334,24 +335,36 @@ async fn delete_objects_awkward_keys() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
+// source: observed on AWS 2026-11-30 run 2 (400 KeyTooLongError "Your key is too long": one key of 1025 bytes among two others)
+// unverified: the other keys are left in place
 #[tokio::test]
-async fn delete_objects_key_too_long_is_a_per_key_error() {
-    let t = case("delete_objects_key_too_long_is_a_per_key_error").await;
+async fn delete_objects_key_too_long_fails_the_request() {
+    let t = case("delete_objects_key_too_long_fails_the_request").await;
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "a", b"1").await;
     put(&t, &bucket, "b", b"2").await;
     let long = "x".repeat(1025);
-    let out = sdk_delete(&t, &bucket, &["a", long.as_str(), "b"], false).await;
+    let out = t
+        .client
+        .delete_objects()
+        .bucket(&bucket)
+        .delete(
+            Delete::builder()
+                .set_objects(Some(identifiers(&["a", long.as_str(), "b"])))
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await;
     let a = exists(&t, &bucket, "a").await;
     let b = exists(&t, &bucket, "b").await;
     t.destroy_bucket(&bucket).await;
 
-    assert_eq!(deleted_keys(&out), set(&["a", "b"]));
-    assert_eq!(out.errors().len(), 1);
-    let error = &out.errors()[0];
-    assert_eq!(error.code(), Some("KeyTooLongError"));
-    assert_eq!(error.key(), Some(long.as_str()));
-    assert!(!a && !b);
+    let err = out.expect_err("DeleteObjects with a key over 1024 bytes");
+    assert_eq!(err.raw_response().map(|r| r.status().as_u16()), Some(400));
+    assert_eq!(err.code(), Some("KeyTooLongError"));
+    assert_eq!(err.message(), Some("Your key is too long"));
+    assert!(a && b);
 }
 
 #[tokio::test]
@@ -473,6 +486,8 @@ async fn delete_objects_removing_a_marker() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+// source: observed on AWS 2026-11-30 run 2 (200 with one result per distinct (key, VersionId), in first-occurrence order)
+// unverified: the listing after it
 #[tokio::test]
 async fn delete_objects_mixed_entries_in_order() {
     let t = case("delete_objects_mixed_entries_in_order").await;
@@ -500,7 +515,6 @@ async fn delete_objects_mixed_entries_in_order() {
         [
             entry("b", Some(&b1), None, None),
             entry("a", None, Some(true), Some(&marker)),
-            entry("b", Some(&b1), None, None),
             entry("a", Some(&b2), None, None),
         ]
     );
@@ -641,10 +655,11 @@ async fn delete_objects_null_version_in_unversioned_bucket() {
     assert!(!kept);
 }
 
-// unverified: each entry without VersionId inserts its own delete marker, also for a key listed twice
+// source: observed on AWS 2026-11-30 run 2 (200 with one delete-marker result for a key listed twice without VersionId)
+// unverified: the listing shows that one marker only
 #[tokio::test]
-async fn delete_objects_same_key_twice_creates_two_markers() {
-    let t = case("delete_objects_same_key_twice_creates_two_markers").await;
+async fn delete_objects_same_key_twice_creates_one_marker() {
+    let t = case("delete_objects_same_key_twice_creates_one_marker").await;
     let bucket = versioned_bucket(&t).await;
     let v1 = put_version(&t, &bucket, "k", b"x").await;
     let out = sdk_delete_versions(&t, &bucket, &[("k", None), ("k", None)]).await;
@@ -653,24 +668,17 @@ async fn delete_objects_same_key_twice_creates_two_markers() {
 
     let entries = deleted_entries(&out);
     assert!(out.errors().is_empty());
-    assert_eq!(entries.len(), 2, "{entries:?}");
-    let markers: Vec<String> = entries
-        .iter()
-        .map(|(key, version_id, delete_marker, marker_id)| {
-            assert_eq!(
-                (key.as_str(), version_id, delete_marker),
-                ("k", &None, &Some(true))
-            );
-            marker_id.clone().expect("DeleteMarkerVersionId")
-        })
-        .collect();
-    assert_ne!(markers[0], markers[1]);
-    let latest = latest_marker(&listed, "k");
-    assert_eq!(latest.as_ref(), Some(&markers[1]));
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let (key, version_id, delete_marker, marker_id) = &entries[0];
+    assert_eq!(
+        (key.as_str(), version_id, delete_marker),
+        ("k", &None, &Some(true))
+    );
+    let marker = marker_id.clone().expect("DeleteMarkerVersionId");
+    assert_eq!(latest_marker(&listed, "k").as_ref(), Some(&marker));
     let mut want = vec![
         ("k".to_owned(), v1, false, false),
-        ("k".to_owned(), markers[0].clone(), false, true),
-        ("k".to_owned(), markers[1].clone(), true, true),
+        ("k".to_owned(), marker, true, true),
     ];
     want.sort();
     assert_eq!(shape(&listed), want);

@@ -297,10 +297,14 @@ verified = true
 ops = ["PutObject"]
 verified = true
 
+# unverified: no object is stored
+# source: observed on AWS 2026-11-30 run 2 (400 MalformedTrailerError: x-amz-trailer declared, no trailer sent)
 [declared_trailer_missing_is_rejected]
 ops = ["PutObject"]
 verified = false
 
+# unverified: no object is stored
+# source: observed on AWS 2026-11-30 run 2 (400 MalformedTrailerError: a trailer not declared in x-amz-trailer)
 [undeclared_trailer_is_rejected]
 ops = ["PutObject"]
 verified = false
@@ -611,10 +615,13 @@ verified = true
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = true
 
-# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html (sources the 1024-byte key limit only; the per-key KeyTooLongError code in DeleteObjects is unverified)
-[delete_objects_key_too_long_is_a_per_key_error]
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html (sources the 1024-byte key limit)
+# unverified: the other keys are left in place
+# source: observed on AWS 2026-11-30 run 2 (400 KeyTooLongError "Your key is too long": one key of 1025 bytes among two others)
+[delete_objects_key_too_long_fails_the_request]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = false
+deviation = "key-too-long-detail: Mucket's KeyTooLongError bodies carry Code and Message only; AWS adds Size and MaxSizeAllowed elements"
 
 [delete_objects_unsupported_inputs_are_501]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
@@ -640,6 +647,8 @@ ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "DeleteObject", "Get
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
+# unverified: the listing after it
+# source: observed on AWS 2026-11-30 run 2 (200 with one result per distinct (key, VersionId), in first-occurrence order)
 [delete_objects_mixed_entries_in_order]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
 verified = false
@@ -674,8 +683,9 @@ verified = true
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = true
 
-# unverified: each entry without VersionId inserts its own delete marker, also for a key listed twice
-[delete_objects_same_key_twice_creates_two_markers]
+# unverified: the listing shows that one marker only
+# source: observed on AWS 2026-11-30 run 2 (200 with one delete-marker result for a key listed twice without VersionId)
+[delete_objects_same_key_twice_creates_one_marker]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
 verified = false
 
@@ -972,6 +982,8 @@ ops = ["PutObject", "GetObjectAttributes"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectAttributesParts.html
+# unverified: the value is the composite CRC32 of the parts' CRC32s
+# source: observed on AWS 2026-11-30 run 2 (200 with ChecksumType COMPOSITE and a ChecksumCRC32 without the -3 suffix)
 [attributes_object_parts]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "PutObject", "GetObjectAttributes"]
 verified = false
@@ -993,7 +1005,8 @@ verified = true
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "GetObjectAttributes"]
 verified = true
 
-# unverified: the error for an invalid x-amz-max-parts and the code for a missing x-amz-object-attributes header
+# unverified: the code for a missing x-amz-object-attributes header; the body of the 200 for x-amz-max-parts -1; the rows after it
+# source: observed on AWS 2026-11-30 run 2 (200: x-amz-max-parts -1 with ObjectParts)
 [attributes_errors]
 ops = ["PutObject", "GetObjectAttributes"]
 verified = false
@@ -1010,6 +1023,8 @@ ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning", "CreateMultipa
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+# unverified: x-amz-delete-marker on that 405
+# source: observed on AWS 2026-11-30 run 2 (405 MethodNotAllowed without Last-Modified on ?versionId=<marker>)
 [attributes_on_delete_marker]
 ops = ["GetObjectAttributes", "PutObject", "PutBucketVersioning", "DeleteObject"]
 verified = false

@@ -1,9 +1,10 @@
-use mucket_store::ObjectPartInfo;
+use http::header::LAST_MODIFIED;
+use mucket_store::{ChecksumKind, ObjectPartInfo};
 use s3s::dto::{
     Checksum, ETag, GetObjectAttributesInput, GetObjectAttributesOutput, GetObjectAttributesParts,
     ObjectAttributes, ObjectPart,
 };
-use s3s::{S3Request, S3Response, S3Result, s3_error};
+use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
 use crate::access::authz;
@@ -63,6 +64,23 @@ fn object_part(part: ObjectPartInfo, algo: Option<Algo>) -> ObjectPart {
     listed
 }
 
+/// S3 reports a composite object checksum here without its `-<parts>` suffix.
+fn attribute_value(value: &str, kind: ChecksumKind) -> String {
+    match (kind, value.rsplit_once('-')) {
+        (ChecksumKind::Composite, Some((digest, _))) => digest.to_owned(),
+        _ => value.to_owned(),
+    }
+}
+
+/// S3's 405 for a delete-marker version carries no `Last-Modified` here, unlike GetObject's.
+fn without_last_modified(mut err: S3Error) -> S3Error {
+    if let Some(mut headers) = err.headers().cloned() {
+        headers.remove(LAST_MODIFIED);
+        err.set_headers(headers);
+    }
+    err
+}
+
 pub(crate) async fn get_object_attributes(
     s3: &MucketS3,
     req: S3Request<GetObjectAttributesInput>,
@@ -71,7 +89,11 @@ pub(crate) async fn get_object_attributes(
     let input = req.input;
     check_get_object_attributes(&input)?;
     let wanted = Wanted::parse(&input.object_attributes)?;
-    let max_parts = non_negative(input.max_parts, MAX_PARTS, "x-amz-max-parts")?.min(MAX_PARTS);
+    let max_parts = input
+        .max_parts
+        .filter(|n| *n >= 0)
+        .unwrap_or(MAX_PARTS)
+        .min(MAX_PARTS);
     let marker = non_negative(input.part_number_marker, 0, "x-amz-part-number-marker")?;
     let sel = selector(&s3.store, input.version_id.as_deref())?;
     let bucket = s3
@@ -89,7 +111,7 @@ pub(crate) async fn get_object_attributes(
             .await
             .map(|version| (version, Vec::new(), false))
     }
-    .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
+    .map_err(|e| without_last_modified(authz.hide_missing_key(&bucket, to_s3_error(e))))?;
 
     let mut output = GetObjectAttributesOutput {
         last_modified: Some(last_modified(&version)),
@@ -121,7 +143,12 @@ pub(crate) async fn get_object_attributes(
     if let (true, Some(stored), Some(algo)) = (wanted.checksum, &version.meta.checksum, stored_algo)
     {
         let mut checksum = Checksum::default();
-        set_output_checksum!(checksum, algo, stored.value.clone(), stored.kind);
+        set_output_checksum!(
+            checksum,
+            algo,
+            attribute_value(&stored.value, stored.kind),
+            stored.kind
+        );
         output.checksum = Some(checksum);
     }
     if let (true, Some(total)) = (wanted.object_parts, version.parts_count) {

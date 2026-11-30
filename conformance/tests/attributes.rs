@@ -2,6 +2,8 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
     ChecksumAlgorithm, ChecksumType, CompletedMultipartUpload, CompletedPart, ObjectAttributes,
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{
     MIB, RawResponse, Target, case, filled, multipart_put, put, put_version, versioned_bucket,
 };
@@ -159,6 +161,8 @@ async fn attributes_of_single_part_object() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectAttributesParts.html
+// source: observed on AWS 2026-11-30 run 2 (200 with ChecksumType COMPOSITE and a ChecksumCRC32 without the -3 suffix)
+// unverified: the value is the composite CRC32 of the parts' CRC32s
 #[tokio::test]
 async fn attributes_object_parts() {
     let t = case("attributes_object_parts").await;
@@ -240,7 +244,11 @@ async fn attributes_object_parts() {
 
     let checksum = composite_checksum.checksum().expect("Checksum");
     assert_eq!(checksum.checksum_type(), Some(&ChecksumType::Composite));
-    assert!(checksum.checksum_crc32().is_some_and(|c| c.ends_with("-3")));
+    let concat: Vec<u8> = expected
+        .iter()
+        .flat_map(|c| BASE64.decode(c).unwrap())
+        .collect();
+    assert_eq!(checksum.checksum_crc32(), Some(crc32_of(&concat).as_str()));
 }
 
 // unverified: x-amz-max-parts 0 answers an empty, untruncated page, as ListParts does here
@@ -317,8 +325,8 @@ async fn attributes_of_multipart_object_etag() {
     assert_eq!(out.object_size(), Some(5 * MIB as i64 + 4));
 }
 
-// unverified: the error for a missing or invalid x-amz-max-parts, and the code for a missing
-// x-amz-object-attributes header.
+// source: observed on AWS 2026-11-30 run 2 (200: x-amz-max-parts -1 with ObjectParts)
+// unverified: the code for a missing x-amz-object-attributes header; the body of that 200; the rows after it
 #[tokio::test]
 async fn attributes_errors() {
     let t = case("attributes_errors").await;
@@ -353,11 +361,7 @@ async fn attributes_errors() {
         );
     }
     assert_eq!(no_header.status, StatusCode::BAD_REQUEST);
-    assert_eq!(negative_max.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        negative_max.error_code().as_deref(),
-        Some("InvalidArgument")
-    );
+    assert_eq!(negative_max.status, StatusCode::OK);
     assert_eq!(no_bucket.status, StatusCode::NOT_FOUND);
     assert_eq!(no_bucket.error_code().as_deref(), Some("NoSuchBucket"));
 }
@@ -515,6 +519,8 @@ async fn attributes_of_a_version() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+// source: observed on AWS 2026-11-30 run 2 (405 MethodNotAllowed without Last-Modified on ?versionId=<marker>)
+// unverified: x-amz-delete-marker on that 405
 #[tokio::test]
 async fn attributes_on_delete_marker() {
     let t = case("attributes_on_delete_marker").await;
@@ -538,7 +544,7 @@ async fn attributes_on_delete_marker() {
     assert_eq!(latest.header("x-amz-delete-marker"), Some("true"));
     assert_eq!(by_id.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(by_id.error_code().as_deref(), Some("MethodNotAllowed"));
-    assert!(by_id.header("last-modified").is_some());
+    assert_eq!(by_id.header("last-modified"), None);
     assert_eq!(by_id.header("x-amz-delete-marker"), Some("true"));
 }
 
