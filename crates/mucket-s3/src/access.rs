@@ -223,6 +223,9 @@ impl Access {
         };
         if op == "ListObjectVersions" {
             check_versions_max_keys(uri)?;
+            if !anonymous {
+                self.check_versions_marker(uri)?;
+            }
         }
         if bucket.is_some() && !anonymous {
             check_expected_owner(
@@ -307,6 +310,9 @@ impl Access {
         if anonymous {
             condition_extras(op, uri, headers, Repeats::Refuse)?;
             self.validate_query(rule, uri)?;
+            if op == "ListObjectVersions" {
+                self.check_versions_marker(uri)?;
+            }
             refuse_anonymous(op)?;
         }
         if anonymous && root_exempt(rule, &actions) {
@@ -357,26 +363,30 @@ impl Access {
     /// The query checks the operation makes before it looks up the bucket, made here because the
     /// bucket lookup has moved ahead of the handler.
     fn validate_query(&self, rule: &ActionRule, uri: &Uri) -> S3Result<()> {
-        let pairs: Vec<(String, String)> = uri
-            .query()
-            .and_then(|q| serde_urlencoded::from_str(q).ok())
-            .unwrap_or_default();
-        let first = |name: &str| {
-            pairs
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.as_str())
-        };
         if !rule.versioned.is_empty()
-            && let Some(version_id) = first("versionId")
+            && let Some(version_id) = first_query(uri, "versionId")
         {
-            selector(&self.store, Some(version_id))?;
-        }
-        if rule.op == "ListObjectVersions" {
-            check_version_id_marker(&self.store, first("key-marker"), first("version-id-marker"))?;
+            selector(&self.store, Some(version_id.as_str()))?;
         }
         Ok(())
     }
+
+    /// ListObjectVersions' `version-id-marker` check, which S3 makes once the bucket is found.
+    fn check_versions_marker(&self, uri: &Uri) -> S3Result<()> {
+        check_version_id_marker(
+            &self.store,
+            first_query(uri, "key-marker").as_deref(),
+            first_query(uri, "version-id-marker").as_deref(),
+        )
+    }
+}
+
+fn first_query(uri: &Uri, name: &str) -> Option<String> {
+    let pairs: Vec<(String, String)> = uri
+        .query()
+        .and_then(|q| serde_urlencoded::from_str(q).ok())
+        .unwrap_or_default();
+    pairs.into_iter().find(|(n, _)| n == name).map(|(_, v)| v)
 }
 
 #[async_trait::async_trait]

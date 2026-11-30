@@ -1165,7 +1165,8 @@ async fn version_id_errors() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (404: ListObjectVersions max-keys=-1 on a missing bucket)
-// unverified: the 404 code is NoSuchBucket; a malformed version-id-marker and versionId=abc on DeleteObject, GetObject and HeadObject are 400 InvalidArgument before the bucket lookup
+// source: observed on AWS 2026-11-30 run 3 (404: ListObjectVersions with a malformed version-id-marker on a missing bucket; the max-keys=-1 row's code was NoSuchBucket)
+// unverified: the malformed version-id-marker's 404 code is NoSuchBucket; versionId=abc on DeleteObject, GetObject and HeadObject is 400 InvalidArgument before the bucket lookup
 #[tokio::test]
 async fn version_arguments_on_a_missing_bucket() {
     let t = case("version_arguments_on_a_missing_bucket").await;
@@ -1199,7 +1200,7 @@ async fn version_arguments_on_a_missing_bucket() {
     }
 
     for (name, method, resp) in results {
-        if name.contains("max-keys") {
+        if name.starts_with("ListObjectVersions") {
             assert_error(&resp, StatusCode::NOT_FOUND, "NoSuchBucket", name);
         } else if method == Method::HEAD {
             assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{name}");
