@@ -145,7 +145,15 @@ fn crc32_of(body: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn unsigned_xml_put_is_rejected_without_reading_the_body() {
     let (addr, _dir) = start().await;
-    for (method, query) in [("PUT", "tagging"), ("POST", "delete")] {
+    for (method, query, status, expected) in [
+        ("PUT", "tagging", "HTTP/1.1 403 Forbidden", "AccessDenied"),
+        (
+            "POST",
+            "delete",
+            "HTTP/1.1 411 Length Required",
+            "MissingContentLength",
+        ),
+    ] {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let mut bytes = format!(
             "{method} /{BUCKET}?{query} HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -154,8 +162,8 @@ async fn unsigned_xml_put_is_rejected_without_reading_the_body() {
         bytes.extend_from_slice(b"5\r\nhello\r\n");
         stream.write_all(&bytes).await.unwrap();
         let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
-        assert_eq!(resp.status_line, "HTTP/1.1 403 Forbidden", "{method}");
-        assert_eq!(code(&resp), "AccessDenied", "{method}");
+        assert_eq!(resp.status_line, status, "{method}");
+        assert_eq!(code(&resp), expected, "{method}");
     }
 }
 

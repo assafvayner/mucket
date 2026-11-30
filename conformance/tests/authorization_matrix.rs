@@ -92,6 +92,7 @@ fn rows() -> Vec<Row> {
         let refused_to_anonymous = |ok: (u16, Option<&'static str>)| {
             if who == A { (405, Some("MethodNotAllowed")) } else { ok }
         };
+        let denied_to_anonymous = |ok: (u16, Option<&'static str>)| if who == A { DENIED } else { ok };
         rows.extend([
             row(who, PutBucketPolicy, r#""s3:PutBucketPolicy""#, B, refused_to_anonymous((204, None))),
             row(who, PutBucketPolicy, r#""s3:GetBucketPolicy""#, B, DENIED),
@@ -111,10 +112,10 @@ fn rows() -> Vec<Row> {
             row(who, GetObjectVersionTagging, r#""s3:GetObjectTagging""#, O, DENIED),
             row(who, DeleteObjectTagging, r#""s3:DeleteObjectTagging""#, O, (204, None)),
             row(who, DeleteObjectTagging, r#""s3:PutObjectTagging""#, O, DENIED),
-            row(who, GetObjectAttributes, r#"["s3:GetObject","s3:GetObjectAttributes"]"#, O, (200, None)),
+            row(who, GetObjectAttributes, r#"["s3:GetObject","s3:GetObjectAttributes"]"#, O, denied_to_anonymous((200, None))),
             row(who, GetObjectAttributes, r#""s3:GetObjectAttributes""#, O, DENIED),
             row(who, GetObjectAttributes, r#""s3:GetObject""#, O, DENIED),
-            row(who, GetObjectVersionAttributes, r#"["s3:GetObjectVersion","s3:GetObjectVersionAttributes"]"#, O, (200, None)),
+            row(who, GetObjectVersionAttributes, r#"["s3:GetObjectVersion","s3:GetObjectVersionAttributes"]"#, O, denied_to_anonymous((200, None))),
             row(who, GetObjectVersionAttributes, r#"["s3:GetObject","s3:GetObjectAttributes"]"#, O, DENIED),
             row(who, GetObjectVersionAttributes, r#""s3:GetObjectVersionAttributes""#, O, DENIED),
         ]);
@@ -150,7 +151,7 @@ fn rows() -> Vec<Row> {
         not_principal(U, (200, None)),
         not_principal(S, DENIED),
         not_principal(A, DENIED),
-        row(A, MultipartEndToEnd, r#""s3:PutObject""#, O, (200, None)),
+        row(A, MultipartEndToEnd, r#""s3:PutObject""#, O, DENIED),
         row(A, MultipartEndToEnd, r#""s3:GetObject""#, O, DENIED),
         row(A, ListParts, r#""s3:ListMultipartUploadParts""#, O, (200, None)),
         row(A, ListParts, r#""s3:PutObject""#, O, DENIED),
@@ -434,7 +435,9 @@ async fn fixture(t: &Target, row: &Row) -> Ctx {
 // s3:GetObjectVersion + s3:GetObjectVersionAttributes (the API page says "if the bucket is
 // versioned"); aws:SecureTransport is false over plain HTTP; NotPrincipal listing a user and the
 // account ARN exempts that user only; anonymous ListParts and AbortMultipartUpload need their own
-// actions, not s3:PutObject; an anonymous stub read (GetBucketAcl) follows a "*" grant of its action.
+// actions, not s3:PutObject; an anonymous stub read (GetBucketAcl) follows a "*" grant of its action;
+// GetObjectAttributes with a versionId is refused to anonymous callers as without one (run 2 saw
+// anonymous GetObjectAttributes and CreateMultipartUpload refused under a "*" grant).
 #[tokio::test]
 async fn authorization_matrix() {
     let t = case("authorization_matrix").await;

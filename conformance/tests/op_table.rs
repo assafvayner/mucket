@@ -103,6 +103,9 @@ async fn every_operation_answers_what_the_table_says() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// Every unsigned request is denied before Mucket reveals whether it implements the operation,
+/// except DeleteObjects, which decides each entry after reading the body as AWS does (run 2:
+/// anonymous DeleteObjects without a policy answers 200 with per-entry AccessDenied).
 #[tokio::test]
 async fn unsigned_requests_never_reveal_the_table() {
     let t = case("operation_table_matches_the_server").await;
@@ -116,7 +119,10 @@ async fn unsigned_requests_never_reveal_the_table() {
         let code = resp.error_code();
         let denied = resp.status == StatusCode::FORBIDDEN
             && (row.method == "HEAD" || code.as_deref() == Some("AccessDenied"));
-        if !denied {
+        let decided_per_entry = row.op == "DeleteObjects"
+            && resp.status != StatusCode::NOT_IMPLEMENTED
+            && code.as_deref() != Some("NotImplemented");
+        if !denied && !decided_per_entry {
             failures.push(format!(
                 "{} ({} {}): {} {code:?}",
                 row.op, row.method, row.target, resp.status
