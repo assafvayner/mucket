@@ -1,7 +1,8 @@
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, Entry};
 use http::{HeaderValue, Method};
 use http_body::Body as _;
 use mucket_iam::query::{QueryService, rewrap_s3_error};
+use mucket_s3::http_error::ERROR_ELEMENT;
 use quick_xml::Reader;
 use quick_xml::Writer;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
@@ -19,6 +20,7 @@ pub(crate) async fn stamp_error_body(
     request_id: &str,
     host_id: &str,
 ) -> Result<HttpResponse, HttpError> {
+    let elements = take_elements(&mut resp);
     if !should_stamp(method, &resp) {
         return Ok(resp);
     }
@@ -30,7 +32,7 @@ pub(crate) async fn stamp_error_body(
         .store_all_limited(MAX_ERROR_BODY as usize)
         .await
         .map_err(HttpError::from_std_error)?;
-    if let Some(stamped) = with_ids(&body, request_id, host_id) {
+    if let Some(stamped) = with_ids(&body, &elements, request_id, host_id) {
         resp.headers_mut()
             .insert(CONTENT_LENGTH, HeaderValue::from(stamped.len()));
         *resp.body_mut() = Body::from(stamped);
@@ -46,6 +48,7 @@ pub(crate) async fn rewrap_query_error(
     mut resp: HttpResponse,
     request_id: &str,
 ) -> Result<HttpResponse, HttpError> {
+    take_elements(&mut resp);
     if !should_stamp(method, &resp) {
         return Ok(resp);
     }
@@ -64,6 +67,20 @@ pub(crate) async fn rewrap_query_error(
     Ok(resp)
 }
 
+/// The `(name, value)` elements an error asked for through [`ERROR_ELEMENT`], removed from the
+/// response's headers whether or not its body is stamped.
+fn take_elements(resp: &mut HttpResponse) -> Vec<(String, String)> {
+    let values: Vec<HeaderValue> = match resp.headers_mut().entry(ERROR_ELEMENT) {
+        Entry::Occupied(entry) => entry.remove_entry_mult().1.collect(),
+        Entry::Vacant(_) => return Vec::new(),
+    };
+    values
+        .iter()
+        .filter_map(|v| v.to_str().ok()?.split_once('='))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
 fn should_stamp(method: &Method, resp: &HttpResponse) -> bool {
     *method != Method::HEAD
         && resp.status().as_u16() >= 400
@@ -79,10 +96,15 @@ fn should_stamp(method: &Method, resp: &HttpResponse) -> bool {
             .is_some_and(|n| n <= MAX_ERROR_BODY)
 }
 
-/// Streams `xml` through unchanged, except that an `Error` root gets its
+/// Streams `xml` through unchanged, except that an `Error` root gets `elements` and then its
 /// `RequestId`/`HostId` children replaced by the given ids, appended last.
 /// Returns `None` when the body is not a well-formed `Error` document.
-fn with_ids(xml: &[u8], request_id: &str, host_id: &str) -> Option<Vec<u8>> {
+fn with_ids(
+    xml: &[u8],
+    elements: &[(String, String)],
+    request_id: &str,
+    host_id: &str,
+) -> Option<Vec<u8>> {
     let mut reader = Reader::from_reader(xml);
     let mut writer = Writer::new(Vec::with_capacity(xml.len() + 128));
     let mut depth = 0usize;
@@ -119,7 +141,7 @@ fn with_ids(xml: &[u8], request_id: &str, host_id: &str) -> Option<Vec<u8>> {
                     continue;
                 }
                 if closing == 1 {
-                    write_ids(&mut writer, request_id, host_id)?;
+                    write_ids(&mut writer, elements, request_id, host_id)?;
                 }
             }
             Event::Empty(start) => {
@@ -131,7 +153,7 @@ fn with_ids(xml: &[u8], request_id: &str, host_id: &str) -> Option<Vec<u8>> {
                     writer
                         .write_event(Event::Start(BytesStart::new(ERROR)))
                         .ok()?;
-                    write_ids(&mut writer, request_id, host_id)?;
+                    write_ids(&mut writer, elements, request_id, host_id)?;
                     writer.write_event(Event::End(BytesEnd::new(ERROR))).ok()?;
                     continue;
                 }
@@ -156,8 +178,14 @@ fn is_id(start: &BytesStart<'_>) -> bool {
     name.as_ref() == REQUEST_ID || name.as_ref() == HOST_ID
 }
 
-fn write_ids(writer: &mut Writer<Vec<u8>>, request_id: &str, host_id: &str) -> Option<()> {
-    for (name, value) in [(REQUEST_ID, request_id), (HOST_ID, host_id)] {
+fn write_ids(
+    writer: &mut Writer<Vec<u8>>,
+    elements: &[(String, String)],
+    request_id: &str,
+    host_id: &str,
+) -> Option<()> {
+    let elements = elements.iter().map(|(n, v)| (n.as_str(), v.as_str()));
+    for (name, value) in elements.chain([(REQUEST_ID, request_id), (HOST_ID, host_id)]) {
         writer
             .create_element(name)
             .write_text_content(BytesText::new(value))
@@ -178,7 +206,7 @@ mod tests {
     const DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 
     fn stamp(xml: &str) -> Option<String> {
-        with_ids(xml.as_bytes(), "REQ123", "aG9zdA+/=").map(|v| String::from_utf8(v).unwrap())
+        with_ids(xml.as_bytes(), &[], "REQ123", "aG9zdA+/=").map(|v| String::from_utf8(v).unwrap())
     }
 
     #[test]
@@ -256,6 +284,28 @@ mod tests {
         let out = resp.body_mut().take_bytes().unwrap();
         assert!(out.ends_with(b"<RequestId>REQ123</RequestId><HostId>aG9zdA+/=</HostId></Error>"));
         assert_eq!(resp.headers()[CONTENT_LENGTH], HeaderValue::from(out.len()));
+    }
+
+    #[tokio::test]
+    async fn moves_requested_elements_into_the_body() {
+        for method in [Method::GET, Method::HEAD] {
+            let mut resp =
+                error_response(b"<Error><Code>X</Code><Message>m</Message></Error>".to_vec());
+            for value in ["Header=Transfer-Encoding", "Detail=a&b", "junk"] {
+                resp.headers_mut()
+                    .append(ERROR_ELEMENT, HeaderValue::from_static(value));
+            }
+            let mut resp = stamp_error_body(&method, resp, "R", "H").await.unwrap();
+            assert!(!resp.headers().contains_key(ERROR_ELEMENT), "{method}");
+            if method == Method::GET {
+                let out = resp.body_mut().take_bytes().unwrap();
+                assert_eq!(
+                    std::str::from_utf8(&out).unwrap(),
+                    "<Error><Code>X</Code><Message>m</Message><Header>Transfer-Encoding</Header>\
+                     <Detail>a&amp;b</Detail><RequestId>R</RequestId><HostId>H</HostId></Error>"
+                );
+            }
+        }
     }
 
     #[tokio::test]

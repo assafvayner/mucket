@@ -47,6 +47,24 @@ pub fn s3_error_response_with(err: &S3Error, extra: &[(&str, &str)]) -> http::Re
     )
 }
 
+/// The response header through which an [`S3Error`] asks for an extra `<Name>value</Name>` child of
+/// its `<Error>` document (value `Name=value`); the server moves it into the body and never sends it.
+pub const ERROR_ELEMENT: &str = "x-mucket-error-element";
+
+/// `err` with `elements` appended to its `<Error>` document after the message. s3s replaces the
+/// response's headers with an error's own, so the XML content type is set again here.
+pub fn with_elements(mut err: S3Error, elements: &[(&str, &str)]) -> S3Error {
+    let mut headers = err.headers().cloned().unwrap_or_default();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+    for (name, value) in elements {
+        if let Ok(value) = HeaderValue::try_from(format!("{name}={value}")) {
+            headers.append(ERROR_ELEMENT, value);
+        }
+    }
+    err.set_headers(headers);
+    err
+}
+
 /// XML text escaping that keeps the document well-formed XML 1.0 for any input: tab, LF and CR
 /// become character references; the characters XML 1.0 cannot hold at all (other C0 controls,
 /// U+FFFE, U+FFFF) are percent-encoded as UTF-8 bytes, and `%` itself is passed through. The
@@ -160,6 +178,18 @@ mod tests {
                 ("ResourceType".to_owned(), "OBJECT".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn elements_ride_on_a_header() {
+        let err = with_elements(
+            s3s::s3_error!(NotImplemented),
+            &[("Header", "Transfer-Encoding"), ("Bad", "a\nb")],
+        );
+        let headers = err.headers().unwrap();
+        assert_eq!(headers[CONTENT_TYPE], "application/xml");
+        let values: Vec<_> = headers.get_all(ERROR_ELEMENT).iter().collect();
+        assert_eq!(values, ["Header=Transfer-Encoding"]);
     }
 
     #[test]

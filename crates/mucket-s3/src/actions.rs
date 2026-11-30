@@ -308,13 +308,27 @@ pub(crate) fn has_tagging(headers: &HeaderMap) -> bool {
         .any(|v| !v.is_empty())
 }
 
-fn single_query<'a>(pairs: &'a [(String, String)], name: &str) -> S3Result<Option<&'a str>> {
+/// What a query parameter given more than once means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Repeats {
+    /// 400 InvalidRequest, as the operation answers.
+    Refuse,
+    /// Its first value; for an anonymous caller, whose repeated parameter is refused only once
+    /// the request is authorized.
+    First,
+}
+
+fn single_query<'a>(
+    pairs: &'a [(String, String)],
+    name: &str,
+    repeats: Repeats,
+) -> S3Result<Option<&'a str>> {
     let mut values = pairs
         .iter()
         .filter(|(n, _)| n == name)
         .map(|(_, v)| v.as_str());
     let first = values.next();
-    if values.next().is_some() {
+    if repeats == Repeats::Refuse && values.next().is_some() {
         return Err(s3_error!(InvalidRequest, "duplicate query: {name}"));
     }
     Ok(first)
@@ -346,7 +360,7 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> S3Result<Option<&'a 
 /// S3 refuses a negative `max-keys` on ListObjectVersions only after finding the bucket.
 pub(crate) fn check_versions_max_keys(uri: &Uri) -> S3Result<()> {
     let pairs = query_pairs(uri);
-    if let Some(value) = single_query(&pairs, "max-keys")? {
+    if let Some(value) = single_query(&pairs, "max-keys", Repeats::Refuse)? {
         parse_max_keys(Some(max_keys(value)?))?;
     }
     Ok(())
@@ -354,22 +368,24 @@ pub(crate) fn check_versions_max_keys(uri: &Uri) -> S3Result<()> {
 
 /// The S3 condition keys the request carries, each at most once. A value the operation itself
 /// would refuse (a repeated pair or header, an invalid `max-keys`) is refused here with the same
-/// error and in s3s's order, before authorization; ListObjectVersions' negative `max-keys` is
-/// refused by [`check_versions_max_keys`] once the bucket is found. `s3:max-keys` is the
-/// request's number, not the page size the handler clamps it to.
+/// error and in s3s's order, before authorization, except a repeated query parameter under
+/// [`Repeats::First`]; ListObjectVersions' negative `max-keys` is refused by
+/// [`check_versions_max_keys`] once the bucket is found. `s3:max-keys` is the request's number,
+/// not the page size the handler clamps it to.
 pub(crate) fn condition_extras(
     op: &str,
     uri: &Uri,
     headers: &HeaderMap,
+    repeats: Repeats,
 ) -> S3Result<Vec<(ConditionKey, String)>> {
     let pairs = query_pairs(uri);
     let mut extras = Vec::new();
     if LIST_OPS.contains(&op) {
-        let delimiter = single_query(&pairs, "delimiter")?;
-        let max_keys = single_query(&pairs, "max-keys")?
+        let delimiter = single_query(&pairs, "delimiter", repeats)?;
+        let max_keys = single_query(&pairs, "max-keys", repeats)?
             .map(max_keys)
             .transpose()?;
-        let prefix = single_query(&pairs, "prefix")?;
+        let prefix = single_query(&pairs, "prefix", repeats)?;
         if let Some(n) = max_keys
             && op != "ListObjectVersions"
         {
@@ -391,7 +407,7 @@ pub(crate) fn condition_extras(
         extras.push((ConditionKey::S3StorageClass, class.to_owned()));
     }
     if rule(op).is_some_and(|r| !r.versioned.is_empty())
-        && let Some(version_id) = single_query(&pairs, "versionId")?
+        && let Some(version_id) = single_query(&pairs, "versionId", repeats)?
     {
         extras.push((ConditionKey::S3VersionId, version_id.to_owned()));
     }
@@ -411,11 +427,11 @@ mod tests {
     }
 
     fn extras(op: &str, u: &str) -> Vec<(ConditionKey, String)> {
-        condition_extras(op, &uri(u), &HeaderMap::new()).unwrap()
+        condition_extras(op, &uri(u), &HeaderMap::new(), Repeats::Refuse).unwrap()
     }
 
     fn extras_err(op: &str, u: &str, headers: &HeaderMap) -> S3ErrorCode {
-        condition_extras(op, &uri(u), headers)
+        condition_extras(op, &uri(u), headers, Repeats::Refuse)
             .unwrap_err()
             .code()
             .clone()
@@ -793,20 +809,25 @@ mod tests {
             "PostObject",
         ] {
             assert_eq!(
-                condition_extras(op, &uri("/b/k"), &glacier).unwrap(),
+                condition_extras(op, &uri("/b/k"), &glacier, Repeats::Refuse).unwrap(),
                 owned(&[(ConditionKey::S3StorageClass, "GLACIER")]),
                 "{op}"
             );
         }
         assert!(
-            condition_extras("UploadPart", &uri("/b/k"), &glacier)
+            condition_extras("UploadPart", &uri("/b/k"), &glacier, Repeats::Refuse)
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            condition_extras("PutObject", &uri("/b/k"), &storage_class(&[b""]))
-                .unwrap()
-                .is_empty()
+            condition_extras(
+                "PutObject",
+                &uri("/b/k"),
+                &storage_class(&[b""]),
+                Repeats::Refuse
+            )
+            .unwrap()
+            .is_empty()
         );
 
         assert_eq!(
@@ -844,10 +865,41 @@ mod tests {
     }
 
     #[test]
+    fn repeated_query_parameters_may_take_their_first_value() {
+        let none = HeaderMap::new();
+        let first = |op: &str, u: &str| condition_extras(op, &uri(u), &none, Repeats::First);
+        assert_eq!(
+            first("ListObjectsV2", "/b?list-type=2&prefix=a&prefix=b").unwrap(),
+            owned(&[(ConditionKey::S3Prefix, "a")])
+        );
+        assert_eq!(
+            first("GetObject", "/b/k?versionId=a&versionId=b").unwrap(),
+            owned(&[(ConditionKey::S3VersionId, "a")])
+        );
+        assert_eq!(
+            first("ListObjectsV2", "/b?max-keys=-1&max-keys=2")
+                .unwrap_err()
+                .code(),
+            &S3ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            condition_extras(
+                "PutObject",
+                &uri("/b/k"),
+                &storage_class(&[b"A", b"B"]),
+                Repeats::First
+            )
+            .unwrap_err()
+            .code(),
+            &S3ErrorCode::InvalidRequest
+        );
+    }
+
+    #[test]
     fn faults_are_reported_in_s3s_order() {
         let none = HeaderMap::new();
         let first = |u: &str| {
-            condition_extras("ListObjectsV2", &uri(u), &none)
+            condition_extras("ListObjectsV2", &uri(u), &none, Repeats::Refuse)
                 .unwrap_err()
                 .message()
                 .unwrap_or_default()

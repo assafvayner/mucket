@@ -703,8 +703,9 @@ async fn missing_key_hidden_on_every_read() {
     }
 }
 
-// unverified: AWS's order of validation vs authorization is not documented: an invalid max-keys or a repeated prefix is answered 400 before the anonymous denial
+// source: observed on AWS 2026-11-30 run 3 (400 InvalidArgument: anonymous ListObjectsV2 with max-keys=-1)
 // source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: anonymous GetObject with versionId=abc)
+// source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: anonymous ListObjectsV2 with prefix twice)
 #[tokio::test]
 async fn anonymous_query_validation_and_denial_order() {
     let t = case("anonymous_query_validation_and_denial_order").await;
@@ -733,7 +734,7 @@ async fn anonymous_query_validation_and_denial_order() {
     let expected = [
         (StatusCode::FORBIDDEN, "AccessDenied"),
         (StatusCode::BAD_REQUEST, "InvalidArgument"),
-        (StatusCode::BAD_REQUEST, "InvalidRequest"),
+        (StatusCode::FORBIDDEN, "AccessDenied"),
         (StatusCode::FORBIDDEN, "AccessDenied"),
     ];
     for ((name, resp), (status, code)) in results.iter().zip(expected) {
@@ -860,8 +861,8 @@ async fn unsigned_transfer_chunked_put(t: &Target, path: &str) -> String {
     String::from_utf8_lossy(&response).into_owned()
 }
 
-// unverified: an unsigned UploadPart without Content-Length is answered 411 MissingContentLength, as a signed one is
 // source: observed on AWS 2026-11-30 run 2 (501 NotImplemented: unsigned PutObject framed with Transfer-Encoding: chunked)
+// source: observed on AWS 2026-11-30 run 3 (501 NotImplemented: unsigned UploadPart framed with Transfer-Encoding: chunked)
 #[tokio::test]
 async fn anonymous_upload_without_length() {
     let t = case("anonymous_upload_without_length").await;
@@ -913,19 +914,17 @@ async fn anonymous_upload_without_length() {
         .unwrap();
     t.destroy_bucket(&bucket).await;
 
-    assert!(put.starts_with("HTTP/1.1 501"), "PutObject: {put}");
-    assert!(
-        put.contains("<Code>NotImplemented</Code>")
-            && put.contains(
-                "<Message>A header you provided implies functionality that is not implemented</Message>"
-            ),
-        "PutObject: {put}"
-    );
-    assert!(part.starts_with("HTTP/1.1 411"), "UploadPart: {part}");
-    assert!(
-        part.contains("<Code>MissingContentLength</Code>"),
-        "UploadPart: {part}"
-    );
+    for (what, resp) in [("PutObject", &put), ("UploadPart", &part)] {
+        assert!(resp.starts_with("HTTP/1.1 501"), "{what}: {resp}");
+        assert!(
+            resp.contains("<Code>NotImplemented</Code>")
+                && resp.contains(
+                    "<Message>A header you provided implies functionality that is not implemented</Message>"
+                )
+                && resp.contains("<Header>Transfer-Encoding</Header>"),
+            "{what}: {resp}"
+        );
+    }
     assert!(stored.is_err(), "the refused PutObject stored an object");
     assert!(
         parts.parts().is_empty(),

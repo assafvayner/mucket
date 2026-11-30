@@ -1673,8 +1673,8 @@ verified = true
 ops = ["GetObject", "HeadObject", "PutBucketPolicy"]
 verified = true
 
-# unverified: an unsigned UploadPart without Content-Length is answered 411 MissingContentLength, as a signed one is
 # source: observed on AWS 2026-11-30 run 2 (501 NotImplemented: unsigned PutObject framed with Transfer-Encoding: chunked)
+# source: observed on AWS 2026-11-30 run 3 (501 NotImplemented: unsigned UploadPart framed with Transfer-Encoding: chunked)
 [anonymous_upload_without_length]
 ops = ["PutObject", "UploadPart", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload", "PutBucketPolicy"]
 verified = false
@@ -1884,8 +1884,9 @@ verified = false
 ops = ["GetObject", "HeadObject", "GetObjectAttributes", "GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutBucketPolicy", "PutBucketVersioning", "DeleteObject"]
 verified = true
 
-# unverified: AWS's order of validation vs authorization is not documented: an invalid max-keys or a repeated prefix is answered 400 before the anonymous denial
 # source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: anonymous GetObject with versionId=abc)
+# source: observed on AWS 2026-11-30 run 3 (400 InvalidArgument: anonymous ListObjectsV2 with max-keys=-1)
+# source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: anonymous ListObjectsV2 with prefix twice)
 [anonymous_query_validation_and_denial_order]
 ops = ["GetObject", "ListObjectsV2", "PutObject"]
 verified = false

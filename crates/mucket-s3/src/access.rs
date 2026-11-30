@@ -18,10 +18,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::acl::acl_not_supported;
 use crate::actions::{
-    ActionRule, Scope, bucket_arn, check_versions_max_keys, condition_extras, has_tagging,
+    ActionRule, Repeats, Scope, bucket_arn, check_versions_max_keys, condition_extras, has_tagging,
     has_version_id, object_arn, request_actions, rule,
 };
 use crate::error::to_s3_error;
+use crate::http_error::with_elements;
 use crate::list_ops::check_version_id_marker;
 use crate::op_table::{Support, support};
 use crate::policy_ops::stored_bucket_policy;
@@ -187,8 +188,13 @@ impl Access {
                 return Err(s3_error!(InternalError));
             }
         };
-        let extra = condition_extras(op, uri, headers)?;
         let anonymous = caller == Caller::Anonymous;
+        let repeats = if anonymous {
+            Repeats::First
+        } else {
+            Repeats::Refuse
+        };
+        let extra = condition_extras(op, uri, headers, repeats)?;
         // Signed callers get query and expected-owner errors before authorization, as S3 orders
         // them; anonymous callers get them only after, so no answer is an oracle on a bucket's
         // owner or contents. CreateBucket has no owner to compare until it is authorized.
@@ -280,6 +286,7 @@ impl Access {
             return Err(acl_not_supported());
         }
         if anonymous {
+            condition_extras(op, uri, headers, Repeats::Refuse)?;
             self.validate_query(rule, uri)?;
             refuse_anonymous(op)?;
         }
@@ -308,13 +315,16 @@ impl Access {
         }
         if anonymous {
             check_unsigned_streaming(headers)?;
-            if op == "PutObject"
+            if matches!(op, "PutObject" | "UploadPart")
                 && headers.get(http::header::CONTENT_LENGTH).is_none()
                 && headers.contains_key(http::header::TRANSFER_ENCODING)
             {
-                return Err(s3_error!(
-                    NotImplemented,
-                    "A header you provided implies functionality that is not implemented"
+                return Err(with_elements(
+                    s3_error!(
+                        NotImplemented,
+                        "A header you provided implies functionality that is not implemented"
+                    ),
+                    &[("Header", "Transfer-Encoding")],
                 ));
             }
             if matches!(op, "PutObject" | "UploadPart") && declared_length(headers).is_none() {
@@ -1236,6 +1246,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anonymous_repeated_query_parameters_are_refused_after_authorization() {
+        let f = fixture().await;
+        let bucket = path("b", None);
+        let repeated = "/b?list-type=2&prefix=a&prefix=b";
+        assert_eq!(
+            code(f.at("ListObjectsV2", &bucket, None, repeated).await),
+            Some(S3ErrorCode::AccessDenied)
+        );
+        assert_eq!(
+            code(
+                f.at("ListObjectsV2", &bucket, None, "/b?list-type=2&max-keys=-1")
+                    .await
+            ),
+            Some(S3ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            code(
+                f.at("ListObjectsV2", &bucket, Some(&root()), repeated)
+                    .await
+            ),
+            Some(S3ErrorCode::InvalidRequest)
+        );
+        f.set_policy(&policy(&[allow(
+            r#""*""#,
+            r#""s3:ListBucket""#,
+            r#""arn:aws:s3:::b""#,
+            "",
+        )]))
+        .await;
+        assert_eq!(
+            code(f.at("ListObjectsV2", &bucket, None, repeated).await),
+            Some(S3ErrorCode::InvalidRequest)
+        );
+    }
+
+    #[tokio::test]
     async fn anonymous_uploads_need_a_declared_length() {
         let f = fixture().await;
         f.set_policy(&policy(&[allow(
@@ -1253,15 +1299,11 @@ mod tests {
             );
             headers
         };
-        for (op, uri, refusal) in [
-            ("PutObject", "/b/k", S3ErrorCode::NotImplemented),
-            (
-                "UploadPart",
-                "/b/k?partNumber=1&uploadId=u",
-                S3ErrorCode::MissingContentLength,
-            ),
+        for (op, uri) in [
+            ("PutObject", "/b/k"),
+            ("UploadPart", "/b/k?partNumber=1&uploadId=u"),
         ] {
-            let result = f
+            let err = f
                 .run(
                     op,
                     &path("b", Some("k")),
@@ -1270,8 +1312,14 @@ mod tests {
                     &chunked(),
                     &mut peer([10, 0, 0, 9], false),
                 )
-                .await;
-            assert_eq!(code(result), Some(refusal), "{op}");
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), &S3ErrorCode::NotImplemented, "{op}");
+            assert_eq!(
+                err.headers().map(|h| &h[crate::http_error::ERROR_ELEMENT]),
+                Some(&HeaderValue::from_static("Header=Transfer-Encoding")),
+                "{op}"
+            );
             f.run(
                 op,
                 &path("b", Some("k")),
