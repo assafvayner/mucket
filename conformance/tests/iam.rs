@@ -1311,7 +1311,8 @@ const DESCRIPTION: &str = r#"a<b>&"c""#;
 
 // source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
 // source: observed on AWS 2026-11-30 run 2 (200: CreateRole's Role has no MaxSessionDuration)
-// unverified: the rows after CreateRole's MaxSessionDuration
+// source: observed on AWS 2026-11-30 run 3 (200: CreateRole's Role has no Description)
+// unverified: the rows after CreateRole's Description (GetRole reads the Description back)
 #[tokio::test]
 async fn role_lifecycle() {
     let t = case("role_lifecycle").await;
@@ -1384,7 +1385,7 @@ async fn role_lifecycle() {
     assert_eq!(made.arn(), t.role_arn(&name));
     assert!(made.role_id().starts_with("AROA"), "{made:?}");
     assert_eq!(made.max_session_duration(), None);
-    assert_eq!(made.description(), Some(DESCRIPTION));
+    assert_eq!(made.description(), None);
     let trust = decoded_document(made.assume_role_policy_document().expect("trust policy"));
     assert_eq!(single(statement_field(&trust, "Action")), "sts:AssumeRole");
     assert_eq!(
@@ -1401,7 +1402,6 @@ async fn role_lifecycle() {
             got.arn(),
             got.path(),
             got.create_date(),
-            got.description(),
         ),
         (
             made.role_name(),
@@ -1409,9 +1409,9 @@ async fn role_lifecycle() {
             made.arn(),
             made.path(),
             made.create_date(),
-            made.description(),
         )
     );
+    assert_eq!(got.description(), Some(DESCRIPTION));
     assert_eq!(got.max_session_duration(), Some(7200));
     assert_eq!(
         decoded_document(got.assume_role_policy_document().expect("trust policy")),
@@ -1695,7 +1695,8 @@ async fn create_role_rejects_bad_trust_policy() {
 
 // source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
 // source: observed on AWS 2026-11-30 run 2 (200: CreateRole's Role has no MaxSessionDuration)
-// unverified: the durations GetRole reads back, and the rows after CreateRole's MaxSessionDuration
+// source: observed on AWS 2026-11-30 run 3 (200: CreateRole's Role has no Description)
+// unverified: the durations GetRole reads back, and the rows after CreateRole's Description
 #[tokio::test]
 async fn create_role_limits() {
     let t = case("create_role_limits").await;
@@ -1772,7 +1773,7 @@ async fn create_role_limits() {
     let defaulted = defaulted.expect("CreateRole without MaxSessionDuration");
     let defaulted = defaulted.role().expect("role");
     assert_eq!(defaulted.max_session_duration(), None);
-    assert_eq!(defaulted.description().map(str::len), Some(1000));
+    assert_eq!(defaulted.description(), None);
     assert_eq!(defaulted_duration.expect("GetRole"), Some(3600));
     assert_eq!(longest.len(), 64);
     let longest_made = longest_made.expect("CreateRole with a 64-character name");

@@ -1821,9 +1821,10 @@ verified = true
 ops = []
 verified = true
 
-# unverified: CreateRole's Description, the GetRole and ListRoles fields, CreateRole again 409 EntityAlreadyExists
+# unverified: the GetRole and ListRoles fields (GetRole reads the Description back), CreateRole again 409 EntityAlreadyExists
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
 # source: observed on AWS 2026-11-30 run 2 (200: CreateRole's Role has no MaxSessionDuration)
+# source: observed on AWS 2026-11-30 run 3 (200: CreateRole's Role has no Description)
 [role_lifecycle]
 ops = []
 verified = false
@@ -1839,9 +1840,10 @@ verified = false
 ops = []
 verified = true
 
-# unverified: the durations GetRole reads back (3600 default, 43200), the 1000-character description echoed
+# unverified: the durations GetRole reads back (3600 default, 43200)
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
 # source: observed on AWS 2026-11-30 run 2 (200: CreateRole's Role has no MaxSessionDuration)
+# source: observed on AWS 2026-11-30 run 3 (200: CreateRole's Role has no Description)
 [create_role_limits]
 ops = []
 verified = false

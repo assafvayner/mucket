@@ -361,7 +361,7 @@ async fn create_role(call: &Call<'_>) -> Result<String, QueryError> {
         })?;
     Ok(format!(
         "<Role>{}</Role>",
-        role_fields(call, &role, MaxDuration::Omitted)?
+        role_fields(call, &role, RoleForm::Created)?
     ))
 }
 
@@ -416,7 +416,7 @@ async fn list_roles(call: &Call<'_>) -> Result<String, QueryError> {
         .map(|role| {
             Ok(format!(
                 "<member>{}</member>",
-                role_fields(call, role, MaxDuration::Shown)?
+                role_fields(call, role, RoleForm::Read)?
             ))
         })
         .collect::<Result<String, QueryError>>()?;
@@ -524,23 +524,19 @@ async fn list_role_policies(call: &Call<'_>) -> Result<String, QueryError> {
 fn role_xml(call: &Call<'_>, role: &IamRole) -> Result<String, QueryError> {
     Ok(format!(
         "<Role>{}</Role>",
-        role_fields(call, role, MaxDuration::Shown)?
+        role_fields(call, role, RoleForm::Read)?
     ))
 }
 
-/// Whether a role's `MaxSessionDuration` is rendered: CreateRole's answer omits it (observed on
-/// AWS 2026-11-30); GetRole and ListRoles show it.
+/// Which answer a role is rendered for: CreateRole's omits `Description` and `MaxSessionDuration`
+/// (observed on AWS 2026-11-30, runs 2 and 3); GetRole and ListRoles show them.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MaxDuration {
-    Shown,
-    Omitted,
+enum RoleForm {
+    Read,
+    Created,
 }
 
-fn role_fields(
-    call: &Call<'_>,
-    role: &IamRole,
-    duration: MaxDuration,
-) -> Result<String, QueryError> {
+fn role_fields(call: &Call<'_>, role: &IamRole, form: RoleForm) -> Result<String, QueryError> {
     let account_id = call.identities.account_id();
     let trust = Policy::parse(&role.trust_policy, PolicyKind::Trust, ACCOUNT_PLACEHOLDER).map_err(
         |_| {
@@ -548,9 +544,11 @@ fn role_fields(
             QueryError::service_failure()
         },
     )?;
+    let read = form == RoleForm::Read;
     let description = role
         .description
         .as_deref()
+        .filter(|_| read)
         .map(|d| elem("Description", d))
         .unwrap_or_default();
     Ok([
@@ -564,7 +562,7 @@ fn role_fields(
             &encode_document(&trust, account_id),
         ),
         description,
-        if duration == MaxDuration::Shown {
+        if read {
             elem("MaxSessionDuration", &role.max_session_secs.to_string())
         } else {
             String::new()
