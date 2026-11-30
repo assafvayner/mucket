@@ -7,9 +7,9 @@
 - Conformance cases: 490
 - Verified against AWS S3: 382
 - Not yet verified: 108
-- Expectation from a cited source (`# source:`): 252
+- Expectation from a cited source (`# source:`): 254
 - Not yet verified, expectation chosen while planning (`# unverified:`): 27
-- No annotation: 122
+- No annotation: 120
 
 ## Behaviour that differs from AWS S3
 
@@ -27,6 +27,7 @@
 - `create-bucket-unsupported-inputs`: Mucket answers 501 NotImplemented for CreateBucket with x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them (1 case)
 - `cross-region-create-bucket`: Mucket refuses a CreateBucket whose LocationConstraint names a region other than its own with 400 IllegalLocationConstraintException, also on a us-east-1 endpoint; AWS's us-east-1 endpoint creates the bucket in the named region (200) (1 case)
 - `delete-objects-unsupported-inputs`: Mucket answers 501 NotImplemented for DeleteObjects entries with ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them (1 case)
+- `dot-segment-keys-accepted`: AWS's HTTP front end answers 400 with an empty body (no error code) to a request path containing a `..` segment, so PutObject of the key "../x" fails there; Mucket is an S3 API server without that front end and stores, returns and lists such a key (2 cases)
 - `expired-session-retention`: Mucket forgets a temporary credential 7 days after it expired and then answers 403 InvalidAccessKeyId; AWS keeps answering 400 ExpiredToken (1 case)
 - `form-data-post-to-object`: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 performs the CreateMultipartUpload (200) (2 cases)
 - `health-endpoint`: Mucket answers GET and HEAD /-/health without authentication; AWS has no such endpoint (1 case)

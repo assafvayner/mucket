@@ -227,15 +227,16 @@ async fn content_md5_is_checked() {
     assert_eq!(malformed_head.status, StatusCode::NOT_FOUND);
 }
 
+// source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x")
+// Deviation dot-segment-keys-accepted: Mucket stores "../x"; AWS's front end refuses it.
 #[tokio::test]
 async fn awkward_keys_round_trip() {
     let t = case("awkward_keys_round_trip").await;
     let bucket = t.fresh_bucket().await;
     let long = "x".repeat(1024);
-    let keys = [
+    let mut keys = vec![
         "a",
         "a/b",
-        "../x",
         "/lead",
         "sp ace",
         "pl+us",
@@ -243,6 +244,20 @@ async fn awkward_keys_round_trip() {
         "ünï/çødé",
         long.as_str(),
     ];
+    let dot_segment = if t.is_aws {
+        Some(
+            t.client
+                .put_object()
+                .bucket(&bucket)
+                .key("../x")
+                .body(ByteStream::from_static(b"x"))
+                .send()
+                .await,
+        )
+    } else {
+        keys.push("../x");
+        None
+    };
     let mut results = Vec::new();
     for key in keys {
         let body = format!("body of {key}");
@@ -265,6 +280,12 @@ async fn awkward_keys_round_trip() {
     for (key, body, put, got) in results {
         assert!(put.is_ok(), "put {key:?}: {put:?}");
         assert_eq!(got, Ok(body.into_bytes()), "get {key:?}");
+    }
+    if let Some(put) = dot_segment {
+        let err = put.unwrap_err();
+        assert_eq!(status(&err), Some(400), "{err:?}");
+        let raw = err.raw_response().expect("raw response");
+        assert_eq!(raw.body().bytes(), Some(&b""[..]), "{err:?}");
     }
 }
 

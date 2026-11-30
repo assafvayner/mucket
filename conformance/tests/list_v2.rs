@@ -426,14 +426,15 @@ async fn encoding_type_url_keeps_continuation_token_verbatim() {
     assert_eq!(xml_texts(&second, &["Contents", "Key"]), ["sp+ace/2"]);
 }
 
+// source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x")
+// Deviation dot-segment-keys-accepted: "../x" is listed on Mucket only; AWS refuses to store it.
 #[tokio::test]
 async fn list_awkward_keys() {
     let t = case("list_awkward_keys").await;
     let long = "x".repeat(1024);
-    let keys = [
+    let mut keys = vec![
         "a",
         "a/b",
-        "../x",
         "/lead",
         "sp ace",
         "pl+us",
@@ -441,6 +442,9 @@ async fn list_awkward_keys() {
         "ünï/çødé",
         long.as_str(),
     ];
+    if !t.is_aws {
+        keys.push("../x");
+    }
     let bucket = fixture_bucket(&t, &keys).await;
     let mut pages = t
         .client

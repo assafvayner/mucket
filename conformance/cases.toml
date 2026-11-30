@@ -176,9 +176,11 @@ verified = true
 ops = ["PutObject", "HeadObject"]
 verified = true
 
+# source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x"; third observation)
 [awkward_keys_round_trip]
 ops = ["PutObject", "GetObject"]
 verified = false
+deviation = "dot-segment-keys-accepted: AWS's HTTP front end answers 400 with an empty body (no error code) to a request path containing a `..` segment, so PutObject of the key \"../x\" fails there; Mucket is an S3 API server without that front end and stores, returns and lists such a key"
 
 # verified: aws 2026-11-30 run2
 [key_too_long]
@@ -383,9 +385,11 @@ verified = true
 ops = ["ListObjectsV2"]
 verified = true
 
+# source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x" while building the fixture)
 [list_awkward_keys]
 ops = ["ListObjectsV2"]
 verified = false
+deviation = "dot-segment-keys-accepted: AWS's HTTP front end answers 400 with an empty body (no error code) to a request path containing a `..` segment, so PutObject of the key \"../x\" fails there; Mucket is an S3 API server without that front end and stores, returns and lists such a key"
 
 # verified: aws 2026-11-30 run2
 [list_missing_bucket]
