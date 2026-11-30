@@ -202,7 +202,7 @@ async fn decoded_length_header_does_not_lift_the_cap() {
         let headers = signed_headers(addr, "PUT", &path, &extra, None);
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream
-            .write_all(&head("PUT", &path, &headers, "content-length: 70000"))
+            .write_all(&head("PUT", &path, &headers, "content-length: 140000"))
             .await
             .unwrap();
         let resp = common::read_response(&mut stream, Duration::from_secs(2)).await;
