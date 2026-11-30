@@ -56,8 +56,9 @@ async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> Raw
     panic!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}");
 }
 
-// unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps: PutBucketTagging 65,536, PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB); an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+// unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps: PutBucketTagging 131,072 (the largest TagSet, every character escaped), PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB); an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
+// source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 #[tokio::test]
 async fn oversized_xml_bodies_are_refused() {
     let t = case("oversized_xml_bodies_are_refused").await;
@@ -87,13 +88,20 @@ async fn oversized_xml_bodies_are_refused() {
         let within = send(&t, Method::PUT, path, padded(&acl, 4_096)).await;
         acl_results.push((op, over, within));
     }
+    let bucket_tagging = send(
+        &t,
+        Method::PUT,
+        &format!("/{bucket}?tagging"),
+        padded(TAGGING, 65_537),
+    )
+    .await;
     let rows: Vec<(&str, Method, String, &str, usize, StatusCode)> = vec![
         (
             "PutBucketTagging",
             Method::PUT,
             format!("/{bucket}?tagging"),
             TAGGING,
-            65_536,
+            131_072,
             StatusCode::NO_CONTENT,
         ),
         (
@@ -154,6 +162,12 @@ async fn oversized_xml_bodies_are_refused() {
         t.forget_bucket(&new_bucket);
     }
 
+    assert_eq!(
+        bucket_tagging.status,
+        StatusCode::NO_CONTENT,
+        "PutBucketTagging of 65,537 bytes: {:?}",
+        bucket_tagging.body
+    );
     for (op, over, within) in &acl_results {
         for (size, resp) in [("over", over), ("within", within)] {
             assert_eq!(

@@ -6,8 +6,9 @@ use std::time::{Duration, SystemTime};
 use http::header::GetAll;
 use http::{Extensions, HeaderMap, HeaderValue, Uri};
 use mucket_iam::{
-    Access as PolicyAccess, Caller, ConditionKey, Context, Decision, Identities, Outcome, PeerInfo,
-    Policy, PolicyType, ROOT_EXEMPT_ACTIONS, authorize_outcome, is_public,
+    Access as PolicyAccess, Caller, ConditionKey, Context, Decision, Identities,
+    MAX_BUCKET_POLICY_BYTES, Outcome, PeerInfo, Policy, PolicyType, ROOT_EXEMPT_ACTIONS,
+    authorize_outcome, is_public,
 };
 use mucket_store::{Bucket, Store};
 use s3s::access::{S3Access, S3AccessContext};
@@ -693,18 +694,23 @@ fn replaces_tags(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"REPLACE"))
 }
 
+/// A bucket policy is parsed before its size is checked, so a body somewhat over the policy limit is
+/// still read; one over twice the limit is refused unread.
+const BUCKET_POLICY_READ_CAP: u64 = 2 * MAX_BUCKET_POLICY_BYTES as u64;
+
 /// The largest body an operation accepts, enforced on the declared length before it is read.
+/// PutBucketTagging's fits 50 tags of 128 + 256 characters, each escaped as `&quot;`.
 pub(crate) fn body_cap(op: &str) -> Option<u64> {
     match op {
-        "PutBucketPolicy" => Some(20_480),
+        "PutBucketPolicy" => Some(BUCKET_POLICY_READ_CAP),
         "PutPublicAccessBlock"
         | "PutBucketVersioning"
         | "PutBucketAcl"
         | "PutObjectAcl"
         | "CreateBucket" => Some(4_096),
         "PutObjectTagging" => Some(16_384),
-        "PutBucketTagging" | "PutBucketCors" | "PutBucketEncryption" => Some(65_536),
-        "PutBucketWebsite" => Some(131_072),
+        "PutBucketCors" | "PutBucketEncryption" => Some(65_536),
+        "PutBucketTagging" | "PutBucketWebsite" => Some(131_072),
         "DeleteObjects" => Some(DELETE_OBJECTS_CAP),
         _ => None,
     }
@@ -1866,8 +1872,8 @@ mod tests {
     #[tokio::test]
     async fn body_caps() {
         const DECODED: &str = "x-amz-decoded-content-length";
-        assert_eq!(body_cap("PutBucketPolicy"), Some(20_480));
-        assert_eq!(body_cap("PutBucketTagging"), Some(65_536));
+        assert_eq!(body_cap("PutBucketPolicy"), Some(40_960));
+        assert_eq!(body_cap("PutBucketTagging"), Some(131_072));
         assert_eq!(body_cap("PutBucketCors"), Some(65_536));
         assert_eq!(body_cap("PutBucketWebsite"), Some(131_072));
         assert_eq!(body_cap("PutPublicAccessBlock"), Some(4_096));
@@ -1913,16 +1919,16 @@ mod tests {
         };
         let too_big = Some(S3ErrorCode::MaxMessageLengthExceeded);
         assert_eq!(
-            code(put_policy(&[("content-length", "20481")], Some(root())).await),
+            code(put_policy(&[("content-length", "40961")], Some(root())).await),
             too_big
         );
-        put_policy(&[("content-length", "20480")], Some(root()))
+        put_policy(&[("content-length", "40960")], Some(root()))
             .await
             .unwrap();
         assert_eq!(
             code(
                 put_policy(
-                    &[("content-length", "30000"), (DECODED, "20480")],
+                    &[("content-length", "50000"), (DECODED, "40960")],
                     Some(root())
                 )
                 .await
@@ -1932,7 +1938,7 @@ mod tests {
         assert_eq!(
             code(
                 put_policy(
-                    &[("content-length", "30000"), (DECODED, "999999999x")],
+                    &[("content-length", "50000"), (DECODED, "999999999x")],
                     Some(root())
                 )
                 .await
@@ -1940,7 +1946,7 @@ mod tests {
             too_big
         );
         put_policy(
-            &[("content-length", "100"), (DECODED, "20481")],
+            &[("content-length", "100"), (DECODED, "40961")],
             Some(root()),
         )
         .await
@@ -1954,7 +1960,7 @@ mod tests {
             assert_eq!(code(put_policy(lengths, Some(root())).await), missing);
         }
         assert_eq!(
-            code(put_policy(&[("content-length", "20481")], None).await),
+            code(put_policy(&[("content-length", "40961")], None).await),
             too_big
         );
         put_policy(&[], Some(root())).await.unwrap();

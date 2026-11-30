@@ -31,12 +31,6 @@ pub(crate) async fn put_bucket_policy(
         .get_bucket(&req.input.bucket)
         .await
         .map_err(to_s3_error)?;
-    if req.input.policy.len() > MAX_BUCKET_POLICY_BYTES {
-        return Err(s3_error!(
-            MaxMessageLengthExceeded,
-            "Your request was too big."
-        ));
-    }
     verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
     let policy = Policy::parse(
         &req.input.policy,
@@ -52,6 +46,12 @@ pub(crate) async fn put_bucket_policy(
             None => err,
         }
     })?;
+    if req.input.policy.len() > MAX_BUCKET_POLICY_BYTES {
+        return Err(s3_error!(
+            MaxMessageLengthExceeded,
+            "Your request was too big."
+        ));
+    }
     check_principals_exist(&s3.store, &policy).await?;
     if bucket
         .public_access_block

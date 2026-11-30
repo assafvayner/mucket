@@ -1551,7 +1551,9 @@ deviation = "policy-reduced-language: Mucket rejects at write, with 400 Malforme
 ops = ["PutBucketPolicy", "GetBucketPolicy"]
 verified = false
 
-# unverified: validation order on PutBucketPolicy: size (MaxMessageLengthExceeded) before Content-MD5 (BadDigest) before the document (MalformedPolicy, unknown principals included) before BlockPublicPolicy (403 AccessDenied)
+# unverified: validation order on PutBucketPolicy: Content-MD5 (BadDigest) before the document (MalformedPolicy, unknown principals included) before the size of a parsed policy (MaxMessageLengthExceeded) before BlockPublicPolicy (403 AccessDenied)
+# source: observed on AWS 2026-11-30 run 2 (400 MalformedPolicy: 20,481 bytes that do not parse)
+# source: observed on AWS 2026-11-30 run 3 (400 MalformedPolicy: 20,481 bytes that do not parse)
 [put_bucket_policy_validation_order]
 ops = ["PutBucketPolicy", "GetBucketPolicy"]
 verified = false
@@ -1891,8 +1893,9 @@ verified = true
 ops = ["GetObject", "ListObjectsV2", "PutObject"]
 verified = false
 
-# unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps; DeleteObjects 8 MiB by controller ruling); an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+# unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps: PutBucketTagging 131,072 (the largest TagSet, every character escaped), PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB); an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
 # source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
+# source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 [oversized_xml_bodies_are_refused]
 ops = ["PutBucketTagging", "PutObjectTagging", "PutPublicAccessBlock", "PutBucketVersioning", "PutBucketAcl", "PutObjectAcl", "DeleteObjects", "CreateBucket", "HeadBucket", "ListBuckets"]
 verified = false

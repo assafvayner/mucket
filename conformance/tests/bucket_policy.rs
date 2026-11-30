@@ -363,7 +363,9 @@ async fn bucket_policy_size_limit() {
     assert_eq!(still.body, stored.body, "a rejected put changed the policy");
 }
 
-// unverified: validation order on PutBucketPolicy: size (MaxMessageLengthExceeded) before Content-MD5 (BadDigest) before the document (MalformedPolicy, unknown principals included) before BlockPublicPolicy (403 AccessDenied)
+// unverified: validation order on PutBucketPolicy: Content-MD5 (BadDigest) before the document (MalformedPolicy, unknown principals included) before the size of a parsed policy (MaxMessageLengthExceeded) before BlockPublicPolicy (403 AccessDenied)
+// source: observed on AWS 2026-11-30 run 2 (400 MalformedPolicy: 20,481 bytes that do not parse)
+// source: observed on AWS 2026-11-30 run 3 (400 MalformedPolicy: 20,481 bytes that do not parse)
 #[tokio::test]
 async fn put_bucket_policy_validation_order() {
     let t = case("put_bucket_policy_validation_order").await;
@@ -387,7 +389,7 @@ async fn put_bucket_policy_validation_order() {
             "oversized and unparseable",
             put_policy(&t, &bucket, &oversized_garbage).await,
             StatusCode::BAD_REQUEST,
-            "MaxMessageLengthExceeded",
+            "MalformedPolicy",
         ),
         (
             "oversized with a wrong Content-MD5",
@@ -399,7 +401,7 @@ async fn put_bucket_policy_validation_order() {
             )
             .await,
             StatusCode::BAD_REQUEST,
-            "MaxMessageLengthExceeded",
+            "BadDigest",
         ),
         (
             "unparseable with a wrong Content-MD5",
