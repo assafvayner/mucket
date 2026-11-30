@@ -560,20 +560,19 @@ macro_rules! named_checksums {
 }
 
 /// An object-level checksum claim in canonical base64, keeping a composite `-N` suffix. A value
-/// that is no digest of `algo` is kept as sent, so it can only mismatch (`BadDigest`, as S3
-/// answers a malformed composite header).
-fn canonical_object_value(algo: Algo, value: &str) -> String {
+/// that is no digest of `algo` is `InvalidRequest`, as S3 answers a malformed composite header.
+fn canonical_object_value(algo: Algo, value: &str) -> S3Result<String> {
     let (digest, suffix) = match value.rsplit_once('-') {
         Some((digest, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
             (digest, Some(n))
         }
         _ => (value, None),
     };
-    match (checksum::canonical_value(algo, digest), suffix) {
-        (Ok(canonical), Some(n)) => format!("{canonical}-{n}"),
-        (Ok(canonical), None) => canonical,
-        (Err(_), _) => value.to_owned(),
-    }
+    let canonical = checksum::canonical_value(algo, digest)?;
+    Ok(match suffix {
+        Some(n) => format!("{canonical}-{n}"),
+        None => canonical,
+    })
 }
 
 /// The checksums a CompleteMultipartUpload request states, in canonical base64.
@@ -587,7 +586,7 @@ struct CompleteClaims {
 }
 
 impl CompleteClaims {
-    /// A part claim that is no digest of its algorithm is `InvalidRequest`.
+    /// A part or object claim that is no digest of its algorithm is `InvalidRequest`.
     fn new(input: &CompleteMultipartUploadInput) -> S3Result<Self> {
         let parts = input
             .multipart_upload
@@ -604,7 +603,8 @@ impl CompleteClaims {
         Ok(Self {
             parts,
             object: single_checksum(named_checksums!(input))?
-                .map(|(algo, value)| (algo, canonical_object_value(algo, value))),
+                .map(|(algo, value)| canonical_object_value(algo, value).map(|v| (algo, v)))
+                .transpose()?,
             kind: input
                 .checksum_type
                 .as_ref()
@@ -1150,10 +1150,18 @@ mod tests {
                 "{malformed}"
             );
         }
-        for kept in ["bad", "bad-2", "AAAA-1"] {
-            assert_eq!(canonical_object_value(Algo::Crc32, kept), kept);
+        for malformed in ["bad", "bad-2", "AAAA-1", &format!("{crc}-x")] {
+            assert_eq!(
+                CompleteClaims::new(&input(part(&crc), Some(malformed.to_owned())))
+                    .err()
+                    .map(|e| e.code().as_str().to_owned())
+                    .as_deref(),
+                Some("InvalidRequest"),
+                "{malformed}"
+            );
         }
-        assert_eq!(canonical_object_value(Algo::Crc32, &crc), crc);
+        let plain = CompleteClaims::new(&input(part(&crc), Some(crc.clone()))).unwrap();
+        assert_eq!(plain.object, Some((Algo::Crc32, crc)));
     }
 
     #[test]

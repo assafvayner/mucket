@@ -185,6 +185,8 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **AWS documents:** nothing for a malformed (as opposed to mismatching) checksum value; Mucket's code is this project's unverified choice. The tests are not marked `fails_on_aws`.
 
+**AWS observed:** run 3 (2026-11-30) answered `x-amz-checksum-sha256: bad` on CompleteMultipartUpload of a SHA256 COMPOSITE upload with `400 InvalidRequest` (`complete_checks_checksums`), so the s3-tests expectation of `BadDigest` for that object-level header in `test_multipart_checksum_sha256` is contradicted too.
+
 ## s3-tests: complete-missing-part-checksum
 
 **Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_multipart_checksum_sha256` and `::test_get_multipart_checksum_object_attributes`. Suspected defect, recorded, not fixed.

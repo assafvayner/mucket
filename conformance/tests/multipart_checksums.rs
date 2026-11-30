@@ -428,7 +428,8 @@ async fn part_checksum_algorithm_mismatch() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: Complete with x-amz-checksum-type FULL_OBJECT for a COMPOSITE upload)
-// unverified: the rows after it; a COMPOSITE claim on an upload without an algorithm (Mucket keeps BadDigest)
+// source: observed on AWS 2026-11-30 run 3 (400 InvalidRequest: Complete with x-amz-checksum-sha256: bad on a SHA256 COMPOSITE upload; the wrong full-object header before it was 400 BadDigest)
+// unverified: the rows after it (a well-formed wrong composite header is BadDigest); a COMPOSITE claim on an upload without an algorithm (Mucket keeps BadDigest)
 #[tokio::test]
 async fn complete_checks_checksums() {
     let t = case("complete_checks_checksums").await;
@@ -477,8 +478,12 @@ async fn complete_checks_checksums() {
         upload_part(&t, &bucket, &sha, 1, b"z".to_vec(), Some(sha256.clone())).await;
     let sha_value = sha_value.unwrap();
     let sha_parts = || vec![completed(1, &sha_etag, Some((&sha256, sha_value.as_str())))];
-    let wrong_composite = complete(&t, &bucket, &sha, sha_parts())
+    let malformed_composite = complete(&t, &bucket, &sha, sha_parts())
         .checksum_sha256("bad")
+        .send()
+        .await;
+    let wrong_composite = complete(&t, &bucket, &sha, sha_parts())
+        .checksum_sha256(format!("{}-1", digest_of(&sha256, b"not z")))
         .send()
         .await;
     let expected = composite_of(&sha256, &[&sha_value]);
@@ -491,9 +496,14 @@ async fn complete_checks_checksums() {
     assert_eq!(failure(&wrong_type), bad("InvalidRequest"), "checksum type");
     assert_eq!(failure(&wrong_full), bad("BadDigest"), "full-object header");
     assert_eq!(
+        failure(&malformed_composite),
+        bad("InvalidRequest"),
+        "composite header"
+    );
+    assert_eq!(
         failure(&wrong_composite),
         bad("BadDigest"),
-        "composite header"
+        "wrong composite header"
     );
     let right = right_composite.unwrap();
     assert!(expected.ends_with("-1"), "{expected}");
