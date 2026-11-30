@@ -23,14 +23,17 @@ use crate::{MucketS3, StatusOverride};
 const DEFAULT_REGION: &str = "us-east-1";
 
 fn reject_unsupported(input: &CreateBucketInput) -> S3Result<()> {
-    check_create_bucket_acl(
-        input.acl.as_ref(),
-        input.grant_full_control.is_some()
-            || input.grant_read.is_some()
-            || input.grant_read_acp.is_some()
-            || input.grant_write.is_some()
-            || input.grant_write_acp.is_some(),
-    )?;
+    let grants: Vec<&str> = [
+        &input.grant_full_control,
+        &input.grant_read,
+        &input.grant_read_acp,
+        &input.grant_write,
+        &input.grant_write_acp,
+    ]
+    .into_iter()
+    .filter_map(Option::as_deref)
+    .collect();
+    check_create_bucket_acl(input.acl.as_ref(), &grants)?;
     if input.object_lock_enabled_for_bucket == Some(true) {
         return Err(s3_error!(NotImplemented, "Object Lock is not supported"));
     }

@@ -56,7 +56,8 @@ async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> Raw
     panic!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}");
 }
 
-// unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps: PutBucketTagging 65,536, PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning, PutBucketAcl, PutObjectAcl and CreateBucket 4,096, DeleteObjects 8 MiB)
+// unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps: PutBucketTagging 65,536, PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB); an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+// source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 #[tokio::test]
 async fn oversized_xml_bodies_are_refused() {
     let t = case("oversized_xml_bodies_are_refused").await;
@@ -76,23 +77,17 @@ async fn oversized_xml_bodies_are_refused() {
     let acl = format!(
         r#"<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>{owner}</ID></Owner><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>{owner}</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant></AccessControlList></AccessControlPolicy>"#
     );
+    let acl_rows = [
+        ("PutBucketAcl", format!("/{bucket}?acl")),
+        ("PutObjectAcl", format!("/{bucket}/k?acl")),
+    ];
+    let mut acl_results = Vec::new();
+    for (op, path) in &acl_rows {
+        let over = send_over(&t, Method::PUT, path, padded(&acl, 4_097)).await;
+        let within = send(&t, Method::PUT, path, padded(&acl, 4_096)).await;
+        acl_results.push((op, over, within));
+    }
     let rows: Vec<(&str, Method, String, &str, usize, StatusCode)> = vec![
-        (
-            "PutBucketAcl",
-            Method::PUT,
-            format!("/{bucket}?acl"),
-            &acl,
-            4_096,
-            StatusCode::OK,
-        ),
-        (
-            "PutObjectAcl",
-            Method::PUT,
-            format!("/{bucket}/k?acl"),
-            &acl,
-            4_096,
-            StatusCode::OK,
-        ),
         (
             "PutBucketTagging",
             Method::PUT,
@@ -159,6 +154,21 @@ async fn oversized_xml_bodies_are_refused() {
         t.forget_bucket(&new_bucket);
     }
 
+    for (op, over, within) in &acl_results {
+        for (size, resp) in [("over", over), ("within", within)] {
+            assert_eq!(
+                resp.status,
+                StatusCode::BAD_REQUEST,
+                "{op} {size} the cap: {:?}",
+                resp.body
+            );
+            assert_eq!(
+                resp.error_code().as_deref(),
+                Some("AccessControlListNotSupported"),
+                "{op} {size} the cap"
+            );
+        }
+    }
     for (op, over, within, ok) in &results {
         assert_eq!(
             over.status,

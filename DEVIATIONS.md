@@ -7,8 +7,8 @@
 - Conformance cases: 485
 - Verified against AWS S3: 295
 - Not yet verified: 190
-- Expectation from a cited source (`# source:`): 192
-- Expectation chosen while planning (`# unverified:`): 166
+- Expectation from a cited source (`# source:`): 195
+- Expectation chosen while planning (`# unverified:`): 163
 - No annotation: 127
 
 ## Behaviour that differs from AWS S3
@@ -57,7 +57,7 @@
 - `no-throttling`: Mucket is strongly consistent and never answers SlowDown or applies request-rate limits; AWS throttles
 - `secrets-unencrypted`: Mucket stores the secret keys of access keys and of temporary (session) credentials unencrypted in meta.sqlite in the data directory, a file with mode 0600, because SigV4 verification needs the secret itself; protect the data directory like a credentials file
 - `single-account-region`: Mucket has one account and one region; there is no cross-account or cross-region behaviour
-- `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, PutBucketEncryption, PutBucketAcl, PutObjectAcl and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketTagging and PutBucketCors 65,536 bytes each; PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB; every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read, and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies
+- `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, PutBucketEncryption, PutBucketAcl, PutObjectAcl and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketTagging and PutBucketCors 65,536 bytes each; PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB; every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused before it is read, with 400 MaxMessageLengthExceeded (PutBucketAcl and PutObjectAcl: with the 400 AccessControlListNotSupported every ACL write gets), and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies
 
 ## Container image relaxations
 

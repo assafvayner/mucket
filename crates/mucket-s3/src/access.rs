@@ -15,6 +15,7 @@ use s3s::auth::Credentials;
 use s3s::path::S3Path;
 use s3s::{S3Error, S3ErrorCode, S3Request, S3Result, s3_error};
 
+use crate::acl::acl_not_supported;
 use crate::actions::{
     ActionRule, Scope, bucket_arn, condition_extras, has_tagging, has_version_id, object_arn,
     request_actions, rule,
@@ -536,12 +537,13 @@ fn declared_length(headers: &HeaderMap) -> Option<u64> {
     }
 }
 
+/// An ACL write over its cap gets the refusal every ACL write gets, without its body being read.
 fn check_body_cap(op: &str, headers: &HeaderMap) -> S3Result<()> {
     match (body_cap(op), declared_length(headers)) {
-        (Some(cap), Some(len)) if len > cap => Err(s3_error!(
-            MaxMessageLengthExceeded,
-            "Your request was too big."
-        )),
+        (Some(cap), Some(len)) if len > cap => Err(match op {
+            "PutBucketAcl" | "PutObjectAcl" => acl_not_supported(),
+            _ => s3_error!(MaxMessageLengthExceeded, "Your request was too big."),
+        }),
         _ => Ok(()),
     }
 }
@@ -1536,6 +1538,22 @@ mod tests {
         assert_eq!(body_cap("DeleteObjects"), Some(8 * 1024 * 1024));
         assert_eq!(body_cap("PutObject"), None);
         assert_eq!(body_cap("CompleteMultipartUpload"), None);
+        let mut long = HeaderMap::new();
+        long.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("4097"),
+        );
+        for op in ["PutBucketAcl", "PutObjectAcl"] {
+            assert_eq!(
+                code(check_body_cap(op, &long)),
+                Some(S3ErrorCode::AccessControlListNotSupported),
+                "{op}"
+            );
+        }
+        assert_eq!(
+            code(check_body_cap("PutBucketVersioning", &long)),
+            Some(S3ErrorCode::MaxMessageLengthExceeded)
+        );
 
         let f = fixture().await;
         let put_policy = |lengths: &'static [(&'static str, &'static str)],
