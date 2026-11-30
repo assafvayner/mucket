@@ -665,8 +665,8 @@ async fn missing_key_hidden_on_every_read() {
 // unverified: AWS's order of validation vs authorization is not documented: an invalid max-keys or a repeated prefix is answered 400 before the anonymous denial
 // source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: anonymous GetObject with versionId=abc)
 #[tokio::test]
-async fn invalid_query_precedes_authorization() {
-    let t = case("invalid_query_precedes_authorization").await;
+async fn anonymous_query_validation_and_denial_order() {
+    let t = case("anonymous_query_validation_and_denial_order").await;
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"private").await;
     let mut results = Vec::new();

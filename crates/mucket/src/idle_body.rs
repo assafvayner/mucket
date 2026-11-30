@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
+use mucket_s3::BodyDeadline;
 use tokio::time::{Instant, Sleep};
 
 pub(crate) const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,6 +34,12 @@ impl IdleFlag {
 #[error("request body idle for {0:?}")]
 struct BodyIdle(Duration);
 
+type BoxError = Box<dyn StdError + Send + Sync>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("request body not received by its deadline")]
+struct BodyLate;
+
 /// A request body that fails once its client has delivered nothing for `timeout` while the
 /// consumer was waiting. The clock is armed at the first `Pending` of the inner body after a
 /// delivered frame (or after creation) and disarmed by every frame, so time the consumer spends
@@ -44,6 +51,8 @@ pub(crate) struct IdleTimeoutBody<B> {
     armed: bool,
     flag: IdleFlag,
     done: bool,
+    deadline: Option<BodyDeadline>,
+    deadline_sleep: Option<Pin<Box<Sleep>>>,
 }
 
 impl<B> IdleTimeoutBody<B> {
@@ -55,7 +64,32 @@ impl<B> IdleTimeoutBody<B> {
             armed: false,
             flag,
             done: false,
+            deadline: None,
+            deadline_sleep: None,
         }
+    }
+
+    /// Also fails once `deadline`, when armed, has passed, however steadily the body arrives.
+    pub(crate) fn with_deadline(mut self, deadline: BodyDeadline) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Whether the armed deadline has passed; registers a wake-up for it otherwise.
+    fn late(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(at) = self.deadline.as_ref().and_then(BodyDeadline::deadline) else {
+            return false;
+        };
+        let sleep = self
+            .deadline_sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        sleep.as_mut().poll(cx).is_ready()
+    }
+
+    fn fail(&mut self, error: BoxError) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.done = true;
+        self.flag.set();
+        Poll::Ready(Some(Err(error)))
     }
 
     fn arm(&mut self) {
@@ -87,6 +121,9 @@ where
         if this.done {
             return Poll::Ready(None);
         }
+        if this.late(cx) {
+            return this.fail(Box::new(BodyLate));
+        }
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(polled) => {
                 this.armed = false;
@@ -98,9 +135,8 @@ where
                 if sleep.as_mut().poll(cx).is_pending() {
                     return Poll::Pending;
                 }
-                this.done = true;
-                this.flag.set();
-                Poll::Ready(Some(Err(Box::new(BodyIdle(this.timeout)))))
+                let timeout = this.timeout;
+                this.fail(Box::new(BodyIdle(timeout)))
             }
         }
     }
@@ -260,5 +296,52 @@ mod tests {
         assert!(next(&mut body).await.unwrap().is_err());
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         assert!(flag.timed_out());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_armed_deadline_cuts_a_moving_body() {
+        let frames: Vec<(u64, &'static [u8])> = (1..=10).map(|i| (i * 300, &b"f"[..])).collect();
+        let deadline = BodyDeadline::new(Duration::from_secs(1));
+        let flag = IdleFlag::default();
+        let mut body = IdleTimeoutBody::new(
+            Scripted::new(&frames, true),
+            Duration::from_secs(5),
+            flag.clone(),
+        )
+        .with_deadline(deadline.clone());
+        assert_eq!(next(&mut body).await.unwrap().unwrap(), &b"f"[..]);
+        deadline.arm_for_tests();
+        let started = Instant::now();
+        let mut delivered = 0;
+        let error = loop {
+            match next(&mut body).await.unwrap() {
+                Ok(_) => delivered += 1,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert_eq!(delivered, 3);
+        assert!(error.to_string().contains("deadline"), "{error}");
+        assert!(flag.timed_out());
+        assert!(next(&mut body).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unarmed_deadline_changes_nothing() {
+        let frames: Vec<(u64, &'static [u8])> = (1..=10).map(|i| (i * 900, &b"f"[..])).collect();
+        let flag = IdleFlag::default();
+        let mut body = IdleTimeoutBody::new(
+            Scripted::new(&frames, true),
+            Duration::from_secs(1),
+            flag.clone(),
+        )
+        .with_deadline(BodyDeadline::new(Duration::from_millis(1)));
+        let mut delivered = 0;
+        while let Some(frame) = next(&mut body).await {
+            frame.unwrap();
+            delivered += 1;
+        }
+        assert_eq!(delivered, 10);
+        assert!(!flag.timed_out());
     }
 }

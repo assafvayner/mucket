@@ -670,10 +670,16 @@ fn authorize_entries(
             let denied = request_actions(rule, version_id.is_some(), false)
                 .into_iter()
                 .map(|action| (action, explain(action, Some(&object.key), &extra)))
-                .find(|(_, outcome)| *outcome != Outcome::Allow);
+                .find(|(_, outcome)| *outcome != Some(Outcome::Allow));
             if let Some((action, outcome)) = denied {
-                let message = authz
-                    .denial_message(action, &object_arn(&bucket.name, &object.key), outcome)
+                let message = outcome
+                    .and_then(|outcome| {
+                        authz.denial_message(
+                            action,
+                            &object_arn(&bucket.name, &object.key),
+                            outcome,
+                        )
+                    })
                     .unwrap_or_else(|| "Access Denied".to_owned());
                 return Err(DeleteError {
                     code: Some(S3ErrorCode::AccessDenied.as_str().to_owned()),

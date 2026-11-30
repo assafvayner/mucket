@@ -4,16 +4,16 @@
 
 ## Verification status
 
-- Conformance cases: 485
+- Conformance cases: 486
 - Verified against AWS S3: 295
-- Not yet verified: 190
+- Not yet verified: 191
 - Expectation from a cited source (`# source:`): 204
-- Expectation chosen while planning (`# unverified:`): 155
+- Expectation chosen while planning (`# unverified:`): 156
 - No annotation: 126
 
 ## Behaviour that differs from AWS S3
 
-- `anonymous-list-buckets-redirect`: Mucket answers an unsigned ListBuckets (GET /) with 403 AccessDenied; AWS answers it with a 307 redirect away from the S3 API (1 case)
+- `anonymous-list-buckets-redirect`: Mucket answers an unsigned ListBuckets (GET /) with 403 AccessDenied and does not redirect; AWS answers it with 307 Temporary Redirect (Location not captured) (1 case)
 - `anonymous-streaming-upload-unsupported`: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload (2 cases)
 - `bucket-encryption-sse-s3-only`: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256, an EncryptionType other than SSE-C, or a BlockedEncryptionTypes without an EncryptionType; AWS applies them (2 cases)
 - `bucket-policy-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-confirm-remove-self-bucket-access on PutBucketPolicy; AWS applies it (1 case)
@@ -58,7 +58,7 @@
 - `no-throttling`: Mucket is strongly consistent and never answers SlowDown or applies request-rate limits; AWS throttles
 - `secrets-unencrypted`: Mucket stores the secret keys of access keys and of temporary (session) credentials unencrypted in meta.sqlite in the data directory, a file with mode 0600, because SigV4 verification needs the secret itself; protect the data directory like a credentials file
 - `single-account-region`: Mucket has one account and one region; there is no cross-account or cross-region behaviour
-- `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, PutBucketEncryption, PutBucketAcl, PutObjectAcl and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketTagging and PutBucketCors 65,536 bytes each; PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB; every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused before it is read, with 400 MaxMessageLengthExceeded (PutBucketAcl and PutObjectAcl: with the 400 AccessControlListNotSupported every ACL write gets), and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies
+- `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, PutBucketEncryption and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketTagging and PutBucketCors 65,536 bytes each; PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB (2 MiB for an anonymous caller, whose body must also arrive within 10 seconds); every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read, and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies
 
 ## Container image relaxations
 

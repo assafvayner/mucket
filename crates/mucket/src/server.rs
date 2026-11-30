@@ -28,8 +28,8 @@ use mucket_s3::addressing::{RequestTarget, request_target};
 use mucket_s3::cors::{grant_for, preflight, preflight_response, probe};
 use mucket_s3::http_error::error_response;
 use mucket_s3::{
-    Access, BodyDigestSlot, BodyHasher, MucketS3, PostService, S3Settings, StatusOverride,
-    WebsiteService,
+    ANONYMOUS_BODY_TIMEOUT, Access, BodyDeadline, BodyDigestSlot, BodyHasher, MucketS3,
+    PostService, S3Settings, StatusOverride, WebsiteService,
 };
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
@@ -206,6 +206,7 @@ impl Server {
             trust_forwarded_proto: config.trust_forwarded_proto,
             query_body_timeout: QUERY_BODY_TIMEOUT,
             body_idle_timeout: BODY_IDLE_TIMEOUT,
+            anonymous_body_timeout: ANONYMOUS_BODY_TIMEOUT,
         };
 
         let (listener, socket_buffers) = bind_listener(config.api_addr, config.socket_buffer)
@@ -430,6 +431,12 @@ impl Server {
         self.service.body_idle_timeout = timeout;
     }
 
+    /// Overrides how long an anonymous DeleteObjects may take to deliver its whole body.
+    #[doc(hidden)]
+    pub fn set_anonymous_body_timeout(&mut self, timeout: Duration) {
+        self.service.anonymous_body_timeout = timeout;
+    }
+
     /// Overrides how long a response write may make no progress before its connection is closed.
     #[doc(hidden)]
     pub fn set_write_stall_timeout(&mut self, timeout: Duration) {
@@ -547,6 +554,9 @@ struct HttpService {
     trust_forwarded_proto: bool,
     query_body_timeout: Duration,
     body_idle_timeout: Duration,
+    /// The whole-body deadline `Access::decide` arms for a body read before its request is
+    /// decided.
+    anonymous_body_timeout: Duration,
 }
 
 pub(crate) type ResponseFuture =
@@ -586,9 +596,14 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         let query_body_timeout = self.query_body_timeout;
         let body_idle_timeout = self.body_idle_timeout;
         let idle = IdleFlag::default();
+        let deadline = BodyDeadline::new(self.anonymous_body_timeout);
+        req.extensions_mut().insert(deadline.clone());
         let watched = {
             let idle = idle.clone();
-            move |body: Incoming| IdleTimeoutBody::new(body, body_idle_timeout, idle.clone())
+            move |body: Incoming| {
+                IdleTimeoutBody::new(body, body_idle_timeout, idle.clone())
+                    .with_deadline(deadline.clone())
+            }
         };
         let s3 = self.s3.clone();
         let post = self.post.clone();

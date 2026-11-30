@@ -7,7 +7,7 @@ deviation = "health-endpoint: Mucket answers GET and HEAD /-/health without auth
 [unsigned_request_is_denied]
 ops = ["ListBuckets"]
 verified = false
-deviation = "anonymous-list-buckets-redirect: Mucket answers an unsigned ListBuckets (GET /) with 403 AccessDenied; AWS answers it with a 307 redirect away from the S3 API"
+deviation = "anonymous-list-buckets-redirect: Mucket answers an unsigned ListBuckets (GET /) with 403 AccessDenied and does not redirect; AWS answers it with 307 Temporary Redirect (Location not captured)"
 
 # unverified: 404 NoSuchBucket for an unsigned request
 # verified: aws 2026-11-30 run2
@@ -1612,16 +1612,16 @@ verified = true
 ops = ["GetBucketLocation", "PutObject", "GetObject", "HeadObject", "ListObjectsV2", "DeleteObject", "PutObjectTagging", "GetBucketVersioning", "CreateMultipartUpload", "AbortMultipartUpload", "DeleteObjects", "ListObjectVersions", "GetBucketPolicy"]
 verified = true
 
-# unverified: an empty value is 403 AccessDenied like a mismatch, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
+# unverified: an empty value is 400 InvalidBucketOwnerAWSAccountID like abc, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
 # source: observed on AWS 2026-11-30 run 2 (400 InvalidBucketOwnerAWSAccountID: value abc)
 [expected_bucket_owner_edge_values]
 ops = ["GetBucketLocation"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
-# unverified: ListBuckets ignores the header
+# unverified: ListBuckets ignores the header; CreateBucket with an empty value is 400 InvalidBucketOwnerAWSAccountID; an anonymous CreateBucket is 403 AccessDenied whichever account the header names
 # source: observed on AWS 2026-11-30 run 2 (404 NoSuchBucket: CreateBucket with another account as expected owner)
-[expected_bucket_owner_ignored_where_s3_ignores_it]
+[expected_bucket_owner_on_create_bucket_and_list_buckets]
 ops = ["CreateBucket", "ListBuckets"]
 verified = false
 
@@ -1782,7 +1782,7 @@ verified = false
 
 # unverified: AWS's order of validation vs authorization is not documented: an invalid max-keys or a repeated prefix is answered 400 before the anonymous denial
 # source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: anonymous GetObject with versionId=abc)
-[invalid_query_precedes_authorization]
+[anonymous_query_validation_and_denial_order]
 ops = ["GetObject", "ListObjectsV2", "PutObject"]
 verified = false
 
@@ -2706,6 +2706,11 @@ verified = false
 # source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 [put_object_acl_refuses_every_acl]
 ops = ["PutObjectAcl", "GetObjectAcl", "GetObject"]
+verified = false
+
+# unverified: an unauthorized ACL write is denied (403 AccessDenied) whatever its body size; the 400 AccessControlListNotSupported only follows authorization
+[oversized_acl_write_from_an_unauthorized_caller_is_denied]
+ops = ["PutBucketAcl", "PutObjectAcl"]
 verified = false
 
 # source: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html

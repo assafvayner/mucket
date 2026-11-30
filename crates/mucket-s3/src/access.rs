@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 use http::header::GetAll;
 use http::{Extensions, HeaderMap, HeaderValue, Uri};
@@ -32,6 +33,42 @@ const ALL_BUCKETS: &str = "arn:aws:s3:::*";
 /// 1,000 entries of a 1,024-byte key, every byte up to 5 bytes once XML-escaped, plus version ids
 /// and markup; DeleteObjects' real maximum is undocumented.
 const DELETE_OBJECTS_CAP: u64 = 8 * 1024 * 1024;
+/// An anonymous DeleteObjects body is read before any entry is decided: 1,000 entries (S3's
+/// maximum) of a 1,024-byte key with about 1 KiB each for the version id, markup and escaping.
+pub const ANONYMOUS_DELETE_OBJECTS_CAP: u64 = 2 * 1024 * 1024;
+/// How long an anonymous DeleteObjects may take to deliver its whole body.
+pub const ANONYMOUS_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A whole-body deadline the server attaches to every request body; `Access::decide` arms it for a
+/// body it lets be read before the request's entries are decided (anonymous DeleteObjects).
+#[derive(Clone, Debug)]
+pub struct BodyDeadline {
+    timeout: Duration,
+    at: Arc<OnceLock<tokio::time::Instant>>,
+}
+
+impl BodyDeadline {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            at: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn arm(&self) {
+        let _ = self.at.set(tokio::time::Instant::now() + self.timeout);
+    }
+
+    #[doc(hidden)]
+    pub fn arm_for_tests(&self) {
+        self.arm();
+    }
+
+    /// When the body must have arrived, once armed.
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.at.get().copied()
+    }
+}
 
 pub struct Access {
     identities: Arc<Identities>,
@@ -128,17 +165,11 @@ impl Access {
                 return Err(s3_error!(InternalError));
             }
         };
-        let owners = headers.get_all(EXPECTED_BUCKET_OWNER);
-        if bucket.is_some() {
-            check_expected_owner(owners, self.identities.account_id())?;
-        } else if op == "CreateBucket" {
-            check_expected_owner(owners, self.identities.account_id()).map_err(|e| {
-                if *e.code() == S3ErrorCode::AccessDenied {
-                    s3_error!(NoSuchBucket, "The specified bucket does not exist")
-                } else {
-                    e
-                }
-            })?;
+        if bucket.is_some() && !anonymous {
+            check_expected_owner(
+                headers.get_all(EXPECTED_BUCKET_OWNER),
+                self.identities.account_id(),
+            )?;
         }
         check_body_cap(op, headers)?;
 
@@ -196,6 +227,21 @@ impl Access {
                 }
             }
         }
+        let owners = headers.get_all(EXPECTED_BUCKET_OWNER);
+        if bucket.is_some() && anonymous {
+            check_expected_owner(owners, self.identities.account_id())?;
+        } else if op == "CreateBucket" {
+            check_expected_owner(owners, self.identities.account_id()).map_err(|e| {
+                if *e.code() == S3ErrorCode::AccessDenied {
+                    s3_error!(NoSuchBucket, "The specified bucket does not exist")
+                } else {
+                    e
+                }
+            })?;
+        }
+        if matches!(op, "PutBucketAcl" | "PutObjectAcl") && exceeds_body_cap(op, headers) {
+            return Err(acl_not_supported());
+        }
         if anonymous {
             self.validate_query(rule, uri)?;
             refuse_anonymous(op)?;
@@ -207,6 +253,14 @@ impl Access {
             ));
         }
         require_declared_length(op, headers)?;
+        if anonymous && rule.deferred {
+            if declared_length(headers).is_some_and(|len| len > ANONYMOUS_DELETE_OBJECTS_CAP) {
+                return Err(too_big());
+            }
+            if let Some(deadline) = extensions.get::<BodyDeadline>() {
+                deadline.arm();
+            }
+        }
         if anonymous {
             check_unsigned_streaming(headers)?;
             if op == "PutObject"
@@ -302,15 +356,17 @@ impl Authz {
         bucket: &'a Bucket,
     ) -> impl Fn(&str, Option<&str>, &[(ConditionKey, String)]) -> Decision + 'a {
         let explain = self.explainer(bucket);
-        move |action, key, extra| explain(action, key, extra).decision()
+        move |action, key, extra| {
+            explain(action, key, extra).map_or(Decision::ImplicitDeny, Outcome::decision)
+        }
     }
 
-    /// `decider` naming the kind of policy behind each denial; a stored policy that does not
-    /// parse decides nothing, which leaves the resource policy's implicit deny.
+    /// `decider` naming the kind of policy behind each denial; `None` when the stored policy does
+    /// not parse, which decides nothing and denies without naming a policy.
     pub(crate) fn explainer<'a>(
         &'a self,
         bucket: &'a Bucket,
-    ) -> impl Fn(&str, Option<&str>, &[(ConditionKey, String)]) -> Outcome + 'a {
+    ) -> impl Fn(&str, Option<&str>, &[(ConditionKey, String)]) -> Option<Outcome> + 'a {
         let policy = match &self.parsed {
             Some(parsed)
                 if parsed.bucket_id == bucket.id
@@ -326,9 +382,7 @@ impl Authz {
             .as_ref()
             .is_some_and(|policy| restricts_public(bucket, policy.as_deref()));
         move |action, key, extra| {
-            let Some(policy) = &policy else {
-                return Outcome::ImplicitDeny(PolicyType::Resource);
-            };
+            let policy = policy.as_ref()?;
             let resource = match key {
                 Some(key) => object_arn(&bucket.name, key),
                 None => bucket_arn(&bucket.name),
@@ -340,7 +394,12 @@ impl Authz {
                 context: &context,
                 account_id: &self.account_id,
             };
-            authorize_outcome(&self.caller, policy.as_deref(), restrict_public, &access)
+            Some(authorize_outcome(
+                &self.caller,
+                policy.as_deref(),
+                restrict_public,
+                &access,
+            ))
         }
     }
 
@@ -352,8 +411,9 @@ impl Authz {
         extra: &[(ConditionKey, String)],
     ) -> S3Result<()> {
         match self.explainer(bucket)(action, key, extra) {
-            Outcome::Allow => Ok(()),
-            outcome => {
+            Some(Outcome::Allow) => Ok(()),
+            None => Err(s3_error!(AccessDenied)),
+            Some(outcome) => {
                 let resource = match key {
                     Some(key) => object_arn(&bucket.name, key),
                     None => bucket_arn(&bucket.name),
@@ -473,7 +533,7 @@ pub(crate) fn check_expected_owner(
 ) -> S3Result<()> {
     for value in values {
         let value = value.to_str().unwrap_or_default();
-        if !value.is_empty() && !(value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit())) {
+        if !(value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit())) {
             return Err(s3_error!(
                 InvalidBucketOwnerAWSAccountID,
                 "The value of the expected bucket owner parameter must be an AWS Account ID... [{value}]"
@@ -562,15 +622,21 @@ fn declared_length(headers: &HeaderMap) -> Option<u64> {
     }
 }
 
-/// An ACL write over its cap gets the refusal every ACL write gets, without its body being read.
+fn exceeds_body_cap(op: &str, headers: &HeaderMap) -> bool {
+    matches!((body_cap(op), declared_length(headers)), (Some(cap), Some(len)) if len > cap)
+}
+
+fn too_big() -> S3Error {
+    s3_error!(MaxMessageLengthExceeded, "Your request was too big.")
+}
+
+/// Refused before authorization, except an ACL write: once authorized it gets the refusal every
+/// ACL write gets (`decide`), without its body being read.
 fn check_body_cap(op: &str, headers: &HeaderMap) -> S3Result<()> {
-    match (body_cap(op), declared_length(headers)) {
-        (Some(cap), Some(len)) if len > cap => Err(match op {
-            "PutBucketAcl" | "PutObjectAcl" => acl_not_supported(),
-            _ => s3_error!(MaxMessageLengthExceeded, "Your request was too big."),
-        }),
-        _ => Ok(()),
+    if exceeds_body_cap(op, headers) && !matches!(op, "PutBucketAcl" | "PutObjectAcl") {
+        return Err(too_big());
     }
+    Ok(())
 }
 
 /// A capped body of unknown length could only be measured by reading it.
@@ -1626,11 +1692,7 @@ mod tests {
             HeaderValue::from_static("4097"),
         );
         for op in ["PutBucketAcl", "PutObjectAcl"] {
-            assert_eq!(
-                code(check_body_cap(op, &long)),
-                Some(S3ErrorCode::AccessControlListNotSupported),
-                "{op}"
-            );
+            assert!(check_body_cap(op, &long).is_ok(), "{op}");
         }
         assert_eq!(
             code(check_body_cap("PutBucketVersioning", &long)),
@@ -2316,6 +2378,146 @@ mod tests {
                 );
             }
         }
+        let user = Authz {
+            caller: Arc::new(Caller::User {
+                name: "alice".to_owned(),
+                unique_id: "AIDAALICE".to_owned(),
+                policies: vec![],
+                temporary: false,
+            }),
+            ..Authz::root_for_tests()
+        };
+        let err = user
+            .require(&bucket, "s3:GetObject", Some("k"), &[])
+            .unwrap_err();
+        assert_eq!(err.message(), s3_error!(AccessDenied).message());
+    }
+
+    #[tokio::test]
+    async fn refusals_by_header_or_size_come_after_the_decision() {
+        let f = fixture().await;
+        let r = root();
+        let alice = f.alice.clone();
+        let mut long = HeaderMap::new();
+        long.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("4097"),
+        );
+        let acl_write =
+            |op: &'static str, key: Option<&'static str>, uri: &'static str, credentials| {
+                let (f, long) = (&f, &long);
+                async move {
+                    f.run(
+                        op,
+                        &path("b", key),
+                        credentials,
+                        uri,
+                        long,
+                        &mut peer([10, 0, 0, 9], false),
+                    )
+                    .await
+                }
+            };
+        for (op, key, uri) in [
+            ("PutBucketAcl", None, "/b?acl"),
+            ("PutObjectAcl", Some("k"), "/b/k?acl"),
+        ] {
+            for credentials in [None, Some(&alice)] {
+                assert!(
+                    denied(acl_write(op, key, uri, credentials).await),
+                    "{op} {credentials:?}"
+                );
+            }
+            assert_eq!(
+                code(acl_write(op, key, uri, Some(&r)).await),
+                Some(S3ErrorCode::AccessControlListNotSupported),
+                "{op}"
+            );
+        }
+        let fresh = path("fresh", None);
+        for value in [ACCOUNT, "999999999999", "abc", ""] {
+            let owner: &[(&str, &str)] = &[(EXPECTED_BUCKET_OWNER, value)];
+            assert!(
+                denied(
+                    f.headed("CreateBucket", &fresh, None, "/fresh", owner)
+                        .await
+                ),
+                "anonymous CreateBucket {value:?}"
+            );
+            assert!(
+                denied(
+                    f.headed("GetObject", &path("b", Some("k")), None, "/b/k", owner)
+                        .await
+                ),
+                "anonymous GetObject {value:?}"
+            );
+        }
+        assert_eq!(
+            code(
+                f.headed(
+                    "CreateBucket",
+                    &fresh,
+                    Some(&r),
+                    "/fresh",
+                    &[(EXPECTED_BUCKET_OWNER, "")]
+                )
+                .await
+            ),
+            Some(S3ErrorCode::InvalidBucketOwnerAWSAccountID)
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_delete_objects_body_is_capped_and_timed() {
+        let f = fixture().await;
+        let bucket = path("b", None);
+        let delete = |length: &'static str| {
+            let (f, bucket) = (&f, &bucket);
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    http::header::CONTENT_LENGTH,
+                    HeaderValue::from_static(length),
+                );
+                let mut ext = peer([10, 0, 0, 9], false);
+                ext.insert(BodyDeadline::new(Duration::from_secs(10)));
+                let result = f
+                    .run(
+                        "DeleteObjects",
+                        bucket,
+                        None,
+                        "/b?delete",
+                        &headers,
+                        &mut ext,
+                    )
+                    .await;
+                (result, ext.get::<BodyDeadline>().unwrap().deadline())
+            }
+        };
+        let (result, deadline) = delete("2097152").await;
+        result.unwrap();
+        assert!(deadline.is_some());
+        let (result, deadline) = delete("2097153").await;
+        assert_eq!(code(result), Some(S3ErrorCode::MaxMessageLengthExceeded));
+        assert!(deadline.is_none());
+        let mut ext = peer([10, 0, 0, 9], false);
+        ext.insert(BodyDeadline::new(Duration::from_secs(10)));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("2097153"),
+        );
+        f.run(
+            "DeleteObjects",
+            &bucket,
+            Some(&root()),
+            "/b?delete",
+            &headers,
+            &mut ext,
+        )
+        .await
+        .unwrap();
+        assert!(ext.get::<BodyDeadline>().unwrap().deadline().is_none());
     }
 
     #[tokio::test]
@@ -2346,10 +2548,13 @@ mod tests {
                 (EXPECTED_BUCKET_OWNER, "999999999999"),
                 (EXPECTED_BUCKET_OWNER, ACCOUNT),
             ],
-            &[(EXPECTED_BUCKET_OWNER, "")],
         ] {
             assert!(denied(get(values).await), "{values:?}");
         }
+        assert_eq!(
+            code(get(&[(EXPECTED_BUCKET_OWNER, "")]).await),
+            Some(S3ErrorCode::InvalidBucketOwnerAWSAccountID)
+        );
         assert!(check_owner(ACCOUNT, ACCOUNT).is_ok());
         assert!(check_owner(" 123456789012", ACCOUNT).is_err());
     }

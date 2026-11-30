@@ -105,7 +105,8 @@ async fn every_operation_answers_what_the_table_says() {
 
 /// Every unsigned request is denied before Mucket reveals whether it implements the operation,
 /// except DeleteObjects, which decides each entry after reading the body as AWS does (run 2:
-/// anonymous DeleteObjects without a policy answers 200 with per-entry AccessDenied).
+/// anonymous DeleteObjects without a policy answers 200 with per-entry AccessDenied); with the
+/// empty body sent here it answers 400 MissingRequestBodyError.
 #[tokio::test]
 async fn unsigned_requests_never_reveal_the_table() {
     let t = case("operation_table_matches_the_server").await;
@@ -120,8 +121,8 @@ async fn unsigned_requests_never_reveal_the_table() {
         let denied = resp.status == StatusCode::FORBIDDEN
             && (row.method == "HEAD" || code.as_deref() == Some("AccessDenied"));
         let decided_per_entry = row.op == "DeleteObjects"
-            && resp.status != StatusCode::NOT_IMPLEMENTED
-            && code.as_deref() != Some("NotImplemented");
+            && resp.status == StatusCode::BAD_REQUEST
+            && code.as_deref() == Some("MissingRequestBodyError");
         if !denied && !decided_per_entry {
             failures.push(format!(
                 "{} ({} {}): {} {code:?}",

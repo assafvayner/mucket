@@ -725,3 +725,38 @@ async fn acl_writes_need_permission() {
         after.err().map(|(b, o)| (b.status, o.status))
     );
 }
+
+// unverified: an unauthorized ACL write is denied (403 AccessDenied) whatever its body size; the 400 AccessControlListNotSupported only follows authorization
+#[tokio::test]
+async fn oversized_acl_write_from_an_unauthorized_caller_is_denied() {
+    let t = case("oversized_acl_write_from_an_unauthorized_caller_is_denied").await;
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"x").await;
+    let body = " ".repeat(4_097);
+    let mut results = Vec::new();
+    for path in [format!("/{bucket}?acl"), format!("/{bucket}/k?acl")] {
+        for size in [4_096, 4_097] {
+            let body = &body[..size];
+            let resp = t
+                .raw()
+                .request(Method::PUT, &path)
+                .header("content-md5", &content_md5(body))
+                .body(body.to_owned())
+                .unsigned()
+                .send()
+                .await;
+            results.push((format!("unsigned PUT {path} of {size} bytes"), resp));
+        }
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (what, resp) in &results {
+        assert_eq!(
+            resp.status,
+            StatusCode::FORBIDDEN,
+            "{what}: {:?}",
+            resp.body
+        );
+        assert_eq!(resp.error_code().as_deref(), Some("AccessDenied"), "{what}");
+    }
+}

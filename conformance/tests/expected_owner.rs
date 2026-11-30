@@ -315,7 +315,7 @@ async fn expected_bucket_owner_mismatch_is_403() {
     assert_eq!(keys, ["mp"], "uploads after the mismatched requests");
 }
 
-// unverified: an empty value is 403 AccessDenied like a mismatch, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
+// unverified: an empty value is 400 InvalidBucketOwnerAWSAccountID like abc, a repeated header is 403 unless every value is the account id, and a missing bucket answers NoSuchBucket before the owner check
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidBucketOwnerAWSAccountID: value abc)
 #[tokio::test]
 async fn expected_bucket_owner_edge_values() {
@@ -367,7 +367,11 @@ async fn expected_bucket_owner_edge_values() {
         malformed.error_field("Message").as_deref(),
         Some("The value of the expected bucket owner parameter must be an AWS Account ID... [abc]")
     );
-    assert_denied(&empty, "empty value");
+    assert_eq!(empty.status, StatusCode::BAD_REQUEST, "{:?}", empty.body);
+    assert_eq!(
+        empty.error_code().as_deref(),
+        Some("InvalidBucketOwnerAWSAccountID")
+    );
     for (values, resp) in &repeated {
         assert_denied(resp, values);
     }
@@ -376,11 +380,11 @@ async fn expected_bucket_owner_edge_values() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
-// unverified: ListBuckets ignores the header
+// unverified: ListBuckets ignores the header; CreateBucket with an empty value is 400 InvalidBucketOwnerAWSAccountID; an anonymous CreateBucket is 403 AccessDenied whichever account the header names
 // source: observed on AWS 2026-11-30 run 2 (404 NoSuchBucket: CreateBucket with another account as expected owner)
 #[tokio::test]
-async fn expected_bucket_owner_ignored_where_s3_ignores_it() {
-    let t = case("expected_bucket_owner_ignored_where_s3_ignores_it").await;
+async fn expected_bucket_owner_on_create_bucket_and_list_buckets() {
+    let t = case("expected_bucket_owner_on_create_bucket_and_list_buckets").await;
     let name = random_bucket_name();
     t.track_bucket(&name);
     let body = if t.region == "us-east-1" {
@@ -395,7 +399,7 @@ async fn expected_bucket_owner_ignored_where_s3_ignores_it() {
         .raw()
         .request(Method::PUT, &format!("/{name}"))
         .header(EXPECTED_OWNER, WRONG_OWNER)
-        .body(body)
+        .body(body.clone())
         .send()
         .await;
     let list = t
@@ -404,6 +408,25 @@ async fn expected_bucket_owner_ignored_where_s3_ignores_it() {
         .header(EXPECTED_OWNER, WRONG_OWNER)
         .send()
         .await;
+    let empty = t
+        .raw()
+        .request(Method::PUT, &format!("/{name}"))
+        .header(EXPECTED_OWNER, "")
+        .body(body.clone())
+        .send()
+        .await;
+    let mut anonymous = Vec::new();
+    for owner in [WRONG_OWNER, t.account_id.as_str()] {
+        let resp = t
+            .raw()
+            .request(Method::PUT, &format!("/{name}"))
+            .header(EXPECTED_OWNER, owner)
+            .body(body.clone())
+            .unsigned()
+            .send()
+            .await;
+        anonymous.push((owner.to_owned(), resp));
+    }
     let created = t
         .raw()
         .request(Method::HEAD, &format!("/{name}"))
@@ -417,7 +440,22 @@ async fn expected_bucket_owner_ignored_where_s3_ignores_it() {
 
     assert_eq!(create.status, StatusCode::NOT_FOUND, "{:?}", create.body);
     assert_eq!(create.error_code().as_deref(), Some("NoSuchBucket"));
+    assert_eq!(
+        create.error_field("Message").as_deref(),
+        Some("The specified bucket does not exist")
+    );
     assert_eq!(list.status, StatusCode::OK, "{:?}", list.body);
+    assert_eq!(empty.status, StatusCode::BAD_REQUEST, "{:?}", empty.body);
+    assert_eq!(
+        empty.error_code().as_deref(),
+        Some("InvalidBucketOwnerAWSAccountID")
+    );
+    for (owner, resp) in &anonymous {
+        assert_denied(
+            resp,
+            &format!("anonymous CreateBucket, expected owner {owner}"),
+        );
+    }
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html

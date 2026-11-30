@@ -1264,3 +1264,69 @@ async fn stalled_reader_is_closed_and_frees_its_slot() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// The head of an unsigned DeleteObjects of `BUCKET` declaring `length` body bytes.
+fn anonymous_delete_objects_head(addr: SocketAddr, length: usize) -> Vec<u8> {
+    format!(
+        "POST /{BUCKET}?delete HTTP/1.1\r\nHost: {addr}\r\nContent-MD5: 1B2M2Y8AsgTpgAmY7PhCfg==\r\nContent-Length: {length}\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_anonymous_delete_objects_body_is_cut_at_the_deadline() {
+    let (addr, _data_dir, client) =
+        start_with_bucket(|s| s.set_anonymous_body_timeout(Duration::from_millis(500))).await;
+    client
+        .put_object()
+        .bucket(BUCKET)
+        .key("k")
+        .body(b"x".to_vec().into())
+        .send()
+        .await
+        .unwrap();
+    let body = b"<Delete><Object><Key>k</Key></Object></Delete>";
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&anonymous_delete_objects_head(addr, body.len()))
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let trickle = async {
+        for byte in &body[..body.len() - 1] {
+            if stream.write_all(&[*byte]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), trickle)
+        .await
+        .ok();
+    let resp = common::read_response(&mut stream, Duration::from_secs(3)).await;
+    assert_request_timeout(&resp);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    let kept = client.head_object().bucket(BUCKET).key("k").send().await;
+    assert!(kept.is_ok(), "{kept:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_anonymous_delete_objects_body_is_refused_unread() {
+    let (addr, _data_dir, _client) = start_with_bucket(|_| {}).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(&anonymous_delete_objects_head(addr, 2 * 1024 * 1024 + 1))
+        .await
+        .unwrap();
+    let resp = common::read_response(&mut stream, Duration::from_secs(3)).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 400 Bad Request");
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(
+        body.contains("<Code>MaxMessageLengthExceeded</Code>"),
+        "{body}"
+    );
+}
