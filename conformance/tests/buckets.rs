@@ -457,7 +457,7 @@ async fn invalid_names() {
         "-lead",
         "trail-",
         "a..b",
-        "192.168.0.1",
+        "192.0.2.157",
         too_long.as_str(),
     ] {
         let resp = t

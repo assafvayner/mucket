@@ -135,22 +135,30 @@ async fn sdk_delete_entries(
         .expect("DeleteObjects")
 }
 
-/// `(Key, VersionId, DeleteMarker, DeleteMarkerVersionId)` of each `Deleted` entry, in response
-/// order.
+/// `(Key, VersionId, DeleteMarker, DeleteMarkerVersionId)` of a `Deleted` entry.
 type DeletedEntry = (String, Option<String>, Option<bool>, Option<String>);
 
+/// The `Deleted` entries sorted: AWS's result order differs between runs (request order in run 2,
+/// reversed in run 3).
 fn deleted_entries(out: &DeleteObjectsOutput) -> Vec<DeletedEntry> {
-    out.deleted()
-        .iter()
-        .map(|d| {
-            (
-                d.key().unwrap_or_default().to_owned(),
-                d.version_id().map(str::to_owned),
-                d.delete_marker(),
-                d.delete_marker_version_id().map(str::to_owned),
-            )
-        })
-        .collect()
+    sorted(
+        out.deleted()
+            .iter()
+            .map(|d| {
+                (
+                    d.key().unwrap_or_default().to_owned(),
+                    d.version_id().map(str::to_owned),
+                    d.delete_marker(),
+                    d.delete_marker_version_id().map(str::to_owned),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn sorted<T: Ord>(mut entries: Vec<T>) -> Vec<T> {
+    entries.sort();
+    entries
 }
 
 fn entry(
@@ -427,7 +435,7 @@ async fn delete_objects_creates_markers_in_versioned_bucket() {
         .zip(&markers)
         .map(|(key, marker)| entry(key, None, Some(true), marker.as_deref()))
         .collect();
-    assert_eq!(deleted_entries(&out), want);
+    assert_eq!(deleted_entries(&out), sorted(want));
     assert!(out.errors().is_empty());
     for (key, id) in [("a", &a), ("b", &b)] {
         assert!(
@@ -486,11 +494,11 @@ async fn delete_objects_removing_a_marker() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
-// source: observed on AWS 2026-11-30 run 2 (200 with one result per distinct (key, VersionId), in first-occurrence order)
+// source: observed on AWS 2026-11-30 run 2 (200 with one result per distinct (key, VersionId); result order differs between runs: request order in run 2, reversed in run 3)
 // unverified: the listing after it
 #[tokio::test]
-async fn delete_objects_mixed_entries_in_order() {
-    let t = case("delete_objects_mixed_entries_in_order").await;
+async fn delete_objects_mixed_entries() {
+    let t = case("delete_objects_mixed_entries").await;
     let bucket = versioned_bucket(&t).await;
     let a1 = put_version(&t, &bucket, "a", b"a1").await;
     let b1 = put_version(&t, &bucket, "b", b"b1").await;
@@ -512,11 +520,11 @@ async fn delete_objects_mixed_entries_in_order() {
     let marker = latest_marker(&listed, "a").expect("a's delete marker is listed");
     assert_eq!(
         deleted_entries(&out),
-        [
+        sorted(vec![
             entry("b", Some(&b1), None, None),
             entry("a", None, Some(true), Some(&marker)),
             entry("a", Some(&b2), None, None),
-        ]
+        ])
     );
     assert!(out.errors().is_empty());
     let mut want = vec![
@@ -571,18 +579,19 @@ async fn delete_objects_bad_version_id() {
     let after = all_versions(&t, &bucket).await;
     t.destroy_bucket(&bucket).await;
 
-    let errors: Vec<_> = out
-        .errors()
-        .iter()
-        .map(|e| (e.key(), e.version_id(), e.code(), e.message()))
-        .collect();
+    let errors = sorted(
+        out.errors()
+            .iter()
+            .map(|e| (e.key(), e.version_id(), e.code(), e.message()))
+            .collect(),
+    );
     let missing = Some("The specified version does not exist.");
     assert_eq!(
         errors,
-        [
+        sorted(vec![
             (Some("a"), Some("abc"), Some("NoSuchVersion"), missing),
             (Some("a"), Some(""), Some("NoSuchVersion"), missing),
-        ]
+        ])
     );
     let marker = latest_marker(&after, "b");
     assert!(marker.is_some(), "{after:?}");

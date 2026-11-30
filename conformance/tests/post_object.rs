@@ -84,12 +84,7 @@ fn first<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 async fn put_bucket_policy(t: &Target, bucket: &str, statements: &str) -> RawResponse {
     let document = format!(r#"{{"Version":"2012-10-17","Statement":[{statements}]}}"#);
     t.eventually("PutBucketPolicy", || async {
-        let resp = t
-            .raw()
-            .request(Method::PUT, &format!("/{bucket}?policy"))
-            .body(document.clone())
-            .send()
-            .await;
+        let resp = t.put_public_policy(bucket, &document).await;
         if resp.status == StatusCode::NO_CONTENT {
             Ok(resp)
         } else {

@@ -234,7 +234,7 @@ async fn block_public_policy_rejects_public_policy() {
     let wide_rejected = put_policy(&t, &bucket, &wide).await;
     let still_account = get_policy(&t, &bucket).await;
     let relax = put_pab(&t, &bucket, &all_four(true, true, false, true)).await;
-    let accepted = put_policy(&t, &bucket, &public).await;
+    let accepted = t.put_public_policy(&bucket, &public).await;
     let block = put_pab(&t, &bucket, &all_four(true, true, true, true)).await;
     let kept = get_policy(&t, &bucket).await;
     let kept_status = get_policy_status(&t, &bucket).await;
@@ -315,7 +315,7 @@ async fn public_policy_status() {
         ),
     ];
     for (name, document, want) in &documents {
-        let put = put_policy(&t, &bucket, document).await;
+        let put = t.put_public_policy(&bucket, document).await;
         let status = get_policy_status(&t, &bucket).await;
         results.push((*name, put, status, *want));
     }

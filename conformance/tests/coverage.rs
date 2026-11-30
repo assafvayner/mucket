@@ -505,7 +505,7 @@ fn runbook_json_block(runbook: &str, n: usize) -> serde_json::Value {
     serde_json::from_str(block).unwrap_or_else(|e| panic!("json block {n}: {e}"))
 }
 
-const IP_FORM_BUCKET: &str = "arn:aws:s3:::192.168.0.1";
+const IP_FORM_BUCKET: &str = "arn:aws:s3:::192.0.2.157";
 
 const BOUNDARY_SUFFIX: &str = ":policy/mucket-boundary";
 

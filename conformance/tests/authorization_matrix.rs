@@ -354,6 +354,32 @@ async fn attempt(t: &Target, creds: Option<&Creds>, ctx: &Ctx, op: Op) -> (u16, 
 }
 
 /// What root sees of everything a row could change.
+/// A bucket policy with each principal array of `Principal`/`NotPrincipal` sorted: AWS returns
+/// those arrays in a different order from one GetBucketPolicy to the next.
+fn principals_as_sets(document: &str) -> String {
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(document) else {
+        return document.to_owned();
+    };
+    let statements = match doc.get_mut("Statement") {
+        Some(serde_json::Value::Array(statements)) => statements.iter_mut().collect(),
+        Some(statement) => vec![statement],
+        None => Vec::new(),
+    };
+    for statement in statements {
+        for key in ["Principal", "NotPrincipal"] {
+            let Some(serde_json::Value::Object(principal)) = statement.get_mut(key) else {
+                continue;
+            };
+            for value in principal.values_mut() {
+                if let serde_json::Value::Array(values) = value {
+                    values.sort_by_key(ToString::to_string);
+                }
+            }
+        }
+    }
+    doc.to_string()
+}
+
 async fn snapshot(t: &Target, ctx: &Ctx) -> Vec<(u16, String)> {
     let b = &ctx.bucket;
     let mut seen = Vec::new();
@@ -371,8 +397,11 @@ async fn snapshot(t: &Target, ctx: &Ctx) -> Vec<(u16, String)> {
         (Method::HEAD, format!("/{}", ctx.empty)),
         (Method::HEAD, format!("/{}", ctx.new)),
     ] {
+        let is_policy = path.ends_with("?policy");
         let resp = t.raw().request(method, &path).send().await;
-        let body = if resp.status.is_success() {
+        let body = if resp.status.is_success() && is_policy {
+            principals_as_sets(&String::from_utf8_lossy(&resp.body))
+        } else if resp.status.is_success() {
             String::from_utf8_lossy(&resp.body).into_owned()
         } else {
             resp.error_code().unwrap_or_default()
@@ -486,10 +515,7 @@ async fn authorization_matrix() {
             }
         }
         let put_policy = t
-            .raw()
-            .request(Method::PUT, &format!("/{}?policy", ctx.bucket))
-            .body(document(&bucket_statements))
-            .send()
+            .put_public_policy(&ctx.bucket, &document(&bucket_statements))
             .await;
         let before = snapshot(&t, &ctx).await;
         let creds = match row.who {

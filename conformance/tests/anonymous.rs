@@ -27,12 +27,7 @@ fn statement(effect: &str, action: &str, resource: &str, condition: &str) -> Str
 }
 
 async fn put_policy(t: &Target, bucket: &str, document: &str) {
-    let resp = t
-        .raw()
-        .request(Method::PUT, &format!("/{bucket}?policy"))
-        .body(document.to_owned())
-        .send()
-        .await;
+    let resp = t.put_public_policy(bucket, document).await;
     assert_eq!(resp.status, StatusCode::NO_CONTENT, "{:?}", resp.body);
 }
 

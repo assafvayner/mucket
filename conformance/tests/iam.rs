@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_sdk_iam::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_iam::operation::RequestId;
 use aws_sdk_iam::types::Role;
 use conformance::{RawClient, RawResponse, Target, case, random_role_name, random_user_name};
 use http::{Method, StatusCode};
@@ -277,8 +278,30 @@ async fn iam_request_with_tampered_body_is_rejected() {
         .sign_with("AKIAMUCKETUNKNOWNKEY1", &t.secret_key)
         .send()
         .await;
-    let signed_user = t.iam.get_user().user_name(&signed_name).send().await;
-    let sent_user = t.iam.get_user().user_name(&sent_name).send().await;
+    let get_user = |name: &str| {
+        let name = name.to_owned();
+        let t = &t;
+        async move {
+            let first = t.iam.get_user().user_name(&name).send().await;
+            match &first {
+                Err(e)
+                    if t.is_aws
+                        && e.as_service_error().and_then(|s| s.code())
+                            == Some("SignatureDoesNotMatch") =>
+                {
+                    eprintln!(
+                        "GetUser {name}: SignatureDoesNotMatch {:?} (RequestId {:?}); retrying once",
+                        e.message(),
+                        e.as_service_error().and_then(RequestId::request_id),
+                    );
+                    t.iam.get_user().user_name(&name).send().await
+                }
+                _ => first,
+            }
+        }
+    };
+    let signed_user = get_user(&signed_name).await;
+    let sent_user = get_user(&sent_name).await;
     t.destroy_user(&signed_name).await;
     t.destroy_user(&sent_name).await;
 
@@ -816,14 +839,21 @@ async fn user_policy_lifecycle() {
         .policy_name("p1")
         .send()
         .await;
-    let unknown_user = t
-        .iam
-        .put_user_policy()
-        .user_name(random_user_name())
-        .policy_name("p1")
-        .policy_document(s3_object_policy("s3:GetObject", "arn:aws:s3:::x/*"))
-        .send()
-        .await;
+    // Skipped under the runbook's boundary-conditioned PutUserPolicy grant: a missing user has no
+    // permissions boundary, so IAM answers 403 AccessDenied before it checks that the user exists.
+    let unknown_user = if t.iam_boundary.is_some() {
+        None
+    } else {
+        Some(
+            t.iam
+                .put_user_policy()
+                .user_name(random_user_name())
+                .policy_name("p1")
+                .policy_document(s3_object_policy("s3:GetObject", "arn:aws:s3:::x/*"))
+                .send()
+                .await,
+        )
+    };
     t.destroy_user(&name).await;
 
     first.expect("PutUserPolicy");
@@ -846,7 +876,7 @@ async fn user_policy_lifecycle() {
         ["p1"]
     );
     deleted.expect("DeleteUserPolicy");
-    for (what, r) in [
+    let mut rows = vec![
         (
             "get after delete",
             error_of(gone, "GetUserPolicy after delete"),
@@ -855,11 +885,14 @@ async fn user_policy_lifecycle() {
             "delete again",
             error_of(deleted_again, "second DeleteUserPolicy"),
         ),
-        (
+    ];
+    if let Some(unknown_user) = unknown_user {
+        rows.push((
             "unknown user",
             error_of(unknown_user, "PutUserPolicy for an unknown user"),
-        ),
-    ] {
+        ));
+    }
+    for (what, r) in rows {
         assert_eq!(r, (Some("NoSuchEntity".to_owned()), Some(404)), "{what}");
     }
 }
@@ -1517,13 +1550,20 @@ async fn role_policy_lifecycle() {
         .policy_name("p1")
         .send()
         .await;
-    let unknown_role = iam
-        .put_role_policy()
-        .role_name(random_role_name())
-        .policy_name("p1")
-        .policy_document(s3_object_policy("s3:GetObject", "arn:aws:s3:::x/*"))
-        .send()
-        .await;
+    // Skipped under the runbook's boundary-conditioned PutRolePolicy grant: a missing role has no
+    // permissions boundary, so IAM answers 403 AccessDenied before it checks that the role exists.
+    let unknown_role = if t.iam_boundary.is_some() {
+        None
+    } else {
+        Some(
+            iam.put_role_policy()
+                .role_name(random_role_name())
+                .policy_name("p1")
+                .policy_document(s3_object_policy("s3:GetObject", "arn:aws:s3:::x/*"))
+                .send()
+                .await,
+        )
+    };
     let unknown_role_list = iam
         .list_role_policies()
         .role_name(random_role_name())
@@ -1561,20 +1601,23 @@ async fn role_policy_lifecycle() {
             "The role policy with name p1 cannot be found.".to_owned()
         ))
     );
-    for (what, r) in [
+    let mut rows = vec![
         (
             "delete again",
             error_of(deleted_again, "second DeleteRolePolicy"),
         ),
         (
-            "unknown role",
-            error_of(unknown_role, "PutRolePolicy for an unknown role"),
-        ),
-        (
             "unknown role list",
             error_of(unknown_role_list, "ListRolePolicies for an unknown role"),
         ),
-    ] {
+    ];
+    if let Some(unknown_role) = unknown_role {
+        rows.push((
+            "unknown role",
+            error_of(unknown_role, "PutRolePolicy for an unknown role"),
+        ));
+    }
+    for (what, r) in rows {
         assert_eq!(r, (Some("NoSuchEntity".to_owned()), Some(404)), "{what}");
     }
 }

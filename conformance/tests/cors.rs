@@ -65,6 +65,28 @@ async fn get_cors_rules_until(t: &Target, bucket: &str, expected: &[CorsRule]) -
     }
 }
 
+/// `get_cors_rules_until` through `Target::settle_change`, for a configuration that replaced
+/// another: AWS served the replaced one for more than 60 s in runs 2 and 3.
+async fn get_cors_rules_after_change(
+    t: &Target,
+    bucket: &str,
+    expected: &[CorsRule],
+) -> Vec<CorsRule> {
+    let read = t
+        .settle_change(|| async {
+            let rules = get_cors_rules(t, bucket).await;
+            if rules == expected {
+                Ok(rules)
+            } else {
+                Err(rules)
+            }
+        })
+        .await;
+    match read {
+        Ok(rules) | Err(rules) => rules,
+    }
+}
+
 fn cors_xml(rules: &str) -> String {
     format!(
         r#"<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{rules}</CORSConfiguration>"#
@@ -191,7 +213,7 @@ async fn put_get_delete_bucket_cors() {
     let two = get_cors_rules_until(&t, &bucket, &[first.clone(), second.clone()]).await;
     let other = cors_xml(&rule_xml("https://b.example", "HEAD", None));
     let replaced = put_with_md5(&t, &bucket, &other).await;
-    let one = get_cors_rules_until(
+    let one = get_cors_rules_after_change(
         &t,
         &bucket,
         &[cors_rule(&["https://b.example"], &["HEAD"], &[])],
@@ -1060,16 +1082,10 @@ async fn actual_request_with_request_method_header() {
 async fn anonymous_public_read_gets_cors_headers() {
     let t = case("anonymous_public_read_gets_cors_headers").await;
     let bucket = t.fresh_bucket().await;
-    t.allow_public_policies(&bucket).await;
     let document = format!(
         r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::{bucket}/*"}}]}}"#
     );
-    let policy = t
-        .raw()
-        .request(Method::PUT, &format!("/{bucket}?policy"))
-        .body(document)
-        .send()
-        .await;
+    let policy = t.public_policy(&bucket, &document).await;
     assert_eq!(policy.status, StatusCode::NO_CONTENT, "{:?}", policy.body);
     put(&t, &bucket, "k", b"public").await;
     put_cors(&t, &bucket, vec![rule_a(&["GET", "HEAD", "PUT"])]).await;

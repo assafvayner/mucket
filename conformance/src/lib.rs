@@ -1051,20 +1051,50 @@ impl Target {
             .unwrap_or_else(|e| panic!("deleting public access block of {bucket}: {e:?}"));
     }
 
-    /// Lets anyone (`"Principal": "*"`) perform `actions` on the bucket and its objects:
-    /// `allow_public_policies`, then PutBucketPolicy, through `eventually`.
-    pub async fn public_read(&self, bucket: &str, actions: &[&str]) {
+    /// `allow_public_policies`, then `put_public_policy` of `document`.
+    pub async fn public_policy(&self, bucket: &str, document: &str) -> RawResponse {
         self.allow_public_policies(bucket).await;
+        self.put_public_policy(bucket, document).await
+    }
+
+    /// PutBucketPolicy of `document` (raw, as `client`), for a bucket whose Block Public Access
+    /// configuration was just deleted or relaxed. AWS applies that change with a delay and
+    /// meanwhile refuses a public policy with 403 "... prevented by the BlockPublicPolicy setting";
+    /// on AWS that answer is retried with backoff for up to 60 s. One attempt on Mucket.
+    pub async fn put_public_policy(&self, bucket: &str, document: &str) -> RawResponse {
+        let deadline = Instant::now() + PROPAGATION_TIMEOUT;
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let resp = self
+                .raw()
+                .request(Method::PUT, &format!("/{bucket}?policy"))
+                .body(document.to_owned())
+                .send()
+                .await;
+            let blocked = resp.status == StatusCode::FORBIDDEN
+                && String::from_utf8_lossy(&resp.body).contains("BlockPublicPolicy");
+            if !(self.is_aws && blocked && Instant::now() < deadline) {
+                return resp;
+            }
+            tokio::time::sleep(backoff(&mut delay)).await;
+        }
+    }
+
+    /// Lets anyone (`"Principal": "*"`) perform `actions` on the bucket and its objects:
+    /// `allow_public_policies`, then `put_public_policy`, through `eventually`.
+    pub async fn public_read(&self, bucket: &str, actions: &[&str]) {
         let actions = serde_json::to_string(actions).expect("encoding actions");
         let policy = format!(
             r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":{actions},"Resource":["arn:aws:s3:::{bucket}","arn:aws:s3:::{bucket}/*"]}}]}}"#
         );
-        self.eventually("PutBucketPolicy", || {
-            self.client
-                .put_bucket_policy()
-                .bucket(bucket)
-                .policy(policy.clone())
-                .send()
+        self.allow_public_policies(bucket).await;
+        self.eventually("PutBucketPolicy", || async {
+            let resp = self.put_public_policy(bucket, &policy).await;
+            if resp.status == StatusCode::NO_CONTENT {
+                Ok(())
+            } else {
+                Err((resp.status, resp.body))
+            }
         })
         .await;
     }

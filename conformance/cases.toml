@@ -668,8 +668,8 @@ verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html
 # unverified: the listing after it
-# source: observed on AWS 2026-11-30 run 2 (200 with one result per distinct (key, VersionId), in first-occurrence order)
-[delete_objects_mixed_entries_in_order]
+# source: observed on AWS 2026-11-30 run 2 (200 with one result per distinct (key, VersionId); result order differs between runs: request order in run 2, reversed in run 3)
+[delete_objects_mixed_entries]
 ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"]
 verified = false
 

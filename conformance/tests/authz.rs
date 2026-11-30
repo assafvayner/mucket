@@ -40,16 +40,19 @@ fn bucket_policy(effect: &str, principal: &str, action: &str, resource: &str) ->
 /// Puts the bucket policy as the target's credentials, retried while a newly created principal
 /// is not yet known.
 async fn put_bucket_policy(t: &Target, bucket: &str, document: &str) -> RawResponse {
-    until(
-        t,
-        || {
-            t.raw()
-                .request(Method::PUT, &format!("/{bucket}?policy"))
-                .body(document.to_owned())
-        },
-        is(StatusCode::NO_CONTENT),
-    )
-    .await
+    let settled = t
+        .settle(|| async {
+            let resp = t.put_public_policy(bucket, document).await;
+            if resp.status == StatusCode::NO_CONTENT {
+                Ok(resp)
+            } else {
+                Err(resp)
+            }
+        })
+        .await;
+    match settled {
+        Ok(resp) | Err(resp) => resp,
+    }
 }
 
 async fn delete_bucket_policy(t: &Target, bucket: &str) -> RawResponse {
@@ -2564,7 +2567,7 @@ async fn multipart_initiator() {
         .expect("AssumeRole");
     let by_user = initiator_of_upload(&t, &bucket, &t.s3_as(&user.creds)).await;
     let by_session = initiator_of_upload(&t, &bucket, &t.s3_as(&session)).await;
-    let by_root = initiator_of_upload(&t, &bucket, &t.client).await;
+    let by_caller = initiator_of_upload(&t, &bucket, &t.client).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_role(&role).await;
     t.destroy_user(&user.name).await;
@@ -2573,10 +2576,12 @@ async fn multipart_initiator() {
         "arn:aws:sts::{}:assumed-role/{role}/mp-session",
         t.account_id
     );
-    let (_, root_owner) = by_root[0].clone();
-    assert!(root_owner.is_some());
-    for (initiator, owner) in by_root {
-        assert_eq!(initiator, root_owner, "root upload");
+    let (_, root_owner) = by_caller[0].clone();
+    let caller = t
+        .initiator_id(root_owner.as_deref().expect("upload owner"))
+        .await;
+    for (initiator, owner) in by_caller {
+        assert_eq!(initiator.as_deref(), Some(caller.as_str()), "caller upload");
         assert_eq!(owner, root_owner);
     }
     for (initiator, owner) in by_user {

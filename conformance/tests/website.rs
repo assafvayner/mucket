@@ -57,12 +57,13 @@ async fn put_website(t: &Target, bucket: &str, config: WebsiteConfiguration) {
 }
 
 async fn put_policy(t: &Target, bucket: &str, policy: &str) {
-    t.eventually("PutBucketPolicy", || {
-        t.client
-            .put_bucket_policy()
-            .bucket(bucket)
-            .policy(policy)
-            .send()
+    t.eventually("PutBucketPolicy", || async {
+        let resp = t.put_public_policy(bucket, policy).await;
+        if resp.status == StatusCode::NO_CONTENT {
+            Ok(())
+        } else {
+            Err((resp.status, resp.body))
+        }
     })
     .await;
 }
@@ -91,6 +92,32 @@ where
 {
     let result = t
         .settle(|| {
+            let fut = send();
+            let done = &done;
+            async move {
+                let resp = fut.await;
+                if done(&resp) { Ok(resp) } else { Err(resp) }
+            }
+        })
+        .await;
+    match result {
+        Ok(resp) | Err(resp) => resp,
+    }
+}
+
+/// `until` through `Target::settle_change`, for a read after a change to a bucket already served:
+/// the website endpoint kept serving for more than 60 s after DeleteBucketPolicy in runs 2 and 3.
+async fn until_change<F, Fut>(
+    t: &Target,
+    mut send: F,
+    done: impl Fn(&RawResponse) -> bool,
+) -> RawResponse
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = RawResponse>,
+{
+    let result = t
+        .settle_change(|| {
             let fut = send();
             let done = &done;
             async move {
@@ -241,7 +268,7 @@ async fn website_needs_public_read() {
         .send()
         .await
         .unwrap();
-    let private = until(&t, || w.get("/"), status(StatusCode::FORBIDDEN)).await;
+    let private = until_change(&t, || w.get("/"), status(StatusCode::FORBIDDEN)).await;
     t.public_read(&bucket, &["s3:GetObject"]).await;
     let public_again = until(&t, || w.get("/"), status(StatusCode::OK)).await;
     t.client
@@ -255,7 +282,7 @@ async fn website_needs_public_read() {
         .send()
         .await
         .unwrap();
-    let restricted = until(&t, || w.get("/"), status(StatusCode::FORBIDDEN)).await;
+    let restricted = until_change(&t, || w.get("/"), status(StatusCode::FORBIDDEN)).await;
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(public.status, StatusCode::OK);
