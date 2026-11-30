@@ -4,12 +4,12 @@
 
 ## Verification status
 
-- Conformance cases: 489
+- Conformance cases: 490
 - Verified against AWS S3: 295
-- Not yet verified: 194
-- Expectation from a cited source (`# source:`): 239
-- Expectation chosen while planning (`# unverified:`): 134
-- No annotation: 116
+- Not yet verified: 195
+- Expectation from a cited source (`# source:`): 247
+- Expectation chosen while planning (`# unverified:`): 130
+- No annotation: 113
 
 ## Behaviour that differs from AWS S3
 
@@ -25,13 +25,14 @@
 - `config-error-bucket-name`: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name (4 cases)
 - `copy-unsupported-inputs`: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C, copy-source SSE-C and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them (2 cases)
 - `create-bucket-unsupported-inputs`: Mucket answers 501 NotImplemented for CreateBucket with x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them (1 case)
+- `cross-region-create-bucket`: Mucket refuses a CreateBucket whose LocationConstraint names a region other than its own with 400 IllegalLocationConstraintException, also on a us-east-1 endpoint; AWS's us-east-1 endpoint creates the bucket in the named region (200) (1 case)
 - `delete-objects-unsupported-inputs`: Mucket answers 501 NotImplemented for DeleteObjects entries with ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them (1 case)
 - `expired-session-retention`: Mucket forgets a temporary credential 7 days after it expired and then answers 403 InvalidAccessKeyId; AWS keeps answering 400 ExpiredToken (1 case)
 - `form-data-post-to-object`: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 behavior unverified (2 cases)
 - `health-endpoint`: Mucket answers GET and HEAD /-/health without authentication; AWS has no such endpoint (1 case)
 - `iam-sts-subset`: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header (4 cases)
 - `if-match-unquoted`: Mucket answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified (1 case)
-- `invalid-argument-detail`: Mucket's InvalidArgument error bodies carry Code and Message only, except POST's repeated-key and credential-region answers; AWS adds ArgumentName and ArgumentValue elements (2 cases)
+- `invalid-argument-detail`: Mucket's InvalidArgument error bodies carry Code and Message only, except POST's repeated-key and credential-region answers; AWS adds ArgumentName and ArgumentValue elements (3 cases)
 - `key-too-long-detail`: Mucket's DeleteObjects KeyTooLongError body carries Code and Message only; AWS adds Size and MaxSizeAllowed elements (1 case)
 - `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them (2 cases)
 - `list-versions-xml-order`: s3s serializes every DeleteMarker element before every Version element in ListObjectVersions; S3 interleaves them in key order, newest first (SDK clients parse them into separate lists and see no difference) (2 cases)
@@ -59,7 +60,7 @@
 - `no-throttling`: Mucket is strongly consistent and never answers SlowDown or applies request-rate limits; AWS throttles
 - `secrets-unencrypted`: Mucket stores the secret keys of access keys and of temporary (session) credentials unencrypted in meta.sqlite in the data directory, a file with mode 0600, because SigV4 verification needs the secret itself; protect the data directory like a credentials file
 - `single-account-region`: Mucket has one account and one region; there is no cross-account or cross-region behaviour
-- `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning, PutBucketEncryption and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketTagging and PutBucketCors 65,536 bytes each; PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB (2 MiB for an anonymous caller, whose body must also arrive within 10 seconds); every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read, and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies
+- `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes; PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketTagging, PutBucketCors and PutBucketEncryption 65,536 bytes each (AWS accepted a 4,097-byte PutBucketEncryption body); PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB (2 MiB for an anonymous caller, whose body must also arrive within 10 seconds); every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read, and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies
 
 ## Container image relaxations
 

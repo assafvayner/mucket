@@ -2060,7 +2060,163 @@ fn header_value(value: &str) -> HeaderValue {
 
 #[cfg(test)]
 mod tests {
+    use aws_sdk_iam::config::interceptors::BeforeTransmitInterceptorContextRef;
+    use aws_sdk_iam::config::{ConfigBag, Intercept, RuntimeComponents};
+    use aws_sdk_iam::error::BoxError;
+
     use super::*;
+
+    /// A request the SDK signed, taken before it is sent; sending is then refused.
+    #[derive(Debug, Default)]
+    struct Captured(Arc<Mutex<Option<http::Request<Bytes>>>>);
+
+    impl Intercept for Captured {
+        fn name(&self) -> &'static str {
+            "Captured"
+        }
+
+        fn read_before_transmit(
+            &self,
+            context: &BeforeTransmitInterceptorContextRef<'_>,
+            _runtime_components: &RuntimeComponents,
+            _cfg: &mut ConfigBag,
+        ) -> Result<(), BoxError> {
+            let sent = context.request();
+            let mut req = http::Request::builder()
+                .method(sent.method())
+                .uri(sent.uri())
+                .body(Bytes::copy_from_slice(
+                    sent.body().bytes().expect("in-memory body"),
+                ))?;
+            for (name, value) in sent.headers() {
+                req.headers_mut()
+                    .append(HeaderName::from_bytes(name.as_bytes())?, value.parse()?);
+            }
+            *self.0.lock().unwrap() = Some(req);
+            Err("captured".into())
+        }
+    }
+
+    const KEY: &str = "AKIDEXAMPLE";
+    const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+    const ENDPOINT: &str = "http://127.0.0.1:9";
+
+    fn iam_capturing() -> (
+        aws_sdk_iam::Client,
+        Arc<Mutex<Option<http::Request<Bytes>>>>,
+    ) {
+        let slot = Arc::new(Mutex::new(None));
+        let config = aws_sdk_iam::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new(IAM_REGION))
+            .endpoint_url(ENDPOINT)
+            .credentials_provider(Credentials::new(KEY, SECRET, None, None, "test"))
+            .interceptor(Captured(slot.clone()))
+            .build();
+        (aws_sdk_iam::Client::from_conf(config), slot)
+    }
+
+    fn signed_header_names(authorization: &str) -> Vec<String> {
+        let list = authorization
+            .split(", ")
+            .find_map(|part| part.strip_prefix("SignedHeaders="))
+            .expect("SignedHeaders");
+        list.split(';').map(str::to_owned).collect()
+    }
+
+    /// `RawRequest`'s signer applied to the SDK's own request (same body, same signed headers,
+    /// same time) gives the SDK's signature; and the form body `RawRequest::form` builds for the
+    /// same parameters is byte for byte the SDK's.
+    async fn raw_signer_matches_the_sdk(
+        sdk: &http::Request<Bytes>,
+        params: &[(&str, &str)],
+    ) -> (String, String) {
+        let header = |name: &str| sdk.headers()[name].to_str().unwrap().to_owned();
+        let authorization = header("authorization");
+        let amz_date = header("x-amz-date");
+        let rfc3339 = format!(
+            "{}-{}-{}T{}:{}:{}Z",
+            &amz_date[0..4],
+            &amz_date[4..6],
+            &amz_date[6..8],
+            &amz_date[9..11],
+            &amz_date[11..13],
+            &amz_date[13..15]
+        );
+        let time =
+            SystemTime::try_from(DateTime::from_str(&rfc3339, DateTimeFormat::DateTime).unwrap())
+                .unwrap();
+        let creds = Creds {
+            access_key: KEY.to_owned(),
+            secret_key: SECRET.to_owned(),
+            session_token: None,
+        };
+        let client = RawClient::new(ENDPOINT, IAM_REGION, "iam", &creds);
+        let mut raw = client
+            .request(Method::POST, sdk.uri().path())
+            .body(sdk.body().clone())
+            .sign_at(time);
+        for name in signed_header_names(&authorization) {
+            if name != "host" && name != "x-amz-date" {
+                raw = raw.header(&name, &header(&name));
+            }
+        }
+        let raw = raw.into_http();
+        let form = client.request(Method::POST, "/").form(params).into_http();
+        (
+            raw.headers()["authorization"].to_str().unwrap().to_owned(),
+            String::from_utf8(form.body().to_vec()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn raw_iam_signer_matches_the_sdk_for_escaped_form_bodies() {
+        let boundary = "arn:aws:iam::123456789012:policy/mucket-boundary";
+        let marker = "AAEAAQ+/b==";
+        let (iam, slot) = iam_capturing();
+        let _refused = iam
+            .create_user()
+            .user_name("mucket-u-1")
+            .permissions_boundary(boundary)
+            .send()
+            .await;
+        let create = slot.lock().unwrap().take().expect("CreateUser captured");
+        let _refused = iam.list_users().marker(marker).max_items(1).send().await;
+        let list = slot.lock().unwrap().take().expect("ListUsers captured");
+
+        for (what, sdk, params) in [
+            (
+                "CreateUser",
+                &create,
+                vec![
+                    ("Action", "CreateUser"),
+                    ("Version", "2010-05-08"),
+                    ("UserName", "mucket-u-1"),
+                    ("PermissionsBoundary", boundary),
+                ],
+            ),
+            (
+                "ListUsers",
+                &list,
+                vec![
+                    ("Action", "ListUsers"),
+                    ("Version", "2010-05-08"),
+                    ("Marker", marker),
+                    ("MaxItems", "1"),
+                ],
+            ),
+        ] {
+            let body = String::from_utf8(sdk.body().to_vec()).unwrap();
+            assert!(body.contains('%'), "{what}: {body}");
+            let (raw_authorization, raw_form) = raw_signer_matches_the_sdk(sdk, &params).await;
+            assert_eq!(
+                raw_authorization,
+                sdk.headers()["authorization"].to_str().unwrap(),
+                "{what}"
+            );
+            assert_eq!(raw_form, body, "{what}");
+        }
+    }
 
     #[tokio::test]
     async fn destroying_a_bucket_uses_only_the_given_client() {
