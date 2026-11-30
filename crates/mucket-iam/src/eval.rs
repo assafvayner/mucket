@@ -78,6 +78,32 @@ pub enum Decision {
     ImplicitDeny,
 }
 
+/// The kind of policy a denial is attributed to, as AWS names it in an `AccessDenied` message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyType {
+    Identity,
+    Resource,
+    Session,
+}
+
+/// A `Decision` together with the kind of policy that denied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Allow,
+    ExplicitDeny(PolicyType),
+    ImplicitDeny(PolicyType),
+}
+
+impl Outcome {
+    pub fn decision(self) -> Decision {
+        match self {
+            Outcome::Allow => Decision::Allow,
+            Outcome::ExplicitDeny(_) => Decision::ExplicitDeny,
+            Outcome::ImplicitDeny(_) => Decision::ImplicitDeny,
+        }
+    }
+}
+
 pub struct Access<'a> {
     pub action: &'a str,
     pub resource: &'a str,
@@ -461,21 +487,35 @@ fn evaluate_all(policies: &[Policy], kind: Kind, request: &Request<'_>) -> Verdi
 }
 
 /// The identity side of a principal: its own policies, narrowed by a session policy when there is
-/// one. Returns (explicit deny, identity policies allow, session policy permits).
-fn identity_side(
-    policies: &[Policy],
-    session_policy: Option<&Policy>,
-    request: &Request<'_>,
-) -> (bool, bool, bool) {
-    let identity = evaluate_all(policies, Kind::Identity, request);
-    let session = session_policy.map(|p| evaluate(p, Kind::Identity, request));
-    let session_deny = session.as_ref().is_some_and(|s| s.deny);
-    let session_permits = session.as_ref().is_none_or(|s| s.allow.is_some());
-    (
-        identity.deny || session_deny,
-        identity.allow.is_some(),
-        session_permits,
-    )
+/// one.
+struct IdentitySide {
+    identity_deny: bool,
+    session_deny: bool,
+    identity_allows: bool,
+    session_permits: bool,
+}
+
+impl IdentitySide {
+    fn new(policies: &[Policy], session_policy: Option<&Policy>, request: &Request<'_>) -> Self {
+        let identity = evaluate_all(policies, Kind::Identity, request);
+        let session = session_policy.map(|p| evaluate(p, Kind::Identity, request));
+        IdentitySide {
+            identity_deny: identity.deny,
+            session_deny: session.as_ref().is_some_and(|s| s.deny),
+            identity_allows: identity.allow.is_some(),
+            session_permits: session.as_ref().is_none_or(|s| s.allow.is_some()),
+        }
+    }
+
+    fn explicit_deny(&self) -> Option<PolicyType> {
+        if self.identity_deny {
+            Some(PolicyType::Identity)
+        } else if self.session_deny {
+            Some(PolicyType::Session)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn authorize(
@@ -484,6 +524,19 @@ pub fn authorize(
     restrict_public: bool,
     access: &Access<'_>,
 ) -> Decision {
+    authorize_outcome(caller, resource_policy, restrict_public, access).decision()
+}
+
+/// `authorize`, also naming the kind of policy that denied: an explicit deny in the resource
+/// policy first, then in the identity policies, then in the session policy; an implicit deny is
+/// the session policy's when it alone withheld a grant, else the identity policies' (the resource
+/// policy's for an anonymous caller).
+pub fn authorize_outcome(
+    caller: &Caller,
+    resource_policy: Option<&Policy>,
+    restrict_public: bool,
+    access: &Access<'_>,
+) -> Outcome {
     let request = Request {
         caller,
         action: access.action,
@@ -494,47 +547,51 @@ pub fn authorize(
     let bucket = resource_policy
         .map(|p| evaluate(p, Kind::Resource, &request))
         .unwrap_or_default();
-    let allowed = match caller {
-        Caller::Anonymous => {
-            if bucket.deny {
-                return Decision::ExplicitDeny;
-            }
-            bucket.allow.is_some() && !restrict_public
-        }
-        Caller::Root => {
-            let exempt = ROOT_EXEMPT_ACTIONS
+    if bucket.deny {
+        let exempt = *caller == Caller::Root
+            && ROOT_EXEMPT_ACTIONS
                 .iter()
                 .any(|a| a.eq_ignore_ascii_case(access.action));
-            if bucket.deny && !exempt {
-                return Decision::ExplicitDeny;
-            }
-            true
+        if !exempt {
+            return Outcome::ExplicitDeny(PolicyType::Resource);
         }
-        Caller::User { policies, .. } => {
-            let (deny, identity_allows, _) = identity_side(policies, None, &request);
-            if bucket.deny || deny {
-                return Decision::ExplicitDeny;
+    }
+    match caller {
+        Caller::Anonymous => {
+            if bucket.allow.is_some() && !restrict_public {
+                Outcome::Allow
+            } else {
+                Outcome::ImplicitDeny(PolicyType::Resource)
             }
-            bucket.allow == Some(Grant::Direct) || identity_allows
+        }
+        Caller::Root => Outcome::Allow,
+        Caller::User { policies, .. } => {
+            let side = IdentitySide::new(policies, None, &request);
+            if let Some(kind) = side.explicit_deny() {
+                Outcome::ExplicitDeny(kind)
+            } else if bucket.allow == Some(Grant::Direct) || side.identity_allows {
+                Outcome::Allow
+            } else {
+                Outcome::ImplicitDeny(PolicyType::Identity)
+            }
         }
         Caller::Role {
             policies,
             session_policy,
             ..
         } => {
-            let (deny, identity_allows, session_permits) =
-                identity_side(policies, session_policy.as_ref(), &request);
-            if bucket.deny || deny {
-                return Decision::ExplicitDeny;
+            let side = IdentitySide::new(policies, session_policy.as_ref(), &request);
+            let granted = bucket.allow == Some(Grant::Role) || side.identity_allows;
+            if let Some(kind) = side.explicit_deny() {
+                Outcome::ExplicitDeny(kind)
+            } else if bucket.allow == Some(Grant::Direct) || (granted && side.session_permits) {
+                Outcome::Allow
+            } else if granted {
+                Outcome::ImplicitDeny(PolicyType::Session)
+            } else {
+                Outcome::ImplicitDeny(PolicyType::Identity)
             }
-            bucket.allow == Some(Grant::Direct)
-                || ((bucket.allow == Some(Grant::Role) || identity_allows) && session_permits)
         }
-    };
-    if allowed {
-        Decision::Allow
-    } else {
-        Decision::ImplicitDeny
     }
 }
 
@@ -562,13 +619,12 @@ pub fn may_assume(
         account_id,
     };
     let trusted = evaluate(trust, Kind::Trust, &request);
-    let (deny, identity_allows, session_permits) =
-        identity_side(policies, session_policy, &request);
-    if trusted.deny || deny {
+    let side = IdentitySide::new(policies, session_policy, &request);
+    if trusted.deny || side.explicit_deny().is_some() {
         return Decision::ExplicitDeny;
     }
     let allowed = trusted.allow == Some(Grant::Direct)
-        || (trusted.allow.is_some() && identity_allows && session_permits);
+        || (trusted.allow.is_some() && side.identity_allows && side.session_permits);
     if allowed {
         Decision::Allow
     } else {
@@ -794,6 +850,92 @@ mod tests {
         for caller in [Caller::Anonymous, Caller::Root, session] {
             assert_eq!(caller.username(), None);
         }
+    }
+
+    #[test]
+    fn outcome_names_the_deciding_policy_type() {
+        let why = |caller: &Caller, policy: Option<&Policy>| {
+            authorize_outcome(
+                caller,
+                policy,
+                false,
+                &Access {
+                    action: "s3:GetObject",
+                    resource: OBJ,
+                    context: &ctx(),
+                    account_id: ACCT,
+                },
+            )
+        };
+        let grant = idp(&[iallow("s3:*", "*")]);
+        let refuse = idp(&[ideny("s3:GetObject", "*")]);
+        let bucket_deny = bp(&[deny("user/alice,role/r", "s3:GetObject", OBJ)]);
+        let narrow = sp(&[iallow("s3:PutObject", "*")]);
+        let session_deny = sp(&[iallow("s3:*", "*"), ideny("s3:GetObject", "*")]);
+        for (what, caller, policy, expected) in [
+            (
+                "user, no policy",
+                user("alice", &[]),
+                None,
+                Outcome::ImplicitDeny(PolicyType::Identity),
+            ),
+            (
+                "user, allowed",
+                user("alice", slice::from_ref(&grant)),
+                None,
+                Outcome::Allow,
+            ),
+            (
+                "user, identity deny",
+                user("alice", &[grant.clone(), refuse.clone()]),
+                None,
+                Outcome::ExplicitDeny(PolicyType::Identity),
+            ),
+            (
+                "user, bucket deny",
+                user("alice", &[grant.clone(), refuse.clone()]),
+                Some(&bucket_deny),
+                Outcome::ExplicitDeny(PolicyType::Resource),
+            ),
+            (
+                "role, no policy",
+                role("r", "s", &[], None),
+                None,
+                Outcome::ImplicitDeny(PolicyType::Identity),
+            ),
+            (
+                "role, session policy narrows",
+                role("r", "s", slice::from_ref(&grant), Some(narrow)),
+                None,
+                Outcome::ImplicitDeny(PolicyType::Session),
+            ),
+            (
+                "role, session deny",
+                role("r", "s", slice::from_ref(&grant), Some(session_deny)),
+                None,
+                Outcome::ExplicitDeny(PolicyType::Session),
+            ),
+            (
+                "role, bucket deny",
+                role("r", "s", slice::from_ref(&grant), None),
+                Some(&bucket_deny),
+                Outcome::ExplicitDeny(PolicyType::Resource),
+            ),
+            (
+                "anonymous",
+                Caller::Anonymous,
+                None,
+                Outcome::ImplicitDeny(PolicyType::Resource),
+            ),
+        ] {
+            let outcome = why(&caller, policy);
+            assert_eq!(outcome, expected, "{what}");
+            assert_eq!(outcome.decision(), why_decision(&caller, policy), "{what}");
+        }
+    }
+
+    fn why_decision(caller: &Caller, policy: Option<&Policy>) -> Decision {
+        ask(caller, policy, "s3:GetObject", OBJ)
     }
 
     #[test]

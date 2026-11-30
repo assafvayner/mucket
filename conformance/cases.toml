@@ -1859,17 +1859,20 @@ verified = false
 ops = ["ListBuckets"]
 verified = false
 
-# unverified: 200 with per-key AccessDenied errors; a denied entry is not deleted, an allowed entry for a missing key is reported Deleted
+# unverified: a denied entry is not deleted; a Quiet answer lists only the denied entries
+# source: observed on AWS 2026-11-30 run 2 (200 AccessDenied)
 [delete_objects_denies_per_key]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = false
 
-# unverified: 200 with per-key AccessDenied errors when every entry is denied
+# unverified: the denied entries are not deleted
+# source: observed on AWS 2026-11-30 run 2 (200 AccessDenied)
 [delete_objects_all_denied_is_200]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+# source: observed on AWS 2026-11-30 run 2 (200 AccessDenied)
 [delete_objects_version_entries_need_their_own_action]
 ops = ["DeleteObjects", "PutObject", "ListObjectVersions"]
 verified = false
@@ -1900,7 +1903,8 @@ ops = ["DeleteObjects", "CopyObject", "PutObject", "GetObject", "ListObjectVersi
 verified = false
 
 # source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
-# unverified: a bucket-policy Deny on one key of a DeleteObjects batch denies only that entry
+# unverified: the denied entry is not deleted
+# source: observed on AWS 2026-11-30 run 2 (200 AccessDenied)
 [delete_objects_explicit_deny_on_one_key]
 ops = ["DeleteObjects", "PutObject", "PutBucketPolicy", "HeadObject"]
 verified = false

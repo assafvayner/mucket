@@ -11,7 +11,10 @@ pub mod route;
 mod s3_actions;
 mod sts_api;
 
-pub use eval::{Access, Caller, Context, Decision, ROOT_EXEMPT_ACTIONS, authorize, may_assume};
+pub use eval::{
+    Access, Caller, Context, Decision, Outcome, PolicyType, ROOT_EXEMPT_ACTIONS, authorize,
+    authorize_outcome, may_assume,
+};
 pub use iam_api::counted_chars;
 pub use identity::{
     Auth, Identities, PeerInfo, missing_principal, owner_id, role_arn, root_arn, session_arn,

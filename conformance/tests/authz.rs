@@ -1253,21 +1253,59 @@ async fn settled<T, Fut: Future<Output = Result<T, Failure>>>(
 }
 
 /// A DeleteObjects answer: `(Key, VersionId, DeleteMarker)` of each `Deleted` and
-/// `(Key, VersionId, Code, Message)` of each `Error`, in response order.
+/// `(Key, VersionId, Code, Message)` of each `Error`, each sorted (AWS reports the entries in no
+/// fixed order).
 #[derive(Debug, Default, PartialEq)]
 struct DeleteReport {
     deleted: Vec<(String, Option<String>, bool)>,
     errors: Vec<(String, Option<String>, String, String)>,
 }
 
-fn denied_entry(key: &str, version_id: Option<&str>) -> (String, Option<String>, String, String) {
+/// The kind of policy AWS's `AccessDenied` message names as the reason.
+#[derive(Clone, Copy)]
+enum Why {
+    NoIdentityAllow,
+    ResourceDeny,
+}
+
+/// AWS's `AccessDenied` message for an IAM caller refused `action` on `resource`.
+fn not_authorized(caller: &str, action: &str, resource: &str, why: Why) -> String {
+    let reason = match why {
+        Why::NoIdentityAllow => {
+            format!("because no identity-based policy allows the {action} action")
+        }
+        Why::ResourceDeny => "with an explicit deny in a resource-based policy".to_owned(),
+    };
+    format!(
+        "User: {caller} is not authorized to perform: {action} on resource: \"{resource}\" {reason}"
+    )
+}
+
+/// The `Error` entry of `user` refused `action` on `bucket/key` (the resource never names the
+/// version).
+fn denied_entry(
+    t: &Target,
+    user: &str,
+    bucket: &str,
+    (key, version_id): (&str, Option<&str>),
+    action: &str,
+    why: Why,
+) -> (String, Option<String>, String, String) {
     (
         key.to_owned(),
         version_id.map(str::to_owned),
         "AccessDenied".to_owned(),
-        "Access Denied".to_owned(),
+        not_authorized(
+            &user_arn(t, user),
+            action,
+            &format!("arn:aws:s3:::{bucket}/{key}"),
+            why,
+        ),
     )
 }
+
+const DELETE: &str = "s3:DeleteObject";
+const DELETE_VERSION: &str = "s3:DeleteObjectVersion";
 
 fn deleted_entry(key: &str) -> (String, Option<String>, bool) {
     (key.to_owned(), None, false)
@@ -1302,7 +1340,7 @@ async fn delete_entries(
             .send()
             .await,
     )?;
-    Ok(DeleteReport {
+    let mut report = DeleteReport {
         deleted: out
             .deleted()
             .iter()
@@ -1326,7 +1364,10 @@ async fn delete_entries(
                 )
             })
             .collect(),
-    })
+    };
+    report.deleted.sort();
+    report.errors.sort();
+    Ok(report)
 }
 
 /// Whether root still finds `key` in `bucket`.
@@ -1340,7 +1381,8 @@ async fn exists(t: &Target, bucket: &str, key: &str) -> bool {
         .is_ok()
 }
 
-// unverified: 200 with per-key AccessDenied errors; a denied entry is not deleted, an allowed entry for a missing key is reported Deleted
+// unverified: a denied entry is not deleted; a Quiet answer lists only the denied entries
+// source: observed on AWS 2026-11-30 run 2 (200 AccessDenied)
 #[tokio::test]
 async fn delete_objects_denies_per_key() {
     let t = case("delete_objects_denies_per_key").await;
@@ -1393,14 +1435,38 @@ async fn delete_objects_denies_per_key() {
                 deleted_entry("a/2"),
                 deleted_entry("a/nope")
             ],
-            errors: vec![denied_entry("b/1", None), denied_entry("b/nope", None)],
+            errors: vec![
+                denied_entry(
+                    &t,
+                    &user.name,
+                    &bucket,
+                    ("b/1", None),
+                    DELETE,
+                    Why::NoIdentityAllow
+                ),
+                denied_entry(
+                    &t,
+                    &user.name,
+                    &bucket,
+                    ("b/nope", None),
+                    DELETE,
+                    Why::NoIdentityAllow
+                ),
+            ],
         })
     );
     assert_eq!(
         quiet,
         Ok(DeleteReport {
             deleted: vec![],
-            errors: vec![denied_entry("b/2", None)],
+            errors: vec![denied_entry(
+                &t,
+                &user.name,
+                &bucket,
+                ("b/2", None),
+                DELETE,
+                Why::NoIdentityAllow
+            )],
         })
     );
     assert_eq!(
@@ -1415,7 +1481,8 @@ async fn delete_objects_denies_per_key() {
     );
 }
 
-// unverified: 200 with per-key AccessDenied errors when every entry is denied
+// unverified: the denied entries are not deleted
+// source: observed on AWS 2026-11-30 run 2 (200 AccessDenied)
 #[tokio::test]
 async fn delete_objects_all_denied_is_200() {
     let t = case("delete_objects_all_denied_is_200").await;
@@ -1446,13 +1513,31 @@ async fn delete_objects_all_denied_is_200() {
         report,
         Ok(DeleteReport {
             deleted: vec![],
-            errors: vec![denied_entry("x", None), denied_entry("y", None)],
+            errors: vec![
+                denied_entry(
+                    &t,
+                    &user.name,
+                    &bucket,
+                    ("x", None),
+                    DELETE,
+                    Why::NoIdentityAllow
+                ),
+                denied_entry(
+                    &t,
+                    &user.name,
+                    &bucket,
+                    ("y", None),
+                    DELETE,
+                    Why::NoIdentityAllow
+                ),
+            ],
         })
     );
     assert_eq!(left, (true, true));
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+// source: observed on AWS 2026-11-30 run 2 (200 AccessDenied)
 #[tokio::test]
 async fn delete_objects_version_entries_need_their_own_action() {
     let t = case("delete_objects_version_entries_need_their_own_action").await;
@@ -1492,7 +1577,14 @@ async fn delete_objects_version_entries_need_their_own_action() {
         without,
         Ok(DeleteReport {
             deleted: vec![("k2".to_owned(), None, true)],
-            errors: vec![denied_entry("k", Some(&v1))],
+            errors: vec![denied_entry(
+                &t,
+                &user.name,
+                &bucket,
+                ("k", Some(&v1)),
+                DELETE_VERSION,
+                Why::NoIdentityAllow
+            )],
         })
     );
     assert_eq!(
@@ -2016,7 +2108,14 @@ async fn version_id_condition_on_delete_entries_and_copy_sources() {
         report,
         Ok(DeleteReport {
             deleted: vec![("k".to_owned(), Some(v1.clone()), false)],
-            errors: vec![denied_entry("k", Some(&v2))],
+            errors: vec![denied_entry(
+                &t,
+                &user.name,
+                &src,
+                ("k", Some(&v2)),
+                DELETE_VERSION,
+                Why::NoIdentityAllow
+            )],
         })
     );
     let of_k: Vec<&str> = listed
@@ -2028,7 +2127,8 @@ async fn version_id_condition_on_delete_entries_and_copy_sources() {
 }
 
 // source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
-// unverified: a bucket-policy Deny on one key of a DeleteObjects batch denies only that entry
+// unverified: the denied entry is not deleted
+// source: observed on AWS 2026-11-30 run 2 (200 AccessDenied)
 #[tokio::test]
 async fn delete_objects_explicit_deny_on_one_key() {
     let t = case("delete_objects_explicit_deny_on_one_key").await;
@@ -2082,7 +2182,14 @@ async fn delete_objects_explicit_deny_on_one_key() {
         batch,
         Ok(DeleteReport {
             deleted: vec![deleted_entry("l")],
-            errors: vec![denied_entry("k", None)],
+            errors: vec![denied_entry(
+                &t,
+                &user.name,
+                &bucket,
+                ("k", None),
+                DELETE,
+                Why::ResourceDeny
+            )],
         })
     );
     assert_eq!(left, (true, false));

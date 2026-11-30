@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{Stream, StreamExt as _, stream};
 use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
-use mucket_iam::{Caller, ConditionKey, Decision};
+use mucket_iam::{Caller, ConditionKey, Decision, Outcome};
 use mucket_store::{
     Bucket, ChecksumKind, Deletion, ObjectVersion, PendingBlob, Store, StoredChecksum,
     VersionSelector, Written,
@@ -26,7 +26,7 @@ use s3s::{
 
 use crate::MucketS3;
 use crate::access::{Authz, authz};
-use crate::actions::{request_actions, rule};
+use crate::actions::{object_arn, request_actions, rule};
 use crate::checksum::{
     self, Algo, Hasher, HeaderChecksums, body_digest, set_output_checksum, verify_body_digest,
 };
@@ -656,7 +656,7 @@ fn authorize_entries(
         tracing::error!("DeleteObject has no policy action");
         return Err(s3_error!(InternalError));
     };
-    let decide = authz.decider(bucket);
+    let explain = authz.explainer(bucket);
     Ok(objects
         .iter()
         .zip(checked)
@@ -667,14 +667,18 @@ fn authorize_entries(
                 .map(|id| (ConditionKey::S3VersionId, id.to_owned()))
                 .into_iter()
                 .collect();
-            let allowed = request_actions(rule, version_id.is_some(), false)
+            let denied = request_actions(rule, version_id.is_some(), false)
                 .into_iter()
-                .all(|action| decide(action, Some(&object.key), &extra) == Decision::Allow);
-            if !allowed {
+                .map(|action| (action, explain(action, Some(&object.key), &extra)))
+                .find(|(_, outcome)| *outcome != Outcome::Allow);
+            if let Some((action, outcome)) = denied {
+                let message = authz
+                    .denial_message(action, &object_arn(&bucket.name, &object.key), outcome)
+                    .unwrap_or_else(|| "Access Denied".to_owned());
                 return Err(DeleteError {
                     code: Some(S3ErrorCode::AccessDenied.as_str().to_owned()),
                     key: Some(object.key.clone()),
-                    message: Some("Access Denied".to_owned()),
+                    message: Some(message),
                     version_id: object.version_id.clone(),
                 });
             }

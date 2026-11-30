@@ -5,9 +5,9 @@ use std::time::SystemTime;
 use http::header::GetAll;
 use http::{Extensions, HeaderMap, HeaderValue, Uri};
 use mucket_iam::{
-    Access as PolicyAccess, Caller, ConditionKey, Context, Decision, Effect, Identities, PeerInfo,
-    Policy, PrincipalRef, Principals, ROOT_EXEMPT_ACTIONS, Selector, authorize, is_public,
-    wildcard_match_ignore_ascii_case,
+    Access as PolicyAccess, Caller, ConditionKey, Context, Decision, Effect, Identities, Outcome,
+    PeerInfo, Policy, PolicyType, PrincipalRef, Principals, ROOT_EXEMPT_ACTIONS, Selector,
+    authorize_outcome, is_public, wildcard_match_ignore_ascii_case,
 };
 use mucket_store::{Bucket, Store};
 use s3s::access::{S3Access, S3AccessContext};
@@ -183,10 +183,10 @@ impl Access {
                     context: &context,
                     account_id: &authz.account_id,
                 };
-                if authorize(&authz.caller, policy.as_deref(), restrict_public, &access)
-                    != Decision::Allow
-                {
-                    return Err(s3_error!(AccessDenied));
+                let outcome =
+                    authorize_outcome(&authz.caller, policy.as_deref(), restrict_public, &access);
+                if outcome != Outcome::Allow {
+                    return Err(authz.denial(action, &resource, outcome));
                 }
             }
         }
@@ -282,6 +282,16 @@ impl Authz {
         &'a self,
         bucket: &'a Bucket,
     ) -> impl Fn(&str, Option<&str>, &[(ConditionKey, String)]) -> Decision + 'a {
+        let explain = self.explainer(bucket);
+        move |action, key, extra| explain(action, key, extra).decision()
+    }
+
+    /// `decider` naming the kind of policy behind each denial; a stored policy that does not
+    /// parse decides nothing, which leaves the resource policy's implicit deny.
+    pub(crate) fn explainer<'a>(
+        &'a self,
+        bucket: &'a Bucket,
+    ) -> impl Fn(&str, Option<&str>, &[(ConditionKey, String)]) -> Outcome + 'a {
         let policy = match &self.parsed {
             Some(parsed)
                 if parsed.bucket_id == bucket.id
@@ -298,7 +308,7 @@ impl Authz {
             .is_some_and(|policy| restricts_public(bucket, policy.as_deref()));
         move |action, key, extra| {
             let Some(policy) = &policy else {
-                return Decision::ImplicitDeny;
+                return Outcome::ImplicitDeny(PolicyType::Resource);
             };
             let resource = match key {
                 Some(key) => object_arn(&bucket.name, key),
@@ -311,7 +321,7 @@ impl Authz {
                 context: &context,
                 account_id: &self.account_id,
             };
-            authorize(&self.caller, policy.as_deref(), restrict_public, &access)
+            authorize_outcome(&self.caller, policy.as_deref(), restrict_public, &access)
         }
     }
 
@@ -322,10 +332,49 @@ impl Authz {
         key: Option<&str>,
         extra: &[(ConditionKey, String)],
     ) -> S3Result<()> {
-        match self.decide(bucket, action, key, extra) {
-            Decision::Allow => Ok(()),
-            Decision::ExplicitDeny | Decision::ImplicitDeny => Err(s3_error!(AccessDenied)),
+        match self.explainer(bucket)(action, key, extra) {
+            Outcome::Allow => Ok(()),
+            outcome => {
+                let resource = match key {
+                    Some(key) => object_arn(&bucket.name, key),
+                    None => bucket_arn(&bucket.name),
+                };
+                Err(self.denial(action, &resource, outcome))
+            }
         }
+    }
+
+    /// The `AccessDenied` error of a request refused `action` on `resource`.
+    pub(crate) fn denial(&self, action: &str, resource: &str, outcome: Outcome) -> S3Error {
+        match self.denial_message(action, resource, outcome) {
+            Some(message) => S3Error::with_message(S3ErrorCode::AccessDenied, message),
+            None => s3_error!(AccessDenied),
+        }
+    }
+
+    /// AWS's message for an IAM user or role session refused `action` on `resource`: it names the
+    /// caller's own ARN, the requested action and resource, and the kind of policy that decided,
+    /// never a policy's content. Anonymous and root callers get the plain "Access Denied".
+    pub(crate) fn denial_message(
+        &self,
+        action: &str,
+        resource: &str,
+        outcome: Outcome,
+    ) -> Option<String> {
+        if !matches!(*self.caller, Caller::User { .. } | Caller::Role { .. }) {
+            return None;
+        }
+        let arn = self.caller.arn(&self.account_id)?;
+        let reason = match outcome {
+            Outcome::Allow => return None,
+            Outcome::ExplicitDeny(kind) => format!("with an explicit deny in {}", named(kind)),
+            Outcome::ImplicitDeny(kind) => {
+                format!("because no {} allows the {action} action", unnamed(kind))
+            }
+        };
+        Some(format!(
+            "User: {arn} is not authorized to perform: {action} on resource: \"{resource}\" {reason}"
+        ))
     }
 
     /// A missing key or version is reported only to a caller allowed to list the bucket.
@@ -364,6 +413,22 @@ impl Authz {
             account_id: Arc::from("123456789012"),
             parsed: None,
         }
+    }
+}
+
+fn unnamed(kind: PolicyType) -> &'static str {
+    match kind {
+        PolicyType::Identity => "identity-based policy",
+        PolicyType::Resource => "resource-based policy",
+        PolicyType::Session => "session policy",
+    }
+}
+
+fn named(kind: PolicyType) -> &'static str {
+    match kind {
+        PolicyType::Identity => "an identity-based policy",
+        PolicyType::Resource => "a resource-based policy",
+        PolicyType::Session => "a session policy",
     }
 }
 
@@ -2013,6 +2078,63 @@ mod tests {
         f.object("GetObjectAttributes", "k", Some(&f.alice))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn denial_messages_name_iam_callers_only() {
+        let as_caller = |caller: Caller| Authz {
+            caller: Arc::new(caller),
+            ..Authz::root_for_tests()
+        };
+        let user = as_caller(Caller::User {
+            name: "alice".to_owned(),
+            unique_id: "AIDAALICE".to_owned(),
+            policies: vec![],
+            temporary: false,
+        });
+        let session = as_caller(Caller::Role {
+            role: "r".to_owned(),
+            role_unique_id: "AROAR".to_owned(),
+            session: "s".to_owned(),
+            policies: vec![],
+            session_policy: None,
+        });
+        let object = "arn:aws:s3:::b/k";
+        let cases = [
+            (
+                &user,
+                Outcome::ImplicitDeny(PolicyType::Identity),
+                "User: arn:aws:iam::123456789012:user/alice is not authorized to perform: s3:GetObject on resource: \"arn:aws:s3:::b/k\" because no identity-based policy allows the s3:GetObject action",
+            ),
+            (
+                &user,
+                Outcome::ExplicitDeny(PolicyType::Resource),
+                "User: arn:aws:iam::123456789012:user/alice is not authorized to perform: s3:GetObject on resource: \"arn:aws:s3:::b/k\" with an explicit deny in a resource-based policy",
+            ),
+            (
+                &session,
+                Outcome::ImplicitDeny(PolicyType::Session),
+                "User: arn:aws:sts::123456789012:assumed-role/r/s is not authorized to perform: s3:GetObject on resource: \"arn:aws:s3:::b/k\" because no session policy allows the s3:GetObject action",
+            ),
+            (
+                &session,
+                Outcome::ExplicitDeny(PolicyType::Identity),
+                "User: arn:aws:sts::123456789012:assumed-role/r/s is not authorized to perform: s3:GetObject on resource: \"arn:aws:s3:::b/k\" with an explicit deny in an identity-based policy",
+            ),
+        ];
+        for (authz, outcome, expected) in cases {
+            let err = authz.denial("s3:GetObject", object, outcome);
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            assert_eq!(err.message(), Some(expected));
+        }
+        for authz in [as_caller(Caller::Anonymous), Authz::root_for_tests()] {
+            let outcome = Outcome::ExplicitDeny(PolicyType::Resource);
+            assert_eq!(authz.denial_message("s3:GetObject", object, outcome), None);
+            assert_eq!(
+                authz.denial("s3:GetObject", object, outcome).message(),
+                s3_error!(AccessDenied).message()
+            );
+        }
     }
 
     #[tokio::test]
