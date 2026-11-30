@@ -56,6 +56,11 @@ else
         [[ "${boundary}" == "${CONFORMANCE_IAM_BOUNDARY}" ]] \
             || die "refusing to start: ${user} has boundary ${boundary}, not ${CONFORMANCE_IAM_BOUNDARY}; delete it first (the runner can mint keys for it)"
     done
+    for role in $(aws iam list-roles --query "Roles[?starts_with(RoleName, 'mucket-r-')].RoleName" --output text); do
+        boundary="$(aws iam get-role --role-name "${role}" --query Role.PermissionsBoundary.PermissionsBoundaryArn --output text)"
+        [[ "${boundary}" == "${CONFORMANCE_IAM_BOUNDARY}" ]] \
+            || die "refusing to start: ${role} has boundary ${boundary}, not ${CONFORMANCE_IAM_BOUNDARY}; delete it first (the runner can assume it)"
+    done
 fi
 
 binaries=("${ORDER[@]}")
