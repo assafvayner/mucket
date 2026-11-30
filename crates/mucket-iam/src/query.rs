@@ -179,14 +179,18 @@ impl QueryError {
         )
     }
 
+    pub(crate) fn invalid_client_token_id() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "InvalidClientTokenId",
+            INVALID_CLIENT_TOKEN_ID,
+        )
+    }
+
     /// The IAM/STS form of an S3 authentication error code; `None` for other codes.
     pub(crate) fn authentication(s3_code: &str) -> Option<Self> {
         match s3_code {
-            "InvalidAccessKeyId" | "InvalidToken" => Some(Self::new(
-                StatusCode::FORBIDDEN,
-                "InvalidClientTokenId",
-                INVALID_CLIENT_TOKEN_ID,
-            )),
+            "InvalidAccessKeyId" | "InvalidToken" => Some(Self::invalid_client_token_id()),
             "ExpiredToken" => Some(Self::new(
                 StatusCode::FORBIDDEN,
                 "ExpiredToken",

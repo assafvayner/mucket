@@ -183,6 +183,19 @@ impl QueryRoute {
             .caller(req.credentials.as_ref(), &req.headers, &req.uri, now)
             .await
             .map_err(|e| from_s3_error(&e))?;
+        // AWS refuses GetSessionToken credentials (without MFA, which Mucket does not issue) at
+        // IAM as an invalid token (observed 2026-11-30); role sessions keep AccessDenied (unverified).
+        if service == QueryService::Iam
+            && matches!(
+                caller,
+                Caller::User {
+                    temporary: true,
+                    ..
+                }
+            )
+        {
+            return Err(QueryError::invalid_client_token_id());
+        }
         if service == QueryService::Iam && !matches!(caller, Caller::Root) {
             let arn = caller
                 .arn(self.identities.account_id())

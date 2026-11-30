@@ -661,6 +661,8 @@ fn single(value: &serde_json::Value) -> &str {
 }
 
 // source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateAccessKey.html
+// source: observed on AWS 2026-11-30 run 2 (200: ListAccessKeysResult without a top-level UserName)
+// unverified: the member fields and the rows after the top-level UserName
 #[tokio::test]
 async fn access_key_lifecycle() {
     let t = case("access_key_lifecycle").await;
@@ -729,7 +731,10 @@ async fn access_key_lifecycle() {
     assert!(!text.contains("SecretAccessKey"), "{text}");
     let doc = roxmltree::Document::parse(text).unwrap();
     let result = child(doc.root_element(), "ListAccessKeysResult");
-    assert_eq!(child(result, "UserName").text(), Some(name.as_str()));
+    assert!(
+        result.children().all(|n| n.tag_name().name() != "UserName"),
+        "{text}"
+    );
     let member = child(child(result, "AccessKeyMetadata"), "member");
     assert_eq!(
         child(member, "AccessKeyId").text(),
@@ -1272,6 +1277,8 @@ async fn all_roles(iam: &aws_sdk_iam::Client) -> Result<Vec<Role>, String> {
 const DESCRIPTION: &str = r#"a<b>&"c""#;
 
 // source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
+// source: observed on AWS 2026-11-30 run 2 (200: CreateRole's Role has no MaxSessionDuration)
+// unverified: the rows after CreateRole's MaxSessionDuration
 #[tokio::test]
 async fn role_lifecycle() {
     let t = case("role_lifecycle").await;
@@ -1343,7 +1350,7 @@ async fn role_lifecycle() {
     assert_eq!(made.path(), "/");
     assert_eq!(made.arn(), t.role_arn(&name));
     assert!(made.role_id().starts_with("AROA"), "{made:?}");
-    assert_eq!(made.max_session_duration(), Some(7200));
+    assert_eq!(made.max_session_duration(), None);
     assert_eq!(made.description(), Some(DESCRIPTION));
     let trust = decoded_document(made.assume_role_policy_document().expect("trust policy"));
     assert_eq!(single(statement_field(&trust, "Action")), "sts:AssumeRole");
@@ -1362,7 +1369,6 @@ async fn role_lifecycle() {
             got.path(),
             got.create_date(),
             got.description(),
-            got.max_session_duration(),
         ),
         (
             made.role_name(),
@@ -1371,9 +1377,9 @@ async fn role_lifecycle() {
             made.path(),
             made.create_date(),
             made.description(),
-            made.max_session_duration(),
         )
     );
+    assert_eq!(got.max_session_duration(), Some(7200));
     assert_eq!(
         decoded_document(got.assume_role_policy_document().expect("trust policy")),
         trust
@@ -1645,6 +1651,8 @@ async fn create_role_rejects_bad_trust_policy() {
 }
 
 // source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
+// source: observed on AWS 2026-11-30 run 2 (200: CreateRole's Role has no MaxSessionDuration)
+// unverified: the durations GetRole reads back, and the rows after CreateRole's MaxSessionDuration
 #[tokio::test]
 async fn create_role_limits() {
     let t = case("create_role_limits").await;
@@ -1690,6 +1698,22 @@ async fn create_role_limits() {
     t.track_role(&defaulted_name);
     let defaulted = create(defaulted_name.clone(), None, Some("d".repeat(1000))).await;
     let longest_made = create(longest.clone(), Some(43200), None).await;
+    let iam = &t.iam;
+    let duration = |name: &str| {
+        let name = name.to_owned();
+        t.settle(move || {
+            let name = name.clone();
+            async move {
+                iam.get_role()
+                    .role_name(name)
+                    .send()
+                    .await
+                    .map(|r| r.role().and_then(|r| r.max_session_duration()))
+            }
+        })
+    };
+    let defaulted_duration = duration(&defaulted_name).await;
+    let longest_duration = duration(&longest).await;
     names.extend([defaulted_name, longest.clone()]);
     for name in &names {
         t.destroy_role(name).await;
@@ -1704,14 +1728,16 @@ async fn create_role_limits() {
     }
     let defaulted = defaulted.expect("CreateRole without MaxSessionDuration");
     let defaulted = defaulted.role().expect("role");
-    assert_eq!(defaulted.max_session_duration(), Some(3600));
+    assert_eq!(defaulted.max_session_duration(), None);
     assert_eq!(defaulted.description().map(str::len), Some(1000));
+    assert_eq!(defaulted_duration.expect("GetRole"), Some(3600));
     assert_eq!(longest.len(), 64);
     let longest_made = longest_made.expect("CreateRole with a 64-character name");
     assert_eq!(
         longest_made.role().expect("role").max_session_duration(),
-        Some(43200)
+        None
     );
+    assert_eq!(longest_duration.expect("GetRole"), Some(43200));
 }
 
 // Mucket only: deviation policy-reduced-language.

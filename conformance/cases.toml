@@ -1732,7 +1732,9 @@ ops = []
 verified = false
 deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header"
 
+# unverified: the member fields, the second and third CreateAccessKey, the rows after the listing
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateAccessKey.html
+# source: observed on AWS 2026-11-30 run 2 (200: ListAccessKeysResult without a top-level UserName)
 [access_key_lifecycle]
 ops = []
 verified = false
@@ -1785,7 +1787,9 @@ verified = true
 ops = []
 verified = true
 
+# unverified: CreateRole's Description, the GetRole and ListRoles fields, CreateRole again 409 EntityAlreadyExists
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
+# source: observed on AWS 2026-11-30 run 2 (200: CreateRole's Role has no MaxSessionDuration)
 [role_lifecycle]
 ops = []
 verified = false
@@ -1801,7 +1805,9 @@ verified = false
 ops = []
 verified = true
 
+# unverified: the durations GetRole reads back (3600 default, 43200), the 1000-character description echoed
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateRole.html
+# source: observed on AWS 2026-11-30 run 2 (200: CreateRole's Role has no MaxSessionDuration)
 [create_role_limits]
 ops = []
 verified = false
@@ -2014,7 +2020,9 @@ verified = false
 ops = []
 verified = false
 
+# unverified: the 403 status of the IAM refusal; GetSessionToken with session credentials is AccessDenied; the rows after it
 # source: https://docs.aws.amazon.com/STS/latest/APIReference/API_GetSessionToken.html
+# source: observed on AWS 2026-11-30 run 2 (InvalidClientTokenId: IAM ListUsers with GetSessionToken credentials)
 [session_token_has_the_users_permissions]
 ops = ["GetObject", "PutObject"]
 verified = false

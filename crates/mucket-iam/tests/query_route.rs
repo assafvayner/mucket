@@ -186,13 +186,25 @@ async fn iam_is_root_only() {
         })
         .await
         .unwrap();
-    let denied = answer(
+    let refused = answer(
         &route,
-        request("iam", &temp_key, "Action=ListUsers", Some(&token.token)),
+        request(
+            "iam",
+            &temp_key,
+            "Action=CreateUser&UserName=mallory",
+            Some(&token.token),
+        ),
     )
     .await;
-    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.body);
-    assert_eq!(denied.code(), Some("AccessDenied"));
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.code(), Some("InvalidClientTokenId"));
+    assert!(
+        refused
+            .body
+            .contains("The security token included in the request is invalid."),
+        "{}",
+        refused.body
+    );
     assert_eq!(
         store.get_user("mallory").await.unwrap_err().to_string(),
         "no such entity"

@@ -223,8 +223,7 @@ async fn list_access_keys(call: &Call<'_>) -> Result<String, QueryError> {
         })
         .collect();
     Ok(format!(
-        "{}<AccessKeyMetadata>{members}</AccessKeyMetadata>{}",
-        elem("UserName", name),
+        "<AccessKeyMetadata>{members}</AccessKeyMetadata>{}",
         truncation(page.next.as_deref())
     ))
 }
@@ -360,7 +359,10 @@ async fn create_role(call: &Call<'_>) -> Result<String, QueryError> {
             ),
             e => e.into(),
         })?;
-    role_xml(call, &role)
+    Ok(format!(
+        "<Role>{}</Role>",
+        role_fields(call, &role, MaxDuration::Omitted)?
+    ))
 }
 
 /// A trust policy as `CreateRole` accepts it: every user and role it names exists.
@@ -411,7 +413,12 @@ async fn list_roles(call: &Call<'_>) -> Result<String, QueryError> {
     let members = page
         .items
         .iter()
-        .map(|role| Ok(format!("<member>{}</member>", role_fields(call, role)?)))
+        .map(|role| {
+            Ok(format!(
+                "<member>{}</member>",
+                role_fields(call, role, MaxDuration::Shown)?
+            ))
+        })
         .collect::<Result<String, QueryError>>()?;
     Ok(format!(
         "<Roles>{members}</Roles>{}",
@@ -515,10 +522,25 @@ async fn list_role_policies(call: &Call<'_>) -> Result<String, QueryError> {
 }
 
 fn role_xml(call: &Call<'_>, role: &IamRole) -> Result<String, QueryError> {
-    Ok(format!("<Role>{}</Role>", role_fields(call, role)?))
+    Ok(format!(
+        "<Role>{}</Role>",
+        role_fields(call, role, MaxDuration::Shown)?
+    ))
 }
 
-fn role_fields(call: &Call<'_>, role: &IamRole) -> Result<String, QueryError> {
+/// Whether a role's `MaxSessionDuration` is rendered: CreateRole's answer omits it (observed on
+/// AWS 2026-11-30); GetRole and ListRoles show it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaxDuration {
+    Shown,
+    Omitted,
+}
+
+fn role_fields(
+    call: &Call<'_>,
+    role: &IamRole,
+    duration: MaxDuration,
+) -> Result<String, QueryError> {
     let account_id = call.identities.account_id();
     let trust = Policy::parse(&role.trust_policy, PolicyKind::Trust, ACCOUNT_PLACEHOLDER).map_err(
         |_| {
@@ -542,7 +564,11 @@ fn role_fields(call: &Call<'_>, role: &IamRole) -> Result<String, QueryError> {
             &encode_document(&trust, account_id),
         ),
         description,
-        elem("MaxSessionDuration", &role.max_session_secs.to_string()),
+        if duration == MaxDuration::Shown {
+            elem("MaxSessionDuration", &role.max_session_secs.to_string())
+        } else {
+            String::new()
+        },
     ]
     .concat())
 }

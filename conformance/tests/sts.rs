@@ -194,6 +194,8 @@ async fn caller_identity_for_each_principal() {
 }
 
 // source: https://docs.aws.amazon.com/STS/latest/APIReference/API_GetSessionToken.html
+// source: observed on AWS 2026-11-30 run 2 (IAM ListUsers with GetSessionToken credentials: InvalidClientTokenId)
+// unverified: the 403 status of that refusal, and the rows after it
 #[tokio::test]
 async fn session_token_has_the_users_permissions() {
     let t = case("session_token_has_the_users_permissions").await;
@@ -237,8 +239,11 @@ async fn session_token_has_the_users_permissions() {
     );
     let iam = iam.expect_err("IAM with GetSessionToken credentials");
     assert_eq!(
-        iam.as_service_error().and_then(ProvideErrorMetadata::code),
-        Some("AccessDenied")
+        (
+            iam.raw_response().map(|r| r.status().as_u16()),
+            iam.as_service_error().and_then(ProvideErrorMetadata::code),
+        ),
+        (Some(403), Some("InvalidClientTokenId"))
     );
     assert_eq!(query_outcome(&again), denied(), "{:?}", again.body);
     revoke.expect("DeleteUserPolicy");
