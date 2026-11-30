@@ -121,6 +121,28 @@ async fn settle_post(
     }
 }
 
+/// `settle_post` through `Target::settle_change`, for a policy change that affects a caller
+/// already in use.
+async fn settle_post_change(
+    t: &Target,
+    make: impl Fn() -> PostFormBuilder,
+    ok: impl Fn(&RawResponse) -> bool,
+) -> RawResponse {
+    let settled = t
+        .settle_change(|| {
+            let form = make();
+            let ok = &ok;
+            async move {
+                let resp = form.send().await;
+                if ok(&resp) { Ok(resp) } else { Err(resp) }
+            }
+        })
+        .await;
+    match settled {
+        Ok(resp) | Err(resp) => resp,
+    }
+}
+
 fn is(status: StatusCode) -> impl Fn(&RawResponse) -> bool {
     move |resp| resp.status == status
 }
@@ -852,12 +874,16 @@ async fn post_object_fields() {
 async fn post_is_authorized_as_put_object() {
     let t = case("post_is_authorized_as_put_object").await;
     let bucket = t.fresh_bucket().await;
-    let u1 = t.fresh_user().await;
-    let u2 = t.fresh_user().await;
     let put_up = format!(
         r#"{{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::{bucket}/up/*"}}"#
     );
-    t.put_user_policy(&u1.name, &put_up).await;
+    let u1 = t.user_with_policy(Some(&put_up)).await;
+    let u2 = t.fresh_user().await;
+    let tagger = t
+        .user_with_policy(Some(&format!(
+            r#"{{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectTagging"],"Resource":"arn:aws:s3:::{bucket}/up/*"}}"#
+        )))
+        .await;
     let form = |creds: &Creds, key: &str, tagging: bool| {
         let mut conditions = vec![json!({"bucket": bucket}), json!({"key": key})];
         let mut form = base(&t, &bucket, key);
@@ -878,16 +904,9 @@ async fn post_is_authorized_as_put_object() {
     let other_key = form(&u1.creds, "other/a", false).send().await;
     let no_policy = form(&u2.creds, "up/a", false).send().await;
     let untagged_only = form(&u1.creds, "up/t", true).send().await;
-    t.put_user_policy(
-        &u1.name,
-        &format!(
-            r#"{{"Effect":"Allow","Action":["s3:PutObject","s3:PutObjectTagging"],"Resource":"arn:aws:s3:::{bucket}/up/*"}}"#
-        ),
-    )
-    .await;
     let tagged = settle_post(
         &t,
-        || form(&u1.creds, "up/t", true),
+        || form(&tagger.creds, "up/t", true),
         is(StatusCode::NO_CONTENT),
     )
     .await;
@@ -900,7 +919,7 @@ async fn post_is_authorized_as_put_object() {
         ),
     )
     .await;
-    let bucket_deny = settle_post(
+    let bucket_deny = settle_post_change(
         &t,
         || form(&u1.creds, "up/b", false),
         is(StatusCode::FORBIDDEN),
@@ -913,6 +932,7 @@ async fn post_is_authorized_as_put_object() {
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&u1.name).await;
     t.destroy_user(&u2.name).await;
+    t.destroy_user(&tagger.name).await;
 
     assert_eq!(allowed.status, StatusCode::NO_CONTENT, "{:?}", allowed.body);
     assert_eq!(status_and_code(&other_key), denied("AccessDenied"));
@@ -927,14 +947,11 @@ async fn post_is_authorized_as_put_object() {
 async fn post_with_temporary_credentials() {
     let t = case("post_with_temporary_credentials").await;
     let bucket = t.fresh_bucket().await;
-    let user = t.fresh_user().await;
-    t.put_user_policy(
-        &user.name,
-        &format!(
+    let user = t
+        .user_with_policy(Some(&format!(
             r#"{{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::{bucket}/*"}}"#
-        ),
-    )
-    .await;
+        )))
+        .await;
     let session = t.session_token(&user.creds).await;
     let other = t.session_token(&user.creds).await;
     let form = |key: &str| {

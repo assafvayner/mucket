@@ -213,22 +213,21 @@ async fn user_identity_policy_grants() {
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "read/a", b"readable").await;
     put(&t, &bucket, "write/a", b"writable").await;
-    let user = t.fresh_user().await;
-    t.put_user_policy(
-        &user.name,
-        &[
-            allow(
-                r#""s3:GetObject""#,
-                &format!("arn:aws:s3:::{bucket}/read/*"),
-            ),
-            allow(
-                r#""s3:PutObject""#,
-                &format!("arn:aws:s3:::{bucket}/write/*"),
-            ),
-        ]
-        .join(","),
-    )
-    .await;
+    let user = t
+        .user_with_policy(Some(
+            &[
+                allow(
+                    r#""s3:GetObject""#,
+                    &format!("arn:aws:s3:::{bucket}/read/*"),
+                ),
+                allow(
+                    r#""s3:PutObject""#,
+                    &format!("arn:aws:s3:::{bucket}/write/*"),
+                ),
+            ]
+            .join(","),
+        ))
+        .await;
     let raw = t.raw_as(&user.creds);
     let at = |key: &str| format!("/{bucket}/{key}");
     let get = expect(&t, &raw, Method::GET, &at("read/a"), StatusCode::OK).await;
@@ -284,12 +283,12 @@ async fn deleted_user_policy_revokes() {
     let t = case("deleted_user_policy_revokes").await;
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"data").await;
-    let user = t.fresh_user().await;
-    t.put_user_policy(
-        &user.name,
-        &allow(r#""s3:GetObject""#, &format!("arn:aws:s3:::{bucket}/*")),
-    )
-    .await;
+    let user = t
+        .user_with_policy(Some(&allow(
+            r#""s3:GetObject""#,
+            &format!("arn:aws:s3:::{bucket}/*"),
+        )))
+        .await;
     let raw = t.raw_as(&user.creds);
     let object = format!("/{bucket}/k");
     let before = expect(&t, &raw, Method::GET, &object, StatusCode::OK).await;
@@ -408,15 +407,12 @@ async fn user_home_prefix_policy() {
     let t = case("user_home_prefix_policy").await;
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "home/other/a", b"other").await;
-    let user = t.fresh_user().await;
-    t.put_user_policy(
-        &user.name,
-        &allow(
+    let user = t
+        .user_with_policy(Some(&allow(
             r#"["s3:GetObject","s3:PutObject"]"#,
             &format!("arn:aws:s3:::{bucket}/home/${{aws:username}}/*"),
-        ),
-    )
-    .await;
+        )))
+        .await;
     let raw = t.raw_as(&user.creds);
     let own = format!("/{bucket}/home/{}/f", user.name);
     let put_own = until(
@@ -781,13 +777,26 @@ async fn version_actions_are_separate() {
     let bucket = versioned_bucket(&t).await;
     let v1 = put_version(&t, &bucket, "k", b"one").await;
     let v2 = put_version(&t, &bucket, "k", b"two").await;
-    let user = t.fresh_user().await;
     let objects = format!("arn:aws:s3:::{bucket}/*");
     let base = allow(
         r#"["s3:GetObject","s3:DeleteObject","s3:GetObjectTagging"]"#,
         &objects,
     );
-    t.put_user_policy(&user.name, &base).await;
+    let user = t.user_with_policy(Some(&base)).await;
+    let version_reader = t
+        .user_with_policy(Some(
+            &[
+                base,
+                statement(
+                    "Allow",
+                    r#""s3:GetObjectVersion""#,
+                    &objects,
+                    &format!(r#"{{"StringEquals":{{"s3:VersionId":"{v1}"}}}}"#),
+                ),
+            ]
+            .join(","),
+        ))
+        .await;
     let raw = t.raw_as(&user.creds);
     let object = format!("/{bucket}/k");
     let latest = expect(&t, &raw, Method::GET, &object, StatusCode::OK).await;
@@ -811,20 +820,7 @@ async fn version_actions_are_separate() {
         .send()
         .await;
     let listed = all_versions(&t, &bucket).await;
-    t.put_user_policy(
-        &user.name,
-        &[
-            base,
-            statement(
-                "Allow",
-                r#""s3:GetObjectVersion""#,
-                &objects,
-                &format!(r#"{{"StringEquals":{{"s3:VersionId":"{v1}"}}}}"#),
-            ),
-        ]
-        .join(","),
-    )
-    .await;
+    let raw = t.raw_as(&version_reader.creds);
     let granted_v1 = expect(
         &t,
         &raw,
@@ -839,6 +835,7 @@ async fn version_actions_are_separate() {
         .await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
+    t.destroy_user(&version_reader.name).await;
 
     assert_eq!(&latest.body[..], b"two");
     for (what, resp) in [
@@ -1252,6 +1249,28 @@ async fn settled<T, Fut: Future<Output = Result<T, Failure>>>(
     }
 }
 
+/// `settled` through `Target::settle_change`, for a change to a policy already evaluated for
+/// this caller.
+async fn settled_change<T, Fut: Future<Output = Result<T, Failure>>>(
+    t: &Target,
+    attempt: impl Fn() -> Fut,
+    ok: impl Fn(&Result<T, Failure>) -> bool,
+) -> Result<T, Failure> {
+    let settled = t
+        .settle_change(|| {
+            let fut = attempt();
+            let ok = &ok;
+            async move {
+                let r = fut.await;
+                if ok(&r) { Ok(r) } else { Err(r) }
+            }
+        })
+        .await;
+    match settled {
+        Ok(r) | Err(r) => r,
+    }
+}
+
 /// A DeleteObjects answer: `(Key, VersionId, DeleteMarker)` of each `Deleted` and
 /// `(Key, VersionId, Code, Message)` of each `Error`, each sorted (AWS reports the entries in no
 /// fixed order).
@@ -1390,15 +1409,12 @@ async fn delete_objects_denies_per_key() {
     for key in ["a/1", "a/2", "a/3", "b/1", "b/2"] {
         put(&t, &bucket, key, b"data").await;
     }
-    let user = t.fresh_user().await;
-    t.put_user_policy(
-        &user.name,
-        &allow(
+    let user = t
+        .user_with_policy(Some(&allow(
             r#""s3:DeleteObject""#,
             &format!("arn:aws:s3:::{bucket}/a/*"),
-        ),
-    )
-    .await;
+        )))
+        .await;
     let s3 = t.s3_as(&user.creds);
     let mixed = settled(
         &t,
@@ -1489,12 +1505,12 @@ async fn delete_objects_all_denied_is_200() {
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "x", b"x").await;
     put(&t, &bucket, "y", b"y").await;
-    let user = t.fresh_user().await;
-    t.put_user_policy(
-        &user.name,
-        &allow(r#""s3:GetObject""#, &format!("arn:aws:s3:::{bucket}/*")),
-    )
-    .await;
+    let user = t
+        .user_with_policy(Some(&allow(
+            r#""s3:GetObject""#,
+            &format!("arn:aws:s3:::{bucket}/*"),
+        )))
+        .await;
     let s3 = t.s3_as(&user.creds);
     let report = settled(
         &t,
@@ -1545,10 +1561,14 @@ async fn delete_objects_version_entries_need_their_own_action() {
     let v1 = put_version(&t, &bucket, "k", b"one").await;
     let v2 = put_version(&t, &bucket, "k", b"two").await;
     put(&t, &bucket, "k2", b"k2").await;
-    let user = t.fresh_user().await;
     let objects = format!("arn:aws:s3:::{bucket}/*");
     let plain = allow(r#""s3:DeleteObject""#, &objects);
-    t.put_user_policy(&user.name, &plain).await;
+    let user = t.user_with_policy(Some(&plain)).await;
+    let versioner = t
+        .user_with_policy(Some(
+            &[plain, allow(r#""s3:DeleteObjectVersion""#, &objects)].join(","),
+        ))
+        .await;
     let s3 = t.s3_as(&user.creds);
     let mixed = [("k", Some(v1.as_str())), ("k2", None)];
     let version_only = [("k", Some(v1.as_str()))];
@@ -1558,20 +1578,17 @@ async fn delete_objects_version_entries_need_their_own_action() {
         |r| matches!(r, Ok(report) if report.deleted.len() == 1),
     )
     .await;
-    t.put_user_policy(
-        &user.name,
-        &[plain, allow(r#""s3:DeleteObjectVersion""#, &objects)].join(","),
-    )
-    .await;
+    let versioner_s3 = t.s3_as(&versioner.creds);
     let with = settled(
         &t,
-        || delete_entries(&s3, &bucket, &version_only, false),
+        || delete_entries(&versioner_s3, &bucket, &version_only, false),
         |r| matches!(r, Ok(report) if report.errors.is_empty()),
     )
     .await;
     let listed = all_versions(&t, &bucket).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
+    t.destroy_user(&versioner.name).await;
 
     assert_eq!(
         without,
@@ -1731,41 +1748,46 @@ async fn copy_requires_read_on_source() {
     let dst = t.fresh_bucket().await;
     let v1 = put_version(&t, &src, "k", b"one").await;
     put_version(&t, &src, "k", b"two").await;
-    let user = t.fresh_user().await;
     let write = allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*"));
     let src_objects = format!("arn:aws:s3:::{src}/*");
-    t.put_user_policy(&user.name, &write).await;
+    let user = t.user_with_policy(Some(&write)).await;
+    let reader = t
+        .user_with_policy(Some(
+            &[write.clone(), allow(r#""s3:GetObject""#, &src_objects)].join(","),
+        ))
+        .await;
+    let version_reader = t
+        .user_with_policy(Some(
+            &[
+                write.clone(),
+                allow(r#"["s3:GetObject","s3:GetObjectVersion"]"#, &src_objects),
+            ]
+            .join(","),
+        ))
+        .await;
     let s3 = t.s3_as(&user.creds);
     let source = format!("{src}/k");
     let unreadable = settled(&t, || copy(&s3, &source, &dst, "k", None), sdk_denied).await;
     let absent = exists(&t, &dst, "k").await;
-    t.put_user_policy(
-        &user.name,
-        &[write.clone(), allow(r#""s3:GetObject""#, &src_objects)].join(","),
+    let reader_s3 = t.s3_as(&reader.creds);
+    let readable = settled(
+        &t,
+        || copy(&reader_s3, &source, &dst, "k", None),
+        Result::is_ok,
     )
     .await;
-    let readable = settled(&t, || copy(&s3, &source, &dst, "k", None), Result::is_ok).await;
     let versioned_source = format!("{src}/k?versionId={v1}");
-    let version_without = copy(&s3, &versioned_source, &dst, "v", None).await;
+    let version_without = copy(&reader_s3, &versioned_source, &dst, "v", None).await;
     let version_written = exists(&t, &dst, "v").await;
-    t.put_user_policy(
-        &user.name,
-        &[
-            write.clone(),
-            allow(r#"["s3:GetObject","s3:GetObjectVersion"]"#, &src_objects),
-        ]
-        .join(","),
-    )
-    .await;
+    let version_s3 = t.s3_as(&version_reader.creds);
     let version_with = settled(
         &t,
-        || copy(&s3, &versioned_source, &dst, "v", None),
+        || copy(&version_s3, &versioned_source, &dst, "v", None),
         Result::is_ok,
     )
     .await;
     let copied_v1 = get_body(&t, &dst, "v").await;
 
-    t.put_user_policy(&user.name, &write).await;
     let principal = format!(r#"{{"AWS":"{}"}}"#, user_arn(&t, &user.name));
     let grant = format!(
         r#"{{"Effect":"Allow","Principal":{principal},"Action":"s3:GetObject","Resource":"{src_objects}"}}"#
@@ -1786,12 +1808,15 @@ async fn copy_requires_read_on_source() {
         &format!(r#"{{"Version":"2012-10-17","Statement":[{grant},{deny}]}}"#),
     )
     .await;
-    let denied_by_policy = settled(&t, || copy(&s3, &source, &dst, "d", None), sdk_denied).await;
+    let denied_by_policy =
+        settled_change(&t, || copy(&s3, &source, &dst, "d", None), sdk_denied).await;
     let denied_absent = exists(&t, &dst, "d").await;
     delete_bucket_policy(&t, &src).await;
     t.destroy_bucket(&src).await;
     t.destroy_bucket(&dst).await;
-    t.destroy_user(&user.name).await;
+    for name in [&user.name, &reader.name, &version_reader.name] {
+        t.destroy_user(name).await;
+    }
 
     assert!(sdk_denied(&unreadable), "without read: {unreadable:?}");
     assert!(!absent, "a denied copy wrote the destination");
@@ -1836,7 +1861,6 @@ async fn copy_of_tags_needs_tag_read_on_source() {
         .unwrap_or_default()
         .to_owned();
     put(&t, &src, "plain", b"plain").await;
-    let user = t.fresh_user().await;
     let dst_objects = format!("arn:aws:s3:::{dst}/*");
     let src_objects = format!("arn:aws:s3:::{src}/*");
     let base = [
@@ -1846,15 +1870,34 @@ async fn copy_of_tags_needs_tag_read_on_source() {
     .join(",");
     let tag_read = allow(r#""s3:GetObjectTagging""#, &src_objects);
     let tag_write = allow(r#""s3:PutObjectTagging""#, &dst_objects);
-    t.put_user_policy(&user.name, &base).await;
-    let s3 = t.s3_as(&user.creds);
+    let version_tag_read = allow(
+        r#"["s3:GetObjectTagging","s3:GetObjectVersionTagging"]"#,
+        &src_objects,
+    );
+    let deny_tag_write = statement("Deny", r#""s3:PutObjectTagging""#, &dst_objects, "");
+    let mut users = Vec::new();
+    for policy in [
+        vec![&base],
+        vec![&base, &tag_read],
+        vec![&base, &tag_write],
+        vec![&base, &tag_read, &tag_write],
+        vec![&base, &tag_write, &version_tag_read],
+        vec![&base, &tag_read, &tag_write, &deny_tag_write],
+    ] {
+        let statements: Vec<&str> = policy.into_iter().map(String::as_str).collect();
+        users.push(t.user_with_policy(Some(&statements.join(","))).await);
+    }
+    let clients: Vec<aws_sdk_s3::Client> = users.iter().map(|u| t.s3_as(&u.creds)).collect();
+    let [s3, read_s3, write_s3, read_write_s3, version_s3, deny_s3] = &clients[..] else {
+        unreachable!("six users")
+    };
     let tagged = format!("{src}/tagged");
     let plain = format!("{src}/plain");
-    let untagged = settled(&t, || copy(&s3, &plain, &dst, "plain", None), Result::is_ok).await;
-    let default_directive = copy(&s3, &tagged, &dst, "default", None).await;
-    let copy_directive = copy(&s3, &tagged, &dst, "copy", Some(TaggingDirective::Copy)).await;
+    let untagged = settled(&t, || copy(s3, &plain, &dst, "plain", None), Result::is_ok).await;
+    let default_directive = copy(s3, &tagged, &dst, "default", None).await;
+    let copy_directive = copy(s3, &tagged, &dst, "copy", Some(TaggingDirective::Copy)).await;
     let replace = copy(
-        &s3,
+        s3,
         &tagged,
         &dst,
         "replace",
@@ -1865,31 +1908,22 @@ async fn copy_of_tags_needs_tag_read_on_source() {
         exists(&t, &dst, "default").await,
         exists(&t, &dst, "copy").await,
     );
-    t.put_user_policy(&user.name, &[base.clone(), tag_read.clone()].join(","))
-        .await;
     let read_only = settled(
         &t,
-        || copy(&s3, &tagged, &dst, "read-only", None),
+        || copy(read_s3, &tagged, &dst, "read-only", None),
         |r| !sdk_denied(r),
     )
     .await;
     let read_only_left = exists(&t, &dst, "read-only").await;
-    t.put_user_policy(&user.name, &[base.clone(), tag_write.clone()].join(","))
-        .await;
     let write_only = settled(
         &t,
-        || copy(&s3, &tagged, &dst, "write-only", None),
+        || copy(write_s3, &tagged, &dst, "write-only", None),
         |r| !sdk_denied(r),
-    )
-    .await;
-    t.put_user_policy(
-        &user.name,
-        &[base.clone(), tag_read.clone(), tag_write.clone()].join(","),
     )
     .await;
     let with_tag_read = settled(
         &t,
-        || copy(&s3, &tagged, &dst, "default", None),
+        || copy(read_write_s3, &tagged, &dst, "default", None),
         Result::is_ok,
     )
     .await;
@@ -1908,45 +1942,22 @@ async fn copy_of_tags_needs_tag_read_on_source() {
             .collect::<Vec<_>>()
     });
     let versioned_source = format!("{src}/tagged?versionId={tagged_version}");
-    let version_without = copy(&s3, &versioned_source, &dst, "version", None).await;
-    t.put_user_policy(
-        &user.name,
-        &[
-            base.clone(),
-            tag_write.clone(),
-            allow(
-                r#"["s3:GetObjectTagging","s3:GetObjectVersionTagging"]"#,
-                &src_objects,
-            ),
-        ]
-        .join(","),
-    )
-    .await;
+    let version_without = copy(read_write_s3, &versioned_source, &dst, "version", None).await;
     let version_with = settled(
         &t,
-        || copy(&s3, &versioned_source, &dst, "version", None),
+        || copy(version_s3, &versioned_source, &dst, "version", None),
         Result::is_ok,
-    )
-    .await;
-    t.put_user_policy(
-        &user.name,
-        &[
-            base,
-            tag_read,
-            tag_write,
-            statement("Deny", r#""s3:PutObjectTagging""#, &dst_objects, ""),
-        ]
-        .join(","),
     )
     .await;
     let deny_copy = settled(
         &t,
-        || copy(&s3, &tagged, &dst, "deny-copy", None),
+        || copy(deny_s3, &tagged, &dst, "deny-copy", None),
         sdk_denied,
     )
     .await;
     let deny_replace = done(s3_outcome(
-        s3.copy_object()
+        deny_s3
+            .copy_object()
             .copy_source(&tagged)
             .bucket(&dst)
             .key("deny-replace")
@@ -1961,7 +1972,9 @@ async fn copy_of_tags_needs_tag_read_on_source() {
     );
     t.destroy_bucket(&src).await;
     t.destroy_bucket(&dst).await;
-    t.destroy_user(&user.name).await;
+    for user in &users {
+        t.destroy_user(&user.name).await;
+    }
 
     assert_eq!(untagged, Ok(()));
     assert!(
@@ -2008,10 +2021,18 @@ async fn self_copy_of_tagged_source_without_tag_read() {
         .await
         .expect("tagged PutObject");
     put(&t, &bucket, "plain", b"plain").await;
-    let user = t.fresh_user().await;
     let objects = format!("arn:aws:s3:::{bucket}/*");
     let base = allow(r#"["s3:PutObject","s3:GetObject"]"#, &objects);
-    t.put_user_policy(&user.name, &base).await;
+    let user = t.user_with_policy(Some(&base)).await;
+    let tagger = t
+        .user_with_policy(Some(
+            &[
+                base,
+                allow(r#"["s3:GetObjectTagging","s3:PutObjectTagging"]"#, &objects),
+            ]
+            .join(","),
+        ))
+        .await;
     let s3 = t.s3_as(&user.creds);
     let tagged = format!("{bucket}/tagged");
     let plain = format!("{bucket}/plain");
@@ -2022,18 +2043,10 @@ async fn self_copy_of_tagged_source_without_tag_read() {
     )
     .await;
     let without_tag_read = copy(&s3, &tagged, &bucket, "tagged", None).await;
-    t.put_user_policy(
-        &user.name,
-        &[
-            base,
-            allow(r#"["s3:GetObjectTagging","s3:PutObjectTagging"]"#, &objects),
-        ]
-        .join(","),
-    )
-    .await;
+    let tagger_s3 = t.s3_as(&tagger.creds);
     let with_tag_read = settled(
         &t,
-        || copy(&s3, &tagged, &bucket, "tagged", None),
+        || copy(&tagger_s3, &tagged, &bucket, "tagged", None),
         |r| !sdk_denied(r),
     )
     .await;
@@ -2054,6 +2067,7 @@ async fn self_copy_of_tagged_source_without_tag_read() {
     });
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&user.name).await;
+    t.destroy_user(&tagger.name).await;
 
     assert_eq!(body, b"tagged");
     assert_eq!(tags, Ok(vec![("a".to_owned(), "1".to_owned())]));
@@ -2076,22 +2090,21 @@ async fn version_id_condition_on_delete_entries_and_copy_sources() {
     let dst = t.fresh_bucket().await;
     let v1 = put_version(&t, &src, "k", b"one").await;
     let v2 = put_version(&t, &src, "k", b"two").await;
-    let user = t.fresh_user().await;
     let only_v1 = format!(r#"{{"StringEquals":{{"s3:VersionId":"{v1}"}}}}"#);
-    t.put_user_policy(
-        &user.name,
-        &[
-            allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*")),
-            statement(
-                "Allow",
-                r#"["s3:GetObjectVersion","s3:DeleteObjectVersion"]"#,
-                &format!("arn:aws:s3:::{src}/*"),
-                &only_v1,
-            ),
-        ]
-        .join(","),
-    )
-    .await;
+    let user = t
+        .user_with_policy(Some(
+            &[
+                allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*")),
+                statement(
+                    "Allow",
+                    r#"["s3:GetObjectVersion","s3:DeleteObjectVersion"]"#,
+                    &format!("arn:aws:s3:::{src}/*"),
+                    &only_v1,
+                ),
+            ]
+            .join(","),
+        ))
+        .await;
     let s3 = t.s3_as(&user.creds);
     let from_v1 = format!("{src}/k?versionId={v1}");
     let from_v2 = format!("{src}/k?versionId={v2}");
@@ -2145,7 +2158,12 @@ async fn delete_objects_explicit_deny_on_one_key() {
     for key in ["j", "k", "l"] {
         put(&t, &bucket, key, b"data").await;
     }
-    let user = t.fresh_user().await;
+    let user = t
+        .user_with_policy(Some(&allow(
+            r#""s3:DeleteObject""#,
+            &format!("arn:aws:s3:::{bucket}/*"),
+        )))
+        .await;
     let principal = format!(r#"{{"AWS":"{}"}}"#, user_arn(&t, &user.name));
     let deny = put_bucket_policy(
         &t,
@@ -2156,11 +2174,6 @@ async fn delete_objects_explicit_deny_on_one_key() {
             "s3:DeleteObject",
             &format!("arn:aws:s3:::{bucket}/k"),
         ),
-    )
-    .await;
-    t.put_user_policy(
-        &user.name,
-        &allow(r#""s3:DeleteObject""#, &format!("arn:aws:s3:::{bucket}/*")),
     )
     .await;
     let s3 = t.s3_as(&user.creds);

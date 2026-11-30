@@ -100,11 +100,18 @@ async fn list(t: &Target) -> Result<Vec<Found>> {
             let created = bucket
                 .creation_date()
                 .ok_or_else(|| format!("bucket {name} has no creation date"))?;
+            let region = match bucket_region(t, &bucket).await {
+                Ok(region) => region,
+                Err(e) => {
+                    println!("region unknown (skipped): {name}: {e}");
+                    continue;
+                }
+            };
             found.push(Found {
                 kind: Kind::Bucket,
                 name: name.to_owned(),
                 created: system_time(created)?,
-                region: Some(bucket_region(t, &bucket).await?),
+                region: Some(region),
             });
         }
     }

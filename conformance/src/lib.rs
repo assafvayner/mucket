@@ -955,8 +955,7 @@ impl Target {
         let mut open = Vec::new();
         let (mut key_marker, mut id_marker): (Option<String>, Option<String>) = (None, None);
         loop {
-            let page = self
-                .client
+            let page = client
                 .list_multipart_uploads()
                 .bucket(name)
                 .set_key_marker(key_marker.take())
@@ -996,8 +995,7 @@ impl Target {
         let (mut key_marker, mut version_id_marker): (Option<String>, Option<String>) =
             (None, None);
         loop {
-            let page = self
-                .client
+            let page = client
                 .list_object_versions()
                 .bucket(name)
                 .set_key_marker(key_marker.take())
@@ -2063,6 +2061,40 @@ fn header_value(value: &str) -> HeaderValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn destroying_a_bucket_uses_only_the_given_client() {
+        let t = Target::mucket();
+        let bucket = t.fresh_bucket().await;
+        put(&t, &bucket, "k", b"data").await;
+        t.client
+            .create_multipart_upload()
+            .bucket(&bucket)
+            .key("open")
+            .send()
+            .await
+            .expect("CreateMultipartUpload");
+        let mut elsewhere = Target::mucket();
+        elsewhere.client = s3_client(
+            None,
+            &elsewhere.endpoint,
+            TEST_REGION,
+            &Creds {
+                access_key: "nobody".to_owned(),
+                secret_key: "nothing".to_owned(),
+                session_token: None,
+            },
+        );
+        elsewhere.destroy_bucket_with(&t.client, &bucket).await;
+        t.forget_bucket(&bucket);
+
+        let head = t.client.head_bucket().bucket(&bucket).send().await;
+        assert_eq!(
+            head.map_err(|e| e.raw_response().map(|r| r.status().as_u16())),
+            Err(Some(404)),
+            "bucket {bucket} is still there"
+        );
+    }
 
     #[tokio::test]
     async fn a_panicking_test_still_deletes_what_it_created() {

@@ -199,12 +199,12 @@ async fn session_token_has_the_users_permissions() {
     let t = case("session_token_has_the_users_permissions").await;
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"data").await;
-    let u = t.fresh_user().await;
-    t.put_user_policy(
-        &u.name,
-        &allow("s3:GetObject", &format!("arn:aws:s3:::{bucket}/*")),
-    )
-    .await;
+    let u = t
+        .user_with_policy(Some(&allow(
+            "s3:GetObject",
+            &format!("arn:aws:s3:::{bucket}/*"),
+        )))
+        .await;
     let c = t.session_token(&u.creds).await;
     let object = format!("/{bucket}/k");
     let get = get_as(&t, &c, &object, StatusCode::OK).await;
@@ -1063,12 +1063,12 @@ async fn session_ends_with_its_user_current_behavior() {
     }
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"data").await;
-    let u = t.fresh_user().await;
-    t.put_user_policy(
-        &u.name,
-        &allow("s3:GetObject", &format!("arn:aws:s3:::{bucket}/*")),
-    )
-    .await;
+    let u = t
+        .user_with_policy(Some(&allow(
+            "s3:GetObject",
+            &format!("arn:aws:s3:::{bucket}/*"),
+        )))
+        .await;
     let c = t.session_token(&u.creds).await;
     let object = format!("/{bucket}/k");
     let before = get_as(&t, &c, &object, StatusCode::OK).await;
