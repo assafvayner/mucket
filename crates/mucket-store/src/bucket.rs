@@ -571,6 +571,10 @@ impl Store {
                     [bucket.id],
                 )?;
                 tx.execute("DELETE FROM uploads WHERE bucket_id = ?1", [bucket.id])?;
+                tx.execute(
+                    "DELETE FROM aborted_uploads WHERE bucket_id = ?1",
+                    [bucket.id],
+                )?;
                 tx.execute("DELETE FROM buckets WHERE id = ?1", [bucket.id])?;
                 tx.commit()?;
                 Ok(bucket)

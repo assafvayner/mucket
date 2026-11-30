@@ -282,6 +282,20 @@ fn find_upload(
     .ok_or(StoreError::NoSuchUpload)
 }
 
+fn was_aborted(
+    conn: &Connection,
+    bucket_id: i64,
+    key: &str,
+    upload_id: &str,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM aborted_uploads \
+             WHERE upload_id = ?1 AND bucket_id = ?2 AND key = ?3)",
+        )?
+        .query_row(params![upload_id, bucket_id, key.as_bytes()], |r| r.get(0))?)
+}
+
 impl Store {
     pub async fn create_upload(
         &self,
@@ -442,7 +456,8 @@ impl Store {
         Ok(info)
     }
 
-    /// Deletes the upload and its parts, then unlinks the part blobs.
+    /// Deletes the upload and its parts, then unlinks the part blobs. The id is remembered in
+    /// `aborted_uploads` until the bucket is deleted, so a repeated abort succeeds, as on AWS.
     pub async fn abort_upload(
         &self,
         bucket: &Bucket,
@@ -459,7 +474,14 @@ impl Store {
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
-                find_upload(&tx, bucket_id, &key_owned, &id)?;
+                match find_upload(&tx, bucket_id, &key_owned, &id) {
+                    Err(StoreError::NoSuchUpload)
+                        if was_aborted(&tx, bucket_id, &key_owned, &id)? =>
+                    {
+                        return Ok(Vec::new());
+                    }
+                    found => found?,
+                };
                 let blob_ids = {
                     let mut stmt =
                         tx.prepare("DELETE FROM parts WHERE upload_id = ?1 RETURNING blob_id")?;
@@ -467,6 +489,10 @@ impl Store {
                         .collect::<Result<Vec<String>, _>>()?
                 };
                 tx.execute("DELETE FROM uploads WHERE upload_id = ?1", [&id])?;
+                tx.execute(
+                    "INSERT INTO aborted_uploads (upload_id, bucket_id, key) VALUES (?1, ?2, ?3)",
+                    params![id, bucket_id, key_owned.as_bytes()],
+                )?;
                 tx.commit()?;
                 Ok(blob_ids)
             })

@@ -737,15 +737,14 @@ async fn aborted_upload_stays_aborted_after_sigkill() {
         .await
         .unwrap_err();
     assert_eq!(code(&part), Some("NoSuchUpload"), "{part:?}");
-    let abort = client
+    client
         .abort_multipart_upload()
         .bucket(BUCKET)
         .key(KEY)
         .upload_id(&id)
         .send()
         .await
-        .unwrap_err();
-    assert_eq!(code(&abort), Some("NoSuchUpload"), "{abort:?}");
+        .expect("an abort retried after a restart still succeeds");
     assert_eq!(
         complete(&client, &id, &[(1, &e1)]).await,
         Err("NoSuchUpload".to_owned())

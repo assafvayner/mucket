@@ -231,6 +231,40 @@ async fn abort_unlinks_part_blobs() {
 }
 
 #[tokio::test]
+async fn abort_again_succeeds_across_reopen_and_unknown_ids_stay_missing() {
+    let d = tempfile::tempdir().unwrap();
+    let (b, id) = {
+        let s = open(d.path());
+        let b = s.create_bucket("a").await.unwrap();
+        let up = create(&s, &b, "k").await;
+        s.abort_upload(&b, "k", &up.upload_id).await.unwrap();
+        s.abort_upload(&b, "k", &up.upload_id).await.unwrap();
+        (b, up.upload_id)
+    };
+    let s = open(d.path());
+    s.abort_upload(&b, "k", &id).await.unwrap();
+    assert!(matches!(
+        s.list_parts(&b, "k", &id, 0, 1000).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    assert!(matches!(
+        s.abort_upload(&b, "other", &id).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    assert!(matches!(
+        s.abort_upload(&b, "k", "never-issued").await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    let other = s.create_bucket("b").await.unwrap();
+    assert!(matches!(
+        s.abort_upload(&other, "k", &id).await,
+        Err(StoreError::NoSuchUpload)
+    ));
+    s.delete_bucket("a").await.unwrap();
+    assert_eq!(count_rows(d.path(), "aborted_uploads"), 0);
+}
+
+#[tokio::test]
 async fn upload_part_after_abort_leaves_no_blob() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path());

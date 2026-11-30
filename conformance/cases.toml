@@ -714,6 +714,8 @@ ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html
+# unverified: abort of a never-issued upload id → 404 NoSuchUpload
+# source: observed on AWS 2026-11-30 run 3 (204: AbortMultipartUpload of an already-aborted upload)
 [create_upload_part_abort]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload", "HeadObject"]
 verified = false

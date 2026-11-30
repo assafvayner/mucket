@@ -106,6 +106,8 @@ fn part_path(bucket: &str, key: &str, id: &str, n: i32) -> String {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html
+// source: observed on AWS 2026-11-30 run 3 (204: AbortMultipartUpload of an already-aborted upload)
+// unverified: abort of a never-issued upload id → 404 NoSuchUpload
 #[tokio::test]
 async fn create_upload_part_abort() {
     let t = case("create_upload_part_abort").await;
@@ -162,6 +164,14 @@ async fn create_upload_part_abort() {
         .upload_id(&id)
         .send()
         .await;
+    let abort_never_issued = t
+        .client
+        .abort_multipart_upload()
+        .bucket(&bucket)
+        .key("k")
+        .upload_id(format!("{id}x"))
+        .send()
+        .await;
     t.destroy_bucket(&bucket).await;
 
     assert!(!id.is_empty());
@@ -187,7 +197,6 @@ async fn create_upload_part_abort() {
     for (what, result) in [
         ("list after abort", failure(&list_after)),
         ("upload after abort", failure(&upload_after)),
-        ("abort again", failure(&abort_again)),
     ] {
         assert_eq!(
             result,
@@ -195,6 +204,12 @@ async fn create_upload_part_abort() {
             "{what}"
         );
     }
+    assert!(abort_again.is_ok(), "abort again: {abort_again:?}");
+    assert_eq!(
+        failure(&abort_never_issued),
+        (Some(404), Some("NoSuchUpload".to_owned())),
+        "abort of a never-issued id"
+    );
 }
 
 #[tokio::test]
