@@ -24,10 +24,11 @@
 #   MAX_MINUTES          time box of the test run (default 30); the test binaries run one at a
 #                        time in value order, so the box cuts the least valuable last
 #
-# Output: dist/aws-verify/<UTC>.log (full cargo output), then the passed, failed and not-run
-# cases, the cases to review by hand (their test mentions is_aws or expire_session, so a pass
-# may be an early return), the command that continues with what did not pass, and an aws_sweep
-# dry run with --min-age 0s listing what the run leaked.
+# Output: dist/aws-verify/<UTC>.log (full cargo output, with the captured output of passing
+# tests), then the passed, failed and not-run cases, the cases to review by hand (their test
+# mentions is_aws or expire_session, so a pass may be an early return), the command that
+# continues with what did not pass, an aws_sweep dry run with --min-age 0s listing what the run
+# leaked, and the count of AWS-FLAKE: lines (a test retried an AWS transient).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -112,7 +113,7 @@ for name in "${binaries[@]}"; do
     fi
     echo "=== ${name} (${left} s left)" | tee -a "${LOG}"
     status=0
-    timeout "${left}" cargo test -p conformance --no-fail-fast --test "${name}" -- --test-threads 4 "$@" \
+    timeout "${left}" cargo test -p conformance --no-fail-fast --test "${name}" -- --show-output --test-threads 4 "$@" \
         2>&1 | tee -a "${LOG}" || status=$?
     if ((status == 124)); then
         incomplete="${name}"
@@ -185,5 +186,8 @@ echo "  CONFORMANCE_TARGET=aws AWS_REGION=${AWS_REGION} scripts/aws-verify.sh --
 echo
 echo "aws_sweep dry run (--min-age 0s: the run is over, so whatever is listed leaked):"
 cargo run --quiet -p conformance --example aws_sweep -- --min-age 0s || echo "aws_sweep failed (exit $?)"
+
+echo
+echo "AWS-FLAKE lines (a test retried an AWS transient; grep ${LOG} for them): $(grep -c 'AWS-FLAKE:' "${LOG}" || true)"
 
 [[ -z "${failed}" && -z "${incomplete}" ]]

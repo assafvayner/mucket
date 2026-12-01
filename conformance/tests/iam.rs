@@ -290,7 +290,7 @@ async fn iam_request_with_tampered_body_is_rejected() {
                             == Some("SignatureDoesNotMatch") =>
                 {
                     eprintln!(
-                        "GetUser {name}: SignatureDoesNotMatch {:?} (RequestId {:?}); retrying once",
+                        "AWS-FLAKE: GetUser {name}: SignatureDoesNotMatch {:?} (RequestId {:?}); retrying once",
                         e.message(),
                         e.as_service_error().and_then(RequestId::request_id),
                     );
