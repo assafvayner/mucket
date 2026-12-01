@@ -551,7 +551,8 @@ pub(crate) async fn copy_object(
     Ok(S3Response::new(CopyObjectOutput {
         copy_object_result: Some(result),
         copy_source_version_id: source.version_id,
-        // A copy into a Suspended bucket answers x-amz-version-id: null, unlike POST (observed).
+        // A copy into a Suspended bucket answers x-amz-version-id: null, unlike PutObject, POST and
+        // CompleteMultipartUpload (all observed).
         version_id: version_header(versioning, &version.version_id, false),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
         ..Default::default()

@@ -8,8 +8,8 @@ use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
 use mucket_iam::{Caller, ConditionKey, Decision, Outcome};
 use mucket_store::{
-    Bucket, ChecksumKind, Deletion, ObjectVersion, PendingBlob, Store, StoreError, StoredChecksum,
-    VersionSelector, Written,
+    Bucket, ChecksumKind, Deletion, NULL_VERSION_ID, ObjectVersion, PendingBlob, Store, StoreError,
+    StoredChecksum, VersionSelector, Written,
 };
 use s3s::dto::{
     DeleteObjectInput, DeleteObjectOutput, DeleteObjectTaggingInput, DeleteObjectTaggingOutput,
@@ -284,8 +284,10 @@ pub(crate) async fn put_object(
     let mut output = PutObjectOutput {
         e_tag: Some(ETag::Strong(version.etag)),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
-        // A Suspended PUT answers x-amz-version-id: null, unlike POST (unverified).
-        version_id: version_header(versioning, &version.version_id, false),
+        // A null version written into a Suspended bucket omits x-amz-version-id, as POST and
+        // CompleteMultipartUpload do, unlike CopyObject (all observed).
+        version_id: version_header(versioning, &version.version_id, false)
+            .filter(|id| id != NULL_VERSION_ID),
         ..Default::default()
     };
     set_output_checksum!(output, algo, computed, ChecksumKind::FullObject);
@@ -804,11 +806,9 @@ pub(crate) async fn delete_object_tagging(
         .store
         .set_object_tags(&bucket, &req.input.key, &sel, BTreeMap::new())
         .await
-        // A delete-marker latest stays 404 NoSuchKey here, unlike the 405 of
-        // `tagging_read_error`: AWS has not shown DeleteObjectTagging's answer (unverified).
-        .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
+        .map_err(|e| tagging_read_error(authz, &bucket, e))?;
     Ok(S3Response::new(DeleteObjectTaggingOutput {
-        // ?versionId=null of an unversioned bucket sends null, unlike PUT and GET (unverified).
-        version_id: version_header(bucket.versioning, &version.version_id, sel.is_explicit()),
+        // ?versionId=null of an unversioned bucket omits x-amz-version-id (observed).
+        version_id: version_header(bucket.versioning, &version.version_id, false),
     }))
 }

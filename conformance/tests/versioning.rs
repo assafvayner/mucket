@@ -894,7 +894,8 @@ fn version(key: &str, version_id: &str, is_latest: bool, body: &[u8]) -> Listed 
 
 // source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: GET ?versionId=null in a never-versioned bucket)
 // source: observed on AWS 2026-11-30 run 3 (200 without x-amz-version-id: HEAD ?versionId=null in a never-versioned bucket)
-// unverified: the rows after it (the 304s; x-amz-version-id: null on a Suspended PUT)
+// source: observed on AWS 2026-12-01 run 4 (200 without x-amz-version-id: PutObject into a never-versioned bucket set to Suspended; CopyObject there answers null, copy_into_versioned_bucket)
+// unverified: the rows after it (GET ?versionId=null in that bucket answers x-amz-version-id: null)
 #[tokio::test]
 async fn put_returns_version_ids_per_state() {
     let t = case("put_returns_version_ids_per_state").await;
@@ -979,7 +980,7 @@ async fn put_returns_version_ids_per_state() {
     assert_eq!(sorted_ids(&listed), want);
 
     assert_eq!(suspended_put.status, StatusCode::OK);
-    assert_eq!(suspended_put.header("x-amz-version-id"), Some("null"));
+    assert_eq!(suspended_put.header("x-amz-version-id"), None);
     assert_eq!(null_get.status, StatusCode::OK);
     assert_eq!(&null_get.body[..], b"s");
     assert_eq!(null_get.header("x-amz-version-id"), Some("null"));

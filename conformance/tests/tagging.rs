@@ -505,7 +505,8 @@ async fn tagging_addresses_a_version() {
 
 // source: observed on AWS 2026-11-30 run 2 (405: GetObjectTagging without versionId when the latest is a delete marker)
 // source: observed on AWS 2026-11-30 run 3 (405: PutObjectTagging without versionId when the latest is a delete marker; GET's rows passed)
-// unverified: the PUT 405's code and headers; 404 NoSuchKey for DeleteObjectTagging without versionId, where Get and PutObjectTagging answer 405 (AWS has not shown it); 405 MethodNotAllowed for PUT and DELETE with a marker's versionId
+// source: observed on AWS 2026-12-01 run 4 (405: DeleteObjectTagging without versionId when the latest is a delete marker)
+// unverified: the PUT and DELETE 405s' code and headers; 405 MethodNotAllowed for PUT and DELETE with a marker's versionId
 #[tokio::test]
 async fn tagging_on_delete_marker() {
     let t = case("tagging_on_delete_marker").await;
@@ -531,13 +532,12 @@ async fn tagging_on_delete_marker() {
 
     assert!(!marker.is_empty());
     for (method, latest, by_id) in results {
-        let (status, code) = if method == Method::DELETE {
-            (StatusCode::NOT_FOUND, "NoSuchKey")
-        } else {
-            (StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed")
-        };
-        assert_eq!(latest.status, status, "{method}");
-        assert_eq!(latest.error_code().as_deref(), Some(code), "{method}");
+        assert_eq!(latest.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        assert_eq!(
+            latest.error_code().as_deref(),
+            Some("MethodNotAllowed"),
+            "{method}"
+        );
         assert_eq!(
             latest.header("x-amz-delete-marker"),
             Some("true"),
@@ -600,7 +600,7 @@ async fn tagging_version_id_errors() {
 
 // source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: PutObjectTagging ?versionId=null in a never-versioned bucket)
 // source: observed on AWS 2026-11-30 run 3 (200 without x-amz-version-id: GetObjectTagging ?versionId=null in a never-versioned bucket)
-// unverified: DeleteObjectTagging with versionId=null answers x-amz-version-id: null
+// source: observed on AWS 2026-12-01 run 4 (no x-amz-version-id: DeleteObjectTagging ?versionId=null in a never-versioned bucket)
 #[tokio::test]
 async fn tagging_in_unversioned_bucket_with_null() {
     let t = case("tagging_in_unversioned_bucket_with_null").await;
@@ -622,7 +622,7 @@ async fn tagging_in_unversioned_bucket_with_null() {
     assert_eq!(tags, pairs(&[("b", "2")]));
     assert_eq!(get_null, (pairs(&[("b", "2")]), None));
     assert_eq!(delete_null.status, StatusCode::NO_CONTENT);
-    assert_eq!(delete_null.header("x-amz-version-id"), Some("null"));
+    assert_eq!(delete_null.header("x-amz-version-id"), None);
     assert!(after_delete.is_empty());
 }
 

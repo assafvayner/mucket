@@ -619,8 +619,8 @@ fn success(
             headers.insert(name, value);
         }
     };
-    // A POST null version omits x-amz-version-id, unlike PutObject and CopyObject (observed after
-    // Enabled -> Suspended).
+    // A POST null version omits x-amz-version-id, as PutObject does and unlike CopyObject
+    // (observed after Enabled -> Suspended).
     put(
         "x-amz-version-id",
         output.version_id.as_deref().filter(|id| *id != "null"),

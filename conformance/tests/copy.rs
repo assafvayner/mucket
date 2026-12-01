@@ -1535,6 +1535,7 @@ async fn copy_source_conditionals_use_the_addressed_version() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+// source: observed on AWS 2026-11-30 run 2 (x-amz-version-id: null from CopyObject into a never-versioned bucket set to Suspended; PutObject there omits it, run 4)
 #[tokio::test]
 async fn copy_into_versioned_bucket() {
     let t = case("copy_into_versioned_bucket").await;
@@ -1573,6 +1574,7 @@ async fn copy_into_versioned_bucket() {
             listed("k", d1, false, BODY)
         ])
     );
+    // Unlike PutObject into the same kind of bucket, which omits it (versioning.rs, run 4).
     assert_eq!(into_suspended.header("x-amz-version-id"), Some("null"));
 }
 
