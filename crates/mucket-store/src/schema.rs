@@ -90,9 +90,11 @@ CREATE INDEX parts_blob ON parts (blob_id);
 CREATE TABLE aborted_uploads (
   upload_id TEXT PRIMARY KEY,
   bucket_id INTEGER NOT NULL REFERENCES buckets(id),
-  key BLOB NOT NULL
+  key BLOB NOT NULL,
+  aborted_ms INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX aborted_uploads_bucket ON aborted_uploads (bucket_id);
+CREATE INDEX aborted_uploads_age ON aborted_uploads (aborted_ms);
 CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 INSERT INTO counters VALUES ('seq', 0);
 CREATE TABLE secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;

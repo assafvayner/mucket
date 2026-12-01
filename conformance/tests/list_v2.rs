@@ -427,7 +427,7 @@ async fn encoding_type_url_keeps_continuation_token_verbatim() {
 }
 
 // source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x")
-// Deviation dot-segment-keys-accepted: "../x" is listed on Mucket only; AWS refuses to store it.
+// Deviation dot-segment-keys-accepted: "../x" is listed on Mucket only; AWS answered its PutObject 400.
 #[tokio::test]
 async fn list_awkward_keys() {
     let t = case("list_awkward_keys").await;

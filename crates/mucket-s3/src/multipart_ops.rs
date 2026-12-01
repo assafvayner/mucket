@@ -394,7 +394,9 @@ pub(crate) async fn list_multipart_uploads(
         .map_err(to_s3_error)?;
     let text = |s: String| if encode { url_encode(&s) } else { s };
     let (next_key_marker, next_upload_id_marker) = match page.next_key_marker {
-        Some(key) if !page.uploads.is_empty() => (text(key), page.next_upload_id_marker),
+        Some(key) if page.is_truncated || !page.uploads.is_empty() => {
+            (text(key), page.next_upload_id_marker)
+        }
         _ => (String::new(), Some(String::new())),
     };
     Ok(S3Response::new(ListMultipartUploadsOutput {

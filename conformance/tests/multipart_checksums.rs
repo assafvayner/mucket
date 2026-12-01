@@ -429,7 +429,7 @@ async fn part_checksum_algorithm_mismatch() {
 
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: Complete with x-amz-checksum-type FULL_OBJECT for a COMPOSITE upload)
 // source: observed on AWS 2026-11-30 run 3 (400 InvalidRequest: Complete with x-amz-checksum-sha256: bad on a SHA256 COMPOSITE upload; the wrong full-object header before it was 400 BadDigest)
-// unverified: the rows after it (a well-formed wrong composite header is BadDigest); a COMPOSITE claim on an upload without an algorithm (Mucket keeps BadDigest)
+// unverified: the rows after it (a well-formed wrong composite header is BadDigest); a COMPOSITE claim on an upload without an algorithm (Mucket keeps BadDigest); a malformed object claim answers 400 InvalidRequest before the upload lookup, so with an unknown upload id it is 400, not 404
 #[tokio::test]
 async fn complete_checks_checksums() {
     let t = case("complete_checks_checksums").await;

@@ -228,7 +228,7 @@ async fn content_md5_is_checked() {
 }
 
 // source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x")
-// Deviation dot-segment-keys-accepted: Mucket stores "../x"; AWS's front end refuses it.
+// Deviation dot-segment-keys-accepted: Mucket stores "../x"; AWS answered 400 with an empty body.
 #[tokio::test]
 async fn awkward_keys_round_trip() {
     let t = case("awkward_keys_round_trip").await;

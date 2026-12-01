@@ -301,7 +301,14 @@ impl WebsiteService {
                     let (version, reader) = *found;
                     let mut resp = site.body(&version, reader, None)?;
                     *resp.status_mut() = error.status;
-                    error_headers(resp.headers_mut(), &error);
+                    // Answered as the HTML page is (unverified for an error document): a HEAD
+                    // gets x-amz-error-* and no Content-Type or Content-Length, a GET neither.
+                    if head {
+                        let headers = resp.headers_mut();
+                        headers.remove(CONTENT_TYPE);
+                        headers.remove(CONTENT_LENGTH);
+                        error_headers(headers, &error);
+                    }
                     Ok(resp)
                 }
             },
@@ -1198,7 +1205,13 @@ mod tests {
             .await;
         let without_list = site.get("/missing").await;
         assert_body(&without_list, StatusCode::NOT_FOUND, "custom");
-        assert_eq!(without_list.header("x-amz-error-code"), "NoSuchKey");
+        let head_code = async || {
+            site.with(Method::HEAD, "/missing", &[])
+                .await
+                .header(ERROR_CODE)
+                .to_owned()
+        };
+        assert_eq!(head_code().await, "NoSuchKey");
         site.policy(
             "w",
             &[allow(&["s3:GetObject"], &["arn:aws:s3:::w/err.html"])],
@@ -1206,22 +1219,19 @@ mod tests {
         .await;
         let denied = site.get("/missing").await;
         assert_body(&denied, StatusCode::FORBIDDEN, "custom");
-        assert_eq!(denied.header("x-amz-error-code"), "AccessDenied");
+        assert_eq!(head_code().await, "AccessDenied");
 
         site.public("w", &["s3:GetObject", "s3:ListBucket"]).await;
         let missing = site.get("/missing").await;
         assert_body(&missing, StatusCode::NOT_FOUND, "custom");
         assert_eq!(missing.header("content-type"), "text/x-custom");
         assert_eq!(missing.header("content-length"), "6");
-        assert_eq!(missing.header("x-amz-error-code"), "NoSuchKey");
-        assert_eq!(
-            missing.header("x-amz-error-message"),
-            "The specified key does not exist."
-        );
-        assert_eq!(missing.header("x-amz-error-detail-key"), "missing");
+        for name in [ERROR_CODE, ERROR_MESSAGE, ERROR_DETAIL_KEY] {
+            assert!(missing.headers.get(name).is_none(), "{name}");
+        }
         let head = site.with(Method::HEAD, "/missing", &[]).await;
-        assert_body(&head, StatusCode::NOT_FOUND, "");
-        assert_eq!(head.header("content-length"), "6");
+        assert_head_page(&head, &PageError::no_such_key("missing"));
+        assert_eq!(head.header(ERROR_DETAIL_KEY), "missing");
 
         let failed = site
             .with(Method::GET, "/a.txt", &[("if-match", "\"other\"")])
@@ -1723,8 +1733,10 @@ mod tests {
         assert_eq!(head.header("x-amz-error-code"), "NoSuchKey");
         let docs = site.get("/docs").await;
         assert_body(&docs, StatusCode::NOT_FOUND, "custom");
-        assert_eq!(docs.header("x-amz-error-detail-key"), "docs");
+        assert!(docs.headers.get(ERROR_DETAIL_KEY).is_none());
         assert!(docs.headers.get("location").is_none());
+        let docs_head = site.with(Method::HEAD, "/docs", &[]).await;
+        assert_eq!(docs_head.header(ERROR_DETAIL_KEY), "docs");
 
         site.store
             .delete_object(&bucket, "err.html", &VersionSelector::Latest)

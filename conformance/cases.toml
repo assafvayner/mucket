@@ -180,7 +180,7 @@ verified = true
 [awkward_keys_round_trip]
 ops = ["PutObject", "GetObject"]
 verified = false
-deviation = "dot-segment-keys-accepted: AWS's HTTP front end answers 400 with an empty body (no error code) to a request path containing a `..` segment, so PutObject of the key \"../x\" fails there; Mucket is an S3 API server without that front end and stores, returns and lists such a key"
+deviation = "dot-segment-keys-accepted: AWS answered an SDK PutObject of the key \"../x\" with 400 and an empty body (no error code; observed three times, last in run 3); Mucket stores, returns and lists that key"
 
 # verified: aws 2026-11-30 run2
 [key_too_long]
@@ -389,7 +389,7 @@ verified = true
 [list_awkward_keys]
 ops = ["ListObjectsV2"]
 verified = false
-deviation = "dot-segment-keys-accepted: AWS's HTTP front end answers 400 with an empty body (no error code) to a request path containing a `..` segment, so PutObject of the key \"../x\" fails there; Mucket is an S3 API server without that front end and stores, returns and lists such a key"
+deviation = "dot-segment-keys-accepted: AWS answered an SDK PutObject of the key \"../x\" with 400 and an empty body (no error code; observed three times, last in run 3); Mucket stores, returns and lists that key"
 
 # verified: aws 2026-11-30 run2
 [list_missing_bucket]
@@ -716,7 +716,7 @@ ops = ["DeleteObjects", "PutObject", "PutBucketVersioning", "ListObjectVersions"
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html
-# unverified: abort of a never-issued upload id → 404 NoSuchUpload
+# unverified: abort of a never-issued upload id → 404 NoSuchUpload; Mucket remembers an aborted id for 7 days, so a repeated abort after that answers 404 NoSuchUpload again (AWS's window unknown)
 # source: observed on AWS 2026-11-30 run 3 (204: AbortMultipartUpload of an already-aborted upload)
 [create_upload_part_abort]
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload", "HeadObject"]
@@ -800,13 +800,20 @@ verified = true
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = true
 
+# Mucket only: follows the markers through truncated CommonPrefix-only pages to every upload
+[list_uploads_pages_through_common_prefixes]
+ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
+verified = false
+deviation = "truncated-prefix-page-markers: on a truncated ListMultipartUploads page whose only entries are CommonPrefixes, Mucket answers NextKeyMarker with the last prefix so that a client following the markers reaches every upload; AWS answered NextKeyMarker \"\" on a CommonPrefix-only page that had more uploads after it (run 3; its IsTruncated not captured), and markers of \"\" would restart the listing from the top"
+
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
-# unverified: KeyMarker, Upload Key, NextKeyMarker, Delimiter and CommonPrefixes use the same encoder as Prefix; NextUploadIdMarker is empty on a CommonPrefix-only page
+# unverified: KeyMarker, Upload Key, NextKeyMarker, Delimiter and CommonPrefixes use the same encoder as Prefix; the CommonPrefix-only page is truncated; NextUploadIdMarker is empty on it on AWS
 # source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
 # source: observed on AWS 2026-11-30 run 3 (200 with an empty NextKeyMarker on a page whose only entry is a CommonPrefix)
 [list_uploads_encoding_type_url]
 ops = ["CreateMultipartUpload", "ListMultipartUploads", "AbortMultipartUpload"]
 verified = false
+deviation = "truncated-prefix-page-markers: on a truncated ListMultipartUploads page whose only entries are CommonPrefixes, Mucket answers NextKeyMarker with the last prefix so that a client following the markers reaches every upload; AWS answered NextKeyMarker \"\" on a CommonPrefix-only page that had more uploads after it (run 3; its IsTruncated not captured), and markers of \"\" would restart the listing from the top"
 
 # verified: aws 2026-11-30 run2
 [finished_uploads_are_not_listed]
@@ -942,7 +949,7 @@ ops = ["CreateMultipartUpload", "UploadPart", "ListParts"]
 verified = true
 
 # source: https://github.com/ceph/s3-tests/blob/master/s3tests/functional/test_s3.py (test_multipart_checksum_sha256: a wrong composite header is BadDigest)
-# unverified: the sources above document BadDigest for a wrong composite header (s3-tests), kept for a well-formed one; the InvalidRequest messages; a COMPOSITE claim on an upload without an algorithm (Mucket keeps BadDigest)
+# unverified: the sources above document BadDigest for a wrong composite header (s3-tests), kept for a well-formed one; the InvalidRequest messages; a COMPOSITE claim on an upload without an algorithm (Mucket keeps BadDigest); a malformed object claim answers 400 InvalidRequest before the upload lookup, so with an unknown upload id it is 400, not 404
 # source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: Complete with x-amz-checksum-type FULL_OBJECT for a COMPOSITE upload)
 # source: observed on AWS 2026-11-30 run 3 (400 InvalidRequest: Complete with x-amz-checksum-sha256: bad on a SHA256 COMPOSITE upload; the wrong full-object header before it was 400 BadDigest)
 [complete_checks_checksums]

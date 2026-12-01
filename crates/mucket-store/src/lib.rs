@@ -24,8 +24,8 @@ pub use iam::{
 pub use list::{ListPage, ListQuery};
 pub use list_versions::{VersionListPage, VersionListQuery};
 pub use multipart::{
-    Completion, NewPart, ObjectPartInfo, PartInfo, PartLocation, Upload, UploadListPage,
-    UploadListQuery,
+    ABORTED_UPLOAD_PURGE_BATCH, Completion, NewPart, ObjectPartInfo, PartInfo, PartLocation,
+    Upload, UploadListPage, UploadListQuery,
 };
 pub use object::{
     ChecksumKind, Deletion, ObjectMeta, ObjectVersion, StoredChecksum, VersionSelector,

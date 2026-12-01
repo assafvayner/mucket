@@ -107,7 +107,7 @@ fn part_path(bucket: &str, key: &str, id: &str, n: i32) -> String {
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html
 // source: observed on AWS 2026-11-30 run 3 (204: AbortMultipartUpload of an already-aborted upload)
-// unverified: abort of a never-issued upload id → 404 NoSuchUpload
+// unverified: abort of a never-issued upload id → 404 NoSuchUpload; Mucket remembers an aborted id for 7 days, so a repeated abort after that answers 404 NoSuchUpload again
 #[tokio::test]
 async fn create_upload_part_abort() {
     let t = case("create_upload_part_abort").await;
@@ -1352,6 +1352,54 @@ async fn list_uploads_order_and_shape() {
     assert_eq!(listed.next_upload_id_marker(), Some(b.as_str()));
 }
 
+// Deviation truncated-prefix-page-markers: Mucket only; AWS answered NextKeyMarker "" on a
+// truncated CommonPrefix-only page (run 3), so its markers would restart the listing.
+#[tokio::test]
+async fn list_uploads_pages_through_common_prefixes() {
+    let t = case("list_uploads_pages_through_common_prefixes").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let mut created = Vec::new();
+    for key in ["a/1", "a/2", "b", "c/1", "d"] {
+        created.push((key, create(&t, &bucket, key).await));
+    }
+    let (mut prefixes, mut keys, mut pages) = (Vec::new(), Vec::new(), 0);
+    let (mut key_marker, mut id_marker): (Option<String>, Option<String>) = (None, None);
+    loop {
+        pages += 1;
+        assert!(
+            pages <= created.len(),
+            "markers do not advance: {key_marker:?}"
+        );
+        let page = list_uploads(
+            &t,
+            &bucket,
+            None,
+            Some("/"),
+            key_marker.as_deref(),
+            id_marker.as_deref(),
+            Some(1),
+        )
+        .await;
+        prefixes.extend(common_prefixes(&page).into_iter().map(str::to_owned));
+        keys.extend(upload_keys(&page));
+        if page.is_truncated() != Some(true) {
+            break;
+        }
+        key_marker = page.next_key_marker().map(str::to_owned);
+        id_marker = page.next_upload_id_marker().map(str::to_owned);
+    }
+    for (key, id) in &created {
+        abort(&t, &bucket, key, id).await;
+    }
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(prefixes, ["a/", "c/"]);
+    assert_eq!(keys, ["b", "d"]);
+}
+
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html
 #[tokio::test]
 async fn list_uploads_pagination() {
@@ -1495,7 +1543,8 @@ async fn list_uploads_delimiter_skips_prefix_at_key_marker() {
 // source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
 // source: observed on AWS 2026-11-30 run 3 (200 with an empty NextKeyMarker on a page whose only entry is a CommonPrefix)
 // unverified: KeyMarker, Upload Key, NextKeyMarker, Delimiter and CommonPrefixes use the same encoder as Prefix;
-// NextUploadIdMarker is empty on the CommonPrefix-only page, as on the empty page
+// the CommonPrefix-only page is truncated; NextUploadIdMarker is empty on it on AWS
+// Deviation truncated-prefix-page-markers: Mucket keeps the prefix as NextKeyMarker there.
 #[tokio::test]
 async fn list_uploads_encoding_type_url() {
     let t = case("list_uploads_encoding_type_url").await;
@@ -1543,8 +1592,13 @@ async fn list_uploads_encoding_type_url() {
 
     assert_eq!(grouped.delimiter(), Some("%C3%BC"));
     assert_eq!(common_prefixes(&grouped), ["sp+ace/%C3%BC"]);
-    assert_eq!(grouped.next_key_marker(), Some(""));
-    assert_eq!(grouped.next_upload_id_marker(), Some(""));
+    assert_eq!(grouped.is_truncated(), Some(true));
+    let grouped_markers = (grouped.next_key_marker(), grouped.next_upload_id_marker());
+    if t.is_aws {
+        assert_eq!(grouped_markers, (Some(""), Some("")));
+    } else {
+        assert_eq!(grouped_markers, (Some("sp+ace/%C3%BC"), None));
+    }
 }
 
 #[tokio::test]

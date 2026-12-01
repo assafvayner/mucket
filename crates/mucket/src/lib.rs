@@ -1,3 +1,4 @@
+mod aborted_uploads;
 mod body_digest;
 pub mod bootstrap;
 mod budget;
@@ -10,6 +11,7 @@ mod sessions;
 mod website_listener;
 mod write_stall;
 
+pub use aborted_uploads::{ABORTED_UPLOAD_RETENTION, purge_aborted_uploads};
 pub use config::{Config, ConfigError, Loaded, LogFormat, MaxConnections, Source, Sources};
 pub use healthcheck::{HealthcheckError, healthcheck, probe_addr};
 pub use server::{Server, ServerError};

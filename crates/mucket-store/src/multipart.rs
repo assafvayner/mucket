@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use crate::blob::{PendingBlob, blob_path, blocking};
 use crate::bucket::{Bucket, bucket_state, ensure_bucket, now_ms};
 use crate::error::StoreError;
+use crate::iam::to_ms;
 use crate::list::{Cursor, find, start_after_cursor, successor};
 use crate::object::{
     COLUMNS, ChecksumKind, ObjectMeta, ObjectVersion, StoredChecksum, VersionRow, VersionSelector,
@@ -80,6 +81,8 @@ pub struct UploadListPage {
     pub next_upload_id_marker: Option<String>,
 }
 
+/// Aborted-upload tombstones removed by one `purge_aborted_uploads` call at most.
+pub const ABORTED_UPLOAD_PURGE_BATCH: u32 = 1000;
 const UPLOAD_ID_COLUMN: usize = 9;
 const KEY_COLUMN: usize = 10;
 const FIRST_UPLOAD_BATCH: usize = 2;
@@ -458,7 +461,8 @@ impl Store {
     }
 
     /// Deletes the upload and its parts, then unlinks the part blobs. The id is remembered in
-    /// `aborted_uploads` until the bucket is deleted, so a repeated abort succeeds, as on AWS.
+    /// `aborted_uploads` until the bucket is deleted or [`Store::purge_aborted_uploads`] drops it,
+    /// so a repeated abort succeeds meanwhile, as on AWS.
     pub async fn abort_upload(
         &self,
         bucket: &Bucket,
@@ -491,8 +495,9 @@ impl Store {
                 };
                 tx.execute("DELETE FROM uploads WHERE upload_id = ?1", [&id])?;
                 tx.execute(
-                    "INSERT INTO aborted_uploads (upload_id, bucket_id, key) VALUES (?1, ?2, ?3)",
-                    params![id, bucket_id, key_owned.as_bytes()],
+                    "INSERT INTO aborted_uploads (upload_id, bucket_id, key, aborted_ms) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, bucket_id, key_owned.as_bytes(), now_ms()],
                 )?;
                 tx.commit()?;
                 Ok(blob_ids)
@@ -503,6 +508,33 @@ impl Store {
         }
         tracing::debug!(bucket = %bucket.name, key, upload_id, parts = blob_ids.len(), "multipart upload aborted");
         Ok(())
+    }
+
+    /// Forgets uploads aborted strictly before `aborted_before`, oldest first, at most
+    /// `ABORTED_UPLOAD_PURGE_BATCH` per call; returns how many. Call again while it returns that
+    /// many. An abort of a forgotten id answers `NoSuchUpload` again.
+    pub async fn purge_aborted_uploads(
+        &self,
+        aborted_before: SystemTime,
+    ) -> Result<u64, StoreError> {
+        let before_ms = to_ms(aborted_before);
+        let purged = self
+            .inner
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let purged = tx.execute(
+                    "DELETE FROM aborted_uploads WHERE upload_id IN \
+                     (SELECT upload_id FROM aborted_uploads WHERE aborted_ms < ?1 \
+                      ORDER BY aborted_ms LIMIT ?2)",
+                    params![before_ms, ABORTED_UPLOAD_PURGE_BATCH],
+                )?;
+                tx.commit()?;
+                Ok(purged as u64)
+            })
+            .await?;
+        tracing::info!(purged, before_ms, "aborted upload tombstones purged");
+        Ok(purged)
     }
 
     /// Uploads in `(key, upload id)` order, which is initiation order within a key. Uploads and

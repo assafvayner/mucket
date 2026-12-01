@@ -4,12 +4,12 @@
 
 ## Verification status
 
-- Conformance cases: 491
+- Conformance cases: 492
 - Verified against AWS S3: 382
-- Not yet verified: 109
+- Not yet verified: 110
 - Expectation from a cited source (`# source:`): 254
 - Not yet verified, expectation chosen while planning (`# unverified:`): 28
-- No annotation: 120
+- No annotation: 121
 
 ## Behaviour that differs from AWS S3
 
@@ -27,7 +27,7 @@
 - `create-bucket-unsupported-inputs`: Mucket answers 501 NotImplemented for CreateBucket with x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them (1 case)
 - `cross-region-create-bucket`: Mucket refuses a CreateBucket whose LocationConstraint names a region other than its own with 400 IllegalLocationConstraintException, also on a us-east-1 endpoint; AWS's us-east-1 endpoint creates the bucket in the named region (200) (1 case)
 - `delete-objects-unsupported-inputs`: Mucket answers 501 NotImplemented for DeleteObjects entries with ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them (1 case)
-- `dot-segment-keys-accepted`: AWS's HTTP front end answers 400 with an empty body (no error code) to a request path containing a `..` segment, so PutObject of the key "../x" fails there; Mucket is an S3 API server without that front end and stores, returns and lists such a key (2 cases)
+- `dot-segment-keys-accepted`: AWS answered an SDK PutObject of the key "../x" with 400 and an empty body (no error code; observed three times, last in run 3); Mucket stores, returns and lists that key (2 cases)
 - `expired-session-retention`: Mucket forgets a temporary credential 7 days after it expired and then answers 403 InvalidAccessKeyId; AWS keeps answering 400 ExpiredToken (1 case)
 - `form-data-post-to-object`: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 performs the CreateMultipartUpload (200) (2 cases)
 - `health-endpoint`: Mucket answers GET and HEAD /-/health without authentication; AWS has no such endpoint (1 case)
@@ -50,6 +50,7 @@
 - `sts-root-session`: Mucket answers 403 AccessDenied to GetSessionToken signed with the root credentials; AWS issues a session of up to one hour with root permissions (1 case)
 - `stub-request-payer`: Mucket answers 501 NotImplemented for x-amz-request-payer on GetObjectAcl and GetBucketAccelerateConfiguration; AWS applies it (1 case)
 - `tagging-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-request-payer on object tagging operations; AWS applies it (1 case)
+- `truncated-prefix-page-markers`: on a truncated ListMultipartUploads page whose only entries are CommonPrefixes, Mucket answers NextKeyMarker with the last prefix so that a client following the markers reaches every upload; AWS answered NextKeyMarker "" on a CommonPrefix-only page that had more uploads after it (run 3; its IsTruncated not captured), and markers of "" would restart the listing from the top (2 cases)
 - `unsupported-object-headers`: Mucket answers 501 NotImplemented for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers) and SSE-C, object-lock, and x-amz-write-offset-bytes headers on PutObject, for SSE-C on GetObject and HeadObject, for x-amz-mfa, x-amz-bypass-governance-retention, If-Match and x-amz-if-match-* on DeleteObject, and for x-amz-request-payer on all of them; AWS applies them (2 cases)
 - `unsupported-operations`: Mucket answers 501 NotImplemented for operations it does not implement (3 cases)
 - `versioning-unsupported-inputs`: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented); AWS applies them (1 case)

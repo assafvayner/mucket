@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::Context as _;
 use mucket::bootstrap::{self, BootstrapError, Settings};
 use mucket::{
-    Config, ConfigError, Loaded, LogFormat, Server, healthcheck, probe_addr, purge_expired_sessions,
+    Config, ConfigError, Loaded, LogFormat, Server, healthcheck, probe_addr, purge_aborted_uploads,
+    purge_expired_sessions,
 };
 use mucket_store::Store;
 use tokio::signal::unix::{SignalKind, signal};
@@ -200,6 +201,10 @@ async fn collect_garbage(store: Store) {
         match purge_expired_sessions(&store, SystemTime::now()).await {
             Ok(purged) => tracing::info!(purged, "expired sessions purge finished"),
             Err(error) => tracing::error!(%error, "purging expired sessions failed"),
+        }
+        match purge_aborted_uploads(&store, SystemTime::now()).await {
+            Ok(purged) => tracing::info!(purged, "aborted upload tombstones purge finished"),
+            Err(error) => tracing::error!(%error, "purging aborted upload tombstones failed"),
         }
     }
 }

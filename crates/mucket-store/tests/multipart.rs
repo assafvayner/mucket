@@ -265,6 +265,34 @@ async fn abort_again_succeeds_across_reopen_and_unknown_ids_stay_missing() {
 }
 
 #[tokio::test]
+async fn purge_forgets_old_abort_tombstones() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    let first = create(&s, &b, "k").await.upload_id;
+    let second = create(&s, &b, "k").await.upload_id;
+    s.abort_upload(&b, "k", &first).await.unwrap();
+    s.abort_upload(&b, "k", &second).await.unwrap();
+    assert_eq!(
+        s.purge_aborted_uploads(SystemTime::UNIX_EPOCH)
+            .await
+            .unwrap(),
+        0
+    );
+    s.abort_upload(&b, "k", &first).await.unwrap();
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    assert_eq!(s.purge_aborted_uploads(later).await.unwrap(), 2);
+    assert_eq!(count_rows(d.path(), "aborted_uploads"), 0);
+    for id in [&first, &second] {
+        assert!(matches!(
+            s.abort_upload(&b, "k", id).await,
+            Err(StoreError::NoSuchUpload)
+        ));
+    }
+    assert_eq!(s.purge_aborted_uploads(later).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn upload_part_after_abort_leaves_no_blob() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path());
