@@ -1449,9 +1449,10 @@ verified = true
 ops = ["PutObject", "GetObject", "HeadObject", "PutBucketVersioning"]
 verified = true
 
-# unverified: the malformed version-id-marker's 404 code is NoSuchBucket; versionId=abc on DeleteObject, GetObject and HeadObject is 400 InvalidArgument before the bucket lookup
+# unverified: the malformed version-id-marker's 404 code is NoSuchBucket; the DeleteObject 404's code is NoSuchBucket; GetObject and HeadObject versionId=abc on a missing bucket are 404 too (the bucket is looked up before the versionId check)
 # source: observed on AWS 2026-11-30 run 2 (404: ListObjectVersions max-keys=-1 on a missing bucket)
 # source: observed on AWS 2026-11-30 run 3 (404: ListObjectVersions with a malformed version-id-marker on a missing bucket; the max-keys=-1 row's code was NoSuchBucket)
+# source: observed on AWS 2026-12-01 run 4 (404: DeleteObject versionId=abc on a missing bucket)
 [version_arguments_on_a_missing_bucket]
 ops = ["ListObjectVersions", "DeleteObject", "GetObject", "HeadObject"]
 verified = false

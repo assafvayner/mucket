@@ -209,12 +209,10 @@ impl Access {
         let query = Query::parse(uri);
         let extra = condition_extras(op, &query, headers, repeats)?;
         // Signed callers get query and expected-owner errors before authorization, as S3 orders
-        // them; anonymous callers get them only after, so no answer is an oracle on a bucket's
-        // owner or contents. CreateBucket and ListBuckets have no bucket owner to compare: theirs
-        // is checked once they are authorized and a mismatch answers NoSuchBucket.
-        if !anonymous {
-            self.validate_query(rule, &query)?;
-        }
+        // them, but after the bucket lookup (a versionId on a missing bucket is 404, observed);
+        // anonymous callers get them only after, so no answer is an oracle on a bucket's owner or
+        // contents. CreateBucket and ListBuckets have no bucket owner to compare: theirs is
+        // checked once they are authorized and a mismatch answers NoSuchBucket.
         let bucket = match (rule.needs_bucket, bucket_name) {
             (false, _) => None,
             (true, Some(name)) => Some(self.store.get_bucket(name).await.map_err(to_s3_error)?),
@@ -223,6 +221,9 @@ impl Access {
                 return Err(s3_error!(InternalError));
             }
         };
+        if !anonymous {
+            self.validate_query(rule, &query)?;
+        }
         if op == "ListObjectVersions" {
             check_versions_max_keys(&query, repeats)?;
             if !anonymous {
@@ -1053,6 +1054,18 @@ mod tests {
             code(
                 f.at("GetObject", &missing, Some(&r), "/nope/k?versionId=abc")
                     .await
+            ),
+            Some(S3ErrorCode::NoSuchBucket)
+        );
+        assert_eq!(
+            code(
+                f.at(
+                    "GetObject",
+                    &path("b", Some("k")),
+                    Some(&r),
+                    "/b/k?versionId=abc"
+                )
+                .await
             ),
             Some(S3ErrorCode::InvalidArgument)
         );
