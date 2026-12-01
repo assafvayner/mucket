@@ -1087,7 +1087,7 @@ fn sdk_denied(o: &Outcome) -> bool {
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html (the initiator may list the parts of its upload)
 // source: observed on AWS 2026-11-30 run 3 (200: ListParts by the upload's initiator without s3:ListMultipartUploadParts)
-// unverified: ListParts without the grant of another caller's upload, or of a missing one, is 403 AccessDenied; only an IAM user's long-term key is exempt as initiator (role sessions, GetSessionToken credentials and session-policy callers keep the 403)
+// unverified: ListParts without the grant of another caller's upload, or of a missing one, is 403 AccessDenied; only an IAM user's long-term key is exempt as initiator (role sessions, GetSessionToken credentials and session-policy callers keep the 403); a user deleted and recreated under the same name is the initiator of the old user's uploads
 #[tokio::test]
 async fn bucket_level_actions_for_user() {
     use aws_sdk_s3::Client;
@@ -1887,6 +1887,7 @@ async fn copy(
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+// source: observed on AWS 2026-11-30 run 3 (403 AccessDenied, "no identity-based policy allows the s3:GetObject action", after 60 s: CopyObject by a user whose s3:GetObject on the source comes only from a bucket policy naming its ARN)
 #[tokio::test]
 async fn copy_requires_read_on_source() {
     let t = case("copy_requires_read_on_source").await;

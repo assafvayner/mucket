@@ -426,7 +426,7 @@ async fn encoding_type_url_keeps_continuation_token_verbatim() {
     assert_eq!(xml_texts(&second, &["Contents", "Key"]), ["sp+ace/2"]);
 }
 
-// source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x")
+// source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x" while building the fixture)
 // Deviation dot-segment-keys-accepted: "../x" is listed on Mucket only; AWS answered its PutObject 400.
 #[tokio::test]
 async fn list_awkward_keys() {

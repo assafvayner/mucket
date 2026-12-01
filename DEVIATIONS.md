@@ -7,8 +7,8 @@
 - Conformance cases: 492
 - Verified against AWS S3: 382
 - Not yet verified: 110
-- Expectation from a cited source (`# source:`): 254
-- Not yet verified, expectation chosen while planning (`# unverified:`): 28
+- Expectation from a cited source (`# source:`): 259
+- Not yet verified, expectation chosen while planning (`# unverified:`): 23
 - No annotation: 121
 
 ## Behaviour that differs from AWS S3
@@ -43,7 +43,7 @@
 - `policy-canonical-form`: Mucket returns bucket, user, role and trust policies re-serialized in a canonical compact form with principals as ARNs, not the bytes that were put; AWS's exact normalization is unverified (1 case)
 - `policy-reduced-language`: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, NotPrincipal with Allow, or a trust policy statement that is not an Allow of exactly the action sts:AssumeRole (Deny, NotAction, sts:*, *, sts:AssumeRoleWithWebIdentity and the other STS actions); it matches principals by name, accepts only s3: actions on its built-in list of S3 actions (which can lag behind AWS), and treats a * principal in a trust policy like the account principal, so the caller also needs an identity policy allowing sts:AssumeRole on the role; AWS accepts and evaluates all of these (4 cases)
 - `post-unsupported-fields`: Mucket answers 501 NotImplemented for a POST form that carries an SSE-KMS or SSE-C field, an x-amz-server-side-encryption other than AES256, an x-amz-object-lock-* field, an x-amz-checksum-* field other than those of CRC32, CRC32C, CRC64NVME, SHA1 and SHA256 or an x-amz-checksum-algorithm naming another algorithm S3 supports, If-Match or If-None-Match, or the Signature Version 2 fields AWSAccessKeyId and signature; AWS applies them (1 case)
-- `post-without-policy`: Mucket answers a signed POST form that lacks its policy field with 400 InvalidArgument ("Bucket POST must contain a field named 'policy'."); AWS answers it, stably, with 500 InternalError ("We encountered an internal error. Please try again."), which Mucket does not emulate (1 case)
+- `post-without-policy`: Mucket answers a signed POST form that lacks its policy field with 400 InvalidArgument ("Bucket POST must contain a field named 'policy'."); AWS answers it, in runs 2 and 3, with 500 InternalError ("We encountered an internal error. Please try again."), which Mucket does not emulate (1 case)
 - `range-unparseable`: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object (2 cases)
 - `sse-s3-label`: SSE-S3 is reported but data is not encrypted at rest; S3 encrypts (1 case)
 - `storage-class-archive-readable`: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first (3 cases)

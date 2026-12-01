@@ -339,6 +339,7 @@ async fn bucket_encryption_needs_permission() {
 
 // unverified: a rule with only BucketKeyEnabled, and one with only BlockedEncryptionTypes SSE-C, are
 // accepted and read back as the SSE-S3 rule (plan Put table, last row)
+// source: observed on AWS 2026-11-30 run 3 (200, then BucketKeyEnabled false read back after 60 s: a rule with only BlockedEncryptionTypes SSE-C and BucketKeyEnabled true)
 #[tokio::test]
 async fn put_bucket_encryption_partial_rules() {
     let t = case("put_bucket_encryption_partial_rules").await;

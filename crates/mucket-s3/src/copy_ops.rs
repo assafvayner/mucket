@@ -560,6 +560,8 @@ pub(crate) async fn copy_object(
 
 #[cfg(test)]
 mod tests {
+    use std::fs::read_dir;
+    use std::net::Ipv4Addr;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
@@ -567,7 +569,10 @@ mod tests {
     use futures_util::TryStreamExt as _;
     use http::HeaderValue;
     use mucket_iam::{ACCOUNT_PLACEHOLDER, PeerInfo, Policy, PolicyKind};
-    use mucket_store::{Completion, Deletion, NewPart, StoreOptions};
+    use mucket_store::{Completion, Deletion, NewPart, PendingBlob, StoreOptions};
+    use s3s::S3ErrorCode;
+    use tempfile::tempdir;
+    use tokio::time::sleep;
 
     use super::*;
     use crate::S3Settings;
@@ -582,7 +587,7 @@ mod tests {
 
     #[test]
     fn copy_source_version_ids() {
-        let d = tempfile::tempdir().unwrap();
+        let d = tempdir().unwrap();
         let store = Store::open(d.path(), StoreOptions::default()).unwrap();
         let code = |id| {
             copy_source_selector(&store, Some(id))
@@ -621,7 +626,7 @@ mod tests {
         }
         for header in ["bkt/k?x=1&versionId=abc", "bkt/k?x=1&y=2&versionId=abc"] {
             let err = raw_source(header).map(|_| ()).unwrap_err();
-            assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidArgument, "{header}");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument, "{header}");
         }
         let source = CopySource::parse("bkt/a+b").unwrap();
         assert_eq!(
@@ -634,7 +639,7 @@ mod tests {
         ] {
             let source = CopySource::parse(header).unwrap();
             let err = check_copy_source(&source).unwrap_err();
-            assert_eq!(*err.code(), s3s::S3ErrorCode::NotImplemented, "{header}");
+            assert_eq!(*err.code(), S3ErrorCode::NotImplemented, "{header}");
         }
     }
 
@@ -642,7 +647,7 @@ mod tests {
     fn copy_source_size_limit() {
         check_copy_source_size(5_368_709_120).unwrap();
         let err = check_copy_source_size(5_368_709_121).unwrap_err();
-        assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidRequest);
+        assert_eq!(*err.code(), S3ErrorCode::InvalidRequest);
         assert_eq!(
             err.message(),
             Some(
@@ -665,14 +670,14 @@ mod tests {
             "",
         ] {
             let err = parse_copy_source_range(form, 11).unwrap_err();
-            assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidArgument, "{form}");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidArgument, "{form}");
             assert_eq!(err.message(), Some(RANGE_FORM), "{form}");
         }
         for (past, code) in [
-            ("bytes=0-11", s3s::S3ErrorCode::InvalidArgument),
-            ("bytes=11-12", s3s::S3ErrorCode::InvalidArgument),
-            ("bytes=12-12", s3s::S3ErrorCode::InvalidRequest),
-            ("bytes=16-20", s3s::S3ErrorCode::InvalidRequest),
+            ("bytes=0-11", S3ErrorCode::InvalidArgument),
+            ("bytes=11-12", S3ErrorCode::InvalidArgument),
+            ("bytes=12-12", S3ErrorCode::InvalidRequest),
+            ("bytes=16-20", S3ErrorCode::InvalidRequest),
         ] {
             let err = parse_copy_source_range(past, 11).unwrap_err();
             assert_eq!(*err.code(), code, "{past}");
@@ -697,12 +702,12 @@ mod tests {
         );
         for over in [Some("bytes=0-5368709120"), None] {
             let err = copy_part_range(over, size).unwrap_err();
-            assert_eq!(*err.code(), s3s::S3ErrorCode::InvalidRequest, "{over:?}");
+            assert_eq!(*err.code(), S3ErrorCode::InvalidRequest, "{over:?}");
         }
         assert_eq!(copy_part_range(None, 5 * GIB).unwrap(), 0..5 * GIB);
     }
 
-    async fn blob(store: &Store, bytes: &[u8]) -> mucket_store::PendingBlob {
+    async fn blob(store: &Store, bytes: &[u8]) -> PendingBlob {
         let mut writer = store.begin_blob().await.unwrap();
         writer.write(bytes).await.unwrap();
         writer.finish().await.unwrap()
@@ -765,7 +770,7 @@ mod tests {
     /// copied: the copy still gets the opened version's bytes, then the source's files go.
     #[tokio::test]
     async fn copy_survives_concurrent_source_delete() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
         let s3 = MucketS3::new(
             store.clone(),
@@ -847,7 +852,7 @@ mod tests {
             if left.is_empty() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(50)).await;
             left = walk(&src_dir);
         }
         assert!(left.is_empty(), "source blobs left behind: {left:?}");
@@ -857,7 +862,7 @@ mod tests {
     /// conditioned on it both apply.
     #[tokio::test]
     async fn copy_source_version_conditions_see_the_version_id() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
         let account = "123456789012";
         let s3 = MucketS3::new(
@@ -875,7 +880,7 @@ mod tests {
             .unwrap();
         let anonymous = Authz::anonymous(
             PeerInfo {
-                addr: std::net::Ipv4Addr::LOCALHOST.into(),
+                addr: Ipv4Addr::LOCALHOST.into(),
                 secure: false,
             },
             Arc::from(account),
@@ -923,7 +928,7 @@ mod tests {
                 Ok(_) => assert!(allowed, "{text}"),
                 Err(e) => {
                     assert!(!allowed, "{text}: {e:?}");
-                    assert_eq!(*e.code(), s3s::S3ErrorCode::AccessDenied, "{text}");
+                    assert_eq!(*e.code(), S3ErrorCode::AccessDenied, "{text}");
                 }
             }
         }
@@ -931,7 +936,7 @@ mod tests {
 
     fn walk(dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.is_dir() {
                 out.extend(walk(&path));

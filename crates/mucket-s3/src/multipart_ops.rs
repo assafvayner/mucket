@@ -287,6 +287,8 @@ pub(crate) async fn list_parts(
                 return Err(s3_error!(InternalError));
             }
         };
+        // The tag names a user, not a unique id Mucket lacks: a user recreated under the same
+        // name passes as the initiator of the old user's uploads (unverified).
         if initiator != Some(initiator_tag(authz.caller())) {
             return Err(denial);
         }

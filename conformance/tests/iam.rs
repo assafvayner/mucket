@@ -408,6 +408,7 @@ async fn iam_validation() {
     }
 }
 
+// source: observed on AWS 2026-11-30 run 3 (403 SignatureDoesNotMatch: raw ListUsers with the Marker of a truncated page)
 #[tokio::test]
 async fn list_users_pagination() {
     let t = case("list_users_pagination").await;

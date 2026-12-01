@@ -1301,6 +1301,7 @@ async fn post_content_type_from_field_only() {
     assert_eq!(with_head.header("content-type"), Some("text/plain"));
 }
 
+// source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
 #[tokio::test]
 async fn post_unrenderable_fields_are_refused() {
     let t = case("post_unrenderable_fields_are_refused").await;
@@ -1708,6 +1709,7 @@ fn header_padded_form(key: &str) -> String {
     body
 }
 
+// source: observed on AWS 2026-11-30 run 3 (400 MalformedPOSTRequest: a form with 30,000 bytes of part headers before the file)
 #[tokio::test]
 async fn post_pre_file_framing_is_capped() {
     let t = case("post_pre_file_framing_is_capped").await;

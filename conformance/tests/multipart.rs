@@ -1445,7 +1445,7 @@ async fn list_uploads_pagination() {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (200 with an empty NextKeyMarker on an empty max-uploads=0 page)
-// source: observed on AWS 2026-11-30 run 3 (200 with an empty NextUploadIdMarker on that page)
+// source: observed on AWS 2026-11-30 run 3 (200 with an empty NextUploadIdMarker on an empty max-uploads=0 page)
 #[tokio::test]
 async fn list_uploads_max_uploads_zero() {
     let t = case("list_uploads_max_uploads_zero").await;

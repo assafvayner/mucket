@@ -804,6 +804,8 @@ pub(crate) async fn delete_object_tagging(
         .store
         .set_object_tags(&bucket, &req.input.key, &sel, BTreeMap::new())
         .await
+        // A delete-marker latest stays 404 NoSuchKey here, unlike the 405 of
+        // `tagging_read_error`: AWS has not shown DeleteObjectTagging's answer (unverified).
         .map_err(|e| authz.hide_missing_key(&bucket, to_s3_error(e)))?;
     Ok(S3Response::new(DeleteObjectTaggingOutput {
         // ?versionId=null of an unversioned bucket sends null, unlike PUT and GET (unverified).

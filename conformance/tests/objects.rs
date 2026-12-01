@@ -227,7 +227,7 @@ async fn content_md5_is_checked() {
     assert_eq!(malformed_head.status, StatusCode::NOT_FOUND);
 }
 
-// source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x")
+// source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x"; third observation)
 // Deviation dot-segment-keys-accepted: Mucket stores "../x"; AWS answered 400 with an empty body.
 #[tokio::test]
 async fn awkward_keys_round_trip() {

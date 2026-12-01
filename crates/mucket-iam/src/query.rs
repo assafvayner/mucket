@@ -5,7 +5,7 @@ use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, Method, StatusCode};
 use mucket_store::StoreError;
 use quick_xml::Reader;
-use quick_xml::escape::{escape, unescape};
+use quick_xml::escape::unescape;
 use quick_xml::events::Event;
 
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
@@ -293,27 +293,40 @@ impl Params {
     }
 }
 
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
 /// `<name>text</name>`, with `&`, `<`, `>` and `"` escaped and `'` left as is, as AWS writes text.
 /// Text that echoes a caller's input stays well-formed XML 1.0: tab, LF and CR become character
 /// references, and the characters XML cannot hold (other C0 controls, U+FFFE, U+FFFF) are
 /// percent-encoded as UTF-8 bytes, as `mucket_s3::http_error` does for S3 errors.
 pub fn elem(name: &str, text: &str) -> String {
-    let mut out = format!("<{name}>");
-    for c in escape(text).replace("&apos;", "'").chars() {
+    let mut out = String::with_capacity(2 * name.len() + text.len() + 5);
+    out.push('<');
+    out.push_str(name);
+    out.push('>');
+    for c in text.chars() {
         match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
             '\t' => out.push_str("&#x9;"),
             '\n' => out.push_str("&#xA;"),
             '\r' => out.push_str("&#xD;"),
             c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
                 let mut buf = [0u8; 4];
                 for b in c.encode_utf8(&mut buf).bytes() {
-                    out.push_str(&format!("%{b:02X}"));
+                    out.push('%');
+                    out.push(char::from(HEX[usize::from(b >> 4)]));
+                    out.push(char::from(HEX[usize::from(b & 0xf)]));
                 }
             }
             c => out.push(c),
         }
     }
-    out.push_str(&format!("</{name}>"));
+    out.push_str("</");
+    out.push_str(name);
+    out.push('>');
     out
 }
 

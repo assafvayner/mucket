@@ -330,6 +330,7 @@ fn padded_policy(t: &Target, bucket: &str, len: usize) -> String {
 }
 
 // unverified: MaxMessageLengthExceeded above 20,480 bytes
+// source: observed on AWS 2026-11-30 run 3 (204: PutBucketPolicy of 20,481 bytes)
 #[tokio::test]
 async fn bucket_policy_size_limit() {
     let t = case("bucket_policy_size_limit").await;
@@ -364,8 +365,7 @@ async fn bucket_policy_size_limit() {
 }
 
 // unverified: validation order on PutBucketPolicy: Content-MD5 (BadDigest) before the document (MalformedPolicy, unknown principals included) before the size of a parsed policy (MaxMessageLengthExceeded) before BlockPublicPolicy (403 AccessDenied)
-// source: observed on AWS 2026-11-30 run 2 (400 MalformedPolicy: 20,481 bytes that do not parse)
-// source: observed on AWS 2026-11-30 run 3 (400 MalformedPolicy: 20,481 bytes that do not parse)
+// source: observed on AWS 2026-11-30 runs 2 and 3 (400 MalformedPolicy: 20,481 bytes that do not parse)
 #[tokio::test]
 async fn put_bucket_policy_validation_order() {
     let t = case("put_bucket_policy_validation_order").await;

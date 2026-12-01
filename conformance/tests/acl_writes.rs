@@ -744,7 +744,7 @@ async fn put_object_acl_refuses_every_acl() {
 }
 
 // source: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html
-// unverified: an authorized PutBucketAcl or PutObjectAcl of x-amz-acl private reaches the 400 AccessControlListNotSupported every ACL write gets; s3:PutObjectVersionAcl alone does not authorize a PutObjectAcl with a versionId
+// unverified: an authorized PutBucketAcl or PutObjectAcl of x-amz-acl private reaches the 400 AccessControlListNotSupported every ACL write gets; s3:PutObjectVersionAcl alone does not authorize a PutObjectAcl with a versionId; an explicit Deny on s3:PutObjectVersionAcl does not refuse a PutObjectAcl with a versionId that s3:PutObjectAcl allows
 // source: observed on AWS 2026-11-30 run 3 (400 AccessControlListNotSupported: PutObjectAcl with a versionId and s3:PutObjectAcl only)
 #[tokio::test]
 async fn acl_writes_need_permission() {

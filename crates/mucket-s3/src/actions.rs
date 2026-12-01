@@ -224,6 +224,7 @@ pub(crate) const ACTIONS: &[ActionRule] = &[
     ),
     row("PutBucketWebsite", Scope::Bucket, &["s3:PutBucketWebsite"]),
     tagged("PutObject"),
+    // AWS run 3 authorized a versionId by s3:PutObjectAcl alone; the op then always fails 400.
     versioned("PutObjectAcl", &["s3:PutObjectAcl"], &["s3:PutObjectAcl"]),
     versioned(
         "PutObjectTagging",
@@ -291,14 +292,32 @@ pub(crate) fn object_arn(bucket: &str, key: &str) -> String {
     format!("arn:aws:s3:::{bucket}/{key}")
 }
 
-fn query_pairs(uri: &Uri) -> Vec<(String, String)> {
-    uri.query()
-        .and_then(|q| serde_urlencoded::from_str(q).ok())
-        .unwrap_or_default()
+/// A request's query pairs, decoded once per request.
+pub(crate) struct Query(Vec<(String, String)>);
+
+impl Query {
+    pub(crate) fn parse(uri: &Uri) -> Self {
+        Self(
+            uri.query()
+                .and_then(|q| serde_urlencoded::from_str(q).ok())
+                .unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn first(&self, name: &str) -> Option<&str> {
+        self.values(name).next()
+    }
+
+    fn values<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+        self.0
+            .iter()
+            .filter(move |(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
-pub(crate) fn has_version_id(uri: &Uri) -> bool {
-    query_pairs(uri).iter().any(|(name, _)| name == "versionId")
+pub(crate) fn has_version_id(query: &Query) -> bool {
+    query.first("versionId").is_some()
 }
 
 pub(crate) fn has_tagging(headers: &HeaderMap) -> bool {
@@ -318,15 +337,8 @@ pub(crate) enum Repeats {
     First,
 }
 
-fn single_query<'a>(
-    pairs: &'a [(String, String)],
-    name: &str,
-    repeats: Repeats,
-) -> S3Result<Option<&'a str>> {
-    let mut values = pairs
-        .iter()
-        .filter(|(n, _)| n == name)
-        .map(|(_, v)| v.as_str());
+fn single_query<'a>(query: &'a Query, name: &str, repeats: Repeats) -> S3Result<Option<&'a str>> {
+    let mut values = query.values(name);
     let first = values.next();
     if repeats == Repeats::Refuse && values.next().is_some() {
         return Err(s3_error!(InvalidRequest, "duplicate query: {name}"));
@@ -358,9 +370,8 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> S3Result<Option<&'a 
 }
 
 /// S3 refuses a negative `max-keys` on ListObjectVersions only after finding the bucket.
-pub(crate) fn check_versions_max_keys(uri: &Uri) -> S3Result<()> {
-    let pairs = query_pairs(uri);
-    if let Some(value) = single_query(&pairs, "max-keys", Repeats::Refuse)? {
+pub(crate) fn check_versions_max_keys(query: &Query, repeats: Repeats) -> S3Result<()> {
+    if let Some(value) = single_query(query, "max-keys", repeats)? {
         parse_max_keys(Some(max_keys(value)?))?;
     }
     Ok(())
@@ -374,18 +385,17 @@ pub(crate) fn check_versions_max_keys(uri: &Uri) -> S3Result<()> {
 /// not the page size the handler clamps it to.
 pub(crate) fn condition_extras(
     op: &str,
-    uri: &Uri,
+    query: &Query,
     headers: &HeaderMap,
     repeats: Repeats,
 ) -> S3Result<Vec<(ConditionKey, String)>> {
-    let pairs = query_pairs(uri);
     let mut extras = Vec::new();
     if LIST_OPS.contains(&op) {
-        let delimiter = single_query(&pairs, "delimiter", repeats)?;
-        let max_keys = single_query(&pairs, "max-keys", repeats)?
+        let delimiter = single_query(query, "delimiter", repeats)?;
+        let max_keys = single_query(query, "max-keys", repeats)?
             .map(max_keys)
             .transpose()?;
-        let prefix = single_query(&pairs, "prefix", repeats)?;
+        let prefix = single_query(query, "prefix", repeats)?;
         if let Some(n) = max_keys
             && op != "ListObjectVersions"
         {
@@ -407,11 +417,25 @@ pub(crate) fn condition_extras(
         extras.push((ConditionKey::S3StorageClass, class.to_owned()));
     }
     if rule(op).is_some_and(|r| !r.versioned.is_empty())
-        && let Some(version_id) = single_query(&pairs, "versionId", repeats)?
+        && let Some(version_id) = single_query(query, "versionId", repeats)?
     {
         extras.push((ConditionKey::S3VersionId, version_id.to_owned()));
     }
     Ok(extras)
+}
+
+/// The repeated query parameters [`condition_extras`] lets through under [`Repeats::First`],
+/// refused in its order once an anonymous request is authorized.
+pub(crate) fn refuse_repeats(op: &str, query: &Query) -> S3Result<()> {
+    if LIST_OPS.contains(&op) {
+        for name in ["delimiter", "max-keys", "prefix"] {
+            single_query(query, name, Repeats::Refuse)?;
+        }
+    }
+    if rule(op).is_some_and(|r| !r.versioned.is_empty()) {
+        single_query(query, "versionId", Repeats::Refuse)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -422,16 +446,16 @@ mod tests {
     use super::*;
     use crate::op_table::{OP_TABLE, Support};
 
-    fn uri(s: &str) -> Uri {
-        s.parse().unwrap()
+    fn query(s: &str) -> Query {
+        Query::parse(&s.parse().unwrap())
     }
 
     fn extras(op: &str, u: &str) -> Vec<(ConditionKey, String)> {
-        condition_extras(op, &uri(u), &HeaderMap::new(), Repeats::Refuse).unwrap()
+        condition_extras(op, &query(u), &HeaderMap::new(), Repeats::Refuse).unwrap()
     }
 
     fn extras_err(op: &str, u: &str, headers: &HeaderMap) -> S3ErrorCode {
-        condition_extras(op, &uri(u), headers, Repeats::Refuse)
+        condition_extras(op, &query(u), headers, Repeats::Refuse)
             .unwrap_err()
             .code()
             .clone()
@@ -769,10 +793,10 @@ mod tests {
             "/b/k?versionId=",
             "/b/k?%76ersionId=x",
         ] {
-            assert!(has_version_id(&uri(yes)), "{yes}");
+            assert!(has_version_id(&query(yes)), "{yes}");
         }
         for no in ["/b/k", "/b/k?versionid=x", "/b?versions"] {
-            assert!(!has_version_id(&uri(no)), "{no}");
+            assert!(!has_version_id(&query(no)), "{no}");
         }
 
         assert_eq!(
@@ -809,20 +833,20 @@ mod tests {
             "PostObject",
         ] {
             assert_eq!(
-                condition_extras(op, &uri("/b/k"), &glacier, Repeats::Refuse).unwrap(),
+                condition_extras(op, &query("/b/k"), &glacier, Repeats::Refuse).unwrap(),
                 owned(&[(ConditionKey::S3StorageClass, "GLACIER")]),
                 "{op}"
             );
         }
         assert!(
-            condition_extras("UploadPart", &uri("/b/k"), &glacier, Repeats::Refuse)
+            condition_extras("UploadPart", &query("/b/k"), &glacier, Repeats::Refuse)
                 .unwrap()
                 .is_empty()
         );
         assert!(
             condition_extras(
                 "PutObject",
-                &uri("/b/k"),
+                &query("/b/k"),
                 &storage_class(&[b""]),
                 Repeats::Refuse
             )
@@ -867,7 +891,7 @@ mod tests {
     #[test]
     fn repeated_query_parameters_may_take_their_first_value() {
         let none = HeaderMap::new();
-        let first = |op: &str, u: &str| condition_extras(op, &uri(u), &none, Repeats::First);
+        let first = |op: &str, u: &str| condition_extras(op, &query(u), &none, Repeats::First);
         assert_eq!(
             first("ListObjectsV2", "/b?list-type=2&prefix=a&prefix=b").unwrap(),
             owned(&[(ConditionKey::S3Prefix, "a")])
@@ -885,7 +909,7 @@ mod tests {
         assert_eq!(
             condition_extras(
                 "PutObject",
-                &uri("/b/k"),
+                &query("/b/k"),
                 &storage_class(&[b"A", b"B"]),
                 Repeats::First
             )
@@ -899,7 +923,7 @@ mod tests {
     fn faults_are_reported_in_s3s_order() {
         let none = HeaderMap::new();
         let first = |u: &str| {
-            condition_extras("ListObjectsV2", &uri(u), &none, Repeats::Refuse)
+            condition_extras("ListObjectsV2", &query(u), &none, Repeats::Refuse)
                 .unwrap_err()
                 .message()
                 .unwrap_or_default()
@@ -935,7 +959,9 @@ mod tests {
             owned(&[(ConditionKey::S3MaxKeys, "-1")])
         );
         assert_eq!(
-            *check_versions_max_keys(&uri(u)).unwrap_err().code(),
+            *check_versions_max_keys(&query(u), Repeats::Refuse)
+                .unwrap_err()
+                .code(),
             S3ErrorCode::InvalidArgument
         );
         assert_eq!(
@@ -946,8 +972,23 @@ mod tests {
             ),
             S3ErrorCode::InvalidArgument
         );
-        check_versions_max_keys(&uri("/b?versions&max-keys=5000")).unwrap();
-        check_versions_max_keys(&uri("/b?versions")).unwrap();
+        check_versions_max_keys(&query("/b?versions&max-keys=5000"), Repeats::Refuse).unwrap();
+        check_versions_max_keys(&query("/b?versions"), Repeats::Refuse).unwrap();
+        let repeated = query("/b?versions&max-keys=1&max-keys=2");
+        check_versions_max_keys(&repeated, Repeats::First).unwrap();
+        assert_eq!(
+            *check_versions_max_keys(&repeated, Repeats::Refuse)
+                .unwrap_err()
+                .code(),
+            S3ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            *refuse_repeats("ListObjectVersions", &repeated)
+                .unwrap_err()
+                .code(),
+            S3ErrorCode::InvalidRequest
+        );
+        refuse_repeats("ListObjectVersions", &query("/b?versions&max-keys=1")).unwrap();
     }
 
     #[test]

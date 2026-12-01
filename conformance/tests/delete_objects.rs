@@ -138,10 +138,11 @@ async fn sdk_delete_entries(
 /// `(Key, VersionId, DeleteMarker, DeleteMarkerVersionId)` of a `Deleted` entry.
 type DeletedEntry = (String, Option<String>, Option<bool>, Option<String>);
 
-/// The `Deleted` entries sorted: AWS's result order differs between runs (request order in run 2,
-/// reversed in run 3).
-fn deleted_entries(out: &DeleteObjectsOutput) -> Vec<DeletedEntry> {
-    sorted(
+/// The `Deleted` entries, sorted on AWS only: its result order differs between runs (request order
+/// in run 2, reversed in run 3), while Mucket answers in request order.
+fn deleted_entries(t: &Target, out: &DeleteObjectsOutput) -> Vec<DeletedEntry> {
+    aws_sorted(
+        t,
         out.deleted()
             .iter()
             .map(|d| {
@@ -159,6 +160,10 @@ fn deleted_entries(out: &DeleteObjectsOutput) -> Vec<DeletedEntry> {
 fn sorted<T: Ord>(mut entries: Vec<T>) -> Vec<T> {
     entries.sort();
     entries
+}
+
+fn aws_sorted<T: Ord>(t: &Target, entries: Vec<T>) -> Vec<T> {
+    if t.is_aws { sorted(entries) } else { entries }
 }
 
 fn entry(
@@ -435,7 +440,7 @@ async fn delete_objects_creates_markers_in_versioned_bucket() {
         .zip(&markers)
         .map(|(key, marker)| entry(key, None, Some(true), marker.as_deref()))
         .collect();
-    assert_eq!(deleted_entries(&out), sorted(want));
+    assert_eq!(deleted_entries(&t, &out), aws_sorted(&t, want));
     assert!(out.errors().is_empty());
     for (key, id) in [("a", &a), ("b", &b)] {
         assert!(
@@ -459,7 +464,10 @@ async fn delete_objects_by_version_id() {
     let listed = all_versions(&t, &bucket).await;
     t.destroy_bucket(&bucket).await;
 
-    assert_eq!(deleted_entries(&out), [entry("k", Some(&v1), None, None)]);
+    assert_eq!(
+        deleted_entries(&t, &out),
+        [entry("k", Some(&v1), None, None)]
+    );
     assert!(out.errors().is_empty());
     assert_eq!(shape(&listed), [("k".to_owned(), v2, true, false)]);
 }
@@ -486,7 +494,7 @@ async fn delete_objects_removing_a_marker() {
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(
-        deleted_entries(&out),
+        deleted_entries(&t, &out),
         [entry("k", Some(&marker), Some(true), Some(&marker))]
     );
     assert!(out.errors().is_empty());
@@ -519,12 +527,15 @@ async fn delete_objects_mixed_entries() {
 
     let marker = latest_marker(&listed, "a").expect("a's delete marker is listed");
     assert_eq!(
-        deleted_entries(&out),
-        sorted(vec![
-            entry("b", Some(&b1), None, None),
-            entry("a", None, Some(true), Some(&marker)),
-            entry("a", Some(&b2), None, None),
-        ])
+        deleted_entries(&t, &out),
+        aws_sorted(
+            &t,
+            vec![
+                entry("b", Some(&b1), None, None),
+                entry("a", None, Some(true), Some(&marker)),
+                entry("a", Some(&b2), None, None),
+            ]
+        ),
     );
     assert!(out.errors().is_empty());
     let mut want = vec![
@@ -551,12 +562,12 @@ async fn delete_objects_suspended_and_unversioned() {
     t.destroy_bucket(&suspended_bucket).await;
 
     assert_eq!(
-        deleted_entries(&unversioned),
+        deleted_entries(&t, &unversioned),
         [entry("k", None, None, None)]
     );
     assert!(unversioned.errors().is_empty());
     assert_eq!(
-        deleted_entries(&suspended),
+        deleted_entries(&t, &suspended),
         [entry("k", None, Some(true), Some("null"))]
     );
     assert!(suspended.errors().is_empty());
@@ -596,7 +607,7 @@ async fn delete_objects_bad_version_id() {
     let marker = latest_marker(&after, "b");
     assert!(marker.is_some(), "{after:?}");
     assert_eq!(
-        deleted_entries(&out),
+        deleted_entries(&t, &out),
         [entry("b", None, Some(true), marker.as_deref())]
     );
     let of_a = |listed: &[Listed]| -> Vec<Listed> {
@@ -618,7 +629,7 @@ async fn delete_objects_nonexistent_version_id() {
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(
-        deleted_entries(&out),
+        deleted_entries(&t, &out),
         [entry("a", Some(&other_id), None, None)]
     );
     assert!(out.errors().is_empty());
@@ -657,7 +668,7 @@ async fn delete_objects_null_version_in_unversioned_bucket() {
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(
-        deleted_entries(&out),
+        deleted_entries(&t, &out),
         [entry("k", Some("null"), None, None)]
     );
     assert!(out.errors().is_empty());
@@ -675,7 +686,7 @@ async fn delete_objects_same_key_twice_creates_one_marker() {
     let listed = all_versions(&t, &bucket).await;
     t.destroy_bucket(&bucket).await;
 
-    let entries = deleted_entries(&out);
+    let entries = deleted_entries(&t, &out);
     assert!(out.errors().is_empty());
     assert_eq!(entries.len(), 1, "{entries:?}");
     let (key, version_id, delete_marker, marker_id) = &entries[0];

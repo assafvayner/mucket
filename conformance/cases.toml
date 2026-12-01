@@ -582,7 +582,7 @@ deviation = "tagging-unsupported-inputs: Mucket answers 501 NotImplemented for x
 ops = ["GetObjectTagging", "PutObjectTagging", "DeleteObjectTagging", "PutObject", "PutBucketVersioning", "GetObject", "ListObjectVersions"]
 verified = true
 
-# unverified: the PutObjectTagging 405's code and headers; 404 NoSuchKey for DeleteObjectTagging without versionId; 405 MethodNotAllowed for PutObjectTagging and DeleteObjectTagging with a marker's versionId
+# unverified: the PutObjectTagging 405's code and headers; 404 NoSuchKey for DeleteObjectTagging without versionId, where Get and PutObjectTagging answer 405 (AWS has not shown it); 405 MethodNotAllowed for PutObjectTagging and DeleteObjectTagging with a marker's versionId
 # source: observed on AWS 2026-11-30 run 2 (405: GetObjectTagging without versionId when the latest is a delete marker)
 # source: observed on AWS 2026-11-30 run 3 (405: PutObjectTagging without versionId when the latest is a delete marker; GET's rows passed)
 [tagging_on_delete_marker]
@@ -1567,13 +1567,13 @@ verified = false
 deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, NotPrincipal with Allow, or a trust policy statement that is not an Allow of exactly the action sts:AssumeRole (Deny, NotAction, sts:*, *, sts:AssumeRoleWithWebIdentity and the other STS actions); it matches principals by name, accepts only s3: actions on its built-in list of S3 actions (which can lag behind AWS), and treats a * principal in a trust policy like the account principal, so the caller also needs an identity policy allowing sts:AssumeRole on the role; AWS accepts and evaluates all of these"
 
 # unverified: MaxMessageLengthExceeded above 20,480 bytes
+# source: observed on AWS 2026-11-30 run 3 (204: PutBucketPolicy of 20,481 bytes)
 [bucket_policy_size_limit]
 ops = ["PutBucketPolicy", "GetBucketPolicy"]
 verified = false
 
 # unverified: validation order on PutBucketPolicy: Content-MD5 (BadDigest) before the document (MalformedPolicy, unknown principals included) before the size of a parsed policy (MaxMessageLengthExceeded) before BlockPublicPolicy (403 AccessDenied)
-# source: observed on AWS 2026-11-30 run 2 (400 MalformedPolicy: 20,481 bytes that do not parse)
-# source: observed on AWS 2026-11-30 run 3 (400 MalformedPolicy: 20,481 bytes that do not parse)
+# source: observed on AWS 2026-11-30 runs 2 and 3 (400 MalformedPolicy: 20,481 bytes that do not parse)
 [put_bucket_policy_validation_order]
 ops = ["PutBucketPolicy", "GetBucketPolicy"]
 verified = false
@@ -1777,6 +1777,7 @@ ops = []
 verified = true
 
 # unverified: Marker protocol (Marker of a truncated page passed back as Marker)
+# source: observed on AWS 2026-11-30 run 3 (403 SignatureDoesNotMatch: raw ListUsers with the Marker of a truncated page)
 [list_users_pagination]
 ops = []
 verified = false
@@ -1794,6 +1795,7 @@ ops = []
 verified = true
 
 # source: https://docs.aws.amazon.com/IAM/latest/APIReference/API_GetUserPolicy.html
+# The unknown-user PutUserPolicy row is skipped under CONFORMANCE_IAM_BOUNDARY; its AWS evidence is run 2.
 # verified: aws 2026-11-30 run2
 [user_policy_lifecycle]
 ops = []
@@ -2005,7 +2007,7 @@ verified = true
 ops = ["PutObject", "CreateMultipartUpload", "GetObject"]
 verified = true
 
-# unverified: ListParts without the grant of another caller's upload, or of a missing one, is 403 AccessDenied; only an IAM user's long-term key is exempt as initiator (role sessions, GetSessionToken credentials and session-policy callers keep the 403)
+# unverified: ListParts without the grant of another caller's upload, or of a missing one, is 403 AccessDenied; only an IAM user's long-term key is exempt as initiator (role sessions, GetSessionToken credentials and session-policy callers keep the 403); a user deleted and recreated under the same name is the initiator of the old user's uploads
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 # source: observed on AWS 2026-11-30 run 3 (200: ListParts by the upload's initiator without s3:ListMultipartUploadParts)
 [bucket_level_actions_for_user]
@@ -2043,6 +2045,7 @@ ops = ["DeleteObjects", "PutBucketPolicy", "DeletePublicAccessBlock", "PutObject
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
+# source: observed on AWS 2026-11-30 run 3 (403 AccessDenied, "no identity-based policy allows the s3:GetObject action", after 60 s: CopyObject by a user whose s3:GetObject on the source comes only from a bucket policy naming its ARN)
 [copy_requires_read_on_source]
 ops = ["CopyObject", "PutBucketPolicy", "DeleteBucketPolicy", "GetObject", "HeadObject"]
 verified = false
@@ -2418,7 +2421,7 @@ verified = true
 [post_tampered_policy_is_rejected]
 ops = ["PostObject", "HeadObject"]
 verified = false
-deviation = "post-without-policy: Mucket answers a signed POST form that lacks its policy field with 400 InvalidArgument (\"Bucket POST must contain a field named 'policy'.\"); AWS answers it, stably, with 500 InternalError (\"We encountered an internal error. Please try again.\"), which Mucket does not emulate"
+deviation = "post-without-policy: Mucket answers a signed POST form that lacks its policy field with 400 InvalidArgument (\"Bucket POST must contain a field named 'policy'.\"); AWS answers it, in runs 2 and 3, with 500 InternalError (\"We encountered an internal error. Please try again.\"), which Mucket does not emulate"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
 # verified: aws 2026-11-30 run2
@@ -2550,6 +2553,7 @@ ops = ["PostObject", "HeadObject"]
 verified = true
 
 # unverified: a field that would be stored as a header S3 could not return is refused with 400 InvalidArgument
+# source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
 [post_unrenderable_fields_are_refused]
 ops = ["PostObject", "GetObject"]
 verified = false
@@ -2581,6 +2585,7 @@ ops = ["PostObject", "HeadObject"]
 verified = true
 
 # unverified: a form whose part headers and framing before the file exceed 28,672 bytes is refused like one whose fields exceed 20,480 bytes (MaxPostPreDataLengthExceeded…), although its field bytes are within the limit
+# source: observed on AWS 2026-11-30 run 3 (400 MalformedPOSTRequest: a form with 30,000 bytes of part headers before the file)
 [post_pre_file_framing_is_capped]
 ops = ["PostObject", "HeadObject"]
 verified = false
@@ -2771,6 +2776,7 @@ ops = ["GetBucketEncryption", "PutBucketEncryption", "DeleteBucketEncryption"]
 verified = true
 
 # unverified: a rule with only BucketKeyEnabled, and one with only BlockedEncryptionTypes SSE-C, are accepted and read back as the SSE-S3 rule (plan Put table, last row)
+# source: observed on AWS 2026-11-30 run 3 (200, then BucketKeyEnabled false read back after 60 s: a rule with only BlockedEncryptionTypes SSE-C and BucketKeyEnabled true)
 [put_bucket_encryption_partial_rules]
 ops = ["PutBucketEncryption", "GetBucketEncryption"]
 verified = false
@@ -2923,7 +2929,7 @@ ops = ["PutBucketAcl", "PutObjectAcl"]
 verified = true
 
 # source: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html
-# unverified: an authorized PutBucketAcl or PutObjectAcl of x-amz-acl private reaches the 400 AccessControlListNotSupported every ACL write gets; s3:PutObjectVersionAcl alone does not authorize a PutObjectAcl with a versionId
+# unverified: an authorized PutBucketAcl or PutObjectAcl of x-amz-acl private reaches the 400 AccessControlListNotSupported every ACL write gets; s3:PutObjectVersionAcl alone does not authorize a PutObjectAcl with a versionId; an explicit Deny on s3:PutObjectVersionAcl does not refuse a PutObjectAcl with a versionId that s3:PutObjectAcl allows
 # source: observed on AWS 2026-11-30 run 3 (400 AccessControlListNotSupported: PutObjectAcl with a versionId and s3:PutObjectAcl only)
 [acl_writes_need_permission]
 ops = ["PutBucketAcl", "PutObjectAcl"]

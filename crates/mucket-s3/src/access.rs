@@ -19,8 +19,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::acl::acl_not_supported;
 use crate::actions::{
-    ActionRule, Repeats, Scope, bucket_arn, check_versions_max_keys, condition_extras, has_tagging,
-    has_version_id, object_arn, request_actions, rule,
+    ActionRule, Query, Repeats, Scope, bucket_arn, check_versions_max_keys, condition_extras,
+    has_tagging, has_version_id, object_arn, refuse_repeats, request_actions, rule,
 };
 use crate::error::to_s3_error;
 use crate::http_error::with_elements;
@@ -206,13 +206,14 @@ impl Access {
         } else {
             Repeats::Refuse
         };
-        let extra = condition_extras(op, uri, headers, repeats)?;
+        let query = Query::parse(uri);
+        let extra = condition_extras(op, &query, headers, repeats)?;
         // Signed callers get query and expected-owner errors before authorization, as S3 orders
         // them; anonymous callers get them only after, so no answer is an oracle on a bucket's
         // owner or contents. CreateBucket and ListBuckets have no bucket owner to compare: theirs
         // is checked once they are authorized and a mismatch answers NoSuchBucket.
         if !anonymous {
-            self.validate_query(rule, uri)?;
+            self.validate_query(rule, &query)?;
         }
         let bucket = match (rule.needs_bucket, bucket_name) {
             (false, _) => None,
@@ -223,9 +224,9 @@ impl Access {
             }
         };
         if op == "ListObjectVersions" {
-            check_versions_max_keys(uri)?;
+            check_versions_max_keys(&query, repeats)?;
             if !anonymous {
-                self.check_versions_marker(uri)?;
+                self.check_versions_marker(&query)?;
             }
         }
         let owners = ExpectedOwners {
@@ -250,7 +251,7 @@ impl Access {
             unless_initiator: None,
         };
         let tagging = has_tagging(headers) && (rule.op != "CopyObject" || replaces_tags(headers));
-        let actions = request_actions(rule, has_version_id(uri), tagging);
+        let actions = request_actions(rule, has_version_id(&query), tagging);
         let (policy, restrict_public) = match &bucket {
             None => (None, false),
             Some(bucket) => match stored_bucket_policy(bucket) {
@@ -309,10 +310,10 @@ impl Access {
             return Err(acl_not_supported());
         }
         if anonymous {
-            condition_extras(op, uri, headers, Repeats::Refuse)?;
-            self.validate_query(rule, uri)?;
+            refuse_repeats(op, &query)?;
+            self.validate_query(rule, &query)?;
             if op == "ListObjectVersions" {
-                self.check_versions_marker(uri)?;
+                self.check_versions_marker(&query)?;
             }
             refuse_anonymous(op)?;
         }
@@ -363,31 +364,23 @@ impl Access {
 
     /// The query checks the operation makes before it looks up the bucket, made here because the
     /// bucket lookup has moved ahead of the handler.
-    fn validate_query(&self, rule: &ActionRule, uri: &Uri) -> S3Result<()> {
+    fn validate_query(&self, rule: &ActionRule, query: &Query) -> S3Result<()> {
         if !rule.versioned.is_empty()
-            && let Some(version_id) = first_query(uri, "versionId")
+            && let Some(version_id) = query.first("versionId")
         {
-            selector(&self.store, Some(version_id.as_str()))?;
+            selector(&self.store, Some(version_id))?;
         }
         Ok(())
     }
 
     /// ListObjectVersions' `version-id-marker` check, which S3 makes once the bucket is found.
-    fn check_versions_marker(&self, uri: &Uri) -> S3Result<()> {
+    fn check_versions_marker(&self, query: &Query) -> S3Result<()> {
         check_version_id_marker(
             &self.store,
-            first_query(uri, "key-marker").as_deref(),
-            first_query(uri, "version-id-marker").as_deref(),
+            query.first("key-marker"),
+            query.first("version-id-marker"),
         )
     }
-}
-
-fn first_query(uri: &Uri, name: &str) -> Option<String> {
-    let pairs: Vec<(String, String)> = uri
-        .query()
-        .and_then(|q| serde_urlencoded::from_str(q).ok())
-        .unwrap_or_default();
-    pairs.into_iter().find(|(n, _)| n == name).map(|(_, v)| v)
 }
 
 #[async_trait::async_trait]
@@ -823,7 +816,8 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
-    use http::Method;
+    use http::header::{AUTHORIZATION, CONTENT_LENGTH, TRANSFER_ENCODING};
+    use http::{Method, StatusCode};
     use mucket_iam::credentials::{
         access_key_id, role_id, secret_key, session_token, temp_access_key_id, user_id,
     };
@@ -832,9 +826,10 @@ mod tests {
         Entity, NewRole, NewSession, PublicAccessBlock, SessionOwner, StoreOptions,
     };
     use s3s::auth::SecretKey;
-    use tempfile::TempDir;
+    use tempfile::{TempDir, tempdir};
 
     use super::*;
+    use crate::http_error::ERROR_ELEMENT;
 
     const ACCOUNT: &str = "123456789012";
 
@@ -857,7 +852,7 @@ mod tests {
     }
 
     async fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
         store.create_bucket("b").await.unwrap();
         store
@@ -966,7 +961,7 @@ mod tests {
 
     fn empty_body() -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
         headers
     }
 
@@ -1212,7 +1207,7 @@ mod tests {
             let result = f.at(op, &path("b", None), None, uri).await;
             let err = result.unwrap_err();
             assert_eq!(*err.code(), S3ErrorCode::AccessDenied, "{op}");
-            assert_eq!(err.status_code(), Some(http::StatusCode::FORBIDDEN), "{op}");
+            assert_eq!(err.status_code(), Some(StatusCode::FORBIDDEN), "{op}");
         }
     }
 
@@ -1255,7 +1250,7 @@ mod tests {
         let mut headers = empty_body();
         for _ in 0..2 {
             headers.append(
-                http::header::AUTHORIZATION,
+                AUTHORIZATION,
                 HeaderValue::from_static("AWS4-HMAC-SHA256 Credential=x"),
             );
         }
@@ -1271,7 +1266,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
-        assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
+        assert_eq!(err.status_code(), Some(StatusCode::BAD_REQUEST));
         f.object("GetObject", "k", None).await.unwrap();
     }
 
@@ -1299,7 +1294,7 @@ mod tests {
             assert_eq!(*err.code(), S3ErrorCode::MethodNotAllowed, "{op} {method}");
             assert_eq!(
                 err.status_code(),
-                Some(http::StatusCode::METHOD_NOT_ALLOWED),
+                Some(StatusCode::METHOD_NOT_ALLOWED),
                 "{op}"
             );
         }
@@ -1421,8 +1416,13 @@ mod tests {
         let f = fixture().await;
         let bucket = path("b", None);
         let repeated = "/b?list-type=2&prefix=a&prefix=b";
+        let versions = "/b?versions&max-keys=1&max-keys=2";
         assert_eq!(
             code(f.at("ListObjectsV2", &bucket, None, repeated).await),
+            Some(S3ErrorCode::AccessDenied)
+        );
+        assert_eq!(
+            code(f.at("ListObjectVersions", &bucket, None, versions).await),
             Some(S3ErrorCode::AccessDenied)
         );
         assert_eq!(
@@ -1441,13 +1441,17 @@ mod tests {
         );
         f.set_policy(&policy(&[allow(
             r#""*""#,
-            r#""s3:ListBucket""#,
+            r#"["s3:ListBucket","s3:ListBucketVersions"]"#,
             r#""arn:aws:s3:::b""#,
             "",
         )]))
         .await;
         assert_eq!(
             code(f.at("ListObjectsV2", &bucket, None, repeated).await),
+            Some(S3ErrorCode::InvalidRequest)
+        );
+        assert_eq!(
+            code(f.at("ListObjectVersions", &bucket, None, versions).await),
             Some(S3ErrorCode::InvalidRequest)
         );
     }
@@ -1464,10 +1468,7 @@ mod tests {
         .await;
         let chunked = || {
             let mut headers = HeaderMap::new();
-            headers.insert(
-                http::header::TRANSFER_ENCODING,
-                HeaderValue::from_static("chunked"),
-            );
+            headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
             headers
         };
         for (op, uri) in [
@@ -1487,7 +1488,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), &S3ErrorCode::NotImplemented, "{op}");
             assert_eq!(
-                err.headers().map(|h| &h[crate::http_error::ERROR_ELEMENT]),
+                err.headers().map(|h| &h[ERROR_ELEMENT]),
                 Some(&HeaderValue::from_static("Header=Transfer-Encoding")),
                 "{op}"
             );
@@ -1969,10 +1970,7 @@ mod tests {
         assert_eq!(body_cap("PutObject"), None);
         assert_eq!(body_cap("CompleteMultipartUpload"), None);
         let mut long = HeaderMap::new();
-        long.insert(
-            http::header::CONTENT_LENGTH,
-            HeaderValue::from_static("4097"),
-        );
+        long.insert(CONTENT_LENGTH, HeaderValue::from_static("4097"));
         for op in ["PutBucketAcl", "PutObjectAcl"] {
             assert!(check_body_cap(op, &long).is_ok(), "{op}");
         }
@@ -2699,10 +2697,7 @@ mod tests {
         let r = root();
         let alice = f.alice.clone();
         let mut long = HeaderMap::new();
-        long.insert(
-            http::header::CONTENT_LENGTH,
-            HeaderValue::from_static("4097"),
-        );
+        long.insert(CONTENT_LENGTH, HeaderValue::from_static("4097"));
         let acl_write =
             |op: &'static str, key: Option<&'static str>, uri: &'static str, credentials| {
                 let (f, long) = (&f, &long);
@@ -2775,10 +2770,7 @@ mod tests {
             let (f, bucket) = (&f, &bucket);
             async move {
                 let mut headers = HeaderMap::new();
-                headers.insert(
-                    http::header::CONTENT_LENGTH,
-                    HeaderValue::from_static(length),
-                );
+                headers.insert(CONTENT_LENGTH, HeaderValue::from_static(length));
                 let mut ext = peer([10, 0, 0, 9], false);
                 ext.insert(BodyDeadline::new(Duration::from_secs(10)));
                 let result = f
@@ -2803,10 +2795,7 @@ mod tests {
         let mut ext = peer([10, 0, 0, 9], false);
         ext.insert(BodyDeadline::new(Duration::from_secs(10)));
         let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::CONTENT_LENGTH,
-            HeaderValue::from_static("2097153"),
-        );
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2097153"));
         f.run(
             "DeleteObjects",
             &bucket,
@@ -2831,10 +2820,7 @@ mod tests {
             let (f, bucket) = (&f, &bucket);
             async move {
                 let mut headers = HeaderMap::new();
-                headers.insert(
-                    http::header::CONTENT_LENGTH,
-                    HeaderValue::from_static("2097152"),
-                );
+                headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2097152"));
                 let mut ext = peer([10, 0, 0, 9], false);
                 ext.insert(BodyDeadline::new(Duration::from_secs(10)));
                 let result = f
