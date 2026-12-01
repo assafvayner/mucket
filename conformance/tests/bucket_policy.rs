@@ -345,6 +345,13 @@ async fn bucket_policy_size_limit() {
     let still = get_policy(&t, &bucket).await;
     t.destroy_bucket(&bucket).await;
 
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: PutBucketPolicy of 20,600 bytes: {} {:?}",
+            too_big.status,
+            too_big.error_code()
+        );
+    }
     assert_no_content(&fits, "20,400 bytes");
     assert_no_content(&exact, "20,480 bytes");
     assert_eq!(stored.status, StatusCode::OK, "{:?}", stored.body);
@@ -356,11 +363,6 @@ async fn bucket_policy_size_limit() {
     );
     if t.is_aws {
         assert_no_content(&over_by_one, "20,481 bytes");
-        eprintln!(
-            "AWS-PROBE: PutBucketPolicy of 20,600 bytes: {} {:?}",
-            too_big.status,
-            too_big.error_code()
-        );
         return;
     }
     for (resp, name) in [(&over_by_one, "20,481 bytes"), (&too_big, "20,600 bytes")] {

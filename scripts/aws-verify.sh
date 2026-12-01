@@ -43,8 +43,9 @@ ORDER=(objects get_semantics list_v2 list_v1 multipart multipart_checksums copy 
     conditional_writes tagging versioning list_versions delete_objects attributes storage_class
     buckets auth)
 
-# Seconds between CONFORMANCE_DEADLINE and the end of the box, for Drop cleanup to run.
-CLEANUP_MARGIN=45
+# Seconds between CONFORMANCE_DEADLINE and the end of the box, for Drop cleanup to run; the same
+# as BOX_MARGIN in conformance/src/lib.rs, which caps Drop's wait at the end of the box.
+CLEANUP_MARGIN=90
 
 die() { echo "aws-verify: $*" >&2; exit 2; }
 
@@ -147,8 +148,14 @@ done
 
 cases="$(sed -n 's/^\[\([a-z0-9_]*\)\]$/\1/p' conformance/cases.toml | sort -u)"
 passed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. ok$/\1/p' "${LOG}" | sort -u | comm -12 - <(echo "${cases}"))"
-failed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. FAILED$/\1/p' "${LOG}" | sort -u | comm -12 - <(echo "${cases}"))"
-not_run="$(comm -23 <(echo "${cases}") <(printf '%s\n%s\n' "${passed}" "${failed}" | sort -u) | sed '/^$/d')"
+# A test that panicked with "AWS run deadline reached" (in a wait, at its start or before a
+# creation) did not run to the end: it is listed as not run, not as failed.
+deadline_hit="$(awk '
+    /^---- [a-z0-9_]+ stdout ----$/ { name = $2 }
+    /AWS run deadline reached/ && name != "" { print name }
+' "${LOG}" | sort -u | comm -12 - <(echo "${cases}"))"
+failed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. FAILED$/\1/p' "${LOG}" | sort -u | comm -12 - <(echo "${cases}") | comm -23 - <(echo "${deadline_hit}"))"
+not_run="$(comm -23 <(echo "${cases}") <(printf '%s\n%s\n%s\n' "${passed}" "${failed}" "${deadline_hit}" | sort -u) | sed '/^$/d')"
 # A case is a review candidate when its function, or a helper of the same file it calls
 # (transitively), mentions is_aws or expire_session: such a pass may be an early return on AWS.
 review="$(awk '
@@ -188,13 +195,10 @@ section() {
 section "passed" "${passed}"
 section "failed" "${failed}"
 section "not run" "${not_run}"
+section "not run (AWS run deadline reached)" "${deadline_hit}"
 section "binaries not started (less than their minimum time was left)" "${skipped_binaries}"
 section "review by hand before marking verified (the test or a helper it calls mentions is_aws or expire_session)" "${review}"
 
-echo
-if [[ -n "${incomplete}" ]]; then
-    echo "INCOMPLETE: the ${MAX_MINUTES}-minute box ended in ${incomplete}"
-fi
 # The skip list carries the cases this invocation was told to skip (earlier runs' passes) plus
 # this run's passes, so each continuation run skips everything that has passed so far.
 skipped=""
@@ -218,4 +222,14 @@ echo
 echo "AWS-PROBE lines (answers recorded without an assertion):"
 grep 'AWS-PROBE:' "${LOG}" | sort -u || echo "  none"
 
-[[ -z "${failed}" && -z "${incomplete}" ]]
+echo
+if [[ -n "${incomplete}" ]]; then
+    echo "INCOMPLETE: the ${MAX_MINUTES}-minute box ended in ${incomplete}"
+fi
+if [[ -n "${skipped_binaries}" ]]; then
+    echo "INCOMPLETE: binaries not started for lack of time: $(sed '/^$/d' <<<"${skipped_binaries}" | tr '\n' ' ')"
+fi
+if [[ -n "${deadline_hit}" ]]; then
+    echo "INCOMPLETE: $(count "${deadline_hit}") tests stopped at the AWS run deadline"
+fi
+[[ -z "${failed}" && -z "${incomplete}" && -z "${skipped_binaries}" && -z "${deadline_hit}" ]]

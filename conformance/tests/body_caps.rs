@@ -56,7 +56,7 @@ async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> Raw
     panic!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}");
 }
 
-// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted; PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted; PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 // source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 // source: observed on AWS 2026-12-01 run 4 (204: PutBucketTagging of 131,073 bytes)
@@ -167,6 +167,28 @@ async fn oversized_xml_bodies_are_refused() {
         t.forget_bucket(&new_bucket);
     }
 
+    if t.is_aws {
+        for (op, over, within, _) in &results {
+            eprintln!(
+                "AWS-PROBE: {op} one byte over Mucket's cap: {} {:?}",
+                over.status,
+                over.error_code()
+            );
+            if *op == "PutBucketTagging" {
+                eprintln!(
+                    "AWS-PROBE: PutBucketTagging at Mucket's cap (262,144 bytes): {} {:?}",
+                    within.status,
+                    within.error_code()
+                );
+            }
+        }
+        eprintln!(
+            "AWS-PROBE: CreateBucket one byte over Mucket's cap: {} {:?}; bucket created: {}",
+            create_over.status,
+            create_over.error_code(),
+            created.status == StatusCode::OK
+        );
+    }
     for (size, resp) in &bucket_tagging {
         assert_eq!(
             resp.status,
@@ -191,13 +213,11 @@ async fn oversized_xml_bodies_are_refused() {
         }
     }
     for (op, over, within, ok) in &results {
+        if t.is_aws && *op == "PutBucketTagging" {
+            continue;
+        }
         assert_eq!(within.status, *ok, "{op} within the cap: {:?}", within.body);
         if t.is_aws {
-            eprintln!(
-                "AWS-PROBE: {op} one byte over Mucket's cap: {} {:?}",
-                over.status,
-                over.error_code()
-            );
             continue;
         }
         assert_eq!(
@@ -213,12 +233,6 @@ async fn oversized_xml_bodies_are_refused() {
         );
     }
     if t.is_aws {
-        eprintln!(
-            "AWS-PROBE: CreateBucket one byte over Mucket's cap: {} {:?}; bucket created: {}",
-            create_over.status,
-            create_over.error_code(),
-            created.status == StatusCode::OK
-        );
         return;
     }
     assert_eq!(create_over.status, StatusCode::BAD_REQUEST, "CreateBucket");

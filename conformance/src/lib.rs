@@ -8,6 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_config::SdkConfig;
+use aws_config::timeout::TimeoutConfig;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::ProvideCredentials as _;
 use aws_sdk_iam::error::ProvideErrorMetadata;
@@ -72,8 +73,15 @@ const MAX_BACKOFF: Duration = Duration::from_secs(8);
 const KEY_STREAK: usize = 5;
 /// How many times a raw IAM or STS request answered `Throttling` is sent again on AWS.
 const THROTTLE_RETRIES: u32 = 6;
-/// How long dropping a `Target` waits for the deletion of what a test left behind.
+/// How long dropping a `Target` waits for the deletion of what a test left behind; on an AWS run,
+/// at most until the end of the time box (`CONFORMANCE_DEADLINE` + `BOX_MARGIN`).
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(300);
+/// The time between `CONFORMANCE_DEADLINE` and the end of `scripts/aws-verify.sh`'s box
+/// (`CLEANUP_MARGIN` there): what Drop cleanup has before the binary is killed.
+const BOX_MARGIN: Duration = Duration::from_secs(90);
+/// The longest one AWS request may take (an SDK operation attempt, or a raw request), so that a
+/// hung request cannot outlast the cleanup margin.
+const AWS_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often `Target::expire_session` asks AWS whether a session has expired.
 const EXPIRY_POLL: Duration = Duration::from_secs(30);
 /// Unix time (seconds) at which an AWS run's waits give up: `scripts/aws-verify.sh` sets it to
@@ -106,6 +114,7 @@ pub fn cases() -> BTreeMap<String, CaseInfo> {
 }
 
 pub async fn case(name: &str) -> Target {
+    stop_at_run_deadline("starting a test");
     assert!(
         CASES.contains_key(name),
         "conformance case {name:?} is missing from conformance/cases.toml"
@@ -381,7 +390,14 @@ impl Target {
     }
 
     pub async fn aws() -> Target {
-        let shared = aws_config::load_defaults(BehaviorVersion::latest()).await;
+        let shared = aws_config::defaults(BehaviorVersion::latest())
+            .timeout_config(
+                TimeoutConfig::builder()
+                    .operation_attempt_timeout(AWS_REQUEST_TIMEOUT)
+                    .build(),
+            )
+            .load()
+            .await;
         let region = shared
             .region()
             .expect("CONFORMANCE_TARGET=aws requires AWS_REGION")
@@ -496,11 +512,21 @@ impl Target {
         self.tracked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Records `resource` for Drop cleanup, then refuses to go on past `CONFORMANCE_DEADLINE`:
+    /// every create path tracks before it creates, and a test that tracks what it created is
+    /// cleaned up by the unwind either way.
     fn track(&self, resource: Resource) {
-        let mut tracked = self.tracked();
-        if !tracked.contains(&resource) {
-            tracked.push(resource);
+        self.track_at(resource, SystemTime::now(), *RUN_DEADLINE);
+    }
+
+    fn track_at(&self, resource: Resource, now: SystemTime, deadline: Option<SystemTime>) {
+        {
+            let mut tracked = self.tracked();
+            if !tracked.contains(&resource) {
+                tracked.push(resource);
+            }
         }
+        check_run_deadline("creating a resource", now, deadline);
     }
 
     /// Makes dropping this `Target` delete bucket `name` of the target's region unless
@@ -1124,11 +1150,11 @@ impl Target {
         let raw = match self.website_addr {
             Some(addr) => {
                 let mut raw =
-                    RawClient::new(&format!("http://{addr}"), &self.region, "s3", &self.creds());
+                    self.raw_client(&format!("http://{addr}"), &self.region, "s3", &self.creds());
                 raw.host = Some(host.to_owned());
                 raw
             }
-            None => RawClient::new(&format!("http://{host}"), &self.region, "s3", &self.creds()),
+            None => self.raw_client(&format!("http://{host}"), &self.region, "s3", &self.creds()),
         };
         WebsiteClient { raw }
     }
@@ -1136,7 +1162,7 @@ impl Target {
     /// A browser-style form upload to `POST {endpoint}/{bucket}`, unsigned until `signed*`.
     pub fn post_form(&self, bucket: &str) -> PostFormBuilder {
         PostFormBuilder {
-            http: no_redirects(),
+            http: no_redirects(self.request_timeout()),
             url: format!("{}/{bucket}", self.endpoint),
             region: self.region.clone(),
             creds: self.creds(),
@@ -1153,7 +1179,16 @@ impl Target {
     }
 
     pub fn raw_as(&self, creds: &Creds) -> RawClient {
-        RawClient::new(&self.endpoint, &self.region, "s3", creds)
+        self.raw_client(&self.endpoint, &self.region, "s3", creds)
+    }
+
+    /// `AWS_REQUEST_TIMEOUT` on AWS; none on Mucket, whose tests may hold a request open longer.
+    fn request_timeout(&self) -> Option<Duration> {
+        self.is_aws.then_some(AWS_REQUEST_TIMEOUT)
+    }
+
+    fn raw_client(&self, endpoint: &str, region: &str, service: &str, creds: &Creds) -> RawClient {
+        RawClient::new(endpoint, region, service, creds, self.request_timeout())
     }
 
     /// A raw client for the IAM endpoint: on Mucket the API endpoint, signed as `iam` for
@@ -1164,7 +1199,7 @@ impl Target {
         } else {
             &self.endpoint
         };
-        let mut raw = RawClient::new(endpoint, IAM_REGION, "iam", &self.creds());
+        let mut raw = self.raw_client(endpoint, IAM_REGION, "iam", &self.creds());
         raw.retry_throttling = self.is_aws;
         raw
     }
@@ -1181,7 +1216,7 @@ impl Target {
         } else {
             self.endpoint.clone()
         };
-        let mut raw = RawClient::new(&endpoint, &self.region, "sts", creds);
+        let mut raw = self.raw_client(&endpoint, &self.region, "sts", creds);
         raw.retry_throttling = self.is_aws;
         raw
     }
@@ -1238,7 +1273,8 @@ impl Drop for Target {
                 return;
             }
         };
-        match rx.recv_timeout(CLEANUP_TIMEOUT) {
+        let wait = cleanup_wait(SystemTime::now(), *RUN_DEADLINE);
+        match rx.recv_timeout(wait) {
             Ok(failures) => {
                 let _ = handle.join();
                 for failure in failures {
@@ -1246,9 +1282,7 @@ impl Drop for Target {
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                eprintln!(
-                    "conformance cleanup: not done after {CLEANUP_TIMEOUT:?}; left behind: {what}"
-                );
+                eprintln!("conformance cleanup: not done after {wait:?}; left behind: {what}");
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = handle.join();
@@ -1316,6 +1350,36 @@ fn pause_before(
     };
     let left = deadline.duration_since(now).ok().filter(|d| !d.is_zero())?;
     Some(interval.min(left))
+}
+
+/// Whether `CONFORMANCE_DEADLINE` (`deadline`) has passed at `now`.
+fn past_deadline(now: SystemTime, deadline: Option<SystemTime>) -> bool {
+    deadline.is_some_and(|deadline| now >= deadline)
+}
+
+/// Panics past `CONFORMANCE_DEADLINE`, before `what` starts: a test, or the creation of a bucket,
+/// user or role. A test that is not waiting would otherwise go on, and libtest would start the
+/// queued ones, until the time box kills the binary without cleanup.
+fn stop_at_run_deadline(what: &str) {
+    check_run_deadline(what, SystemTime::now(), *RUN_DEADLINE);
+}
+
+fn check_run_deadline(what: &str, now: SystemTime, deadline: Option<SystemTime>) {
+    assert!(
+        !past_deadline(now, deadline),
+        "AWS run deadline reached ({DEADLINE_VAR}): not {what}"
+    );
+}
+
+/// How long Drop waits for cleanup: `CLEANUP_TIMEOUT`, cut to the end of the time box.
+fn cleanup_wait(now: SystemTime, deadline: Option<SystemTime>) -> Duration {
+    match deadline {
+        None => CLEANUP_TIMEOUT,
+        Some(deadline) => (deadline + BOX_MARGIN)
+            .duration_since(now)
+            .unwrap_or_default()
+            .min(CLEANUP_TIMEOUT),
+    }
 }
 
 /// Sleeps `interval` between two tries of an AWS wait. Past `CONFORMANCE_DEADLINE` it panics
@@ -1516,9 +1580,15 @@ pub struct RawRequest {
 }
 
 impl RawClient {
-    fn new(endpoint: &str, region: &str, service: &str, creds: &Creds) -> RawClient {
+    fn new(
+        endpoint: &str,
+        region: &str,
+        service: &str,
+        creds: &Creds,
+        timeout: Option<Duration>,
+    ) -> RawClient {
         RawClient {
-            http: no_redirects(),
+            http: no_redirects(timeout),
             endpoint: endpoint.to_owned(),
             host: None,
             region: region.to_owned(),
@@ -1884,11 +1954,14 @@ impl WebsiteRequest {
     }
 }
 
-fn no_redirects() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("building HTTP client")
+fn no_redirects(timeout: Option<Duration>) -> reqwest::Client {
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    match timeout {
+        Some(timeout) => builder.timeout(timeout),
+        None => builder,
+    }
+    .build()
+    .expect("building HTTP client")
 }
 
 /// `<yyyymmdd>T<hhmmss>Z` and RFC 3339 (whole seconds) of `time`.
@@ -2309,7 +2382,7 @@ mod tests {
             secret_key: SECRET.to_owned(),
             session_token: None,
         };
-        let mut raw = RawClient::new(ENDPOINT, IAM_REGION, "iam", &creds)
+        let mut raw = RawClient::new(ENDPOINT, IAM_REGION, "iam", &creds, None)
             .request(Method::POST, sdk.uri().path())
             .form(params)
             .sign_at(time);
@@ -2424,6 +2497,49 @@ mod tests {
         );
         assert_eq!(pause_before(interval, now, Some(now)), None);
         assert_eq!(pause_before(interval, far, Some(now)), None);
+    }
+
+    #[test]
+    fn nothing_starts_past_the_run_deadline() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        check_run_deadline("starting a test", now, None);
+        check_run_deadline("starting a test", now, Some(now + Duration::from_secs(1)));
+        let past = std::panic::catch_unwind(|| {
+            check_run_deadline("creating a resource", now, Some(now));
+        })
+        .expect_err("past the deadline");
+        let message = past.downcast_ref::<String>().expect("a formatted message");
+        assert!(message.starts_with("AWS run deadline reached"), "{message}");
+    }
+
+    #[test]
+    fn a_creation_past_the_run_deadline_panics_after_tracking() {
+        let t = Target::mucket();
+        let now = SystemTime::now();
+        let user = "mucket-u-000000000000";
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.track_at(Resource::User(user.to_owned()), now, Some(now));
+        }));
+        assert!(refused.is_err(), "past the deadline");
+        assert_eq!(*t.tracked(), [Resource::User(user.to_owned())]);
+        t.forget_user(user);
+        t.track_at(Resource::User(user.to_owned()), now, None);
+        t.forget_user(user);
+    }
+
+    #[test]
+    fn cleanup_waits_at_most_until_the_box_ends() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        assert_eq!(cleanup_wait(now, None), CLEANUP_TIMEOUT);
+        let far = now + Duration::from_secs(3_600);
+        assert_eq!(cleanup_wait(now, Some(far)), CLEANUP_TIMEOUT);
+        assert_eq!(
+            cleanup_wait(now, Some(now)),
+            BOX_MARGIN,
+            "at the deadline, until the box ends"
+        );
+        let long_past = now - Duration::from_secs(3_600);
+        assert_eq!(cleanup_wait(now, Some(long_past)), Duration::ZERO);
     }
 
     #[test]

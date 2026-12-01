@@ -284,8 +284,10 @@ pub(crate) async fn put_object(
     let mut output = PutObjectOutput {
         e_tag: Some(ETag::Strong(version.etag)),
         server_side_encryption: Some(ObjectHeaders::sse_s3()),
-        // A null version written into a Suspended bucket omits x-amz-version-id, as POST and
-        // CompleteMultipartUpload do, unlike CopyObject (all observed).
+        // A null version written into a Suspended bucket omits x-amz-version-id, unlike
+        // CopyObject. Observed for a never-enabled -> Suspended bucket (as the first
+        // CompleteMultipartUpload there); Enabled -> Suspended is unverified for PutObject (POST
+        // there omits it, observed).
         version_id: version_header(versioning, &version.version_id, false)
             .filter(|id| id != NULL_VERSION_ID),
         ..Default::default()

@@ -338,7 +338,7 @@ async fn object_writes_accept_owner_only_acls() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument; CopyObject and CreateMultipartUpload accept bucket-owner-read as PutObject does; every grant header (and POST grant field) naming an id of no account is 400 InvalidArgument, as PutObject's x-amz-grant-full-control
+// unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument; CopyObject and CreateMultipartUpload accept bucket-owner-read as PutObject does; every grant header (and POST grant field) naming an id of no account is 400 InvalidArgument, as PutObject's x-amz-grant-full-control; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument)
 // source: observed on AWS 2026-11-30 run 2 (200: PutObject with x-amz-acl bucket-owner-read)
 // source: observed on AWS 2026-11-30 run 3 (400 InvalidArgument: PutObject x-amz-grant-full-control with a malformed id)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: PutObject x-amz-grant-full-control naming a well-formed id of no account)
@@ -585,7 +585,7 @@ async fn create_bucket_refuses_acls() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: an AccessControlPolicy granting only the owner FULL_CONTROL is refused like x-amz-acl private, and neither changes the ACL; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also an object-only one) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too
+// unverified: an AccessControlPolicy granting only the owner FULL_CONTROL is refused like x-amz-acl private, and neither changes the ACL; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also an object-only one) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument), and an AccessControlPolicy body granting an id of no account answers AccessControlListNotSupported where the header form answers InvalidArgument
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)
@@ -699,7 +699,7 @@ fn assert_form_errors(results: &[(&str, &str, RawResponse)]) {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: PutObjectAcl refuses bucket-owner-full-control, an owner-only AccessControlPolicy and a versionId as it refuses private, and changes nothing; it reads the object as HeadObject does first (404 NoSuchKey); the form errors of PutBucketAcl apply; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too
+// unverified: PutObjectAcl refuses bucket-owner-full-control, an owner-only AccessControlPolicy and a versionId as it refuses private, and changes nothing; it reads the object as HeadObject does first (404 NoSuchKey); the form errors of PutBucketAcl apply; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument), and an AccessControlPolicy body granting an id of no account answers AccessControlListNotSupported where the header form answers InvalidArgument
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)

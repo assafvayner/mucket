@@ -1440,6 +1440,7 @@ struct DeleteReport {
 enum Why {
     NoIdentityAllow,
     ResourceDeny,
+    IdentityDeny,
 }
 
 /// AWS's `AccessDenied` message for an IAM caller refused `action` on `resource`.
@@ -1449,6 +1450,7 @@ fn not_authorized(caller: &str, action: &str, resource: &str, why: Why) -> Strin
             format!("because no identity-based policy allows the {action} action")
         }
         Why::ResourceDeny => "with an explicit deny in a resource-based policy".to_owned(),
+        Why::IdentityDeny => "with an explicit deny in an identity-based policy".to_owned(),
     };
     format!(
         "User: {caller} is not authorized to perform: {action} on resource: \"{resource}\" {reason}"
@@ -2238,7 +2240,103 @@ async fn self_copy_of_tagged_source_without_tag_read() {
     );
 }
 
-// unverified: s3:VersionId is in the request context of each DeleteObjects entry with a VersionId and of a copy source with a versionId (research 10); AWS denies a copy and a DeleteObjects entry under an Allow conditioned on it, so Mucket keeps the key (fail safe for a conditioned Deny) until the Deny rows, recorded as AWS-PROBE lines, settle it (R17)
+/// The R17 Deny rows for a caller allowed both version actions on `k` but denied them by a Deny
+/// conditioned on `s3:VersionId = w1`: direct GETs of w2 (control) and w1, copies of w1 and w2,
+/// then DeleteObjects `[k@w1, k@w2]`.
+struct VersionDenyRows {
+    w1: String,
+    w2: String,
+    direct_w2: Outcome,
+    direct_w1: Outcome,
+    copy_w1: Outcome,
+    copy_w2: Outcome,
+    delete: Result<DeleteReport, Failure>,
+}
+
+impl VersionDenyRows {
+    /// Records AWS's answers as `AWS-PROBE:` lines (R17: a refused w1 copy or entry means the key
+    /// is in that request context).
+    fn probe(&self, setup: &str) {
+        let Self {
+            w1,
+            w2,
+            direct_w2,
+            direct_w1,
+            copy_w1,
+            copy_w2,
+            delete,
+        } = self;
+        eprintln!("AWS-PROBE: R17 control, direct GET k?versionId=w2 ({setup}): {direct_w2:?}");
+        eprintln!("AWS-PROBE: R17 control, direct GET k?versionId=w1 ({setup}): {direct_w1:?}");
+        eprintln!(
+            "AWS-PROBE: R17 copy source k?versionId=w1 ({setup}; denied = key present): {copy_w1:?}"
+        );
+        eprintln!("AWS-PROBE: R17 copy source k?versionId=w2 ({setup}): {copy_w2:?}");
+        eprintln!(
+            "AWS-PROBE: R17 DeleteObjects [k@w1, k@w2] ({setup}; k@w1 refused = key present; w1={w1}, w2={w2}): {delete:?}"
+        );
+    }
+
+    /// Mucket keeps `s3:VersionId` in both contexts, so the Deny applies to w1 everywhere.
+    fn assert_denied_on_w1(&self, t: &Target, user: &str, bucket: &str, why: Why) {
+        assert_eq!(self.direct_w2, Ok(()));
+        assert!(
+            sdk_denied(&self.direct_w1),
+            "direct GET of w1: {:?}",
+            self.direct_w1
+        );
+        assert!(sdk_denied(&self.copy_w1), "copy of w1: {:?}", self.copy_w1);
+        assert_eq!(self.copy_w2, Ok(()));
+        assert_eq!(
+            self.delete,
+            Ok(DeleteReport {
+                deleted: vec![("k".to_owned(), Some(self.w2.clone()), false)],
+                errors: vec![denied_entry(
+                    t,
+                    user,
+                    bucket,
+                    ("k", Some(&self.w1)),
+                    DELETE_VERSION,
+                    why
+                )],
+            })
+        );
+    }
+}
+
+async fn version_deny_rows(
+    t: &Target,
+    s3: &aws_sdk_s3::Client,
+    src: &str,
+    dst: &str,
+    (w1, w2): (&str, &str),
+    after_change: bool,
+) -> VersionDenyRows {
+    let get_version = |id: &str| {
+        let req = s3.get_object().bucket(src).key("k").version_id(id);
+        async move { done(s3_outcome(req.send().await)) }
+    };
+    let direct_w2 = settled(t, || get_version(w2), Result::is_ok).await;
+    let direct_w1 = if after_change {
+        settled_change(t, || get_version(w1), Result::is_err).await
+    } else {
+        settled(t, || get_version(w1), Result::is_err).await
+    };
+    let copy_w1 = copy(s3, &format!("{src}/k?versionId={w1}"), dst, "d1", None).await;
+    let copy_w2 = copy(s3, &format!("{src}/k?versionId={w2}"), dst, "d2", None).await;
+    let delete = delete_entries(s3, src, &[("k", Some(w1)), ("k", Some(w2))], false).await;
+    VersionDenyRows {
+        w1: w1.to_owned(),
+        w2: w2.to_owned(),
+        direct_w2,
+        direct_w1,
+        copy_w1,
+        copy_w2,
+        delete,
+    }
+}
+
+// unverified: s3:VersionId is in the request context of each DeleteObjects entry with a VersionId and of a copy source with a versionId (research 10); AWS denies a copy and a DeleteObjects entry under an Allow conditioned on it, so Mucket keeps the key (fail safe for a conditioned Deny) until the Deny rows (a bucket-policy Deny naming the user, and an identity-policy Deny), recorded as AWS-PROBE lines, settle it (R17)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: copy of v1 under a grant of s3:GetObjectVersion conditioned on s3:VersionId = v1)
 // source: observed on AWS 2026-12-01 run 4 (AccessDenied for both DeleteObjects entries k@v1 and k@v2 under a grant of s3:DeleteObjectVersion conditioned on s3:VersionId = v1)
 #[tokio::test]
@@ -2278,100 +2376,106 @@ async fn version_id_condition_on_delete_entries_and_copy_sources() {
     .await;
     let listed = all_versions(&t, &src).await;
 
-    let denied_src = versioned_bucket(&t).await;
-    let w1 = put_version(&t, &denied_src, "k", b"one").await;
-    let w2 = put_version(&t, &denied_src, "k", b"two").await;
     let version_actions = r#"["s3:GetObjectVersion","s3:DeleteObjectVersion"]"#;
-    let denied_objects = format!("arn:aws:s3:::{denied_src}/*");
-    let broad = t
+    let write_dst = allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*"));
+    let only = |id: &str| format!(r#"{{"StringEquals":{{"s3:VersionId":"{id}"}}}}"#);
+
+    let by_bucket = versioned_bucket(&t).await;
+    let b1 = put_version(&t, &by_bucket, "k", b"one").await;
+    let b2 = put_version(&t, &by_bucket, "k", b"two").await;
+    let by_bucket_objects = format!("arn:aws:s3:::{by_bucket}/*");
+    let bucket_denied = t
         .user_with_policy(Some(
             &[
-                allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*")),
-                allow(version_actions, &denied_objects),
+                write_dst.clone(),
+                allow(version_actions, &by_bucket_objects),
             ]
             .join(","),
         ))
         .await;
-    let principal = format!(r#"{{"AWS":"{}"}}"#, user_arn(&t, &broad.name));
-    let deny_w1 = put_bucket_policy(
+    let principal = format!(r#"{{"AWS":"{}"}}"#, user_arn(&t, &bucket_denied.name));
+    let bucket_deny = put_bucket_policy(
         &t,
-        &denied_src,
+        &by_bucket,
         &format!(
-            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{principal},"Action":{version_actions},"Resource":"{denied_objects}"}},{{"Effect":"Deny","Principal":{principal},"Action":{version_actions},"Resource":"{denied_objects}","Condition":{{"StringEquals":{{"s3:VersionId":"{w1}"}}}}}}]}}"#
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{principal},"Action":{version_actions},"Resource":"{by_bucket_objects}"}},{{"Effect":"Deny","Principal":{principal},"Action":{version_actions},"Resource":"{by_bucket_objects}","Condition":{}}}]}}"#,
+            only(&b1)
         ),
     )
     .await;
-    let broad_s3 = t.s3_as(&broad.creds);
-    let get_version = |id: &str| {
-        let req = broad_s3
-            .get_object()
-            .bucket(&denied_src)
-            .key("k")
-            .version_id(id);
-        async move { done(s3_outcome(req.send().await)) }
-    };
-    let direct_w2 = settled(&t, || get_version(&w2), Result::is_ok).await;
-    let direct_w1 = settled(&t, || get_version(&w1), Result::is_err).await;
-    let deny_copy_w1 = copy(
-        &broad_s3,
-        &format!("{denied_src}/k?versionId={w1}"),
+    let by_bucket_rows = version_deny_rows(
+        &t,
+        &t.s3_as(&bucket_denied.creds),
+        &by_bucket,
         &dst,
-        "d1",
-        None,
-    )
-    .await;
-    let deny_copy_w2 = copy(
-        &broad_s3,
-        &format!("{denied_src}/k?versionId={w2}"),
-        &dst,
-        "d2",
-        None,
-    )
-    .await;
-    let deny_delete = delete_entries(
-        &broad_s3,
-        &denied_src,
-        &[("k", Some(w1.as_str())), ("k", Some(w2.as_str()))],
+        (&b1, &b2),
         false,
     )
     .await;
+
+    let by_identity = versioned_bucket(&t).await;
+    let i1 = put_version(&t, &by_identity, "k", b"one").await;
+    let i2 = put_version(&t, &by_identity, "k", b"two").await;
+    let by_identity_objects = format!("arn:aws:s3:::{by_identity}/*");
+    let identity_denied = t
+        .user_with_policy(Some(
+            &[
+                write_dst,
+                allow(version_actions, &by_identity_objects),
+                statement("Deny", version_actions, &by_identity_objects, &only(&i1)),
+            ]
+            .join(","),
+        ))
+        .await;
+    let by_identity_rows = version_deny_rows(
+        &t,
+        &t.s3_as(&identity_denied.creds),
+        &by_identity,
+        &dst,
+        (&i1, &i2),
+        true,
+    )
+    .await;
     t.destroy_bucket(&src).await;
-    t.destroy_bucket(&denied_src).await;
+    t.destroy_bucket(&by_bucket).await;
+    t.destroy_bucket(&by_identity).await;
     t.destroy_bucket(&dst).await;
     t.destroy_user(&user.name).await;
-    t.destroy_user(&broad.name).await;
+    t.destroy_user(&bucket_denied.name).await;
+    t.destroy_user(&identity_denied.name).await;
 
-    assert_eq!(deny_w1.status, StatusCode::NO_CONTENT, "{:?}", deny_w1.body);
     if t.is_aws {
-        let setup = "unconditioned Allow (identity and bucket policy), bucket-policy Deny of s3:GetObjectVersion and s3:DeleteObjectVersion with StringEquals s3:VersionId = w1";
-        eprintln!("AWS-PROBE: R17 control, direct GET k?versionId=w2 ({setup}): {direct_w2:?}");
-        eprintln!("AWS-PROBE: R17 control, direct GET k?versionId=w1 ({setup}): {direct_w1:?}");
-        eprintln!(
-            "AWS-PROBE: R17 copy source k?versionId=w1 ({setup}; denied = key present): {deny_copy_w1:?}"
+        by_bucket_rows.probe(&format!(
+            "unconditioned Allow (identity and bucket policy), bucket-policy Deny naming the user with StringEquals s3:VersionId = w1; PutBucketPolicy {}",
+            bucket_deny.status
+        ));
+        by_identity_rows.probe(
+            "unconditioned identity Allow, identity-policy Deny with StringEquals s3:VersionId = w1",
         );
-        eprintln!("AWS-PROBE: R17 copy source k?versionId=w2 ({setup}): {deny_copy_w2:?}");
-        eprintln!(
-            "AWS-PROBE: R17 DeleteObjects [k@w1, k@w2] ({setup}; k@w1 refused = key present; w1={w1}, w2={w2}): {deny_delete:?}"
-        );
-    } else {
-        assert_eq!(direct_w2, Ok(()));
-        assert!(sdk_denied(&direct_w1), "direct GET of w1: {direct_w1:?}");
-        assert!(sdk_denied(&deny_copy_w1), "copy of w1: {deny_copy_w1:?}");
-        assert_eq!(deny_copy_w2, Ok(()));
-        assert_eq!(
-            deny_delete,
-            Ok(DeleteReport {
-                deleted: vec![("k".to_owned(), Some(w2.clone()), false)],
-                errors: vec![denied_entry(
-                    &t,
-                    &broad.name,
-                    &denied_src,
-                    ("k", Some(&w1)),
-                    DELETE_VERSION,
-                    Why::ResourceDeny
-                )],
-            })
-        );
+    }
+    assert_eq!(
+        bucket_deny.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        bucket_deny.body
+    );
+    if !t.is_aws {
+        for (rows, denied, bucket, why) in [
+            (
+                &by_bucket_rows,
+                &bucket_denied.name,
+                &by_bucket,
+                Why::ResourceDeny,
+            ),
+            (
+                &by_identity_rows,
+                &identity_denied.name,
+                &by_identity,
+                Why::IdentityDeny,
+            ),
+        ] {
+            rows.assert_denied_on_w1(&t, denied, bucket, why);
+        }
     }
 
     let mut denied_copies = vec![("V2", &copy_v2)];

@@ -104,7 +104,10 @@ fn grantees(value: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// An `id` grantee must be the canonical id of an account, as S3 resolves grantees before it
 /// refuses the ACL (observed: a well-formed id of no account is 400 InvalidArgument). Mucket has
-/// one account, so every id other than `owner_id` is unknown.
+/// one account, so every id other than `owner_id` is unknown. Unverified consequences: the
+/// comparison is exact, so the owner's id in uppercase is InvalidArgument; and only grant headers
+/// (and POST grant fields) are resolved, so an AccessControlPolicy body granting an id of no
+/// account still answers AccessControlListNotSupported.
 fn check_grantee_ids(value: &str, owner_id: &str) -> S3Result<()> {
     for (kind, id) in grantees(value) {
         if kind.eq_ignore_ascii_case("id")

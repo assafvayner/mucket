@@ -895,7 +895,7 @@ fn version(key: &str, version_id: &str, is_latest: bool, body: &[u8]) -> Listed 
 // source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: GET ?versionId=null in a never-versioned bucket)
 // source: observed on AWS 2026-11-30 run 3 (200 without x-amz-version-id: HEAD ?versionId=null in a never-versioned bucket)
 // source: observed on AWS 2026-12-01 run 4 (200 without x-amz-version-id: PutObject into a never-versioned bucket set to Suspended; CopyObject there answers null, copy_into_versioned_bucket)
-// unverified: the rows after it (GET ?versionId=null in that bucket answers x-amz-version-id: null)
+// unverified: the rows after it (GET ?versionId=null in that bucket answers x-amz-version-id: null; PutObject into an Enabled -> Suspended bucket also omits x-amz-version-id, as POST there does)
 #[tokio::test]
 async fn put_returns_version_ids_per_state() {
     let t = case("put_returns_version_ids_per_state").await;
@@ -935,6 +935,11 @@ async fn put_returns_version_ids_per_state() {
     let suspended_put = put_object_raw(&t, &suspended, "k", "s").await;
     let null_get = read_raw(&t, Method::GET, &suspended, "k", "?versionId=null", &[]).await;
     t.destroy_bucket(&suspended).await;
+
+    let resuspended = versioned_bucket(&t).await;
+    set_versioning(&t, &resuspended, BucketVersioningStatus::Suspended).await;
+    let resuspended_put = put_object_raw(&t, &resuspended, "k", "s").await;
+    t.destroy_bucket(&resuspended).await;
 
     assert_eq!(plain_put.status, StatusCode::OK);
     assert_eq!(plain_put.header("x-amz-version-id"), None);
@@ -984,6 +989,12 @@ async fn put_returns_version_ids_per_state() {
     assert_eq!(null_get.status, StatusCode::OK);
     assert_eq!(&null_get.body[..], b"s");
     assert_eq!(null_get.header("x-amz-version-id"), Some("null"));
+    assert_eq!(resuspended_put.status, StatusCode::OK);
+    assert_eq!(
+        resuspended_put.header("x-amz-version-id"),
+        None,
+        "PutObject after Enabled -> Suspended"
+    );
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html
