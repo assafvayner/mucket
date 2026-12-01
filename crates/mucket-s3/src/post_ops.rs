@@ -206,17 +206,19 @@ impl PostService {
             Some(key) if !key.is_empty() => key.to_owned(),
             _ => return Err(missing_field("key").into()),
         };
-        if form.get("bucket").is_some_and(|b| b != target.bucket) {
-            return Err(invalid_field("bucket").into());
-        }
         let uri = path_only(&parts.uri)?;
         let credentials = self.authenticate(&form, &uri).await?;
+        // `$bucket` in the policy is the request's bucket, and the policy is checked before a
+        // bucket field naming another bucket (observed).
         let range = match (&credentials, form.get("policy")) {
             (Some(_), Some(policy)) => {
                 check_policy(policy, &form.fields, &target.bucket, SystemTime::now())?
             }
             _ => None,
         };
+        if form.get("bucket").is_some_and(|b| b != target.bucket) {
+            return Err(invalid_field("bucket").into());
+        }
         check_stored_fields(&form.fields)?;
         let tagging = form.get("tagging").map(form_tagging).transpose()?;
         let algorithm = checksum_algorithm_field(&form.fields)?.map(str::to_owned);

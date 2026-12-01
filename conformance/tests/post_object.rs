@@ -1428,7 +1428,8 @@ async fn multipart_content_types_reach_s3() {
 
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: the region 'eu-west-3' is wrong; expecting 'us-east-1')
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: an unsigned form whose only signing field is x-amz-security-token)
-// unverified: the answers to the rows after the "only a token" row
+// source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: a form whose only signing field is x-amz-date; 403 AccessDenied "Policy Condition failed: ["eq", "$bucket", "some-other-bucket"]": a bucket field naming another bucket, so $bucket is the request's bucket and the policy is checked first)
+// unverified: the answers to the rows between "only a token" and "only a date"; a bucket field naming another bucket under a policy that passes
 #[tokio::test]
 async fn post_signing_field_checks() {
     let t = case("post_signing_field_checks").await;
@@ -1533,7 +1534,7 @@ async fn post_signing_field_checks() {
                 .file("f", None, &b"hello"[..])
                 .send()
                 .await,
-            bad("InvalidArgument"),
+            denied("AccessDenied"),
         ),
     ];
     let stored = exists(&t, &bucket, "g/a").await;
@@ -1559,6 +1560,16 @@ async fn post_signing_field_checks() {
     for (what, resp, expected) in &answers {
         assert_eq!(&status_and_code(resp), expected, "{what}: {:?}", resp.body);
     }
+    let bucket_field = answers
+        .iter()
+        .find(|(what, ..)| *what == "bucket field")
+        .map(|(_, resp, _)| message(resp));
+    assert_eq!(
+        bucket_field.as_deref(),
+        Some(
+            r#"Invalid according to Policy: Policy Condition failed: ["eq", "$bucket", "some-other-bucket"]"#
+        )
+    );
     assert!(!stored);
 }
 
