@@ -717,7 +717,8 @@ fn replaces_tags(headers: &HeaderMap) -> bool {
 const BUCKET_POLICY_READ_CAP: u64 = 2 * MAX_BUCKET_POLICY_BYTES as u64;
 
 /// The largest body an operation accepts, enforced on the declared length before it is read.
-/// PutBucketTagging's fits 50 tags of 128 + 256 characters, each escaped as `&quot;`.
+/// PutBucketTagging's is above the 131,073 bytes AWS accepted (its own limit is unknown) and fits
+/// 50 tags of 128 + 256 characters, each escaped as `&quot;`.
 pub(crate) fn body_cap(op: &str) -> Option<u64> {
     match op {
         "PutBucketPolicy" => Some(BUCKET_POLICY_READ_CAP),
@@ -728,7 +729,8 @@ pub(crate) fn body_cap(op: &str) -> Option<u64> {
         | "CreateBucket" => Some(4_096),
         "PutObjectTagging" => Some(16_384),
         "PutBucketCors" | "PutBucketEncryption" => Some(65_536),
-        "PutBucketTagging" | "PutBucketWebsite" => Some(131_072),
+        "PutBucketTagging" => Some(262_144),
+        "PutBucketWebsite" => Some(131_072),
         "DeleteObjects" => Some(DELETE_OBJECTS_CAP),
         _ => None,
     }
@@ -1971,7 +1973,7 @@ mod tests {
     async fn body_caps() {
         const DECODED: &str = "x-amz-decoded-content-length";
         assert_eq!(body_cap("PutBucketPolicy"), Some(40_960));
-        assert_eq!(body_cap("PutBucketTagging"), Some(131_072));
+        assert_eq!(body_cap("PutBucketTagging"), Some(262_144));
         assert_eq!(body_cap("PutBucketCors"), Some(65_536));
         assert_eq!(body_cap("PutBucketWebsite"), Some(131_072));
         assert_eq!(body_cap("PutPublicAccessBlock"), Some(4_096));

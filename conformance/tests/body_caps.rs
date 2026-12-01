@@ -56,9 +56,10 @@ async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> Raw
     panic!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}");
 }
 
-// unverified: AWS's answer to an XML body over these sizes is not documented (plan Decision 12 caps: PutBucketTagging 131,072 (the largest TagSet, every character escaped), PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB); an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted; PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 // source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
+// source: observed on AWS 2026-12-01 run 4 (204: PutBucketTagging of 131,073 bytes)
 #[tokio::test]
 async fn oversized_xml_bodies_are_refused() {
     let t = case("oversized_xml_bodies_are_refused").await;
@@ -88,20 +89,24 @@ async fn oversized_xml_bodies_are_refused() {
         let within = send(&t, Method::PUT, path, padded(&acl, 4_096)).await;
         acl_results.push((op, over, within));
     }
-    let bucket_tagging = send(
-        &t,
-        Method::PUT,
-        &format!("/{bucket}?tagging"),
-        padded(TAGGING, 65_537),
-    )
-    .await;
+    let mut bucket_tagging = Vec::new();
+    for size in [65_537, 131_073] {
+        let resp = send(
+            &t,
+            Method::PUT,
+            &format!("/{bucket}?tagging"),
+            padded(TAGGING, size),
+        )
+        .await;
+        bucket_tagging.push((size, resp));
+    }
     let rows: Vec<(&str, Method, String, &str, usize, StatusCode)> = vec![
         (
             "PutBucketTagging",
             Method::PUT,
             format!("/{bucket}?tagging"),
             TAGGING,
-            131_072,
+            262_144,
             StatusCode::NO_CONTENT,
         ),
         (
@@ -162,12 +167,14 @@ async fn oversized_xml_bodies_are_refused() {
         t.forget_bucket(&new_bucket);
     }
 
-    assert_eq!(
-        bucket_tagging.status,
-        StatusCode::NO_CONTENT,
-        "PutBucketTagging of 65,537 bytes: {:?}",
-        bucket_tagging.body
-    );
+    for (size, resp) in &bucket_tagging {
+        assert_eq!(
+            resp.status,
+            StatusCode::NO_CONTENT,
+            "PutBucketTagging of {size} bytes: {:?}",
+            resp.body
+        );
+    }
     for (op, over, within) in &acl_results {
         for (size, resp) in [("over", over), ("within", within)] {
             assert_eq!(
@@ -184,6 +191,15 @@ async fn oversized_xml_bodies_are_refused() {
         }
     }
     for (op, over, within, ok) in &results {
+        assert_eq!(within.status, *ok, "{op} within the cap: {:?}", within.body);
+        if t.is_aws {
+            eprintln!(
+                "AWS-PROBE: {op} one byte over Mucket's cap: {} {:?}",
+                over.status,
+                over.error_code()
+            );
+            continue;
+        }
         assert_eq!(
             over.status,
             StatusCode::BAD_REQUEST,
@@ -195,7 +211,15 @@ async fn oversized_xml_bodies_are_refused() {
             Some("MaxMessageLengthExceeded"),
             "{op}"
         );
-        assert_eq!(within.status, *ok, "{op} within the cap: {:?}", within.body);
+    }
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: CreateBucket one byte over Mucket's cap: {} {:?}; bucket created: {}",
+            create_over.status,
+            create_over.error_code(),
+            created.status == StatusCode::OK
+        );
+        return;
     }
     assert_eq!(create_over.status, StatusCode::BAD_REQUEST, "CreateBucket");
     assert_eq!(
