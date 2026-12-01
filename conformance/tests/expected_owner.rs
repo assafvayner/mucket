@@ -388,9 +388,10 @@ async fn expected_bucket_owner_edge_values() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
-// unverified: CreateBucket with an empty value is 400 InvalidBucketOwnerAWSAccountID; an anonymous CreateBucket is 403 AccessDenied whichever account the header names
+// unverified: an anonymous CreateBucket naming the account's own id as expected owner is 403 AccessDenied
 // source: observed on AWS 2026-11-30 run 2 (404 NoSuchBucket: CreateBucket with another account as expected owner)
 // source: observed on AWS 2026-11-30 run 3 (404 NoSuchBucket: ListBuckets with another account as expected owner)
+// source: observed on AWS 2026-12-01 run 4 (400 InvalidBucketOwnerAWSAccountID: CreateBucket with an empty expected owner; 404 NoSuchBucket with BucketName: anonymous CreateBucket with another account as expected owner; Mucket answers 403, deviation anonymous-expected-owner-no-oracle)
 #[tokio::test]
 async fn expected_bucket_owner_on_create_bucket_and_list_buckets() {
     let t = case("expected_bucket_owner_on_create_bucket_and_list_buckets").await;
@@ -466,10 +467,23 @@ async fn expected_bucket_owner_on_create_bucket_and_list_buckets() {
         Some("InvalidBucketOwnerAWSAccountID")
     );
     for (owner, resp) in &anonymous {
-        assert_denied(
-            resp,
-            &format!("anonymous CreateBucket, expected owner {owner}"),
-        );
+        let what = format!("anonymous CreateBucket, expected owner {owner}");
+        if t.is_aws && owner == WRONG_OWNER {
+            assert_eq!(
+                resp.status,
+                StatusCode::NOT_FOUND,
+                "{what}: {:?}",
+                resp.body
+            );
+            assert_eq!(resp.error_code().as_deref(), Some("NoSuchBucket"), "{what}");
+            assert_eq!(
+                resp.error_field("BucketName").as_deref(),
+                Some(name.as_str()),
+                "{what}"
+            );
+        } else {
+            assert_denied(resp, &what);
+        }
     }
 }
 

@@ -1755,12 +1755,14 @@ ops = ["GetBucketLocation"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
-# unverified: CreateBucket with an empty value is 400 InvalidBucketOwnerAWSAccountID; an anonymous CreateBucket is 403 AccessDenied whichever account the header names
+# unverified: an anonymous CreateBucket naming the account's own id as expected owner is 403 AccessDenied
 # source: observed on AWS 2026-11-30 run 2 (404 NoSuchBucket: CreateBucket with another account as expected owner)
 # source: observed on AWS 2026-11-30 run 3 (404 NoSuchBucket: ListBuckets with another account as expected owner)
+# source: observed on AWS 2026-12-01 run 4 (400 InvalidBucketOwnerAWSAccountID: CreateBucket with an empty expected owner; 404 NoSuchBucket with BucketName: anonymous CreateBucket with another account as expected owner)
 [expected_bucket_owner_on_create_bucket_and_list_buckets]
 ops = ["CreateBucket", "ListBuckets"]
 verified = false
+deviation = "anonymous-expected-owner-no-oracle: Mucket refuses an anonymous CreateBucket with 403 AccessDenied whatever account x-amz-expected-bucket-owner names, checking the header only after authorization; AWS answers 404 NoSuchBucket (with BucketName) when it names another account, which lets an anonymous caller test whether an account id is the endpoint's"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
 # verified: aws 2026-11-30 run2
@@ -2150,11 +2152,13 @@ verified = false
 deviation = "policy-reduced-language: Mucket rejects at write, with 400 MalformedPolicy (bucket policies) or MalformedPolicyDocument (IAM and STS), any policy that uses a condition operator outside StringEquals, StringNotEquals, StringLike, StringNotLike, Bool, IpAddress, NotIpAddress, the Numeric operators, their IfExists forms and Null, a condition key outside s3:prefix, s3:delimiter, s3:max-keys, s3:x-amz-storage-class, s3:VersionId, aws:SourceIp, aws:SecureTransport, aws:username and aws:PrincipalArn, a policy variable other than ${aws:username}, a principal that is not * or a root, user, role or assumed-role session of its own account, NotPrincipal with Allow, or a trust policy statement that is not an Allow of exactly the action sts:AssumeRole (Deny, NotAction, sts:*, *, sts:AssumeRoleWithWebIdentity and the other STS actions); it matches principals by name, accepts only s3: actions on its built-in list of S3 actions (which can lag behind AWS), and treats a * principal in a trust policy like the account principal, so the caller also needs an identity policy allowing sts:AssumeRole on the role; AWS accepts and evaluates all of these"
 
 # source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
-# unverified: an unknown role and an untrusted caller answer the identical 403 AccessDenied, before any role-specific DurationSeconds check; root is refused (research 27)
+# unverified: an unknown role and an untrusted caller both answer 403 AccessDenied, before any role-specific DurationSeconds check; root is refused (research 27)
 # source: observed on AWS 2026-11-30 run 3 (400 ValidationError: a session policy over 2,048 characters, its value echoed)
+# source: observed on AWS 2026-12-01 run 4 (403 AccessDenied for an untrusted caller: the existing role's message ends with ". Go to https://<region>.console.aws.amazon.com/iam/home?region=<region>#/authorization-details/<id> for complete details, or call the GetRequestAuthorizationDetails API with the following authorization id: <id>", the missing role's does not)
 [assume_role_refusals_and_limits]
 ops = []
 verified = false
+deviation = "assume-role-refusal-hides-existence: Mucket refuses AssumeRole by a caller the role does not trust with the same AccessDenied message whether or not the role exists; AWS appends to an existing role's refusal a console link and a GetRequestAuthorizationDetails authorization id, which tells the caller that the role exists (Mucket has no console and no GetRequestAuthorizationDetails, and keeps the answer from being an oracle)"
 
 # unverified: role chaining is allowed; a chained session longer than one hour answers 400 ValidationError (research 26); a trust policy naming a role ARN is delegated on Mucket, so the first role's policy allows sts:AssumeRole
 # verified: aws 2026-11-30 run3

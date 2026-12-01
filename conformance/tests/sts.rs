@@ -514,6 +514,7 @@ async fn assume_role_wildcard_trust_current_behavior() {
 // source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
 // unverified: the error codes (AccessDenied for an unknown role); root is refused (research 27, mem)
 // source: observed on AWS 2026-11-30 run 3 (400 ValidationError: a session policy over 2,048 characters, its value echoed)
+// source: observed on AWS 2026-12-01 run 4 (403 AccessDenied for an untrusted caller: the existing role's message ends with ". Go to https://<region>.console.aws.amazon.com/iam/home?region=<region>#/authorization-details/<id> for complete details, or call the GetRequestAuthorizationDetails API with the following authorization id: <id>", the missing role's does not)
 #[tokio::test]
 async fn assume_role_refusals_and_limits() {
     let t = case("assume_role_refusals_and_limits").await;
@@ -655,18 +656,31 @@ async fn assume_role_refusals_and_limits() {
         resp.query_error()
             .map(|(_, message)| message.replace(role_arn, "<role>"))
     };
-    assert_eq!(
-        message(&stranger_existing, arn),
-        message(&stranger_missing, &unknown),
-        "an untrusted caller cannot tell an existing role from a missing one"
+    let refusal = format!(
+        "User: {} is not authorized to perform: sts:AssumeRole on resource: <role>",
+        t.user_arn(&stranger.name)
     );
-    assert_eq!(
-        message(&stranger_existing, arn),
-        Some(format!(
-            "User: {} is not authorized to perform: sts:AssumeRole on resource: <role>",
-            t.user_arn(&stranger.name)
-        ))
-    );
+    assert_eq!(message(&stranger_missing, &unknown), Some(refusal.clone()));
+    let existing = message(&stranger_existing, arn).unwrap_or_default();
+    if t.is_aws {
+        let id = existing.rsplit(' ').next().unwrap_or_default();
+        let region = &t.region;
+        assert_eq!(
+            existing,
+            format!(
+                "{refusal}. Go to https://{region}.console.aws.amazon.com/iam/home?region={region}#/authorization-details/{id} for complete details, or call the GetRequestAuthorizationDetails API with the following authorization id: {id}"
+            )
+        );
+        assert!(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "{existing}"
+        );
+    } else {
+        assert_eq!(
+            existing, refusal,
+            "an untrusted caller cannot tell an existing role from a missing one"
+        );
+    }
     if let Some(as_root) = as_root {
         assert_eq!(query_outcome(&as_root), denied(), "{:?}", as_root.body);
         assert_eq!(

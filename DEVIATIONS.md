@@ -13,8 +13,10 @@
 
 ## Behaviour that differs from AWS S3
 
+- `anonymous-expected-owner-no-oracle`: Mucket refuses an anonymous CreateBucket with 403 AccessDenied whatever account x-amz-expected-bucket-owner names, checking the header only after authorization; AWS answers 404 NoSuchBucket (with BucketName) when it names another account, which lets an anonymous caller test whether an account id is the endpoint's (1 case)
 - `anonymous-list-buckets-redirect`: Mucket answers an unsigned ListBuckets (GET /) with 403 AccessDenied and does not redirect; AWS answers it with 307 Temporary Redirect (Location not captured) (1 case)
 - `anonymous-streaming-upload-unsupported`: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart with an aws-chunked body (x-amz-content-sha256 STREAMING-* or Content-Encoding aws-chunked) and stores nothing; S3 decodes the body and stores the payload (2 cases)
+- `assume-role-refusal-hides-existence`: Mucket refuses AssumeRole by a caller the role does not trust with the same AccessDenied message whether or not the role exists; AWS appends to an existing role's refusal a console link and a GetRequestAuthorizationDetails authorization id, which tells the caller that the role exists (Mucket has no console and no GetRequestAuthorizationDetails, and keeps the answer from being an oracle) (1 case)
 - `bucket-encryption-sse-s3-only`: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256, an EncryptionType other than SSE-C, or a BlockedEncryptionTypes without an EncryptionType; AWS applies them (2 cases)
 - `bucket-policy-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-confirm-remove-self-bucket-access on PutBucketPolicy; AWS applies it (1 case)
 - `checksum-extra-algorithms`: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified (5 cases)
