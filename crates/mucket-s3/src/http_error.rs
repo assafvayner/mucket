@@ -52,12 +52,19 @@ pub fn s3_error_response_with(err: &S3Error, extra: &[(&str, &str)]) -> http::Re
 pub const ERROR_ELEMENT: &str = "x-mucket-error-element";
 
 /// `err` with `elements` appended to its `<Error>` document after the message. s3s replaces the
-/// response's headers with an error's own, so the XML content type is set again here.
+/// response's headers with an error's own, so the XML content type is set again here. Every caller
+/// passes visible ASCII (constants, or a policy action, which parsing restricts to it); an element
+/// whose text is not visible ASCII cannot ride on a header and is dropped.
 pub fn with_elements(mut err: S3Error, elements: &[(&str, &str)]) -> S3Error {
     let mut headers = err.headers().cloned().unwrap_or_default();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
     for (name, value) in elements {
-        if let Ok(value) = HeaderValue::try_from(format!("{name}={value}")) {
+        let text = format!("{name}={value}");
+        debug_assert!(
+            text.bytes().all(|b| b.is_ascii_graphic() || b == b' '),
+            "error element is not visible ASCII: {text:?}"
+        );
+        if let Ok(value) = HeaderValue::try_from(text) {
             headers.append(ERROR_ELEMENT, value);
         }
     }
@@ -184,7 +191,7 @@ mod tests {
     fn elements_ride_on_a_header() {
         let err = with_elements(
             s3s::s3_error!(NotImplemented),
-            &[("Header", "Transfer-Encoding"), ("Bad", "a\nb")],
+            &[("Header", "Transfer-Encoding")],
         );
         let headers = err.headers().unwrap();
         assert_eq!(headers[CONTENT_TYPE], "application/xml");

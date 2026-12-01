@@ -2,6 +2,7 @@ use std::ops::Range;
 use std::time::SystemTime;
 
 use http::HeaderMap;
+use mucket_iam::ConditionKey;
 use mucket_store::{
     Bucket, ChecksumKind, NewPart, ObjectMeta, ObjectReader, ObjectVersion, Store, StoreError,
     StoredChecksum, VersionSelector, WriteCondition, Written,
@@ -150,11 +151,6 @@ fn parse_copy_source(header: &str) -> S3Result<SourceLocation> {
     })
 }
 
-/// Opens the copy source, if the caller may read it under the source bucket's policy (AWS puts no
-/// `s3:VersionId` in the source's request context, so a condition on it sees the key absent), and
-/// evaluates `conds` against the opened version. A source whose latest version is a delete marker
-/// answers GetObject's 404 (`x-amz-delete-marker`, the marker's version id), hidden like any
-/// missing key.
 /// A copy source's version selector. A malformed version id is `InvalidRequest` there, where
 /// GetObject answers `InvalidArgument`; an empty one stays `InvalidArgument`.
 fn copy_source_selector(store: &Store, version_id: Option<&str>) -> S3Result<VersionSelector> {
@@ -169,6 +165,10 @@ fn copy_source_selector(store: &Store, version_id: Option<&str>) -> S3Result<Ver
     })
 }
 
+/// Opens the copy source, if the caller may read it under the source bucket's policy (with
+/// `s3:VersionId` in the context when the source names a version, as for its tags), and evaluates
+/// `conds` against the opened version. A source whose latest version is a delete marker answers
+/// GetObject's 404 (`x-amz-delete-marker`, the marker's version id), hidden like any missing key.
 pub(crate) async fn open_copy_source(
     s3: &MucketS3,
     authz: &Authz,
@@ -186,11 +186,15 @@ pub(crate) async fn open_copy_source(
     if let Some(expected_owner) = expected_owner {
         check_owner(expected_owner, &s3.account_id)?;
     }
+    let extra: Vec<_> = version_id
+        .map(|id| (ConditionKey::S3VersionId, id.to_owned()))
+        .into_iter()
+        .collect();
     authz.require(
         &bucket,
         copy_source_action(version_id.is_some()),
         Some(key),
-        &[],
+        &extra,
     )?;
     let (version, reader) = s3
         .store
@@ -849,9 +853,10 @@ mod tests {
         assert!(left.is_empty(), "source blobs left behind: {left:?}");
     }
 
-    /// A copy source's request context has no `s3:VersionId`: conditions on it see the key absent.
+    /// A copy source naming a version carries `s3:VersionId`, so Allow and Deny statements
+    /// conditioned on it both apply.
     #[tokio::test]
-    async fn copy_source_version_conditions_see_no_version_id() {
+    async fn copy_source_version_conditions_see_the_version_id() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
         let account = "123456789012";
@@ -886,13 +891,19 @@ mod tests {
             )
         };
         let equals = r#","Condition":{"StringEquals":{"s3:VersionId":"null"}}"#;
+        let other = r#","Condition":{"StringEquals":{"s3:VersionId":"other"}}"#;
         let not_equals = r#","Condition":{"StringNotEquals":{"s3:VersionId":"null"}}"#;
         for (statements, allowed) in [
             (vec![statement("Allow", "")], true),
-            (vec![statement("Allow", equals)], false),
+            (vec![statement("Allow", equals)], true),
+            (vec![statement("Allow", other)], false),
+            (
+                vec![statement("Allow", ""), statement("Deny", equals)],
+                false,
+            ),
             (
                 vec![statement("Allow", ""), statement("Deny", not_equals)],
-                false,
+                true,
             ),
         ] {
             let text = format!(

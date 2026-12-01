@@ -68,12 +68,17 @@ pub(crate) async fn rewrap_query_error(
 }
 
 /// The `(name, value)` elements an error asked for through [`ERROR_ELEMENT`], removed from the
-/// response's headers whether or not its body is stamped.
+/// response's headers whether or not its body is stamped. `with_elements` sets only visible ASCII;
+/// a value that is not (or has no `=`) is dropped.
 fn take_elements(resp: &mut HttpResponse) -> Vec<(String, String)> {
     let values: Vec<HeaderValue> = match resp.headers_mut().entry(ERROR_ELEMENT) {
         Entry::Occupied(entry) => entry.remove_entry_mult().1.collect(),
         Entry::Vacant(_) => return Vec::new(),
     };
+    debug_assert!(
+        values.iter().all(|v| v.to_str().is_ok()),
+        "error element is not visible ASCII: {values:?}"
+    );
     values
         .iter()
         .filter_map(|v| v.to_str().ok()?.split_once('='))

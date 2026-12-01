@@ -142,7 +142,7 @@ fn is(status: StatusCode) -> impl Fn(&RawResponse) -> bool {
     move |resp| resp.status == status
 }
 
-// unverified: the stored body, Content-Type and metadata
+// unverified: the stored body, Content-Type and metadata; a form with neither Content-Length nor Transfer-Encoding also answers 411 MissingContentLength
 // source: observed on AWS 2026-11-30 run 2 (204: Location https://s3.us-east-1.amazonaws.com/<bucket>/dir%2Fa.txt)
 // source: observed on AWS 2026-11-30 run 3 (411 MissingContentLength: a form sent with Transfer-Encoding: chunked)
 #[tokio::test]

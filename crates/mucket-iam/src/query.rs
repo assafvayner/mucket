@@ -294,8 +294,27 @@ impl Params {
 }
 
 /// `<name>text</name>`, with `&`, `<`, `>` and `"` escaped and `'` left as is, as AWS writes text.
+/// Text that echoes a caller's input stays well-formed XML 1.0: tab, LF and CR become character
+/// references, and the characters XML cannot hold (other C0 controls, U+FFFE, U+FFFF) are
+/// percent-encoded as UTF-8 bytes, as `mucket_s3::http_error` does for S3 errors.
 pub fn elem(name: &str, text: &str) -> String {
-    format!("<{name}>{}</{name}>", escape(text).replace("&apos;", "'"))
+    let mut out = format!("<{name}>");
+    for c in escape(text).replace("&apos;", "'").chars() {
+        match c {
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
+            c if c < ' ' || c == '\u{fffe}' || c == '\u{ffff}' => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push_str(&format!("</{name}>"));
+    out
 }
 
 /// `YYYY-MM-DDThh:mm:ssZ`, truncated to whole seconds.
@@ -461,6 +480,11 @@ mod tests {
             elem("Message", r#"Value '{"a":1}' <&>"#),
             "<Message>Value '{&quot;a&quot;:1}' &lt;&amp;&gt;</Message>"
         );
+        assert_eq!(
+            elem("Message", "a\u{1}b\tc\nd\u{ffff}"),
+            "<Message>a%01b&#x9;c&#xA;d%EF%BF%BF</Message>"
+        );
+        assert_eq!(elem("M", "x\u{0}\u{1f}"), "<M>x%00%1F</M>");
     }
 
     fn with_auth(values: &[&str]) -> HeaderMap {

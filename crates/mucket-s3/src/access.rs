@@ -113,7 +113,8 @@ pub(crate) struct Authz {
     account_id: Arc<str>,
     /// The request bucket's policy as parsed for the request's own decision.
     parsed: Option<ParsedPolicy>,
-    /// A ListParts its signed caller is not allowed: still made for the upload's initiator.
+    /// A ListParts its caller (an IAM user, `initiator_may_list`) is not allowed: still made for
+    /// the upload's initiator.
     unless_initiator: Option<Refusal>,
 }
 
@@ -227,11 +228,12 @@ impl Access {
                 self.check_versions_marker(uri)?;
             }
         }
+        let owners = ExpectedOwners {
+            values: headers.get_all(EXPECTED_BUCKET_OWNER),
+            folded: extensions.get::<FoldedExpectedOwner>().is_some(),
+        };
         if bucket.is_some() && !anonymous {
-            check_expected_owner(
-                headers.get_all(EXPECTED_BUCKET_OWNER),
-                self.identities.account_id(),
-            )?;
+            check_expected_owner(&owners, self.identities.account_id())?;
         }
         check_body_cap(op, headers)?;
 
@@ -281,7 +283,7 @@ impl Access {
                 };
                 let outcome =
                     authorize_outcome(&authz.caller, policy.as_deref(), restrict_public, &access);
-                if op == "ListParts" && !anonymous && matches!(outcome, Outcome::ImplicitDeny(_)) {
+                if op == "ListParts" && initiator_may_list(&authz.caller, outcome) {
                     authz.unless_initiator = Some(Refusal {
                         action,
                         resource: resource.clone(),
@@ -292,11 +294,10 @@ impl Access {
                 }
             }
         }
-        let owners = headers.get_all(EXPECTED_BUCKET_OWNER);
         if bucket.is_some() && anonymous {
-            check_expected_owner(owners, self.identities.account_id())?;
+            check_expected_owner(&owners, self.identities.account_id())?;
         } else if matches!(op, "CreateBucket" | "ListBuckets") {
-            check_expected_owner(owners, self.identities.account_id()).map_err(|e| {
+            check_expected_owner(&owners, self.identities.account_id()).map_err(|e| {
                 if *e.code() == S3ErrorCode::AccessDenied {
                     s3_error!(NoSuchBucket, "The specified bucket does not exist")
                 } else {
@@ -637,18 +638,28 @@ pub(crate) fn authz<T>(req: &S3Request<T>) -> S3Result<&Authz> {
     })
 }
 
-/// The first value of an expected-owner header must be this account, as S3 reads a repeated one
-/// (the server folds repeated values into one, comma-separated); S3 answers a value that is not an
-/// account id as invalid and a mismatch as a denial.
-pub(crate) fn check_expected_owner(
-    values: GetAll<'_, HeaderValue>,
-    account_id: &str,
-) -> S3Result<()> {
-    let Some(value) = values.iter().next() else {
+/// Set by the server on a request whose repeated `x-amz-expected-bucket-owner` it folded into one
+/// comma-separated value (s3s refuses a repeated header it parses); a single header that holds a
+/// comma itself is not folded and stays one, malformed, value.
+#[derive(Clone, Copy, Debug)]
+pub struct FoldedExpectedOwner;
+
+pub(crate) struct ExpectedOwners<'a> {
+    values: GetAll<'a, HeaderValue>,
+    folded: bool,
+}
+
+/// The first value of an expected-owner header must be this account, as S3 reads a repeated one;
+/// S3 answers a value that is not an account id as invalid and a mismatch as a denial.
+pub(crate) fn check_expected_owner(owners: &ExpectedOwners<'_>, account_id: &str) -> S3Result<()> {
+    let Some(value) = owners.values.iter().next() else {
         return Ok(());
     };
     let value = value.to_str().unwrap_or_default();
-    let value = value.split_once(',').map_or(value, |(first, _)| first);
+    let value = match value.split_once(',') {
+        Some((first, _)) if owners.folded => first,
+        _ => value,
+    };
     if !(value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit())) {
         return Err(s3_error!(
             InvalidBucketOwnerAWSAccountID,
@@ -779,6 +790,20 @@ fn root_exempt(rule: &ActionRule, actions: &[&str]) -> bool {
                 .iter()
                 .any(|exempt| exempt.eq_ignore_ascii_case(action))
         })
+}
+
+/// Whether a ListParts refusal is left to the handler's initiator check. Only the case AWS run 3
+/// showed: an IAM user's long-term key implicitly denied by its identity policies (no session
+/// policy; Mucket has no permission boundaries). unverified: role sessions, GetSessionToken
+/// credentials and callers denied by a session policy keep the 403 until AWS shows otherwise.
+fn initiator_may_list(caller: &Caller, outcome: Outcome) -> bool {
+    matches!(
+        caller,
+        Caller::User {
+            temporary: false,
+            ..
+        }
+    ) && outcome == Outcome::ImplicitDeny(PolicyType::Identity)
 }
 
 /// Operations S3 refuses to every anonymous caller, whatever the bucket policy grants.
@@ -1333,6 +1358,35 @@ mod tests {
             "{pending:?}"
         );
         assert!(denied(f.at("ListParts", &object, None, uri).await));
+        f.store
+            .create_role(NewRole {
+                name: "r".to_owned(),
+                unique_id: role_id().unwrap(),
+                trust_policy: r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::{account}:root"},"Action":"sts:AssumeRole"}}"#.to_owned(),
+                description: None,
+                max_session_secs: 3600,
+            })
+            .await
+            .unwrap();
+        for role in [false, true] {
+            let (temp, token) = f.session(role, None).await;
+            let mut headers = empty_body();
+            headers.insert(
+                "x-amz-security-token",
+                HeaderValue::from_str(&token).unwrap(),
+            );
+            let result = f
+                .run(
+                    "ListParts",
+                    &object,
+                    Some(&temp),
+                    uri,
+                    &headers,
+                    &mut peer([10, 0, 0, 9], false),
+                )
+                .await;
+            assert!(denied(result), "role session: {role}");
+        }
         f.set_policy(&policy(&[statement(
             "Deny",
             &format!(r#"{{"AWS":"arn:aws:iam::{ACCOUNT}:user/alice"}}"#),
@@ -2835,18 +2889,37 @@ mod tests {
         ] {
             get(values).await.unwrap();
         }
-        get(&[(EXPECTED_BUCKET_OWNER, "123456789012,999999999999")])
-            .await
-            .unwrap();
-        for values in [
-            &[
+        assert!(denied(
+            get(&[
                 (EXPECTED_BUCKET_OWNER, "999999999999"),
                 (EXPECTED_BUCKET_OWNER, ACCOUNT),
-            ][..],
-            &[(EXPECTED_BUCKET_OWNER, "999999999999,123456789012")],
-        ] {
-            assert!(denied(get(values).await), "{values:?}");
-        }
+            ])
+            .await
+        ));
+        assert_eq!(
+            code(get(&[(EXPECTED_BUCKET_OWNER, "123456789012,999999999999")]).await),
+            Some(S3ErrorCode::InvalidBucketOwnerAWSAccountID)
+        );
+        let folded = |value: &'static str| {
+            let f = &f;
+            let object = &object;
+            let r = &r;
+            async move {
+                let mut ext = peer([10, 0, 0, 9], false);
+                ext.insert(FoldedExpectedOwner);
+                f.run(
+                    "GetObject",
+                    object,
+                    r.as_ref(),
+                    "/b/k",
+                    &with(&[(EXPECTED_BUCKET_OWNER, value)]),
+                    &mut ext,
+                )
+                .await
+            }
+        };
+        folded("123456789012,999999999999").await.unwrap();
+        assert!(denied(folded("999999999999,123456789012").await));
         assert_eq!(
             code(get(&[(EXPECTED_BUCKET_OWNER, "")]).await),
             Some(S3ErrorCode::InvalidBucketOwnerAWSAccountID)

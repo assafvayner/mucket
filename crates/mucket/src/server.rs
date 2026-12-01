@@ -29,7 +29,8 @@ use mucket_s3::cors::{grant_for, preflight, preflight_response, probe};
 use mucket_s3::http_error::error_response;
 use mucket_s3::{
     ANONYMOUS_BODY_BUDGET, ANONYMOUS_BODY_TIMEOUT, Access, BodyDeadline, BodyDigestSlot,
-    BodyHasher, MucketS3, PostService, S3Settings, StatusOverride, WebsiteService,
+    BodyHasher, FoldedExpectedOwner, MucketS3, PostService, S3Settings, StatusOverride,
+    WebsiteService,
 };
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
@@ -612,7 +613,9 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         );
         let peer = peer_info(self.peer, req.headers(), self.trust_forwarded_proto);
         req.extensions_mut().insert(peer);
-        fold_repeated(req.headers_mut(), EXPECTED_BUCKET_OWNER);
+        if fold_repeated(req.headers_mut(), EXPECTED_BUCKET_OWNER) {
+            req.extensions_mut().insert(FoldedExpectedOwner);
+        }
         let is_preflight = req.method() == Method::OPTIONS;
         let query = (!is_preflight && !is_post_form(req.method(), req.headers()))
             .then(|| query_service(req.headers()))
@@ -961,8 +964,8 @@ async fn read_limited(
 
 /// A header given more than once becomes one comma-separated value: s3s refuses a repeated header
 /// its operations parse, while SigV4 canonicalizes both forms alike. A value that cannot be joined
-/// is left repeated.
-fn fold_repeated(headers: &mut HeaderMap, name: &'static str) {
+/// is left repeated. Whether it folded.
+fn fold_repeated(headers: &mut HeaderMap, name: &'static str) -> bool {
     let values: Vec<&str> = headers
         .get_all(name)
         .iter()
@@ -970,10 +973,14 @@ fn fold_repeated(headers: &mut HeaderMap, name: &'static str) {
         .collect::<Result<_, _>>()
         .unwrap_or_default();
     if values.len() < 2 {
-        return;
+        return false;
     }
-    if let Ok(joined) = HeaderValue::try_from(values.join(",")) {
-        headers.insert(HeaderName::from_static(name), joined);
+    match HeaderValue::try_from(values.join(",")) {
+        Ok(joined) => {
+            headers.insert(HeaderName::from_static(name), joined);
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -1094,7 +1101,8 @@ mod tests {
             for value in values {
                 headers.append(EXPECTED_BUCKET_OWNER, HeaderValue::from_static(value));
             }
-            fold_repeated(&mut headers, EXPECTED_BUCKET_OWNER);
+            let folded = fold_repeated(&mut headers, EXPECTED_BUCKET_OWNER);
+            assert_eq!(folded, values.len() > 1);
             headers
                 .get_all(EXPECTED_BUCKET_OWNER)
                 .iter()

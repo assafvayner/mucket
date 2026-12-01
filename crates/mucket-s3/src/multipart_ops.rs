@@ -275,12 +275,19 @@ pub(crate) async fn list_parts(
         .await
         .map_err(to_s3_error)?;
     if let Some(denial) = authz.unless_initiator() {
-        let initiator = s3
+        let initiator = match s3
             .store
             .list_parts(&bucket, &input.key, &input.upload_id, 0, 0)
             .await
-            .map(|(upload, ..)| upload.initiator);
-        if initiator.ok() != Some(initiator_tag(authz.caller())) {
+        {
+            Ok((upload, ..)) => Some(upload.initiator),
+            Err(StoreError::NoSuchUpload) => None,
+            Err(e) => {
+                tracing::error!(error = %e, "looking up an upload's initiator");
+                return Err(s3_error!(InternalError));
+            }
+        };
+        if initiator != Some(initiator_tag(authz.caller())) {
             return Err(denial);
         }
     }

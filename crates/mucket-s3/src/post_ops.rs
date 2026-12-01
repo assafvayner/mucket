@@ -292,8 +292,8 @@ impl PostService {
     }
 
     /// The caller of a signed form, `None` for an anonymous one. The signature covers the policy
-    /// field exactly as sent; the session token (`x-amz-security-token` field) is checked here, as
-    /// on the header path, before any policy condition.
+    /// field exactly as sent; the session token (`x-amz-security-token` field, never the query) is
+    /// checked here, as on the header path, before any policy condition.
     async fn authenticate(
         &self,
         form: &PostForm,
@@ -352,7 +352,12 @@ impl PostService {
             token.insert(SECURITY_TOKEN, field_header(SECURITY_TOKEN, value)?);
         }
         self.identities
-            .caller(Some(&credentials), &token, uri, SystemTime::now())
+            .caller(
+                Some(&credentials),
+                &token,
+                &path_only(uri)?,
+                SystemTime::now(),
+            )
             .await?;
         Ok(Some(credentials))
     }
