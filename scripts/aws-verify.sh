@@ -24,11 +24,17 @@
 #   MAX_MINUTES          time box of the test run (default 30); the test binaries run one at a
 #                        time in value order, so the box cuts the least valuable last
 #
+# The script exports CONFORMANCE_DEADLINE (unix seconds: the end of the box minus
+# CLEANUP_MARGIN): past it every AWS wait of the harness panics, so a test unwinds and deletes
+# what it created before `timeout` kills its binary. A binary is not started when less than its
+# minimum (min_seconds) is left; its cases are listed as not run.
+#
 # Output: dist/aws-verify/<UTC>.log (full cargo output, with the captured output of passing
 # tests), then the passed, failed and not-run cases, the cases to review by hand (their test
 # mentions is_aws or expire_session, so a pass may be an early return), the command that
 # continues with what did not pass, an aws_sweep dry run with --min-age 0s listing what the run
-# leaked, and the count of AWS-FLAKE: lines (a test retried an AWS transient).
+# leaked, the count of AWS-FLAKE: lines (a test retried an AWS transient) and every AWS-PROBE:
+# line (an answer a test records without asserting it).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,7 +43,18 @@ ORDER=(objects get_semantics list_v2 list_v1 multipart multipart_checksums copy 
     conditional_writes tagging versioning list_versions delete_objects attributes storage_class
     buckets auth)
 
+# Seconds between CONFORMANCE_DEADLINE and the end of the box, for Drop cleanup to run.
+CLEANUP_MARGIN=45
+
 die() { echo "aws-verify: $*" >&2; exit 2; }
+
+# The least time a binary needs to be worth starting: its longest single wait plus cleanup.
+min_seconds() {
+    case "$1" in
+        website) echo 400 ;;
+        *) echo 60 ;;
+    esac
+}
 
 [[ "${1:-}" == "--i-accept-the-cost" ]] || die "refusing to start: the first argument must be --i-accept-the-cost (this run is billed to your AWS account)"
 shift
@@ -104,12 +121,19 @@ cargo test -p conformance --no-run "${tests[@]}" >>"${LOG}" 2>&1 \
     || die "building the test binaries failed; the compiler output is in ${LOG}"
 
 deadline=$(($(date +%s) + MAX_MINUTES * 60))
+export CONFORMANCE_DEADLINE=$((deadline - CLEANUP_MARGIN))
 incomplete=""
+skipped_binaries=""
 for name in "${binaries[@]}"; do
     left=$((deadline - $(date +%s)))
     if ((left <= 0)); then
         incomplete="${name}"
         break
+    fi
+    if ((left < $(min_seconds "${name}"))); then
+        echo "=== ${name} skipped (${left} s left, needs $(min_seconds "${name}") s)" | tee -a "${LOG}"
+        skipped_binaries+="${name}"$'\n'
+        continue
     fi
     echo "=== ${name} (${left} s left)" | tee -a "${LOG}"
     status=0
@@ -164,6 +188,7 @@ section() {
 section "passed" "${passed}"
 section "failed" "${failed}"
 section "not run" "${not_run}"
+section "binaries not started (less than their minimum time was left)" "${skipped_binaries}"
 section "review by hand before marking verified (the test or a helper it calls mentions is_aws or expire_session)" "${review}"
 
 echo
@@ -189,5 +214,8 @@ cargo run --quiet -p conformance --example aws_sweep -- --min-age 0s || echo "aw
 
 echo
 echo "AWS-FLAKE lines (a test retried an AWS transient; grep ${LOG} for them): $(grep -c 'AWS-FLAKE:' "${LOG}" || true)"
+echo
+echo "AWS-PROBE lines (answers recorded without an assertion):"
+grep 'AWS-PROBE:' "${LOG}" | sort -u || echo "  none"
 
 [[ -z "${failed}" && -z "${incomplete}" ]]

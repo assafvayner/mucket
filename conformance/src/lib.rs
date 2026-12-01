@@ -76,6 +76,13 @@ const THROTTLE_RETRIES: u32 = 6;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often `Target::expire_session` asks AWS whether a session has expired.
 const EXPIRY_POLL: Duration = Duration::from_secs(30);
+/// Unix time (seconds) at which an AWS run's waits give up: `scripts/aws-verify.sh` sets it to
+/// the end of its time box minus a cleanup margin. Unset, the waits are bounded by their own
+/// timeouts only.
+const DEADLINE_VAR: &str = "CONFORMANCE_DEADLINE";
+
+static RUN_DEADLINE: LazyLock<Option<SystemTime>> =
+    LazyLock::new(|| parse_deadline(std::env::var(DEADLINE_VAR).ok().as_deref()));
 
 pub const MIB: usize = 1 << 20;
 
@@ -445,7 +452,8 @@ impl Target {
     }
 
     /// `eventually` without the panic: the first `Ok`, or the last `Err` once the attempts are
-    /// over, so that a test can clean up before asserting.
+    /// over, so that a test can clean up before asserting. Like every AWS wait here, it panics
+    /// once `CONFORMANCE_DEADLINE` has passed (see `pause`).
     pub async fn settle<T, E, F: Future<Output = Result<T, E>>>(
         &self,
         mut attempt: impl FnMut() -> F,
@@ -454,7 +462,7 @@ impl Target {
         loop {
             match attempt().await {
                 Err(_) if self.is_aws && Instant::now() < deadline => {
-                    tokio::time::sleep(PROPAGATION_INTERVAL).await;
+                    pause(PROPAGATION_INTERVAL).await;
                 }
                 result => return result,
             }
@@ -480,7 +488,7 @@ impl Target {
             if streak >= CHANGE_STREAK || Instant::now() >= deadline {
                 return result;
             }
-            tokio::time::sleep(PROPAGATION_INTERVAL).await;
+            pause(PROPAGATION_INTERVAL).await;
         }
     }
 
@@ -622,7 +630,7 @@ impl Target {
                     streak = 0;
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            pause(Duration::from_secs(1)).await;
         }
     }
 
@@ -720,7 +728,7 @@ impl Target {
             match created {
                 Ok(_) => return,
                 Err(e) if self.is_aws && Instant::now() < deadline && is_invalid_principal(&e) => {
-                    tokio::time::sleep(backoff(&mut delay)).await;
+                    pause(backoff(&mut delay)).await;
                 }
                 Err(e) => panic!("creating role {name}: {e:?}"),
             }
@@ -831,7 +839,7 @@ impl Target {
                 {
                     return true;
                 }
-                _ => tokio::time::sleep(EXPIRY_POLL).await,
+                _ => pause(EXPIRY_POLL).await,
             }
         }
     }
@@ -1076,7 +1084,7 @@ impl Target {
             if !(self.is_aws && blocked && Instant::now() < deadline) {
                 return resp;
             }
-            tokio::time::sleep(backoff(&mut delay)).await;
+            pause(backoff(&mut delay)).await;
         }
     }
 
@@ -1283,6 +1291,46 @@ async fn clean_up(is_aws: bool, mut left: Vec<Resource>) -> Vec<String> {
         }
     }
     failures
+}
+
+/// `CONFORMANCE_DEADLINE` as a time; panics on a value that is not whole seconds.
+fn parse_deadline(value: Option<&str>) -> Option<SystemTime> {
+    let value = value?;
+    let secs: u64 = value
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("{DEADLINE_VAR}={value:?}: {e}"));
+    Some(UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// How long to sleep before the next try of a wait: `interval`, cut to what is left before
+/// `deadline`; `None` once `deadline` has passed.
+fn pause_before(
+    interval: Duration,
+    now: SystemTime,
+    deadline: Option<SystemTime>,
+) -> Option<Duration> {
+    let Some(deadline) = deadline else {
+        return Some(interval);
+    };
+    let left = deadline.duration_since(now).ok().filter(|d| !d.is_zero())?;
+    Some(interval.min(left))
+}
+
+/// Sleeps `interval` between two tries of an AWS wait. Past `CONFORMANCE_DEADLINE` it panics
+/// instead, so that the test unwinds and its `Target` deletes what it created before the time
+/// box kills the binary (a killed binary runs no cleanup).
+async fn pause(interval: Duration) {
+    pause_until(interval, *RUN_DEADLINE).await;
+}
+
+async fn pause_until(interval: Duration, deadline: Option<SystemTime>) {
+    match pause_before(interval, SystemTime::now(), deadline) {
+        Some(sleep) => tokio::time::sleep(sleep).await,
+        None => panic!(
+            "AWS run deadline reached ({DEADLINE_VAR}): giving up this wait so that cleanup runs"
+        ),
+    }
 }
 
 /// The current `delay`, which then doubles up to `MAX_BACKOFF`.
@@ -1626,7 +1674,7 @@ impl RawRequest {
             if !throttled {
                 return Ok(resp);
             }
-            tokio::time::sleep(backoff(&mut delay)).await;
+            pause(backoff(&mut delay)).await;
         }
         self.send_once().await
     }
@@ -2359,6 +2407,48 @@ mod tests {
             Err(Some(404)),
             "bucket {bucket} is still there"
         );
+    }
+
+    #[test]
+    fn waits_stop_at_the_run_deadline() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let interval = Duration::from_secs(2);
+        assert_eq!(pause_before(interval, now, None), Some(interval));
+        let far = now + Duration::from_secs(60);
+        assert_eq!(pause_before(interval, now, Some(far)), Some(interval));
+        let near = now + Duration::from_millis(500);
+        assert_eq!(
+            pause_before(interval, now, Some(near)),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(pause_before(interval, now, Some(now)), None);
+        assert_eq!(pause_before(interval, far, Some(now)), None);
+    }
+
+    #[test]
+    fn run_deadline_is_unix_seconds() {
+        assert_eq!(parse_deadline(None), None);
+        assert_eq!(
+            parse_deadline(Some("1800000000")),
+            Some(UNIX_EPOCH + Duration::from_secs(1_800_000_000))
+        );
+        let bad = std::panic::catch_unwind(|| parse_deadline(Some("soon")));
+        assert!(bad.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_wait_past_the_run_deadline_panics() {
+        let started = Instant::now();
+        let soon = SystemTime::now() + Duration::from_millis(200);
+        pause_until(Duration::from_secs(30), Some(soon)).await;
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let past = SystemTime::now() - Duration::from_secs(1);
+        let unwound = tokio::spawn(pause_until(Duration::from_secs(30), Some(past))).await;
+        let panic = unwound.expect_err("the wait panics").into_panic();
+        let message = panic
+            .downcast_ref::<String>()
+            .expect("a formatted panic message");
+        assert!(message.starts_with("AWS run deadline reached"), "{message}");
     }
 
     #[tokio::test]
