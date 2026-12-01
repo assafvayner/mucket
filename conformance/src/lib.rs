@@ -590,10 +590,11 @@ impl Target {
         TestUser { creds, name }
     }
 
-    /// On AWS, waits until a new access key is accepted `KEY_STREAK` times in a row by both STS
-    /// (GetCallerIdentity) and S3 (ListBuckets, where AccessDenied also means accepted): a new
-    /// key can work once and then answer `InvalidAccessKeyId` / `InvalidClientTokenId` again.
-    /// Panics after about 60 s. Nothing on Mucket.
+    /// On AWS, waits until a new access key, long-term or temporary (a role session's), is
+    /// accepted `KEY_STREAK` times in a row by both STS (GetCallerIdentity) and S3 (ListBuckets,
+    /// where AccessDenied also means accepted): a new key can work once and then answer
+    /// `InvalidAccessKeyId` / `InvalidClientTokenId` again. Panics after about 60 s. Nothing on
+    /// Mucket.
     pub async fn await_key(&self, creds: &Creds) {
         if !self.is_aws {
             return;

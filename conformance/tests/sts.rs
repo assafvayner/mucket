@@ -1,6 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_sts::error::SdkError;
 use aws_sdk_sts::primitives::{DateTime, DateTimeFormat};
 use conformance::{Creds, RawResponse, Target, case, put, random_role_name};
 use http::{Method, StatusCode};
@@ -96,6 +97,66 @@ async fn get_as(t: &Target, creds: &Creds, path: &str, status: StatusCode) -> Ra
     }
 }
 
+/// `get_as` through `Target::settle_change`, after a change to the policy of a principal whose
+/// credentials are already in use (AWS took more than 60 s in run 4).
+async fn get_as_after_change(
+    t: &Target,
+    creds: &Creds,
+    path: &str,
+    status: StatusCode,
+) -> RawResponse {
+    let raw = t.raw_as(creds);
+    let settled = t
+        .settle_change(|| {
+            let req = raw.request(Method::GET, path);
+            async move {
+                let resp = req.send().await;
+                if resp.status == status {
+                    Ok(resp)
+                } else {
+                    Err(resp)
+                }
+            }
+        })
+        .await;
+    match settled {
+        Ok(resp) | Err(resp) => resp,
+    }
+}
+
+/// `call` retried through `Target::settle` while it answers `InvalidClientTokenId`: AWS refuses
+/// new role-session credentials that way for a while after AssumeRole (run 4). Any other answer
+/// is returned at once.
+#[expect(
+    clippy::result_large_err,
+    reason = "the test reads the SDK's error from it"
+)]
+async fn until_token_accepted<T, E, F>(t: &Target, call: impl Fn() -> F) -> Result<T, SdkError<E>>
+where
+    E: ProvideErrorMetadata,
+    F: Future<Output = Result<T, SdkError<E>>>,
+{
+    let settled = t
+        .settle(|| {
+            let fut = call();
+            async move {
+                match fut.await {
+                    Err(e)
+                        if e.as_service_error().and_then(ProvideErrorMetadata::code)
+                            == Some("InvalidClientTokenId") =>
+                    {
+                        Err(Err(e))
+                    }
+                    other => Ok(other),
+                }
+            }
+        })
+        .await;
+    match settled {
+        Ok(r) | Err(r) => r,
+    }
+}
+
 /// `t.assume_role` retried on AWS while the new user, role or policy propagates.
 async fn assume(t: &Target, as_creds: &Creds, role: &str, session: &str) -> Creds {
     t.eventually(&format!("assuming {role} as {session}"), || {
@@ -164,7 +225,9 @@ async fn caller_identity_for_each_principal() {
     let sts_user = t.session_token(&u.creds).await;
     let through_session = t.sts_as(&sts_user).get_caller_identity().send().await;
     let session = assume(&t, &u.creds, &role, "sess1").await;
-    let as_role = t.sts_as(&session).get_caller_identity().send().await;
+    t.await_key(&session).await;
+    let as_role =
+        until_token_accepted(&t, || t.sts_as(&session).get_caller_identity().send()).await;
     t.destroy_role(&role).await;
     t.destroy_user(&u.name).await;
 
@@ -225,7 +288,7 @@ async fn session_token_has_the_users_permissions() {
         .policy_name("p")
         .send()
         .await;
-    let after_revoke = get_as(&t, &c, &object, StatusCode::FORBIDDEN).await;
+    let after_revoke = get_as_after_change(&t, &c, &object, StatusCode::FORBIDDEN).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_user(&u.name).await;
 

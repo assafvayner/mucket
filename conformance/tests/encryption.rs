@@ -77,14 +77,15 @@ async fn get_encryption(t: &Target, bucket: &str) -> GetBucketEncryptionOutput {
 }
 
 /// `get_encryption` read again until its `summary` is `expected` (AWS can answer with the
-/// configuration a put replaced for a while); the last read either way. One read on Mucket.
+/// configuration a put replaced for a while: still after 60 s in runs 3 and 4, so this waits
+/// through `Target::settle_change`); the last read either way. One read on Mucket.
 async fn get_encryption_until(
     t: &Target,
     bucket: &str,
     expected: &[(String, Option<String>, Option<bool>)],
 ) -> GetBucketEncryptionOutput {
     let read = t
-        .settle(|| async {
+        .settle_change(|| async {
             let out = get_encryption(t, bucket).await;
             if summary(&out) == expected {
                 Ok(out)

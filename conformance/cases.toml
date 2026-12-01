@@ -2077,10 +2077,11 @@ verified = true
 ops = ["CopyObject", "PutObject"]
 verified = true
 
-# unverified: s3:VersionId is in the request context of each DeleteObjects entry with a VersionId and of a copy source with a versionId (research 10); AWS run 3 denied a version-conditioned copy once; Mucket keeps the key until a probe with Allow and Deny rows confirms
+# unverified: s3:VersionId is in the request context of each DeleteObjects entry with a VersionId and of a copy source with a versionId (research 10); AWS denies a copy and a DeleteObjects entry under an Allow conditioned on it, so Mucket keeps the key (fail safe for a conditioned Deny) until the Deny rows, recorded as AWS-PROBE lines, settle it (R17)
 # source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: copy of v1 under a grant of s3:GetObjectVersion conditioned on s3:VersionId = v1)
+# source: observed on AWS 2026-12-01 run 4 (AccessDenied for both DeleteObjects entries k@v1 and k@v2 under a grant of s3:DeleteObjectVersion conditioned on s3:VersionId = v1)
 [version_id_condition_on_delete_entries_and_copy_sources]
-ops = ["DeleteObjects", "CopyObject", "PutObject", "GetObject", "ListObjectVersions"]
+ops = ["DeleteObjects", "CopyObject", "PutObject", "GetObject", "ListObjectVersions", "PutBucketPolicy"]
 verified = false
 
 # source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html

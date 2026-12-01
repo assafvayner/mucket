@@ -2229,8 +2229,9 @@ async fn self_copy_of_tagged_source_without_tag_read() {
     );
 }
 
-// unverified: s3:VersionId is in the request context of each DeleteObjects entry with a VersionId and of a copy source with a versionId (research 10); AWS run 3 denied a version-conditioned copy once; Mucket keeps the key until a probe with Allow and Deny rows confirms
+// unverified: s3:VersionId is in the request context of each DeleteObjects entry with a VersionId and of a copy source with a versionId (research 10); AWS denies a copy and a DeleteObjects entry under an Allow conditioned on it, so Mucket keeps the key (fail safe for a conditioned Deny) until the Deny rows, recorded as AWS-PROBE lines, settle it (R17)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: copy of v1 under a grant of s3:GetObjectVersion conditioned on s3:VersionId = v1)
+// source: observed on AWS 2026-12-01 run 4 (AccessDenied for both DeleteObjects entries k@v1 and k@v2 under a grant of s3:DeleteObjectVersion conditioned on s3:VersionId = v1)
 #[tokio::test]
 async fn version_id_condition_on_delete_entries_and_copy_sources() {
     let t = case("version_id_condition_on_delete_entries_and_copy_sources").await;
@@ -2267,9 +2268,102 @@ async fn version_id_condition_on_delete_entries_and_copy_sources() {
     )
     .await;
     let listed = all_versions(&t, &src).await;
+
+    let denied_src = versioned_bucket(&t).await;
+    let w1 = put_version(&t, &denied_src, "k", b"one").await;
+    let w2 = put_version(&t, &denied_src, "k", b"two").await;
+    let version_actions = r#"["s3:GetObjectVersion","s3:DeleteObjectVersion"]"#;
+    let denied_objects = format!("arn:aws:s3:::{denied_src}/*");
+    let broad = t
+        .user_with_policy(Some(
+            &[
+                allow(r#""s3:PutObject""#, &format!("arn:aws:s3:::{dst}/*")),
+                allow(version_actions, &denied_objects),
+            ]
+            .join(","),
+        ))
+        .await;
+    let principal = format!(r#"{{"AWS":"{}"}}"#, user_arn(&t, &broad.name));
+    let deny_w1 = put_bucket_policy(
+        &t,
+        &denied_src,
+        &format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{principal},"Action":{version_actions},"Resource":"{denied_objects}"}},{{"Effect":"Deny","Principal":{principal},"Action":{version_actions},"Resource":"{denied_objects}","Condition":{{"StringEquals":{{"s3:VersionId":"{w1}"}}}}}}]}}"#
+        ),
+    )
+    .await;
+    let broad_s3 = t.s3_as(&broad.creds);
+    let get_version = |id: &str| {
+        let req = broad_s3
+            .get_object()
+            .bucket(&denied_src)
+            .key("k")
+            .version_id(id);
+        async move { done(s3_outcome(req.send().await)) }
+    };
+    let direct_w2 = settled(&t, || get_version(&w2), Result::is_ok).await;
+    let direct_w1 = settled(&t, || get_version(&w1), Result::is_err).await;
+    let deny_copy_w1 = copy(
+        &broad_s3,
+        &format!("{denied_src}/k?versionId={w1}"),
+        &dst,
+        "d1",
+        None,
+    )
+    .await;
+    let deny_copy_w2 = copy(
+        &broad_s3,
+        &format!("{denied_src}/k?versionId={w2}"),
+        &dst,
+        "d2",
+        None,
+    )
+    .await;
+    let deny_delete = delete_entries(
+        &broad_s3,
+        &denied_src,
+        &[("k", Some(w1.as_str())), ("k", Some(w2.as_str()))],
+        false,
+    )
+    .await;
     t.destroy_bucket(&src).await;
+    t.destroy_bucket(&denied_src).await;
     t.destroy_bucket(&dst).await;
     t.destroy_user(&user.name).await;
+    t.destroy_user(&broad.name).await;
+
+    assert_eq!(deny_w1.status, StatusCode::NO_CONTENT, "{:?}", deny_w1.body);
+    if t.is_aws {
+        let setup = "unconditioned Allow (identity and bucket policy), bucket-policy Deny of s3:GetObjectVersion and s3:DeleteObjectVersion with StringEquals s3:VersionId = w1";
+        eprintln!("AWS-PROBE: R17 control, direct GET k?versionId=w2 ({setup}): {direct_w2:?}");
+        eprintln!("AWS-PROBE: R17 control, direct GET k?versionId=w1 ({setup}): {direct_w1:?}");
+        eprintln!(
+            "AWS-PROBE: R17 copy source k?versionId=w1 ({setup}; denied = key present): {deny_copy_w1:?}"
+        );
+        eprintln!("AWS-PROBE: R17 copy source k?versionId=w2 ({setup}): {deny_copy_w2:?}");
+        eprintln!(
+            "AWS-PROBE: R17 DeleteObjects [k@w1, k@w2] ({setup}; k@w1 refused = key present; w1={w1}, w2={w2}): {deny_delete:?}"
+        );
+    } else {
+        assert_eq!(direct_w2, Ok(()));
+        assert!(sdk_denied(&direct_w1), "direct GET of w1: {direct_w1:?}");
+        assert!(sdk_denied(&deny_copy_w1), "copy of w1: {deny_copy_w1:?}");
+        assert_eq!(deny_copy_w2, Ok(()));
+        assert_eq!(
+            deny_delete,
+            Ok(DeleteReport {
+                deleted: vec![("k".to_owned(), Some(w2.clone()), false)],
+                errors: vec![denied_entry(
+                    &t,
+                    &broad.name,
+                    &denied_src,
+                    ("k", Some(&w1)),
+                    DELETE_VERSION,
+                    Why::ResourceDeny
+                )],
+            })
+        );
+    }
 
     let mut denied_copies = vec![("V2", &copy_v2)];
     if t.is_aws {
@@ -2292,26 +2386,44 @@ async fn version_id_condition_on_delete_entries_and_copy_sources() {
             );
         }
     }
-    assert_eq!(
-        report,
-        Ok(DeleteReport {
-            deleted: vec![("k".to_owned(), Some(v1.clone()), false)],
-            errors: vec![denied_entry(
-                &t,
-                &user.name,
-                &src,
-                ("k", Some(&v2)),
-                DELETE_VERSION,
-                Why::NoIdentityAllow
-            )],
-        })
-    );
-    let of_k: Vec<&str> = listed
+    let refused = |id: &str| {
+        denied_entry(
+            &t,
+            &user.name,
+            &src,
+            ("k", Some(id)),
+            DELETE_VERSION,
+            Why::NoIdentityAllow,
+        )
+    };
+    let (want, mut left) = if t.is_aws {
+        let mut errors = vec![refused(&v1), refused(&v2)];
+        errors.sort();
+        (
+            DeleteReport {
+                deleted: vec![],
+                errors,
+            },
+            vec![v1.as_str(), v2.as_str()],
+        )
+    } else {
+        (
+            DeleteReport {
+                deleted: vec![("k".to_owned(), Some(v1.clone()), false)],
+                errors: vec![refused(&v2)],
+            },
+            vec![v2.as_str()],
+        )
+    };
+    assert_eq!(report, Ok(want));
+    let mut of_k: Vec<&str> = listed
         .iter()
         .filter(|v| v.key == "k")
         .map(|v| v.version_id.as_str())
         .collect();
-    assert_eq!(of_k, [v2.as_str()]);
+    of_k.sort_unstable();
+    left.sort_unstable();
+    assert_eq!(of_k, left);
 }
 
 // source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
@@ -2575,30 +2687,33 @@ async fn copy_source_plus_is_authorized_as_space() {
 }
 
 /// `Initiator` and `Owner` IDs of an upload `s3` creates in `bucket`, as ListParts and
-/// ListMultipartUploads report them to root.
+/// ListMultipartUploads report them to root. `after_change`: the caller's policy was changed
+/// while its key was in use, so CreateMultipartUpload is retried through `settled_change`.
 async fn initiator_of_upload(
     t: &Target,
     bucket: &str,
     s3: &aws_sdk_s3::Client,
+    after_change: bool,
 ) -> [(Option<String>, Option<String>); 2] {
-    let upload = settled(
-        t,
-        || async {
-            s3_outcome(
-                s3.create_multipart_upload()
-                    .bucket(bucket)
-                    .key("mp")
-                    .send()
-                    .await,
-            )
-        },
-        Result::is_ok,
-    )
-    .await
-    .expect("CreateMultipartUpload")
-    .upload_id()
-    .unwrap()
-    .to_owned();
+    let create = || async {
+        s3_outcome(
+            s3.create_multipart_upload()
+                .bucket(bucket)
+                .key("mp")
+                .send()
+                .await,
+        )
+    };
+    let upload = if after_change {
+        settled_change(t, create, Result::is_ok).await
+    } else {
+        settled(t, create, Result::is_ok).await
+    };
+    let upload = upload
+        .expect("CreateMultipartUpload")
+        .upload_id()
+        .unwrap()
+        .to_owned();
     let parts = t
         .client
         .list_parts()
@@ -2665,9 +2780,9 @@ async fn multipart_initiator() {
         .settle(|| t.assume_role(&user.creds, &role, "mp-session", None))
         .await
         .expect("AssumeRole");
-    let by_user = initiator_of_upload(&t, &bucket, &t.s3_as(&user.creds)).await;
-    let by_session = initiator_of_upload(&t, &bucket, &t.s3_as(&session)).await;
-    let by_caller = initiator_of_upload(&t, &bucket, &t.client).await;
+    let by_user = initiator_of_upload(&t, &bucket, &t.s3_as(&user.creds), true).await;
+    let by_session = initiator_of_upload(&t, &bucket, &t.s3_as(&session), false).await;
+    let by_caller = initiator_of_upload(&t, &bucket, &t.client, false).await;
     t.destroy_bucket(&bucket).await;
     t.destroy_role(&role).await;
     t.destroy_user(&user.name).await;
