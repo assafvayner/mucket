@@ -15,7 +15,10 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
             last_modified,
             explicit,
         } => delete_marker_error(&version_id, last_modified, explicit),
-        StoreError::NoSuchUpload => s3_error!(NoSuchUpload),
+        StoreError::NoSuchUpload => s3_error!(
+            NoSuchUpload,
+            "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed."
+        ),
         StoreError::InvalidVersionId => {
             s3_error!(InvalidArgument, "Invalid version id specified")
         }

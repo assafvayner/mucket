@@ -275,13 +275,15 @@ pub(crate) async fn list_parts(
         .await
         .map_err(to_s3_error)?;
     if let Some(denial) = authz.unless_initiator() {
+        // A missing upload is NoSuchUpload before the denial (observed): upload ids are
+        // unguessable, so this tells nothing about another caller's uploads.
         let initiator = match s3
             .store
             .list_parts(&bucket, &input.key, &input.upload_id, 0, 0)
             .await
         {
-            Ok((upload, ..)) => Some(upload.initiator),
-            Err(StoreError::NoSuchUpload) => None,
+            Ok((upload, ..)) => upload.initiator,
+            Err(e @ StoreError::NoSuchUpload) => return Err(to_s3_error(e)),
             Err(e) => {
                 tracing::error!(error = %e, "looking up an upload's initiator");
                 return Err(s3_error!(InternalError));
@@ -289,7 +291,7 @@ pub(crate) async fn list_parts(
         };
         // The tag names a user, not a unique id Mucket lacks: a user recreated under the same
         // name passes as the initiator of the old user's uploads (unverified).
-        if initiator != Some(initiator_tag(authz.caller())) {
+        if initiator != initiator_tag(authz.caller()) {
             return Err(denial);
         }
     }
