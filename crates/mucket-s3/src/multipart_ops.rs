@@ -53,7 +53,7 @@ pub(crate) async fn create_multipart_upload(
 ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
     let initiator = initiator_tag(authz(&req)?.caller());
     let mut input = req.input;
-    check_create_multipart_upload(&input)?;
+    check_create_multipart_upload(&input, &s3.owner_id)?;
     website_redirect(input.website_redirect_location.as_deref())?;
     let storage_class = stored_storage_class(input.storage_class.as_ref())?;
     let tags = header_tags(input.tagging.as_deref())?;

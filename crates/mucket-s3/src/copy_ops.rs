@@ -396,7 +396,7 @@ pub(crate) async fn copy_object(
 ) -> S3Result<S3Response<CopyObjectOutput>> {
     let authz = authz(&req)?.clone();
     let mut input = req.input;
-    check_copy_object(&input)?;
+    check_copy_object(&input, &s3.owner_id)?;
     website_redirect(input.website_redirect_location.as_deref())?;
     check_copy_source(&input.copy_source)?;
     let location = SourceLocation::of(&req.headers, &input.copy_source)?;

@@ -236,7 +236,7 @@ pub(crate) async fn put_object(
     req: S3Request<PutObjectInput>,
 ) -> S3Result<S3Response<PutObjectOutput>> {
     let mut input = req.input;
-    check_put_object(&input)?;
+    check_put_object(&input, &s3.owner_id)?;
     website_redirect(input.website_redirect_location.as_deref())?;
     let condition = write_condition(input.if_match.as_ref(), input.if_none_match.as_ref())?;
     let storage_class = stored_storage_class(input.storage_class.as_ref())?;

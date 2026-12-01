@@ -42,7 +42,7 @@ pub fn check_unsigned_streaming(headers: &HeaderMap) -> S3Result<()> {
 
 /// Headers PutObject and CreateMultipartUpload share that Mucket does not implement.
 macro_rules! check_object_write_input {
-    ($input:expr) => {{
+    ($input:expr, $owner_id:expr) => {{
         let input = $input;
         let grants: Vec<&str> = [
             &input.grant_full_control,
@@ -53,7 +53,7 @@ macro_rules! check_object_write_input {
         .into_iter()
         .filter_map(Option::as_deref)
         .collect();
-        check_object_write_acl(input.acl.as_ref(), &grants)?;
+        check_object_write_acl(input.acl.as_ref(), &grants, $owner_id)?;
         reject(
             input
                 .server_side_encryption
@@ -93,20 +93,23 @@ macro_rules! check_object_write_input {
     }};
 }
 
-pub fn check_put_object(input: &PutObjectInput) -> S3Result<()> {
-    check_object_write_input!(input)?;
+pub fn check_put_object(input: &PutObjectInput, owner_id: &str) -> S3Result<()> {
+    check_object_write_input!(input, owner_id)?;
     reject(
         input.write_offset_bytes.is_some(),
         "x-amz-write-offset-bytes",
     )
 }
 
-pub fn check_create_multipart_upload(input: &CreateMultipartUploadInput) -> S3Result<()> {
-    check_object_write_input!(input)
+pub fn check_create_multipart_upload(
+    input: &CreateMultipartUploadInput,
+    owner_id: &str,
+) -> S3Result<()> {
+    check_object_write_input!(input, owner_id)
 }
 
-pub fn check_copy_object(input: &CopyObjectInput) -> S3Result<()> {
-    check_object_write_input!(input)?;
+pub fn check_copy_object(input: &CopyObjectInput, owner_id: &str) -> S3Result<()> {
+    check_object_write_input!(input, owner_id)?;
     reject(
         input.copy_source_sse_customer_algorithm.is_some()
             || input.copy_source_sse_customer_key.is_some()

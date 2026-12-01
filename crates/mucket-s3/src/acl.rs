@@ -46,17 +46,17 @@ fn known_canned(known: &[&str], value: &str) -> S3Result<()> {
 }
 
 /// The canned ACLs an object write may carry: owner-only, so nothing is ignored by accepting them.
-/// `grants` are the values of the request's grant headers.
+/// `grants` are the values of the request's grant headers; `owner_id` is the account's canonical
+/// id.
 pub(crate) fn check_object_write_acl(
     canned: Option<&ObjectCannedACL>,
     grants: &[&str],
+    owner_id: &str,
 ) -> S3Result<()> {
     if let Some(acl) = canned {
         known_canned(&OBJECT_CANNED_ACLS, acl.as_str())?;
     }
-    for value in grants {
-        check_grantee_ids(value)?;
-    }
+    check_grant_headers(grants, owner_id)?;
     if !grants.is_empty() || canned.is_some_and(|a| !owner_only_object_acl(a)) {
         return Err(acl_not_supported());
     }
@@ -75,7 +75,7 @@ pub(crate) fn check_create_bucket_acl(
         known_canned(&BUCKET_CANNED_ACLS, acl.as_str())?;
     }
     for value in full_control.iter().chain(grants) {
-        check_grantee_ids(value)?;
+        check_grantee_ids(value, owner_id)?;
     }
     if !grants.is_empty()
         || full_control.is_some_and(|value| !names_only(value, owner_id))
@@ -102,16 +102,27 @@ fn grantees(value: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-/// An `id` grantee must be a canonical user id, 64 hex digits.
-fn check_grantee_ids(value: &str) -> S3Result<()> {
+/// An `id` grantee must be the canonical id of an account, as S3 resolves grantees before it
+/// refuses the ACL (observed: a well-formed id of no account is 400 InvalidArgument). Mucket has
+/// one account, so every id other than `owner_id` is unknown.
+fn check_grantee_ids(value: &str, owner_id: &str) -> S3Result<()> {
     for (kind, id) in grantees(value) {
         if kind.eq_ignore_ascii_case("id")
-            && (id.len() != CANONICAL_ID_LEN || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+            && (id.len() != CANONICAL_ID_LEN
+                || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                || id != owner_id)
         {
             return Err(s3_error!(InvalidArgument, "Invalid id"));
         }
     }
     Ok(())
+}
+
+/// `check_grantee_ids` of each grant header value.
+pub(crate) fn check_grant_headers(grants: &[&str], owner_id: &str) -> S3Result<()> {
+    grants
+        .iter()
+        .try_for_each(|value| check_grantee_ids(value, owner_id))
 }
 
 fn names_only(value: &str, owner_id: &str) -> bool {
@@ -187,6 +198,10 @@ fn check_acl_form(
     Ok(())
 }
 
+fn grant_values<const N: usize>(headers: [&Option<String>; N]) -> Vec<&str> {
+    headers.into_iter().filter_map(Option::as_deref).collect()
+}
+
 fn any_grant(full_control: bool, read: bool, read_acp: bool, write: bool, write_acp: bool) -> bool {
     full_control || read || read_acp || write || write_acp
 }
@@ -210,6 +225,16 @@ pub(crate) async fn put_bucket_acl(
             input.grant_write.is_some(),
             input.grant_write_acp.is_some(),
         ),
+    )?;
+    check_grant_headers(
+        &grant_values([
+            &input.grant_full_control,
+            &input.grant_read,
+            &input.grant_read_acp,
+            &input.grant_write,
+            &input.grant_write_acp,
+        ]),
+        &s3.owner_id,
     )?;
     check_block_public_acls(
         s3,
@@ -243,6 +268,16 @@ pub(crate) async fn put_object_acl(
             input.grant_write.is_some(),
             input.grant_write_acp.is_some(),
         ),
+    )?;
+    check_grant_headers(
+        &grant_values([
+            &input.grant_full_control,
+            &input.grant_read,
+            &input.grant_read_acp,
+            &input.grant_write,
+            &input.grant_write_acp,
+        ]),
+        &s3.owner_id,
     )?;
     check_block_public_acls(
         s3,
@@ -282,10 +317,14 @@ mod tests {
     #[test]
     fn object_write_acls() {
         let canned = |s: &str| ObjectCannedACL::from(s.to_owned());
-        assert!(check_object_write_acl(None, &[]).is_ok());
+        let owner = "a".repeat(64);
+        let check = |acl: Option<&ObjectCannedACL>, grants: &[&str]| {
+            check_object_write_acl(acl, grants, &owner)
+        };
+        assert!(check(None, &[]).is_ok());
         for owner_only in ["private", "bucket-owner-read", "bucket-owner-full-control"] {
             assert!(
-                check_object_write_acl(Some(&canned(owner_only)), &[]).is_ok(),
+                check(Some(&canned(owner_only)), &[]).is_ok(),
                 "{owner_only}"
             );
         }
@@ -295,29 +334,24 @@ mod tests {
             "authenticated-read",
             "aws-exec-read",
         ] {
-            assert!(
-                rejected(check_object_write_acl(Some(&canned(other)), &[])),
-                "{other}"
-            );
+            assert!(rejected(check(Some(&canned(other)), &[])), "{other}");
         }
         for unknown in ["bogus", "Private", "log-delivery-write"] {
             assert_eq!(
-                code(check_object_write_acl(Some(&canned(unknown)), &[])),
+                code(check(Some(&canned(unknown)), &[])),
                 Some(S3ErrorCode::InvalidArgument),
                 "{unknown}"
             );
         }
-        let other = format!("id=\"{}\"", "a".repeat(64));
-        assert!(rejected(check_object_write_acl(None, &[&other])));
-        assert!(rejected(check_object_write_acl(
-            Some(&canned("private")),
-            &[&other]
-        )));
-        for malformed in ["id=\"0123456789abcdef\"", "id=\"\""] {
+        let mine = format!("id=\"{owner}\"");
+        assert!(rejected(check(None, &[&mine])));
+        assert!(rejected(check(Some(&canned("private")), &[&mine])));
+        let unknown = format!("id=\"{}\"", "b".repeat(64));
+        for invalid in [unknown.as_str(), "id=\"0123456789abcdef\"", "id=\"\""] {
             assert_eq!(
-                code(check_object_write_acl(None, &[&other, malformed])),
+                code(check(None, &[&mine, invalid])),
                 Some(S3ErrorCode::InvalidArgument),
-                "{malformed}"
+                "{invalid}"
             );
         }
     }
@@ -346,8 +380,6 @@ mod tests {
             "uri=\"http://acs.amazonaws.com/groups/global/AllUsers\"",
             "emailAddress=\"a@example.com\"",
             &format!("id={owner}, uri=\"http://x\""),
-            &format!("id=\"{}\"", "b".repeat(64)),
-            &format!("{owner_grant}, id=\"{}\"", "b".repeat(64)),
         ] {
             assert_eq!(code(check(None, Some(grant), &[])), ownership, "{grant}");
             assert_eq!(code(check(None, None, &[grant])), ownership, "{grant}");
@@ -361,6 +393,8 @@ mod tests {
             "id=\"0123456789abcdef\"",
             "id=\"\"",
             &format!("uri=\"http://x\", id=\"{}\"", "g".repeat(64)),
+            &format!("id=\"{}\"", "b".repeat(64)),
+            &format!("{owner_grant}, id=\"{}\"", "b".repeat(64)),
         ] {
             assert_eq!(
                 code(check(None, None, &[owner_grant.as_str(), malformed])),
