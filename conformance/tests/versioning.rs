@@ -895,7 +895,7 @@ fn version(key: &str, version_id: &str, is_latest: bool, body: &[u8]) -> Listed 
 // source: observed on AWS 2026-11-30 run 2 (200 without x-amz-version-id: GET ?versionId=null in a never-versioned bucket)
 // source: observed on AWS 2026-11-30 run 3 (200 without x-amz-version-id: HEAD ?versionId=null in a never-versioned bucket)
 // source: observed on AWS 2026-12-01 run 4 (200 without x-amz-version-id: PutObject into a never-versioned bucket set to Suspended; CopyObject there answers null, copy_into_versioned_bucket)
-// unverified: the rows after it (GET ?versionId=null in that bucket answers x-amz-version-id: null; PutObject into an Enabled -> Suspended bucket also omits x-amz-version-id, as POST there does)
+// source: observed on AWS 2026-12-02 run 5 (GET ?versionId=null in a never-versioned bucket set to Suspended answers x-amz-version-id: null; PutObject into an Enabled -> Suspended bucket omits x-amz-version-id)
 #[tokio::test]
 async fn put_returns_version_ids_per_state() {
     let t = case("put_returns_version_ids_per_state").await;
@@ -1179,7 +1179,7 @@ async fn version_id_errors() {
 // source: observed on AWS 2026-11-30 run 2 (404: ListObjectVersions max-keys=-1 on a missing bucket)
 // source: observed on AWS 2026-11-30 run 3 (404: ListObjectVersions with a malformed version-id-marker on a missing bucket; the max-keys=-1 row's code was NoSuchBucket)
 // source: observed on AWS 2026-12-01 run 4 (404: DeleteObject versionId=abc on a missing bucket)
-// unverified: the malformed version-id-marker's 404 code is NoSuchBucket; the DeleteObject 404's code is NoSuchBucket; GetObject and HeadObject versionId=abc on a missing bucket are 404 too (the bucket is looked up before the versionId check)
+// source: observed on AWS 2026-12-02 run 5 (404 NoSuchBucket: a malformed version-id-marker and DeleteObject, GetObject versionId=abc on a missing bucket; 404: HeadObject versionId=abc)
 #[tokio::test]
 async fn version_arguments_on_a_missing_bucket() {
     let t = case("version_arguments_on_a_missing_bucket").await;

@@ -1303,7 +1303,7 @@ async fn post_content_type_from_field_only() {
 
 // source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
 // source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time; Mucket answers 400 InvalidArgument, deviation post-content-type-crlf)
-// unverified: the other rows (a field name or value S3 cannot render as a header) are 400 InvalidArgument "Invalid value for POST form field <name>" and store nothing; the Content-Type AWS stores for the CRLF value (recorded as an AWS-PROBE line)
+// unverified: the other rows (a field name or value S3 cannot render as a header) are 400 InvalidArgument "Invalid value for POST form field <name>" and store nothing; whether AWS stores the object for the CRLF value, and with which Content-Type (recorded as an AWS-PROBE line)
 #[tokio::test]
 async fn post_unrenderable_fields_are_refused() {
     let t = case("post_unrenderable_fields_are_refused").await;
@@ -1354,7 +1354,6 @@ async fn post_unrenderable_fields_are_refused() {
                 "{name:?}: {:?}",
                 resp.body
             );
-            assert_eq!(stored.status, StatusCode::OK, "{name:?}");
             continue;
         }
         assert_eq!(status_and_code(&resp), bad("InvalidArgument"), "{name:?}");
@@ -1446,10 +1445,11 @@ async fn multipart_content_types_reach_s3() {
     assert!(!left);
 }
 
+// unverified: a bucket field naming another bucket under a policy that passes is 400 InvalidArgument
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: the region 'eu-west-3' is wrong; expecting 'us-east-1')
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: an unsigned form whose only signing field is x-amz-security-token)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: a form whose only signing field is x-amz-date; 403 AccessDenied "Policy Condition failed: ["eq", "$bucket", "some-other-bucket"]": a bucket field naming another bucket, so $bucket is the request's bucket and the policy is checked first)
-// unverified: the answers to the rows between "only a token" and "only a date"; a bucket field naming another bucket under a policy that passes
+// source: observed on AWS 2026-12-02 run 5 (403 SignatureDoesNotMatch: an uppercase-hex x-amz-signature; every malformed signing-field row answered as asserted)
 #[tokio::test]
 async fn post_signing_field_checks() {
     let t = case("post_signing_field_checks").await;

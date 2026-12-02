@@ -506,7 +506,7 @@ async fn tagging_addresses_a_version() {
 // source: observed on AWS 2026-11-30 run 2 (405: GetObjectTagging without versionId when the latest is a delete marker)
 // source: observed on AWS 2026-11-30 run 3 (405: PutObjectTagging without versionId when the latest is a delete marker; GET's rows passed)
 // source: observed on AWS 2026-12-01 run 4 (405: DeleteObjectTagging without versionId when the latest is a delete marker)
-// unverified: the PUT and DELETE 405s' code and headers; 405 MethodNotAllowed for PUT and DELETE with a marker's versionId
+// source: observed on AWS 2026-12-02 run 5 (405 MethodNotAllowed with x-amz-delete-marker: true: Get, Put and DeleteObjectTagging on a delete marker, latest and by versionId)
 #[tokio::test]
 async fn tagging_on_delete_marker() {
     let t = case("tagging_on_delete_marker").await;

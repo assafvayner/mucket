@@ -1086,11 +1086,12 @@ fn sdk_denied(o: &Outcome) -> bool {
 
 const NO_SUCH_UPLOAD: &str = "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.";
 
-// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html (the initiator may list the parts of its upload)
+// unverified: only an IAM user's long-term key is exempt as initiator, and only such a caller gets NoSuchUpload for a missing upload before the denial (role sessions, GetSessionToken credentials and session-policy callers keep the 403); a user deleted and recreated under the same name is the initiator of the old user's uploads
+// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 // source: observed on AWS 2026-11-30 run 3 (200: ListParts by the upload's initiator without s3:ListMultipartUploadParts)
 // source: observed on AWS 2026-12-01 run 4 (404 NoSuchUpload: ListParts of a missing upload by an IAM user without s3:ListMultipartUploadParts)
-// unverified: ListParts without the grant of another caller's upload is 403 AccessDenied; only an IAM user's long-term key is exempt as initiator, and only such a caller gets NoSuchUpload for a missing upload before the denial (role sessions, GetSessionToken credentials and session-policy callers keep the 403); a user deleted and recreated under the same name is the initiator of the old user's uploads
+// source: observed on AWS 2026-12-02 run 5 (403 AccessDenied: ListParts without s3:ListMultipartUploadParts of another caller's upload)
 #[tokio::test]
 async fn bucket_level_actions_for_user() {
     use aws_sdk_s3::Client;
@@ -1963,34 +1964,31 @@ async fn copy_requires_read_on_source() {
         &format!(r#"{{"Version":"2012-10-17","Statement":[{grant},{fresh_grant}]}}"#),
     )
     .await;
-    let direct_read = settled(
-        &t,
-        || async {
-            done(s3_outcome(
-                s3.get_object().bucket(&src).key("k").send().await,
-            ))
-        },
-        Result::is_ok,
-    )
-    .await;
     let fresh_s3 = t.s3_as(&fresh.creds);
-    let (through_policy, fresh_copy) = tokio::join!(
-        settled_change(&t, || copy(&s3, &source, &dst, "p", None), Result::is_ok),
-        settled(
-            &t,
-            || copy(&fresh_s3, &source, &dst, "f", None),
-            Result::is_ok
-        ),
+    let direct_get = |client: &aws_sdk_s3::Client| {
+        let req = client.get_object().bucket(&src).key("k");
+        async move { done(s3_outcome(req.send().await)) }
+    };
+    // The direct GETs (at most 60 s each, deadline-capped) show the bucket policy has
+    // propagated; each copy is then tried once.
+    let (direct_read, fresh_direct_read) = tokio::join!(
+        settled(&t, || direct_get(&s3), Result::is_ok),
+        settled(&t, || direct_get(&fresh_s3), Result::is_ok),
     );
+    let through_policy = copy(&s3, &source, &dst, "p", None).await;
+    let fresh_copy = copy(&fresh_s3, &source, &dst, "f", None).await;
     if t.is_aws {
         eprintln!(
-            "AWS-PROBE: RC3 direct GET src/k by a user granted s3:GetObject only by a bucket-policy statement naming its ARN: {direct_read:?}"
+            "AWS-PROBE: RC3 direct GET src/k by a user granted s3:GetObject only by a bucket-policy statement naming its ARN (key refused on src before): {direct_read:?}"
         );
         eprintln!(
-            "AWS-PROBE: RC3 copy from src/k by that user (key refused on src before), after up to 5 min: {through_policy:?}"
+            "AWS-PROBE: RC3 copy from src/k by that user, one attempt after the direct GET settled: {through_policy:?}"
         );
         eprintln!(
-            "AWS-PROBE: RC3 copy from src/k by a user named in its own bucket-policy statement whose key was never refused on src: {fresh_copy:?}"
+            "AWS-PROBE: RC3 direct GET src/k by a user named in its own bucket-policy statement whose key was never refused on src: {fresh_direct_read:?}"
+        );
+        eprintln!(
+            "AWS-PROBE: RC3 copy from src/k by that never-refused user, one attempt after its direct GET settled: {fresh_copy:?}"
         );
     }
     let deny = format!(
@@ -2014,6 +2012,7 @@ async fn copy_requires_read_on_source() {
 
     if !t.is_aws {
         assert_eq!(direct_read, Ok(()));
+        assert_eq!(fresh_direct_read, Ok(()));
         assert_eq!(fresh_copy, Ok(()));
     }
     assert!(sdk_denied(&unreadable), "without read: {unreadable:?}");
@@ -2948,8 +2947,8 @@ async fn initiator_of_upload(
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html
-// unverified: an assumed-role session's upload reports the session's assumed-role ARN as the
-// Initiator ID (the page documents the IAM user ARN only)
+// source: observed on AWS 2026-12-02 run 5 (an assumed-role session's upload reports the session's assumed-role ARN as the Initiator ID)
+// unverified: a root upload reports the account's canonical id as Initiator and Owner
 #[tokio::test]
 async fn multipart_initiator() {
     let t = case("multipart_initiator").await;

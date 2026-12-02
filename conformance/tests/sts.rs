@@ -512,7 +512,7 @@ async fn assume_role_wildcard_trust_current_behavior() {
 }
 
 // source: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
-// unverified: the error codes (AccessDenied for an unknown role); root is refused (research 27, mem)
+// unverified: an unknown role and an untrusted caller both answer 403 AccessDenied, before any role-specific DurationSeconds check; root is refused (research 27)
 // source: observed on AWS 2026-11-30 run 3 (400 ValidationError: a session policy over 2,048 characters, its value echoed)
 // source: observed on AWS 2026-12-01 run 4 (403 AccessDenied for an untrusted caller: the existing role's message ends with ". Go to https://<region>.console.aws.amazon.com/iam/home?region=<region>#/authorization-details/<id> for complete details, or call the GetRequestAuthorizationDetails API with the following authorization id: <id>", the missing role's does not)
 #[tokio::test]
