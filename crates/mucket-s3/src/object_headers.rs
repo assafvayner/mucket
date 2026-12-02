@@ -29,12 +29,18 @@ const VERSION_ID: &str = "x-amz-version-id";
 
 /// `Content-Encoding` as S3 stores it: the `aws-chunked` transfer coding is removed.
 pub(crate) fn stored_content_encoding(value: &str) -> Option<String> {
+    if !value
+        .split(',')
+        .any(|c| c.trim().eq_ignore_ascii_case(AWS_CHUNKED))
+    {
+        return (!value.trim().is_empty()).then(|| value.to_owned());
+    }
     let kept: Vec<&str> = value
         .split(',')
         .map(str::trim)
         .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(AWS_CHUNKED))
         .collect();
-    (!kept.is_empty()).then(|| kept.join(","))
+    (!kept.is_empty()).then(|| kept.join(", "))
 }
 
 fn invalid_redirect_location(message: &'static str) -> S3Error {
@@ -806,7 +812,19 @@ mod tests {
             stored_content_encoding("gzip, aws-chunked"),
             Some("gzip".to_owned())
         );
+        assert_eq!(
+            stored_content_encoding("aws-chunked,gzip,deflate"),
+            Some("gzip, deflate".to_owned())
+        );
         assert_eq!(stored_content_encoding("gzip"), Some("gzip".to_owned()));
+        assert_eq!(
+            stored_content_encoding("deflate, gzip"),
+            Some("deflate, gzip".to_owned())
+        );
+        assert_eq!(
+            stored_content_encoding("deflate,gzip"),
+            Some("deflate,gzip".to_owned())
+        );
     }
 
     #[test]

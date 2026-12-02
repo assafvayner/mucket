@@ -4,8 +4,8 @@ use std::time::SystemTime;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{Stream, StreamExt as _, stream};
-use http::StatusCode;
 use http::header::{IF_MATCH, IF_NONE_MATCH};
+use http::{HeaderMap, StatusCode};
 use mucket_iam::{Caller, ConditionKey, Decision, Outcome};
 use mucket_store::{
     Bucket, ChecksumKind, Deletion, NULL_VERSION_ID, ObjectVersion, PendingBlob, Store, StoreError,
@@ -77,6 +77,17 @@ fn parse_content_md5(value: &str) -> S3Result<[u8; 16]> {
         .ok()
         .and_then(|d| <[u8; 16]>::try_from(d).ok())
         .ok_or_else(|| s3_error!(InvalidDigest))
+}
+
+/// s3s parses an empty `Content-MD5` as absent; S3 refuses it.
+pub(crate) fn check_content_md5_not_empty(headers: &HeaderMap) -> S3Result<()> {
+    if headers
+        .get("content-md5")
+        .is_some_and(|v| v.as_bytes().is_empty())
+    {
+        return Err(s3_error!(InvalidDigest));
+    }
+    Ok(())
 }
 
 /// Builds the stored `ObjectMeta` from the object headers of a `PutObjectInput` or
@@ -237,6 +248,7 @@ pub(crate) async fn put_object(
 ) -> S3Result<S3Response<PutObjectOutput>> {
     let mut input = req.input;
     check_put_object(&input, &s3.owner_id)?;
+    check_content_md5_not_empty(&req.headers)?;
     website_redirect(input.website_redirect_location.as_deref())?;
     let condition = write_condition(input.if_match.as_ref(), input.if_none_match.as_ref())?;
     let storage_class = stored_storage_class(input.storage_class.as_ref())?;

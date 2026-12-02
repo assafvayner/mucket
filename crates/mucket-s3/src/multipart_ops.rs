@@ -25,7 +25,9 @@ use crate::list_ops::{bucket_owner, parse_encoding, url_encode};
 use crate::object_headers::{
     ObjectHeaders, check_renderable, known_algo, website_redirect, whole_seconds, write_condition,
 };
-use crate::object_ops::{Ingested, MAX_KEY_LEN, header_tags, ingest_body, object_meta};
+use crate::object_ops::{
+    Ingested, MAX_KEY_LEN, check_content_md5_not_empty, header_tags, ingest_body, object_meta,
+};
 use crate::storage_class::{reported_storage_class, stored_storage_class};
 use crate::unsupported::{
     check_abort_multipart_upload, check_complete_multipart_upload, check_create_multipart_upload,
@@ -151,6 +153,7 @@ pub(crate) async fn upload_part(
 ) -> S3Result<S3Response<UploadPartOutput>> {
     let mut input = req.input;
     check_upload_part(&input)?;
+    check_content_md5_not_empty(&req.headers)?;
     let part_number = valid_part_number(input.part_number)?;
     let bucket = s3
         .store

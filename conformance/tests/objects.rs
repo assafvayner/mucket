@@ -154,6 +154,64 @@ async fn system_and_user_metadata_round_trip() {
 }
 
 #[tokio::test]
+async fn content_encoding_list_is_returned_as_sent() {
+    let t = case("content_encoding_list_is_returned_as_sent").await;
+    let bucket = t.fresh_bucket().await;
+    let put = |key: &str, encoding: &str| {
+        t.raw()
+            .request(Method::PUT, &format!("/{bucket}/{key}"))
+            .header("content-encoding", encoding)
+            .body("x")
+            .send()
+    };
+    let spaced = put("spaced", "deflate, gzip").await;
+    let tight = put("tight", "deflate,gzip").await;
+    let chunked = put("chunked", "gzip, aws-chunked").await;
+    let head = |key: &'static str| {
+        t.raw()
+            .request(Method::HEAD, &format!("/{bucket}/{key}"))
+            .send()
+    };
+    let spaced_head = head("spaced").await;
+    let tight_head = head("tight").await;
+    let chunked_head = head("chunked").await;
+    t.destroy_bucket(&bucket).await;
+
+    for put in [&spaced, &tight, &chunked] {
+        assert_eq!(put.status, StatusCode::OK);
+    }
+    assert_eq!(
+        spaced_head.header("content-encoding"),
+        Some("deflate, gzip")
+    );
+    assert_eq!(tight_head.header("content-encoding"), Some("deflate,gzip"));
+    assert_eq!(chunked_head.header("content-encoding"), Some("gzip"));
+}
+
+#[tokio::test]
+async fn empty_content_md5_is_invalid_digest() {
+    let t = case("empty_content_md5_is_invalid_digest").await;
+    let bucket = t.fresh_bucket().await;
+    let put = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/k"))
+        .header("content-md5", "")
+        .body("bar")
+        .send()
+        .await;
+    let head = t
+        .raw()
+        .request(Method::HEAD, &format!("/{bucket}/k"))
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(put.status, StatusCode::BAD_REQUEST);
+    assert_eq!(put.error_code().as_deref(), Some("InvalidDigest"));
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn delete_missing_key_is_204() {
     let t = case("delete_missing_key_is_204").await;
     let bucket = t.fresh_bucket().await;
