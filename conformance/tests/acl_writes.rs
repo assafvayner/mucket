@@ -341,11 +341,12 @@ async fn object_writes_accept_owner_only_acls() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument; CopyObject and CreateMultipartUpload accept bucket-owner-read as PutObject does; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); the object a POST with a grant field stores carries the owner-only ACL (the field is ignored, not applied), and a grant field no policy condition covers is refused like any undocumented field
+// unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument; CopyObject and CreateMultipartUpload accept bucket-owner-read as PutObject does; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant field no policy condition covers is refused like any undocumented field
 // source: observed on AWS 2026-11-30 run 2 (200: PutObject with x-amz-acl bucket-owner-read)
 // source: observed on AWS 2026-11-30 run 3 (400 InvalidArgument: PutObject x-amz-grant-full-control with a malformed id)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: PutObject x-amz-grant-full-control naming a well-formed id of no account)
 // source: observed on AWS 2026-12-02 run 5 (204: POST with an x-amz-grant-read field naming a well-formed id of no account, covered by the policy; 400 InvalidArgument "Invalid id": every grant header on PutObject, CopyObject and CreateMultipartUpload)
+// source: observed on AWS 2026-12-02 run 6 (204: POST with an x-amz-grant-read field naming a well-formed id of no account, then HEAD 200 and GetObjectAcl owner-only FULL_CONTROL)
 #[tokio::test]
 async fn object_writes_refuse_other_acls() {
     let t = case("object_writes_refuse_other_acls").await;
@@ -487,24 +488,17 @@ async fn object_writes_refuse_other_acls() {
         .send()
         .await
         .expect("ListMultipartUploads");
+    let owner = owner_id(&t).await;
     t.destroy_bucket(&bucket).await;
 
-    if t.is_aws {
-        eprintln!(
-            "AWS-PROBE: POST {grant_field:?} answered {}; HEAD post-1: {grant_post_stored}; GetObjectAcl post-1: {grant_post_acl:?}",
-            grant_post.status
-        );
-    }
     assert_eq!(
         grant_post.status,
         StatusCode::NO_CONTENT,
         "POST {grant_field:?}: {:?}",
         grant_post.body
     );
-    if !t.is_aws {
-        assert_eq!(grant_post_stored, StatusCode::OK, "POST {grant_field:?}");
-        assert_eq!(grant_post_acl, Ok(owner_full_control(&owner_id(&t).await)));
-    }
+    assert_eq!(grant_post_stored, StatusCode::OK, "POST {grant_field:?}");
+    assert_eq!(grant_post_acl, Ok(owner_full_control(&owner)));
     for ((what, resp, _, code), stored) in results.iter().zip(stored) {
         if *code == not_supported {
             assert_not_supported(resp, what);
