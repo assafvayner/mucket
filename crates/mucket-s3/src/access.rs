@@ -237,6 +237,19 @@ impl Access {
         if bucket.is_some() && !anonymous {
             check_expected_owner(&owners, self.identities.account_id())?;
         }
+        // An anonymous caller has no account, so a well-formed expected owner never matches: AWS
+        // answers an anonymous CreateBucket naming any id, the account's own included, with
+        // NoSuchBucket and BucketName (observed), so the answer tells nothing about the owner.
+        if anonymous
+            && op == "CreateBucket"
+            && check_expected_owner(&owners, "")
+                .is_err_and(|e| *e.code() == S3ErrorCode::AccessDenied)
+        {
+            return Err(with_elements(
+                s3_error!(NoSuchBucket, "The specified bucket does not exist"),
+                &[("BucketName", bucket_name.unwrap_or_default())],
+            ));
+        }
         check_body_cap(op, headers)?;
 
         let Some(peer) = extensions.get::<PeerInfo>().copied() else {
@@ -718,15 +731,13 @@ const BUCKET_POLICY_READ_CAP: u64 = 2 * MAX_BUCKET_POLICY_BYTES as u64;
 
 /// The largest body an operation accepts, enforced on the declared length before it is read.
 /// PutBucketTagging's is above the 131,073 bytes AWS accepted (its own limit is unknown) and fits
-/// 50 tags of 128 + 256 characters, each escaped as `&quot;`.
+/// 50 tags of 128 + 256 characters, each escaped as `&quot;`. PutBucketVersioning's is AWS's own
+/// (observed: `MaxMessageLengthBytes` 1024).
 pub(crate) fn body_cap(op: &str) -> Option<u64> {
     match op {
         "PutBucketPolicy" => Some(BUCKET_POLICY_READ_CAP),
-        "PutPublicAccessBlock"
-        | "PutBucketVersioning"
-        | "PutBucketAcl"
-        | "PutObjectAcl"
-        | "CreateBucket" => Some(4_096),
+        "PutBucketVersioning" => Some(1_024),
+        "PutPublicAccessBlock" | "PutBucketAcl" | "PutObjectAcl" | "CreateBucket" => Some(4_096),
         "PutObjectTagging" => Some(16_384),
         "PutBucketCors" | "PutBucketEncryption" => Some(65_536),
         "PutBucketTagging" => Some(262_144),
@@ -1981,6 +1992,7 @@ mod tests {
         assert_eq!(body_cap("PutBucketAcl"), Some(4_096));
         assert_eq!(body_cap("PutObjectAcl"), Some(4_096));
         assert_eq!(body_cap("PutObjectTagging"), Some(16_384));
+        assert_eq!(body_cap("PutBucketVersioning"), Some(1_024));
         assert_eq!(body_cap("DeleteObjects"), Some(8 * 1024 * 1024));
         assert_eq!(body_cap("PutObject"), None);
         assert_eq!(body_cap("CompleteMultipartUpload"), None);
@@ -1989,10 +2001,19 @@ mod tests {
         for op in ["PutBucketAcl", "PutObjectAcl"] {
             assert!(check_body_cap(op, &long).is_ok(), "{op}");
         }
-        assert_eq!(
-            code(check_body_cap("PutBucketVersioning", &long)),
-            Some(S3ErrorCode::MaxMessageLengthExceeded)
-        );
+        let length = |n: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_LENGTH, HeaderValue::from_static(n));
+            headers
+        };
+        for n in ["4097", "1025"] {
+            assert_eq!(
+                code(check_body_cap("PutBucketVersioning", &length(n))),
+                Some(S3ErrorCode::MaxMessageLengthExceeded),
+                "{n}"
+            );
+        }
+        assert!(check_body_cap("PutBucketVersioning", &length("1024")).is_ok());
 
         let f = fixture().await;
         let put_policy = |lengths: &'static [(&'static str, &'static str)],
@@ -2747,13 +2768,18 @@ mod tests {
         let fresh = path("fresh", None);
         for value in [ACCOUNT, "999999999999", "abc", ""] {
             let owner: &[(&str, &str)] = &[(EXPECTED_BUCKET_OWNER, value)];
-            assert!(
-                denied(
-                    f.headed("CreateBucket", &fresh, None, "/fresh", owner)
-                        .await
-                ),
-                "anonymous CreateBucket {value:?}"
-            );
+            let create = f
+                .headed("CreateBucket", &fresh, None, "/fresh", owner)
+                .await;
+            if value.len() == 12 {
+                assert_eq!(
+                    code(create),
+                    Some(S3ErrorCode::NoSuchBucket),
+                    "anonymous CreateBucket {value:?}"
+                );
+            } else {
+                assert!(denied(create), "anonymous CreateBucket {value:?}");
+            }
             assert!(
                 denied(
                     f.headed("GetObject", &path("b", Some("k")), None, "/b/k", owner)

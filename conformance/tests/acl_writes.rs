@@ -64,22 +64,25 @@ fn owner_only_xml(owner: &str) -> String {
     )
 }
 
-/// XML bodies that grant more than the owner's full control.
-fn wider_xml(owner: &str) -> Vec<(&'static str, String)> {
+/// An XML body granting AllUsers READ besides the owner's full control: a public ACL, which
+/// BlockPublicAcls refuses.
+fn public_xml(owner: &str) -> String {
     let me = grantee("CanonicalUser", &format!("<ID>{owner}</ID>"));
     let all_users = grantee(
         "Group",
         "<URI>http://acs.amazonaws.com/groups/global/AllUsers</URI>",
     );
+    acl_xml(owner, &[(me, "FULL_CONTROL"), (all_users, "READ")])
+}
+
+/// XML bodies that grant other than the owner's full control and are not public.
+fn wider_xml(owner: &str) -> Vec<(&'static str, String)> {
+    let me = grantee("CanonicalUser", &format!("<ID>{owner}</ID>"));
     let other = grantee(
         "CanonicalUser",
         "<ID>0000000000000000000000000000000000000000000000000000000000000000</ID>",
     );
     vec![
-        (
-            "owner and AllUsers READ",
-            acl_xml(owner, &[(me.clone(), "FULL_CONTROL"), (all_users, "READ")]),
-        ),
         ("another user", acl_xml(owner, &[(other, "FULL_CONTROL")])),
         ("owner READ only", acl_xml(owner, &[(me, "READ")])),
     ]
@@ -338,10 +341,11 @@ async fn object_writes_accept_owner_only_acls() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument; CopyObject and CreateMultipartUpload accept bucket-owner-read as PutObject does; every grant header (and POST grant field) naming an id of no account is 400 InvalidArgument, as PutObject's x-amz-grant-full-control; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument)
+// unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument; CopyObject and CreateMultipartUpload accept bucket-owner-read as PutObject does; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); the object a POST with a grant field stores carries the owner-only ACL (the field is ignored, not applied), and a grant field no policy condition covers is refused like any undocumented field
 // source: observed on AWS 2026-11-30 run 2 (200: PutObject with x-amz-acl bucket-owner-read)
 // source: observed on AWS 2026-11-30 run 3 (400 InvalidArgument: PutObject x-amz-grant-full-control with a malformed id)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: PutObject x-amz-grant-full-control naming a well-formed id of no account)
+// source: observed on AWS 2026-12-02 run 5 (204: POST with an x-amz-grant-read field naming a well-formed id of no account, covered by the policy; 400 InvalidArgument "Invalid id": every grant header on PutObject, CopyObject and CreateMultipartUpload)
 #[tokio::test]
 async fn object_writes_refuse_other_acls() {
     let t = case("object_writes_refuse_other_acls").await;
@@ -396,26 +400,33 @@ async fn object_writes_refuse_other_acls() {
             *code,
         ));
     }
-    for (i, (field, code)) in [
-        (("acl", "public-read"), not_supported),
-        (("x-amz-grant-read", UNKNOWN_GRANT), "InvalidArgument"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let key = format!("post-{i}");
-        let resp = post_form(&t, &bucket, &key, &[field]).send().await;
-        results.push((
-            format!("POST {field:?}"),
-            resp,
-            format!("/{bucket}/{key}"),
-            code,
-        ));
-    }
+    let public_post = ("acl", "public-read");
+    results.push((
+        format!("POST {public_post:?}"),
+        post_form(&t, &bucket, "post-0", &[public_post])
+            .send()
+            .await,
+        format!("/{bucket}/post-0"),
+        not_supported,
+    ));
     let mut stored = Vec::new();
     for (_, _, path, _) in &results {
         stored.push(head(&t, path).await);
     }
+    let grant_field = ("x-amz-grant-read", UNKNOWN_GRANT);
+    let grant_post = post_form(&t, &bucket, "post-1", &[grant_field])
+        .send()
+        .await;
+    let grant_post_stored = head(&t, &format!("/{bucket}/post-1")).await;
+    let grant_post_acl = t
+        .client
+        .get_object_acl()
+        .bucket(&bucket)
+        .key("post-1")
+        .send()
+        .await
+        .map(|got| shape(got.owner(), got.grants()))
+        .map_err(|e| format!("{e:?}"));
     let unknown = raw
         .request(Method::PUT, &format!("/{bucket}/unknown"))
         .header("x-amz-acl", "bogus")
@@ -478,6 +489,22 @@ async fn object_writes_refuse_other_acls() {
         .expect("ListMultipartUploads");
     t.destroy_bucket(&bucket).await;
 
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: POST {grant_field:?} answered {}; HEAD post-1: {grant_post_stored}; GetObjectAcl post-1: {grant_post_acl:?}",
+            grant_post.status
+        );
+    }
+    assert_eq!(
+        grant_post.status,
+        StatusCode::NO_CONTENT,
+        "POST {grant_field:?}: {:?}",
+        grant_post.body
+    );
+    if !t.is_aws {
+        assert_eq!(grant_post_stored, StatusCode::OK, "POST {grant_field:?}");
+        assert_eq!(grant_post_acl, Ok(owner_full_control(&owner_id(&t).await)));
+    }
     for ((what, resp, _, code), stored) in results.iter().zip(stored) {
         if *code == not_supported {
             assert_not_supported(resp, what);
@@ -585,10 +612,11 @@ async fn create_bucket_refuses_acls() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: an AccessControlPolicy granting only the owner FULL_CONTROL is refused like x-amz-acl private, and neither changes the ACL; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also an object-only one) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument), and an AccessControlPolicy body granting an id of no account answers AccessControlListNotSupported where the header form answers InvalidArgument
+// unverified: neither x-amz-acl private nor an owner-only AccessControlPolicy changes the ACL; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also an object-only one) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument), and an AccessControlPolicy body granting an id of no account answers AccessControlListNotSupported where the header form answers InvalidArgument; a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)
+// source: observed on AWS 2026-12-02 run 5 (403 AccessDenied "…because public ACLs are prevented by the BlockPublicAcls setting in S3 Block Public Access.": an AccessControlPolicy granting AllUsers READ; 400 AccessControlListNotSupported: an AccessControlPolicy granting only the owner FULL_CONTROL)
 #[tokio::test]
 async fn put_bucket_acl_refuses_every_acl() {
     let t = case("put_bucket_acl_refuses_every_acl").await;
@@ -613,6 +641,10 @@ async fn put_bucket_acl_refuses_every_acl() {
             put_acl(&raw, &path, &[("x-amz-acl", acl)], None).await,
         ));
     }
+    blocked.push((
+        "owner and AllUsers READ".to_owned(),
+        put_acl(&raw, &path, &[], Some(&public_xml(&owner))).await,
+    ));
     let mut object_only = Vec::new();
     for acl in [
         "aws-exec-read",
@@ -699,10 +731,11 @@ fn assert_form_errors(results: &[(&str, &str, RawResponse)]) {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: PutObjectAcl refuses bucket-owner-full-control, an owner-only AccessControlPolicy and a versionId as it refuses private, and changes nothing; it reads the object as HeadObject does first (404 NoSuchKey); the form errors of PutBucketAcl apply; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument), and an AccessControlPolicy body granting an id of no account answers AccessControlListNotSupported where the header form answers InvalidArgument
+// unverified: PutObjectAcl changes nothing; it reads the object as HeadObject does first (404 NoSuchKey); the form errors of PutBucketAcl apply; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument), and an AccessControlPolicy body granting an id of no account answers AccessControlListNotSupported where the header form answers InvalidArgument; a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)
+// source: observed on AWS 2026-12-02 run 5 (403 AccessDenied "…because public ACLs are prevented by the BlockPublicAcls setting in S3 Block Public Access.": an AccessControlPolicy granting AllUsers READ; 400 AccessControlListNotSupported: private, bucket-owner-full-control, bucket-owner-read, an owner-only AccessControlPolicy, a versionId, aws-exec-read)
 #[tokio::test]
 async fn put_object_acl_refuses_every_acl() {
     let t = case("put_object_acl_refuses_every_acl").await;
@@ -743,6 +776,10 @@ async fn put_object_acl_refuses_every_acl() {
         };
         rows.push((format!("x-amz-acl: {acl}"), resp));
     }
+    blocked.push((
+        "owner and AllUsers READ".to_owned(),
+        put_acl(&raw, &path, &[], Some(&public_xml(&owner))).await,
+    ));
     let mut unknown_grantee = Vec::new();
     for header in GRANT_HEADERS.iter().chain(&["x-amz-grant-write"]) {
         unknown_grantee.push((

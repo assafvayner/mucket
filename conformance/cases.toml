@@ -1592,7 +1592,7 @@ deviation = "policy-reduced-language: Mucket rejects at write, with 400 Malforme
 [bucket_policy_size_limit]
 ops = ["PutBucketPolicy", "GetBucketPolicy"]
 verified = true
-deviation = "xml-body-caps: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes once the policy parses (a body over 40,960 bytes is refused unread; AWS accepted a compact 20,481-byte policy in four runs and a 20,600-byte one in run 5, and its own limit is not known); PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketCors and PutBucketEncryption 65,536 bytes each (AWS accepted a 4,097-byte PutBucketEncryption body); PutBucketTagging 262,144 bytes (AWS accepted a 131,073-byte body); PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB (2 MiB for an anonymous caller, whose body must also arrive within 10 seconds); every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read (a bucket policy over 20,480 bytes only after it parses), and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies"
+deviation = "xml-body-caps: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes once the policy parses (a body over 40,960 bytes is refused unread; AWS accepted a compact 20,481-byte policy in four runs and a 20,600-byte one in run 5, and its own limit is not known); PutPublicAccessBlock 4,096 bytes (AWS accepted 4,097) and CreateBucket 4,096 bytes; PutObjectTagging 16,384 bytes (AWS accepted 16,385); PutBucketCors and PutBucketEncryption 65,536 bytes each (AWS accepted a 4,097-byte PutBucketEncryption body); PutBucketTagging 262,144 bytes (AWS accepted a 131,073-byte body and refused a 262,144-byte one); PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB (2 MiB for an anonymous caller, whose body must also arrive within 10 seconds); every other XML body 20 MiB, an outer bound that also applies to the capped operations. PutBucketVersioning's 1,024 bytes is AWS's own limit (observed), not a deviation. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read (a bucket policy over 20,480 bytes only after it parses), and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies"
 
 # unverified: validation order on PutBucketPolicy: Content-MD5 (BadDigest) before the document (MalformedPolicy, unknown principals included) before the size of a parsed policy (MaxMessageLengthExceeded) before BlockPublicPolicy (403 AccessDenied)
 # source: observed on AWS 2026-11-30 runs 2 and 3 (400 MalformedPolicy: 20,481 bytes that do not parse)
@@ -1763,14 +1763,13 @@ ops = ["GetBucketLocation"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
-# unverified: an anonymous CreateBucket naming the account's own id as expected owner is 403 AccessDenied
 # source: observed on AWS 2026-11-30 run 2 (404 NoSuchBucket: CreateBucket with another account as expected owner)
 # source: observed on AWS 2026-11-30 run 3 (404 NoSuchBucket: ListBuckets with another account as expected owner)
 # source: observed on AWS 2026-12-01 run 4 (400 InvalidBucketOwnerAWSAccountID: CreateBucket with an empty expected owner; 404 NoSuchBucket with BucketName: anonymous CreateBucket with another account as expected owner)
+# source: observed on AWS 2026-12-02 run 5 (404 NoSuchBucket with BucketName: anonymous CreateBucket naming the account's own id as expected owner)
 [expected_bucket_owner_on_create_bucket_and_list_buckets]
 ops = ["CreateBucket", "ListBuckets"]
 verified = false
-deviation = "anonymous-expected-owner-no-oracle: Mucket refuses an anonymous CreateBucket with 403 AccessDenied whatever account x-amz-expected-bucket-owner names, checking the header only after authorization; AWS answers 404 NoSuchBucket (with BucketName) when it names another account, which may let an anonymous caller test whether an account id is the endpoint's (the own-account anonymous answer is unobserved)"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
 # verified: aws 2026-11-30 run2
@@ -1949,10 +1948,11 @@ verified = true
 ops = ["GetObject", "ListObjectsV2", "PutObject"]
 verified = true
 
-# unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted; PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+# unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted, while AWS refused 262,144; PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap other than PutBucketVersioning's, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
 # source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 # source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 # source: observed on AWS 2026-12-01 run 4 (204: PutBucketTagging of 131,073 bytes)
+# source: observed on AWS 2026-12-02 run 5 (400 MaxMessageLengthExceeded, MaxMessageLengthBytes 1024: PutBucketVersioning of 4,096 and 4,097 bytes)
 [oversized_xml_bodies_are_refused]
 ops = ["PutBucketTagging", "PutObjectTagging", "PutPublicAccessBlock", "PutBucketVersioning", "PutBucketAcl", "PutObjectAcl", "DeleteObjects", "CreateBucket", "HeadBucket", "ListBuckets"]
 verified = false
@@ -2095,14 +2095,14 @@ verified = true
 ops = ["CopyObject", "PutObject"]
 verified = true
 
-# unverified: s3:VersionId is in the request context of each DeleteObjects entry with a VersionId and of a copy source with a versionId (research 10); AWS denies a copy and a DeleteObjects entry under an Allow conditioned on it, so Mucket keeps the key (fail safe for a conditioned Deny) until the Deny rows (a bucket-policy Deny naming the user, and an identity-policy Deny), recorded as AWS-PROBE lines, settle it (R17)
 # source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: copy of v1 under a grant of s3:GetObjectVersion conditioned on s3:VersionId = v1)
 # source: observed on AWS 2026-12-01 run 4 (AccessDenied for both DeleteObjects entries k@v1 and k@v2 under a grant of s3:DeleteObjectVersion conditioned on s3:VersionId = v1)
+# source: observed on AWS 2026-12-02 run 5 (copy from w1 and DeleteObjects entry k@w1 succeed under an unconditioned Allow and a Deny conditioned on StringEquals s3:VersionId = w1, bucket- and identity-policy; direct GET ?versionId=w1 403 AccessDenied "explicit deny")
 # verified: aws 2026-12-02 run5
 [version_id_condition_on_delete_entries_and_copy_sources]
 ops = ["DeleteObjects", "CopyObject", "PutObject", "GetObject", "ListObjectVersions", "PutBucketPolicy"]
 verified = true
-deviation = "copy-and-delete-entry-version-condition: under an identity policy allowing s3:GetObjectVersion and s3:DeleteObjectVersion only with StringEquals s3:VersionId = v1, AWS refused a CopyObject from v1 (run 3) and both DeleteObjects entries k@v1 and k@v2 (run 4), while Mucket, which puts s3:VersionId in the request context of a copy source with a versionId and of each DeleteObjects entry with a VersionId, allows the copy from v1 and the deletion of k@v1; Mucket keeps the key until AWS's answer to a Deny conditioned on it is observed (R17), because dropping it would widen such a Deny"
+deviation = "copy-and-delete-entry-version-condition: AWS leaves s3:VersionId out of the request context of a copy source and of a DeleteObjects entry (observed: an Allow conditioned on StringEquals s3:VersionId = v1 refused the copy of v1, run 3, and both entries k@v1 and k@v2, run 4; a Deny conditioned on s3:VersionId = w1, in a bucket policy naming the user or in the identity policy, refused neither the copy from w1 nor the entry k@w1 while it refused a direct GET ?versionId=w1, run 5). Mucket keeps the key, so it decides a copy source or entry like the direct request for that version: it never grants beyond direct per-version access and never lets a version-conditioned Deny be bypassed. Under a conditioned Allow it allows what AWS refuses (no more than the direct request allows); under a conditioned Deny it refuses what AWS allows"
 
 # source: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic.html
 # source: observed on AWS 2026-11-30 run 2 (200 AccessDenied)
@@ -2599,11 +2599,13 @@ verified = true
 ops = ["PostObject", "HeadObject"]
 verified = true
 
-# unverified: a field that would be stored as a header S3 could not return is refused with 400 InvalidArgument
 # source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
+# source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time; Mucket answers 400 InvalidArgument, deviation post-content-type-crlf)
+# unverified: the other rows (a field name or value S3 cannot render as a header) are 400 InvalidArgument "Invalid value for POST form field <name>" and store nothing; the Content-Type AWS stores for the CRLF value (recorded as an AWS-PROBE line)
 [post_unrenderable_fields_are_refused]
-ops = ["PostObject", "GetObject"]
+ops = ["PostObject", "HeadObject"]
 verified = false
+deviation = "post-content-type-crlf: Mucket refuses a POST whose Content-Type field holds a CR or LF with 400 InvalidArgument \"Invalid value for POST form field content-type\", because it cannot store or return such a header value; AWS accepts it (204, observed in runs 3, 4 and 5) and stores a Content-Type that has not been observed"
 
 # unverified: S3 routes a POST with a multipart Content-Type other than multipart/form-data by its query string
 # verified: aws 2026-11-30 run2
@@ -2943,10 +2945,11 @@ ops = ["PutObject", "CopyObject", "CreateMultipartUpload", "PostObject", "GetObj
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-# unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument; CopyObject and CreateMultipartUpload accept bucket-owner-read as PutObject does; every grant header (and POST grant field) naming an id of no account is 400 InvalidArgument, as PutObject's x-amz-grant-full-control; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument)
+# unverified: an unknown x-amz-acl value on PutObject is 400 InvalidArgument; CopyObject and CreateMultipartUpload accept bucket-owner-read as PutObject does; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); the object a POST with a grant field stores carries the owner-only ACL (the field is ignored, not applied), and a grant field no policy condition covers is refused like any undocumented field
 # source: observed on AWS 2026-11-30 run 2 (200: PutObject with x-amz-acl bucket-owner-read)
 # source: observed on AWS 2026-11-30 run 3 (400 InvalidArgument: PutObject x-amz-grant-full-control with a malformed id)
 # source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: PutObject x-amz-grant-full-control naming a well-formed id of no account)
+# source: observed on AWS 2026-12-02 run 5 (204: POST with an x-amz-grant-read field naming a well-formed id of no account, covered by the policy; 400 InvalidArgument "Invalid id": every grant header on PutObject, CopyObject and CreateMultipartUpload)
 [object_writes_refuse_other_acls]
 ops = ["PutObject", "CopyObject", "CreateMultipartUpload", "PostObject", "HeadObject", "ListMultipartUploads"]
 verified = false
@@ -2961,19 +2964,21 @@ ops = ["CreateBucket", "GetBucketAcl", "HeadBucket"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-# unverified: an AccessControlPolicy granting only the owner FULL_CONTROL is refused like x-amz-acl private, and neither changes the ACL; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also an object-only one) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument), and an AccessControlPolicy body granting an id of no account answers AccessControlListNotSupported where the header form answers InvalidArgument
+# unverified: neither x-amz-acl private nor an owner-only AccessControlPolicy changes the ACL; a PutBucketAcl with neither a canned ACL nor a body answers 400 AccessControlListNotSupported; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also an object-only one) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument), and an AccessControlPolicy body granting an id of no account answers AccessControlListNotSupported where the header form answers InvalidArgument; a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
 # source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 # source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 # source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)
+# source: observed on AWS 2026-12-02 run 5 (403 AccessDenied "…because public ACLs are prevented by the BlockPublicAcls setting in S3 Block Public Access.": an AccessControlPolicy granting AllUsers READ; 400 AccessControlListNotSupported: an AccessControlPolicy granting only the owner FULL_CONTROL)
 [put_bucket_acl_refuses_every_acl]
 ops = ["PutBucketAcl", "GetBucketAcl"]
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-# unverified: PutObjectAcl refuses bucket-owner-full-control, an owner-only AccessControlPolicy and a versionId as it refuses private, and changes nothing; it reads the object as HeadObject does first (404 NoSuchKey); the form errors of PutBucketAcl apply; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument), and an AccessControlPolicy body granting an id of no account answers AccessControlListNotSupported where the header form answers InvalidArgument
+# unverified: PutObjectAcl changes nothing; it reads the object as HeadObject does first (404 NoSuchKey); the form errors of PutBucketAcl apply; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument), and an AccessControlPolicy body granting an id of no account answers AccessControlListNotSupported where the header form answers InvalidArgument; a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
 # source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 # source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 # source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)
+# source: observed on AWS 2026-12-02 run 5 (403 AccessDenied "…because public ACLs are prevented by the BlockPublicAcls setting in S3 Block Public Access.": an AccessControlPolicy granting AllUsers READ; 400 AccessControlListNotSupported: private, bucket-owner-full-control, bucket-owner-read, an owner-only AccessControlPolicy, a versionId, aws-exec-read)
 [put_object_acl_refuses_every_acl]
 ops = ["PutObjectAcl", "GetObjectAcl", "GetObject"]
 verified = false

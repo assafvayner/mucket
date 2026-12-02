@@ -2277,6 +2277,33 @@ impl VersionDenyRows {
         );
     }
 
+    /// AWS leaves `s3:VersionId` out of a copy source's and a DeleteObjects entry's request context
+    /// (observed, run 5): the Deny refuses only the direct GET of w1, with an explicit-deny message
+    /// naming `policy` ("resource-based" or "identity-based").
+    fn assert_aws_rows(&self, policy: &str) {
+        assert_eq!(self.direct_w2, Ok(()));
+        assert!(
+            matches!(&self.direct_w1, Err(f) if sdk_denied(&self.direct_w1)
+                && f.message.as_deref().is_some_and(|m| m.contains(&format!("with an explicit deny in a {policy} policy")))),
+            "direct GET of w1: {:?}",
+            self.direct_w1
+        );
+        assert_eq!(self.copy_w1, Ok(()), "copy of w1");
+        assert_eq!(self.copy_w2, Ok(()), "copy of w2");
+        let mut want = vec![
+            ("k".to_owned(), Some(self.w1.clone()), false),
+            ("k".to_owned(), Some(self.w2.clone()), false),
+        ];
+        want.sort();
+        assert_eq!(
+            self.delete,
+            Ok(DeleteReport {
+                deleted: want,
+                errors: vec![],
+            })
+        );
+    }
+
     /// Mucket keeps `s3:VersionId` in both contexts, so the Deny applies to w1 everywhere.
     fn assert_denied_on_w1(&self, t: &Target, user: &str, bucket: &str, why: Why) {
         assert_eq!(self.direct_w2, Ok(()));
@@ -2336,9 +2363,9 @@ async fn version_deny_rows(
     }
 }
 
-// unverified: s3:VersionId is in the request context of each DeleteObjects entry with a VersionId and of a copy source with a versionId (research 10); AWS denies a copy and a DeleteObjects entry under an Allow conditioned on it, so Mucket keeps the key (fail safe for a conditioned Deny) until the Deny rows (a bucket-policy Deny naming the user, and an identity-policy Deny), recorded as AWS-PROBE lines, settle it (R17)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: copy of v1 under a grant of s3:GetObjectVersion conditioned on s3:VersionId = v1)
 // source: observed on AWS 2026-12-01 run 4 (AccessDenied for both DeleteObjects entries k@v1 and k@v2 under a grant of s3:DeleteObjectVersion conditioned on s3:VersionId = v1)
+// source: observed on AWS 2026-12-02 run 5 (copy from w1 and DeleteObjects entry k@w1 succeed under an unconditioned Allow and a Deny conditioned on StringEquals s3:VersionId = w1, bucket- and identity-policy; direct GET ?versionId=w1 403 AccessDenied "explicit deny")
 #[tokio::test]
 async fn version_id_condition_on_delete_entries_and_copy_sources() {
     let t = case("version_id_condition_on_delete_entries_and_copy_sources").await;
@@ -2459,7 +2486,10 @@ async fn version_id_condition_on_delete_entries_and_copy_sources() {
         "{:?}",
         bucket_deny.body
     );
-    if !t.is_aws {
+    if t.is_aws {
+        by_bucket_rows.assert_aws_rows("resource-based");
+        by_identity_rows.assert_aws_rows("identity-based");
+    } else {
         for (rows, denied, bucket, why) in [
             (
                 &by_bucket_rows,

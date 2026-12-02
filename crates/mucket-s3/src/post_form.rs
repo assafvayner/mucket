@@ -406,9 +406,10 @@ pub(crate) enum FieldClass {
     Undocumented,
 }
 
-/// Fields of the "Fields" table besides `x-amz-meta-*`, `x-amz-grant-*`, the supported checksum
-/// values and the value-checked `x-amz-server-side-encryption` and `x-amz-checksum-algorithm`.
-/// `acl` and the grants are decided by the object-write ACL rule after authorization.
+/// Fields of the "Fields" table besides `x-amz-meta-*`, the supported checksum values and the
+/// value-checked `x-amz-server-side-encryption` and `x-amz-checksum-algorithm`. `acl` is decided by
+/// the object-write ACL rule after authorization. `x-amz-grant-*` is `Undocumented`: AWS stores a
+/// POST whose grant field names an id of no account (observed, run 5), so the field is ignored.
 const HANDLED_FIELDS: [&str; 22] = [
     "acl",
     "key",
@@ -464,7 +465,6 @@ pub(crate) fn classify_field(name: &str, value: &str) -> FieldClass {
         _ if name.starts_with("x-ignore-") => FieldClass::Ignored,
         _ if HANDLED_FIELDS.contains(&name)
             || name.starts_with("x-amz-meta-")
-            || name.starts_with("x-amz-grant-")
             || checksum::Algo::ALL.iter().any(|a| a.header_name() == name) =>
         {
             FieldClass::Handled
@@ -1340,7 +1340,7 @@ mod tests {
                 "m",
                 Unsupported,
             ),
-            ("x-amz-grant-read", "id=x", Handled),
+            ("x-amz-grant-read", "id=x", Undocumented),
             ("x-amz-object-lock-mode", "GOVERNANCE", Unsupported),
             ("if-match", "\"e\"", Unsupported),
             ("if-none-match", "*", Unsupported),

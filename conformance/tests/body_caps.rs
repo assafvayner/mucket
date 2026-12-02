@@ -56,10 +56,11 @@ async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> Raw
     panic!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}");
 }
 
-// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted; PutObjectTagging 16,384, PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted, while AWS refused 262,144; PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap other than PutBucketVersioning's, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 // source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 // source: observed on AWS 2026-12-01 run 4 (204: PutBucketTagging of 131,073 bytes)
+// source: observed on AWS 2026-12-02 run 5 (400 MaxMessageLengthExceeded, MaxMessageLengthBytes 1024: PutBucketVersioning of 4,096 and 4,097 bytes)
 #[tokio::test]
 async fn oversized_xml_bodies_are_refused() {
     let t = case("oversized_xml_bodies_are_refused").await;
@@ -130,7 +131,7 @@ async fn oversized_xml_bodies_are_refused() {
             Method::PUT,
             format!("/{bucket}?versioning"),
             VERSIONING,
-            4_096,
+            1_024,
             StatusCode::OK,
         ),
         (
@@ -169,16 +170,12 @@ async fn oversized_xml_bodies_are_refused() {
 
     if t.is_aws {
         for (op, over, within, _) in &results {
-            eprintln!(
-                "AWS-PROBE: {op} one byte over Mucket's cap: {} {:?}",
-                over.status,
-                over.error_code()
-            );
-            if *op == "PutBucketTagging" {
+            for (what, resp) in [("one byte over", over), ("at", within)] {
                 eprintln!(
-                    "AWS-PROBE: PutBucketTagging at Mucket's cap (262,144 bytes): {} {:?}",
-                    within.status,
-                    within.error_code()
+                    "AWS-PROBE: {op} {what} Mucket's cap: {} {:?} MaxMessageLengthBytes {:?}",
+                    resp.status,
+                    resp.error_code(),
+                    resp.error_field("MaxMessageLengthBytes")
                 );
             }
         }
@@ -217,7 +214,7 @@ async fn oversized_xml_bodies_are_refused() {
             continue;
         }
         assert_eq!(within.status, *ok, "{op} within the cap: {:?}", within.body);
-        if t.is_aws {
+        if t.is_aws && *op != "PutBucketVersioning" {
             continue;
         }
         assert_eq!(
@@ -231,6 +228,13 @@ async fn oversized_xml_bodies_are_refused() {
             Some("MaxMessageLengthExceeded"),
             "{op}"
         );
+        if t.is_aws {
+            assert_eq!(
+                over.error_field("MaxMessageLengthBytes").as_deref(),
+                Some("1024"),
+                "{op}"
+            );
+        }
     }
     if t.is_aws {
         return;

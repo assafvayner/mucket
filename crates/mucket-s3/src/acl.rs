@@ -106,7 +106,7 @@ fn grantees(value: &str) -> impl Iterator<Item = (&str, &str)> {
 /// refuses the ACL (observed: a well-formed id of no account is 400 InvalidArgument). Mucket has
 /// one account, so every id other than `owner_id` is unknown. Unverified consequences: the
 /// comparison is exact, so the owner's id in uppercase is InvalidArgument; and only grant headers
-/// (and POST grant fields) are resolved, so an AccessControlPolicy body granting an id of no
+/// are resolved (a POST grant field is ignored), so an AccessControlPolicy body granting an id of no
 /// account still answers AccessControlListNotSupported.
 fn check_grantee_ids(value: &str, owner_id: &str) -> S3Result<()> {
     for (kind, id) in grantees(value) {
@@ -132,6 +132,12 @@ fn names_only(value: &str, owner_id: &str) -> bool {
     grantees(value).all(|(kind, id)| kind.eq_ignore_ascii_case("id") && id == owner_id)
 }
 
+/// The groups whose grant makes an ACL public.
+const PUBLIC_GROUPS: [&str; 2] = [
+    "http://acs.amazonaws.com/groups/global/AllUsers",
+    "http://acs.amazonaws.com/groups/global/AuthenticatedUsers",
+];
+
 /// AWS counts an ACL as public when it grants to AllUsers or AuthenticatedUsers.
 fn public_canned(acl: &str) -> bool {
     matches!(
@@ -142,17 +148,34 @@ fn public_canned(acl: &str) -> bool {
     )
 }
 
-/// BlockPublicAcls refuses a public canned ACL as part of authorization, ahead of the refusal every
-/// ACL write gets.
+/// A public canned ACL, a grant header naming a public group (`uri="…"`), or an
+/// AccessControlPolicy body granting a public group.
+fn public_acl(canned: Option<&str>, grants: &[&str], policy: Option<&AccessControlPolicy>) -> bool {
+    let public_uri = |uri: &str| PUBLIC_GROUPS.contains(&uri);
+    canned.is_some_and(public_canned)
+        || grants.iter().any(|value| {
+            grantees(value).any(|(kind, uri)| kind.eq_ignore_ascii_case("uri") && public_uri(uri))
+        })
+        || policy
+            .and_then(|p| p.grants.as_ref())
+            .into_iter()
+            .flatten()
+            .filter_map(|grant| grant.grantee.as_ref()?.uri.as_deref())
+            .any(public_uri)
+}
+
+/// BlockPublicAcls refuses a public ACL (`public_acl`) as part of authorization, ahead of the
+/// refusal every ACL write gets (observed for a public canned ACL, run 3, and for a body granting
+/// AllUsers READ, run 5).
 async fn check_block_public_acls(
     s3: &MucketS3,
     authz: &Authz,
     bucket: &str,
-    canned: Option<&str>,
+    public: bool,
     action: &str,
     resource: &str,
 ) -> S3Result<()> {
-    if !canned.is_some_and(public_canned) {
+    if !public {
         return Ok(());
     }
     let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
@@ -229,21 +252,23 @@ pub(crate) async fn put_bucket_acl(
             input.grant_write_acp.is_some(),
         ),
     )?;
-    check_grant_headers(
-        &grant_values([
-            &input.grant_full_control,
-            &input.grant_read,
-            &input.grant_read_acp,
-            &input.grant_write,
-            &input.grant_write_acp,
-        ]),
-        &s3.owner_id,
-    )?;
+    let grants = grant_values([
+        &input.grant_full_control,
+        &input.grant_read,
+        &input.grant_read_acp,
+        &input.grant_write,
+        &input.grant_write_acp,
+    ]);
+    check_grant_headers(&grants, &s3.owner_id)?;
     check_block_public_acls(
         s3,
         authz(&req)?,
         &input.bucket,
-        input.acl.as_ref().map(BucketCannedACL::as_str),
+        public_acl(
+            input.acl.as_ref().map(BucketCannedACL::as_str),
+            &grants,
+            input.access_control_policy.as_ref(),
+        ),
         "s3:PutBucketAcl",
         &bucket_arn(&input.bucket),
     )
@@ -272,21 +297,23 @@ pub(crate) async fn put_object_acl(
             input.grant_write_acp.is_some(),
         ),
     )?;
-    check_grant_headers(
-        &grant_values([
-            &input.grant_full_control,
-            &input.grant_read,
-            &input.grant_read_acp,
-            &input.grant_write,
-            &input.grant_write_acp,
-        ]),
-        &s3.owner_id,
-    )?;
+    let grants = grant_values([
+        &input.grant_full_control,
+        &input.grant_read,
+        &input.grant_read_acp,
+        &input.grant_write,
+        &input.grant_write_acp,
+    ]);
+    check_grant_headers(&grants, &s3.owner_id)?;
     check_block_public_acls(
         s3,
         authz(&req)?,
         &input.bucket,
-        input.acl.as_ref().map(ObjectCannedACL::as_str),
+        public_acl(
+            input.acl.as_ref().map(ObjectCannedACL::as_str),
+            &grants,
+            input.access_control_policy.as_ref(),
+        ),
         "s3:PutObjectAcl",
         &object_arn(&input.bucket, &input.key),
     )
@@ -305,6 +332,7 @@ pub(crate) async fn put_object_acl(
 #[cfg(test)]
 mod tests {
     use s3s::S3ErrorCode;
+    use s3s::dto::{Grant, Grantee, Permission, Type};
 
     use super::*;
     use crate::stub_ops::owner_grant;
@@ -425,6 +453,48 @@ mod tests {
         ] {
             assert!(!public_canned(other), "{other}");
         }
+    }
+
+    #[test]
+    fn public_acls() {
+        let all_users = "uri=\"http://acs.amazonaws.com/groups/global/AllUsers\"";
+        let authenticated = "uri=http://acs.amazonaws.com/groups/global/AuthenticatedUsers";
+        let owner = format!("id=\"{}\"", "a".repeat(64));
+        assert!(public_acl(Some("public-read"), &[], None));
+        assert!(!public_acl(Some("private"), &[&owner], None));
+        assert!(public_acl(None, &[&owner, all_users], None));
+        assert!(public_acl(None, &[authenticated], None));
+        assert!(!public_acl(
+            None,
+            &["uri=\"http://acs.amazonaws.com/groups/s3/LogDelivery\""],
+            None
+        ));
+        let body = |uri: Option<&str>| {
+            let (owner, mut grants) = owner_grant("owner");
+            grants.push(Grant {
+                grantee: Some(Grantee {
+                    display_name: None,
+                    email_address: None,
+                    id: None,
+                    type_: Type::from_static(Type::GROUP),
+                    uri: uri.map(str::to_owned),
+                }),
+                permission: Some(Permission::from_static(Permission::READ)),
+            });
+            AccessControlPolicy {
+                owner: Some(owner),
+                grants: Some(grants),
+            }
+        };
+        assert!(public_acl(None, &[], Some(&body(Some(PUBLIC_GROUPS[0])))));
+        assert!(public_acl(None, &[], Some(&body(Some(PUBLIC_GROUPS[1])))));
+        assert!(!public_acl(None, &[], Some(&body(None))));
+        let (owner, grants) = owner_grant("owner");
+        let mine = AccessControlPolicy {
+            owner: Some(owner),
+            grants: Some(grants),
+        };
+        assert!(!public_acl(None, &[], Some(&mine)));
     }
 
     #[test]

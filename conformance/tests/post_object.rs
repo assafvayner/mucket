@@ -1302,6 +1302,8 @@ async fn post_content_type_from_field_only() {
 }
 
 // source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
+// source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time; Mucket answers 400 InvalidArgument, deviation post-content-type-crlf)
+// unverified: the other rows (a field name or value S3 cannot render as a header) are 400 InvalidArgument "Invalid value for POST form field <name>" and store nothing; the Content-Type AWS stores for the CRLF value (recorded as an AWS-PROBE line)
 #[tokio::test]
 async fn post_unrenderable_fields_are_refused() {
     let t = case("post_unrenderable_fields_are_refused").await;
@@ -1327,16 +1329,34 @@ async fn post_unrenderable_fields_are_refused() {
     {
         let key = format!("h/{i}");
         let resp = covered(&t, &bucket, &key, &[(name, value)]).send().await;
-        let get = t
-            .raw()
-            .request(Method::GET, &format!("/{bucket}/{key}"))
-            .send()
-            .await;
-        answers.push((name, resp, get.status));
+        let stored = head(&t, &bucket, &key).await;
+        answers.push((name, value, resp, stored));
     }
     t.destroy_bucket(&bucket).await;
 
-    for (name, resp, get) in answers {
+    if t.is_aws {
+        for (name, value, resp, stored) in &answers {
+            eprintln!(
+                "AWS-PROBE: POST field {name:?} = {value:?}: {} {:?} {:?}; HEAD {} content-type {:?}",
+                resp.status,
+                resp.error_code(),
+                resp.error_field("Message"),
+                stored.status,
+                stored.header("content-type")
+            );
+        }
+    }
+    for (name, _, resp, stored) in answers {
+        if t.is_aws && name == "Content-Type" {
+            assert_eq!(
+                resp.status,
+                StatusCode::NO_CONTENT,
+                "{name:?}: {:?}",
+                resp.body
+            );
+            assert_eq!(stored.status, StatusCode::OK, "{name:?}");
+            continue;
+        }
         assert_eq!(status_and_code(&resp), bad("InvalidArgument"), "{name:?}");
         assert_eq!(
             message(&resp),
@@ -1346,7 +1366,7 @@ async fn post_unrenderable_fields_are_refused() {
             ),
             "{name:?}"
         );
-        assert_eq!(get, StatusCode::NOT_FOUND, "{name:?}");
+        assert_eq!(stored.status, StatusCode::NOT_FOUND, "{name:?}");
     }
 }
 
