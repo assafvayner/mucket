@@ -387,7 +387,20 @@ async fn assume_role_named_directly() {
         .send()
         .await;
     let session_token = sts_raw(&t, &c, "GetSessionToken", &[]).await;
-    let refused = assume_raw(&t, &other.creds, &t.role_arn(&role), "other", &[]).await;
+    // `other`'s key, accepted when it was made, can answer InvalidClientTokenId again (run 7): wait
+    // for it once more, then retry only that answer (at most 60 s).
+    t.await_key(&other.creds).await;
+    let role_arn = t.role_arn(&role);
+    let (Ok(refused) | Err(refused)) = t
+        .settle(|| async {
+            let r = assume_raw(&t, &other.creds, &role_arn, "other", &[]).await;
+            if query_outcome(&r).1.as_deref() == Some("InvalidClientTokenId") {
+                Err(r)
+            } else {
+                Ok(r)
+            }
+        })
+        .await;
     t.destroy_bucket(&bucket).await;
     t.destroy_role(&role).await;
     t.destroy_user(&u.name).await;

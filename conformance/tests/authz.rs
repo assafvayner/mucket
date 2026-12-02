@@ -1966,9 +1966,10 @@ async fn copy_requires_read_on_source() {
         let req = s3.get_object().bucket(&src).key("k");
         async move { done(s3_outcome(req.send().await)) }
     };
-    // The direct GET (at most 60 s, deadline-capped) shows the bucket policy has propagated; the
-    // copy is then tried once.
-    let direct_read = settled(&t, direct_get, Result::is_ok).await;
+    // The direct GET, settled as a change (3 successes in a row, at most 5 min, deadline-capped:
+    // run 7 still refused it after 60 s), shows the bucket policy has propagated; the copy is then
+    // tried once.
+    let direct_read = settled_change(&t, direct_get, Result::is_ok).await;
     let through_policy = copy(&s3, &source, &dst, "p", None).await;
     let deny = format!(
         r#"{{"Effect":"Deny","Principal":{principal},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{src}/k"}}"#
