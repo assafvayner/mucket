@@ -174,8 +174,9 @@ fn principal_grant(principal: &PrincipalRef, caller: &Caller) -> Option<Grant> {
 }
 
 /// `NotPrincipal` exempts only root (by the account ARN) and, through `*`, everyone: AWS S3 denied
-/// an IAM user listed by its ARN, with or without the account ARN (observed), so no user and, by
-/// the same rule, no role session is ever exempted.
+/// an IAM user listed by its ARN, with or without the account ARN, and a role session listed by
+/// its session ARN with its role and account ARNs (observed), so no user and no role session is
+/// ever exempted.
 fn exempted(principal: &PrincipalRef, caller: &Caller) -> bool {
     matches!(
         (principal, caller),
@@ -1979,7 +1980,8 @@ mod tests {
     }
 
     // source: observed on AWS 2026-12-02 run 6 (403 AccessDenied "…with an explicit deny in a resource-based policy": GetObject by an IAM user under a bucket-policy Deny whose NotPrincipal lists the user ARN and the account ARN (runs 3-6), or the user ARN alone (run 6))
-    // unverified: a role session listed by its session ARN (with or without the role and account ARNs) is denied as a user is; AWS documents that it is exempt
+    // source: observed on AWS 2026-12-02 run 7 (403 AccessDenied "…with an explicit deny in a resource-based policy": GetObject by a role session under a bucket-policy Deny whose NotPrincipal lists the session, role and account ARNs)
+    // unverified: a role session listed by its session ARN without the role or account ARN is denied too
     #[test]
     fn not_principal_matches_exactly() {
         let deny_except = |principal: &str| {

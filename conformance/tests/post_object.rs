@@ -1784,7 +1784,8 @@ fn one_pad_form(key: &str) -> String {
 }
 
 /// 250 `x-ignore-*` fields of 100 bytes before the file: Σ(fields) ≈ 28 KB, framing ≈ 14 KB. Mucket's
-/// 28,672-byte pre-file budget trips (MalformedPOSTRequest) before Σ(fields) reaches 20,480.
+/// 28,672-byte pre-file budget trips before Σ(fields) reaches 20,480; with no extra part header
+/// it answers as for the fields.
 fn many_fields_form(key: &str) -> String {
     let mut body =
         format!("--b0und4ry\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{key}\r\n");
@@ -1801,7 +1802,8 @@ fn many_fields_form(key: &str) -> String {
 // source: observed on AWS 2026-11-30 run 3 (400 MalformedPOSTRequest: a form with 30,000 bytes of part headers before the file)
 // source: observed on AWS 2026-12-02 run 5 (400 MalformedPOSTRequest: 30,000 bytes of X-Pad part headers before the file, a 3rd time)
 // source: observed on AWS 2026-12-02 run 6 (403 AccessDenied, not stored: an anonymous POST with one 10-byte X-Pad part header before the file)
-// unverified: AWS's threshold for part headers and framing before the file (Mucket refuses over 28,672 bytes, deviation post-pre-file-part-headers); AWS's answer to many small fields whose framing passes 28,672 bytes before they total 20,480 (Mucket: MalformedPOSTRequest; recorded as an AWS-PROBE line)
+// source: observed on AWS 2026-12-02 run 7 (400 MaxPostPreDataLengthExceeded "Your POST request fields preceeding the upload file was too large.", not stored: an anonymous POST with 250 x-ignore fields of 100 bytes before the file)
+// unverified: AWS's threshold for part headers and framing before the file (Mucket refuses over 28,672 bytes, deviation post-pre-file-part-headers)
 #[tokio::test]
 async fn post_pre_file_framing_is_capped() {
     let t = case("post_pre_file_framing_is_capped").await;
@@ -1810,22 +1812,10 @@ async fn post_pre_file_framing_is_capped() {
     let stored = exists(&t, &bucket, "pad/a").await;
     let one_pad = raw_post(&t, &format!("/{bucket}"), one_pad_form("pad/b")).await;
     let one_pad_stored = exists(&t, &bucket, "pad/b").await;
-    let many_fields = if t.is_aws {
-        let resp = raw_post(&t, &format!("/{bucket}"), many_fields_form("pad/c")).await;
-        Some((resp, exists(&t, &bucket, "pad/c").await))
-    } else {
-        None
-    };
+    let many_fields = raw_post(&t, &format!("/{bucket}"), many_fields_form("pad/c")).await;
+    let many_fields_stored = exists(&t, &bucket, "pad/c").await;
     t.destroy_bucket(&bucket).await;
 
-    if let Some((resp, stored)) = &many_fields {
-        eprintln!(
-            "AWS-PROBE: anonymous POST with 250 x-ignore fields of 100 bytes before the file: {} {:?} {:?}; stored: {stored}",
-            resp.status,
-            resp.error_code(),
-            resp.error_field("Message")
-        );
-    }
     assert_eq!(
         status_and_code(&padded),
         bad("MalformedPOSTRequest"),
@@ -1840,6 +1830,17 @@ async fn post_pre_file_framing_is_capped() {
         one_pad.body
     );
     assert!(!one_pad_stored);
+    assert_eq!(
+        status_and_code(&many_fields),
+        bad("MaxPostPreDataLengthExceeded"),
+        "{:?}",
+        many_fields.body
+    );
+    assert_eq!(
+        message(&many_fields),
+        "Your POST request fields preceeding the upload file was too large."
+    );
+    assert!(!many_fields_stored);
 }
 
 #[tokio::test]

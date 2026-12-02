@@ -579,7 +579,8 @@ async fn website_methods() {
 // source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: website GET /missing with only public s3:GetObject)
 // source: observed on AWS 2026-11-30 run 3 (404: website HEAD /missing with x-amz-error-code/-message/-detail-key and no Content-Type or Content-Length; GET /missing with Content-Type and Content-Length and no x-amz-error-*)
 // source: observed on AWS 2026-12-02 run 6 (302: website GET /docs with Location /docs/, x-amz-error-code Found, x-amz-error-message "Resource Found", Content-Type text/html; charset=utf-8 and a 333-byte body; HEAD /docs with the same Location and x-amz-error-* and no Content-Type or Content-Length)
-// unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body; AWS's is recorded as an AWS-PROBE line); a routing rule's 302 carries x-amz-error-code Found and x-amz-error-message Resource Found as the directory redirect does (Mucket adds them to every 302)
+// source: observed on AWS 2026-12-02 run 7 (302: website GET /docs body "<html>\n<head><title>302 Moved Temporarily</title></head>\n<body>\n<h1>302 Moved Temporarily</h1>\n<ul>\n<li>Code: Found</li>\n<li>Message: Resource Found</li>\n<li>RequestId: …</li>\n<li>HostId: …</li>\n</ul>\n<hr/>\n</body>\n</html>\n", 333 bytes)
+// unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; AWS's Content-Length on the 302 GET page; a routing rule's 302 carries x-amz-error-code Found, x-amz-error-message Resource Found and the 302 page as the directory redirect does (Mucket answers every 302 so)
 #[tokio::test]
 async fn website_head_matches_get() {
     let t = case("website_head_matches_get").await;
@@ -612,13 +613,6 @@ async fn website_head_matches_get() {
     let [(_, missing, missing_head), (_, docs, docs_head)] = &pairs[..] else {
         unreachable!()
     };
-    if t.is_aws {
-        eprintln!(
-            "AWS-PROBE: website GET /docs (302) body, {} bytes: {:?}",
-            docs.body.len(),
-            String::from_utf8_lossy(&docs.body)
-        );
-    }
     assert_page(missing, StatusCode::NOT_FOUND, "NoSuchKey", "GET /missing");
     assert!(!missing.body.is_empty());
     assert_eq!(
@@ -652,17 +646,17 @@ async fn website_head_matches_get() {
     assert_eq!(docs.status, StatusCode::FOUND, "{}", body(docs));
     assert_eq!(docs.header("location"), Some("/docs/"));
     assert_eq!(error_headers(docs), found, "GET /docs");
-    if t.is_aws {
-        assert_eq!(
-            docs.header("content-type"),
-            Some("text/html; charset=utf-8"),
-            "GET /docs"
-        );
-        assert!(!docs.body.is_empty(), "GET /docs");
-    } else {
-        assert_eq!(docs.header("content-type"), None, "GET /docs");
-        assert!(docs.body.is_empty(), "GET /docs");
-    }
+    assert_eq!(
+        docs.header("content-type"),
+        Some("text/html; charset=utf-8"),
+        "GET /docs"
+    );
+    let page = format!(
+        "<html>\n<head><title>302 Moved Temporarily</title></head>\n<body>\n<h1>302 Moved Temporarily</h1>\n<ul>\n<li>Code: Found</li>\n<li>Message: Resource Found</li>\n<li>RequestId: {}</li>\n<li>HostId: {}</li>\n</ul>\n<hr/>\n</body>\n</html>\n",
+        docs.html_field("RequestId").unwrap_or_default(),
+        docs.html_field("HostId").unwrap_or_default()
+    );
+    assert_eq!(body(docs), page, "GET /docs");
     assert_eq!(docs_head.status, StatusCode::FOUND, "HEAD /docs");
     assert_eq!(docs_head.header("location"), Some("/docs/"));
     assert_eq!(error_headers(docs_head), found, "HEAD /docs");

@@ -9,8 +9,8 @@ use crate::access::{Authz, authz};
 use crate::actions::{bucket_arn, object_arn};
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
-use crate::object_ops::lookup_for_head;
 use crate::unsupported::check_put_object_acl;
+use crate::versions::selector;
 
 const OBJECT_CANNED_ACLS: [&str; 7] = [
     ObjectCannedACL::PRIVATE,
@@ -35,6 +35,15 @@ pub(crate) fn acl_not_supported() -> S3Error {
     s3_error!(
         AccessControlListNotSupported,
         "The bucket does not allow ACLs"
+    )
+}
+
+/// A PutBucketAcl with neither a canned ACL, nor a grant header, nor a body (observed, run 7).
+// unverified: the message, from AWS's error-code list (run 7 recorded only the code).
+fn missing_acl() -> S3Error {
+    s3_error!(
+        MissingSecurityHeader,
+        "Your request is missing a required header."
     )
 }
 
@@ -271,6 +280,9 @@ pub(crate) async fn put_bucket_acl(
         &input.grant_write,
         &input.grant_write_acp,
     ]);
+    if input.acl.is_none() && grants.is_empty() && input.access_control_policy.is_none() {
+        return Err(missing_acl());
+    }
     check_grant_headers(&grants, &s3.owner_id)?;
     check_policy_grantees(input.access_control_policy.as_ref(), &s3.owner_id)?;
     check_block_public_acls(
@@ -289,6 +301,8 @@ pub(crate) async fn put_bucket_acl(
     Err(acl_not_supported())
 }
 
+/// Refused before the key is looked up: ownership is a bucket setting, so the answer for a
+/// missing key tells nothing about it (observed, run 7).
 pub(crate) async fn put_object_acl(
     s3: &MucketS3,
     req: S3Request<PutObjectAclInput>,
@@ -296,6 +310,7 @@ pub(crate) async fn put_object_acl(
     check_put_object_acl(&req.input)?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
     let input = &req.input;
+    selector(&s3.store, input.version_id.as_deref())?;
     if let Some(acl) = &input.acl {
         known_canned(&OBJECT_CANNED_ACLS, acl.as_str())?;
     }
@@ -330,14 +345,6 @@ pub(crate) async fn put_object_acl(
         ),
         "s3:PutObjectAcl",
         &object_arn(&input.bucket, &input.key),
-    )
-    .await?;
-    lookup_for_head(
-        s3,
-        authz(&req)?,
-        &input.bucket,
-        &input.key,
-        input.version_id.as_deref(),
     )
     .await?;
     Err(acl_not_supported())
@@ -540,6 +547,17 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn missing_acl_answer() {
+        let err = missing_acl();
+        assert_eq!(*err.code(), S3ErrorCode::MissingSecurityHeader);
+        assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
+        assert_eq!(
+            err.message(),
+            Some("Your request is missing a required header.")
+        );
     }
 
     #[test]

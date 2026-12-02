@@ -457,23 +457,39 @@ fn internal(req: &WebsiteRequest, bucket: &str, error: impl Display) -> PageErro
 }
 
 /// A 302 carries `x-amz-error-code: Found` and `x-amz-error-message: Resource Found` on GET and
-/// HEAD, and a HEAD no Content-Length (observed for the directory redirect). Its GET body is empty
-/// where S3 sends an HTML page (deviation website-redirect-body). Unverified: a routing rule's 302
-/// carries the same headers; other statuses carry no `x-amz-error-*`.
+/// HEAD; its GET body is the "302 Moved Temporarily" page with Code Found and Message Resource
+/// Found, and its HEAD has no Content-Length (observed for the directory redirect, runs 6 and 7).
+/// Unverified: a routing rule's 302 answers the same way; other statuses carry no `x-amz-error-*`
+/// and an empty body.
 fn redirect(req: &WebsiteRequest, bucket: &str, to: &Redirection) -> Result<Response, PageError> {
     let location =
         HeaderValue::from_str(&to.location).map_err(|error| internal(req, bucket, error))?;
-    let mut resp = Response::new(Body::empty());
+    let found = to.status == StatusCode::FOUND;
+    let page = (found && req.method != Method::HEAD).then(|| {
+        error_page(
+            &PageError::new(StatusCode::FOUND, "Found", "Resource Found"),
+            &req.request_id,
+            &req.host_id,
+        )
+    });
+    let page_len = page.as_ref().map(String::len);
+    let mut resp = Response::new(page.map_or_else(Body::empty, Body::from));
     *resp.status_mut() = to.status;
     let headers = resp.headers_mut();
     headers.insert(LOCATION, location);
-    let found = to.status == StatusCode::FOUND;
     if found {
         headers.insert(ERROR_CODE, HeaderValue::from_static("Found"));
         headers.insert(ERROR_MESSAGE, HeaderValue::from_static("Resource Found"));
     }
-    if !(found && req.method == Method::HEAD) {
-        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    match page_len {
+        Some(len) => {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(HTML));
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+        }
+        None if !found => {
+            headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        }
+        None => {}
     }
     Ok(resp)
 }
@@ -562,9 +578,10 @@ pub(crate) fn html_escape(text: &str) -> String {
     out
 }
 
-/// The reason phrases of S3's pages (416 keeps its RFC 2616 name).
+/// The reason phrases of S3's pages (302 and 416 keep their RFC 2616 names).
 fn reason(status: StatusCode) -> &'static str {
     match status {
+        StatusCode::FOUND => "Moved Temporarily",
         StatusCode::RANGE_NOT_SATISFIABLE => "Requested Range Not Satisfiable",
         status => status.canonical_reason().unwrap_or(""),
     }
@@ -1041,7 +1058,11 @@ mod tests {
     async fn directory_without_slash_redirects() {
         let site = w().await;
         let docs = site.get("/docs").await;
-        assert_body(&docs, StatusCode::FOUND, "");
+        assert_body(
+            &docs,
+            StatusCode::FOUND,
+            "<html>\n<head><title>302 Moved Temporarily</title></head>\n<body>\n<h1>302 Moved Temporarily</h1>\n<ul>\n<li>Code: Found</li>\n<li>Message: Resource Found</li>\n<li>RequestId: RID</li>\n<li>HostId: HID</li>\n</ul>\n<hr/>\n</body>\n</html>\n",
+        );
         assert_eq!(docs.header("location"), "/docs/");
         assert_body(&site.get("/plain").await, StatusCode::OK, "plain");
         assert_page(&site.get("/nodir").await, &PageError::no_such_key("nodir"));
@@ -1055,9 +1076,10 @@ mod tests {
         for answer in [&docs, &head] {
             assert_eq!(answer.header(ERROR_CODE), "Found");
             assert_eq!(answer.header(ERROR_MESSAGE), "Resource Found");
-            assert!(answer.headers.get(CONTENT_TYPE).is_none());
         }
-        assert_eq!(docs.header("content-length"), "0");
+        assert_eq!(docs.header("content-type"), HTML);
+        assert_eq!(docs.header("content-length"), docs.body.len().to_string());
+        assert!(head.headers.get(CONTENT_TYPE).is_none());
         assert!(head.headers.get(CONTENT_LENGTH).is_none());
     }
 

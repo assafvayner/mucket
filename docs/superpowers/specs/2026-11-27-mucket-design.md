@@ -232,7 +232,7 @@ Inputs: principal, action, resource ARN, request context. Policies in play: iden
 - Otherwise allowed if the identity policies **or** the bucket policy allow (single account, so same-account rules). A bucket-policy `Allow` naming the account (its id or `…:root`) only delegates: the identity policies must also allow.
 - A session policy can only narrow: the identity side must be allowed by both role policy and session policy.
 - A bucket-policy grant naming the role or the account is narrowed by the session policy; one naming the session, the user or `*` is not.
-- A `Deny` with `NotPrincipal` exempts only root (by the account ARN) and, through `*`, everyone; never an IAM user or role session, even one listed by its own ARN (AWS S3 denies such a user, observed in runs 3-6).
+- A `Deny` with `NotPrincipal` exempts only root (by the account ARN) and, through `*`, everyone; never an IAM user or role session, even one listed by its own ARN (AWS S3 denies such a user, observed in runs 3-6, and such a session listed with its role and account ARNs, observed in run 7).
 - Anonymous requests are allowed only by a bucket policy statement whose principal is `*`.
 - Supported elements: `Effect`, `Principal` / `NotPrincipal`, `Action` / `NotAction`, `Resource` / `NotResource`, wildcards `*` and `?`, `Condition`.
 - Condition operators: `StringEquals`, `StringNotEquals`, `StringLike`, `StringNotLike`, `Bool`, `IpAddress`, `NotIpAddress`, `NumericLessThanEquals` and siblings, with `IfExists` and `Null`.
