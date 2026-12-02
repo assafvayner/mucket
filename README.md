@@ -219,6 +219,8 @@ docker load -i dist/mucket-image.tar
 
 `scripts/docker-smoke.sh [TAG]` runs the image against the smoke client in `conformance/examples/smoke.rs`: put/get/list/delete, data surviving a restart, new buckets without Block Public Access, a bootstrap file with a user and a public website bucket, applied once and skipped on restart, a second container reading the volume with credentials from a mounted config file, the no-credentials failure, and the uid. It removes every container and volume it creates, and stops within `MAX_MINUTES` (default 30).
 
+`scripts/crash-test.sh [TAG]` SIGKILLs the image under concurrent load: for `CYCLES` (default 10) it runs the container on one named volume at `--memory 256m --cpus 1` with fsync on, drives it with `conformance/examples/crash_load.rs` (16 workers of puts of 0 B to 8 MiB, overwrites, deletes, copies and completed or aborted multipart uploads on an unversioned and a versioned bucket, each op journaled when started and when acknowledged) for a random 5-20 s, kills it, restarts it and verifies every acknowledged write is readable with its exact bytes, no object holds bytes no write sent, listings agree with GET, every acknowledged version is listed and in-progress multipart uploads abort cleanly. After the last cycle it restarts the server once more and checks the volume: SQLite `PRAGMA integrity_check`, an empty `tmp/`, no row referencing a missing blob, and the orphan blob count (reported only, since GC keeps unreferenced blobs for an hour). It removes every container and volume it creates and stops within `MAX_MINUTES` (default 20).
+
 ### Sizing
 
 Measured with `scripts/spec-probe.sh`; method, results and caveats in [docs/sizing.md](docs/sizing.md).
