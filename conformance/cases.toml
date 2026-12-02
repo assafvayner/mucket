@@ -2267,9 +2267,10 @@ verified = true
 # unverified: one allow row and one deny row per operation class and principal (IAM user, assumed-role session, anonymous through a bucket policy naming "*"); anonymous GetBucketPolicyStatus, Put/DeletePublicAccessBlock and object-version tagging follow a "*" grant (only the three bucket-policy actions answer 405 outside the account); GetObjectAttributes with a versionId needs s3:GetObjectVersion + s3:GetObjectVersionAttributes; aws:SecureTransport is false over plain HTTP; anonymous ListParts and AbortMultipartUpload need their own actions; an anonymous stub read (GetBucketAcl) follows a "*" grant of its action; GetObjectAttributes with a versionId is refused to anonymous callers as without one (run 2 saw anonymous GetObjectAttributes and CreateMultipartUpload refused under a "*" grant)
 # source: observed on AWS 2026-11-30 run 3 (400 MalformedPolicy: a bucket policy granting s3:CreateBucket, Detail s3:CreateBucket)
 # source: observed on AWS 2026-12-02 run 6 (403 AccessDenied "…with an explicit deny in a resource-based policy": GetObject by an IAM user under a bucket-policy Deny whose NotPrincipal lists the user ARN and the account ARN (runs 3-6), or the user ARN alone (run 6))
+# verified: aws 2026-12-02 run7
 [authorization_matrix]
 ops = ["PutBucketPolicy", "DeleteBucketPolicy", "GetBucketPolicyStatus", "GetBucketAcl", "GetBucketPolicy", "PutPublicAccessBlock", "DeletePublicAccessBlock", "GetPublicAccessBlock", "CreateBucket", "DeleteBucket", "HeadBucket", "PutObjectTagging", "DeleteObjectTagging", "GetObjectTagging", "GetObjectAttributes", "ListObjectsV2", "ListObjectVersions", "GetObject", "PutObject", "DeleteObject", "CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "AbortMultipartUpload", "ListMultipartUploads", "DeleteObjects", "CopyObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketCors.html
 # verified: aws 2026-12-01 run4
@@ -2608,9 +2609,10 @@ verified = true
 # source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time)
 # source: observed on AWS 2026-12-02 run 6 (204 and stored with Content-Type "text/plain  x: y": a Content-Type field of "text/plain\r\nx: y"; 204 and stored: a metadata field named "x-amz-meta-a b(é)" or "x-amz-meta-", x-amz-meta-m "a\r\nb", cache-control "a\0b", content-disposition "é", content-encoding "\x01", content-language "e\x7fn", expires "zz\n", x-amz-website-redirect-location "/a\0"; 400 InvalidDigest "The Content-MD5 you specified was invalid.": content-md5 "é"; 400 InvalidRequest "Value for x-amz-checksum-crc32 header is invalid.": x-amz-checksum-crc32 "AAAA\r\n"; 400 without an error code: x-amz-storage-class "STANDARD\x01"; none of the refused ones stored)
 # unverified: what AWS stores for the 9 fields it accepts and Mucket refuses (deviation post-unrenderable-fields; every HEAD header is recorded as an AWS-PROBE line); AWS's error code for an x-amz-storage-class field holding a control byte (its 400 had no parsable code; Mucket answers 400 InvalidArgument "Invalid value for POST form field x-amz-storage-class"); whether AWS checks a policy condition on Content-Type against the field as sent or with CR and LF replaced (Mucket checks it as sent and replaces them after)
+# verified: aws 2026-12-02 run7
 [post_unrenderable_fields_are_refused]
 ops = ["PostObject", "HeadObject"]
-verified = false
+verified = true
 deviation = "post-unrenderable-fields: Mucket refuses with 400 InvalidArgument a POST whose metadata field name is not a header name or is empty, or whose metadata, Cache-Control, Content-Disposition, Content-Encoding, Content-Language, Expires or x-amz-website-redirect-location value holds a control byte or a non-ASCII character it cannot return in a header, because it never stores a value it cannot return as a header; AWS accepts these (204, observed in run 6), and what it stores has not been observed. A CR or LF in the Content-Type field is replaced by a space, as AWS does"
 
 # unverified: S3 routes a POST with a multipart Content-Type other than multipart/form-data by its query string
@@ -2704,9 +2706,10 @@ verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/WebsiteAccessPermissionsReqd.html
 # source: observed on AWS 2026-12-02 run 6 (403 AccessDenied page: website GET / after DeleteBucketPolicy, once settled)
+# verified: aws 2026-12-02 run7
 [website_needs_public_read]
 ops = ["PutBucketWebsite", "PutBucketPolicy", "DeleteBucketPolicy", "PutPublicAccessBlock"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/IndexDocumentSupport.html
 # verified: aws 2026-11-30 run2
@@ -2754,9 +2757,10 @@ verified = true
 # source: observed on AWS 2026-11-30 run 3 (404: website HEAD /missing with x-amz-error-code/-message/-detail-key and no Content-Type or Content-Length; GET /missing with Content-Type and Content-Length and no x-amz-error-*)
 # source: observed on AWS 2026-12-02 run 6 (302: website GET /docs with Location /docs/, x-amz-error-code Found, x-amz-error-message "Resource Found", Content-Type text/html; charset=utf-8 and a 333-byte body; HEAD /docs with the same Location and x-amz-error-* and no Content-Type or Content-Length)
 # unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body; AWS's is recorded as an AWS-PROBE line); a routing rule's 302 carries x-amz-error-code Found and x-amz-error-message Resource Found as the directory redirect does (Mucket adds them to every 302)
+# verified: aws 2026-12-02 run7
 [website_head_matches_get]
 ops = ["PutBucketWebsite"]
-verified = false
+verified = true
 deviation = "website-redirect-body: Mucket answers a website GET that redirects with 302 Found (a directory without its trailing slash) with an empty body and Content-Length 0; AWS sends a text/html; charset=utf-8 page of 333 bytes (observed in run 6) whose content has not been recorded. Both send Location, x-amz-error-code Found and x-amz-error-message Resource Found"
 
 # unverified: the website endpoint honours If-None-Match (304 with ETag) and Range (206)

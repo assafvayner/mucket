@@ -5,8 +5,8 @@
 ## Verification status
 
 - Conformance cases: 492
-- Verified against AWS S3: 424
-- Not yet verified: 68
+- Verified against AWS S3: 428
+- Not yet verified: 64
 - Expectation from a cited source (`# source:`): 259
 - Not yet verified, expectation chosen while planning (`# unverified:`): 22
 - No annotation: 121
