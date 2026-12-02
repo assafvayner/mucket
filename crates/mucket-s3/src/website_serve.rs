@@ -456,14 +456,25 @@ fn internal(req: &WebsiteRequest, bucket: &str, error: impl Display) -> PageErro
     PageError::internal_error()
 }
 
+/// A 302 carries `x-amz-error-code: Found` and `x-amz-error-message: Resource Found` on GET and
+/// HEAD, and a HEAD no Content-Length (observed for the directory redirect). Its GET body is empty
+/// where S3 sends an HTML page (deviation website-redirect-body). Other statuses: no
+/// `x-amz-error-*` (unverified).
 fn redirect(req: &WebsiteRequest, bucket: &str, to: &Redirection) -> Result<Response, PageError> {
     let location =
         HeaderValue::from_str(&to.location).map_err(|error| internal(req, bucket, error))?;
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = to.status;
-    resp.headers_mut().insert(LOCATION, location);
-    resp.headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    let headers = resp.headers_mut();
+    headers.insert(LOCATION, location);
+    let found = to.status == StatusCode::FOUND;
+    if found {
+        headers.insert(ERROR_CODE, HeaderValue::from_static("Found"));
+        headers.insert(ERROR_MESSAGE, HeaderValue::from_static("Resource Found"));
+    }
+    if !(found && req.method == Method::HEAD) {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    }
     Ok(resp)
 }
 
@@ -1041,6 +1052,13 @@ mod tests {
         let head = site.with(Method::HEAD, "/docs", &[]).await;
         assert_body(&head, StatusCode::FOUND, "");
         assert_eq!(head.header("location"), "/docs/");
+        for answer in [&docs, &head] {
+            assert_eq!(answer.header(ERROR_CODE), "Found");
+            assert_eq!(answer.header(ERROR_MESSAGE), "Resource Found");
+            assert!(answer.headers.get(CONTENT_TYPE).is_none());
+        }
+        assert_eq!(docs.header("content-length"), "0");
+        assert!(head.headers.get(CONTENT_LENGTH).is_none());
     }
 
     #[tokio::test]

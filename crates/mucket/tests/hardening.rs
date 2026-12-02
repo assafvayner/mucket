@@ -1356,7 +1356,7 @@ async fn oversized_anonymous_delete_objects_body_is_refused_unread() {
     let (addr, _data_dir, _client) = start_with_bucket(|_| {}).await;
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
-        .write_all(&anonymous_delete_objects_head(addr, 2 * 1024 * 1024 + 1))
+        .write_all(&anonymous_delete_objects_head(addr, 2_048_001))
         .await
         .unwrap();
     let resp = common::read_response(&mut stream, Duration::from_secs(3)).await;
@@ -1364,6 +1364,10 @@ async fn oversized_anonymous_delete_objects_body_is_refused_unread() {
     let body = String::from_utf8_lossy(&resp.body);
     assert!(
         body.contains("<Code>MaxMessageLengthExceeded</Code>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<MaxMessageLengthBytes>2048000</MaxMessageLengthBytes>"),
         "{body}"
     );
 }

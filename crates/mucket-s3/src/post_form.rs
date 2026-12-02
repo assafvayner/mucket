@@ -30,7 +30,8 @@ pub(crate) const MAX_PRE_FILE_BYTES: u64 = 20_480;
 /// Bound on one part's header block; only the first three header lines of a part are looked at.
 pub(crate) const PART_HEADER_LIMIT: usize = 8 * 1024;
 /// Bound on the body bytes read before the file data begins (preamble, delimiters, part headers
-/// and fields), refused with the same error as `MAX_PRE_FILE_BYTES`.
+/// and fields), refused as a malformed form: S3 answers MalformedPOSTRequest to a form with 30,000
+/// bytes of part headers before the file (observed); its own threshold is unknown.
 pub(crate) const MAX_PRE_FILE_CONSUMED: u64 = MAX_PRE_FILE_BYTES + PART_HEADER_LIMIT as u64;
 /// Largest piece taken from the body at a time; a file chunk is at most this plus the up to 73
 /// bytes the parser holds back while looking for the delimiter.
@@ -56,6 +57,8 @@ pub(crate) enum FormError {
     NotMultipart,
     Malformed,
     PreFileTooLarge,
+    /// More than `MAX_PRE_FILE_CONSUMED` body bytes before the file.
+    PreFileFramingTooLarge,
     NoFile,
     /// The body has no `--<boundary>` at all.
     NoParts,
@@ -69,7 +72,7 @@ impl FormError {
                 StatusCode::PRECONDITION_FAILED,
                 "A bucket POST request must be of the enclosure-type multipart/form-data.",
             ),
-            FormError::Malformed => (
+            FormError::Malformed | FormError::PreFileFramingTooLarge => (
                 S3ErrorCode::MalformedPOSTRequest,
                 StatusCode::BAD_REQUEST,
                 "The body of your POST request is not well-formed multipart/form-data.",
@@ -245,7 +248,7 @@ where
 fn form_error(e: &MultipartError) -> FormError {
     match e {
         MultipartError::StreamReadFailed(source) if source.is::<PreFileLimit>() => {
-            FormError::PreFileTooLarge
+            FormError::PreFileFramingTooLarge
         }
         _ => FormError::Malformed,
     }
@@ -306,7 +309,8 @@ fn add_field_bytes(total: &mut u64, n: usize) -> Result<(), FormError> {
 
 /// Reads the fields up to the part named `file` (ASCII-case-insensitive) and returns with the
 /// file part's data as a stream. Before the file: Σ(name + value bytes) > `MAX_PRE_FILE_BYTES`
-/// or more than `MAX_PRE_FILE_CONSUMED` body bytes → `PreFileTooLarge`; a body without any
+/// → `PreFileTooLarge`; more than `MAX_PRE_FILE_CONSUMED` body bytes → `PreFileFramingTooLarge`;
+/// a body without any
 /// `--<boundary>` → `NoParts`; any other framing, header or encoding fault, or an error of `body`
 /// → `Malformed`. Cancel-safe: dropping the future drops the body.
 pub(crate) async fn read_form<S>(body: S, boundary: &[u8]) -> Result<PostForm, FormError>
@@ -835,7 +839,10 @@ mod tests {
             .collect();
         many.push(("name=\"file\"".to_owned(), None, b"x"));
         let many: Vec<_> = many.iter().map(|(p, c, d)| (p.as_str(), *c, *d)).collect();
-        assert_eq!(error(read(&form(&many)).await), FormError::PreFileTooLarge);
+        assert_eq!(
+            error(read(&form(&many)).await),
+            FormError::PreFileFramingTooLarge
+        );
 
         let padded = |n: usize| {
             let mut body = Vec::new();
@@ -855,13 +862,16 @@ mod tests {
         let f = read(&padded(3)).await.unwrap();
         assert_eq!(f.fields.len(), 3);
         let (r, pulled) = read_counted(&padded(5)).await;
-        assert_eq!(error(r), FormError::PreFileTooLarge);
+        assert_eq!(error(r), FormError::PreFileFramingTooLarge);
         assert!(pulled <= MAX_PRE_FILE_CONSUMED, "{pulled}");
 
         let mut preamble = vec![b'#'; 30_000];
         preamble.extend_from_slice(b"\r\n");
         preamble.extend_from_slice(&form(&[file]));
-        assert_eq!(error(read(&preamble).await), FormError::PreFileTooLarge);
+        assert_eq!(
+            error(read(&preamble).await),
+            FormError::PreFileFramingTooLarge
+        );
 
         let long_header = format!(
             "--{B}\r\nContent-Disposition: form-data; name=\"k\"\r\nX-Pad: {}\r\n\r\nv\r\n--{B}--\r\n",
@@ -1248,6 +1258,12 @@ mod tests {
                 400,
                 "MaxPostPreDataLengthExceededError",
                 "Your POST request fields preceding the upload file were too large.",
+            ),
+            (
+                FormError::PreFileFramingTooLarge,
+                400,
+                "MalformedPOSTRequest",
+                "The body of your POST request is not well-formed multipart/form-data.",
             ),
             (
                 FormError::NoFile,

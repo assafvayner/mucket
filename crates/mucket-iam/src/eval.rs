@@ -173,21 +173,14 @@ fn principal_grant(principal: &PrincipalRef, caller: &Caller) -> Option<Grant> {
     }
 }
 
-/// `NotPrincipal` exempts a caller only when its own ARN is listed: the account ARN exempts root,
-/// a role ARN exempts none of its sessions.
+/// `NotPrincipal` exempts only root (by the account ARN) and, through `*`, everyone: AWS S3 denied
+/// an IAM user listed by its ARN, with or without the account ARN (observed), so no user and, by
+/// the same rule, no role session is ever exempted.
 fn exempted(principal: &PrincipalRef, caller: &Caller) -> bool {
-    match (principal, caller) {
-        (PrincipalRef::Anyone, _) | (PrincipalRef::Account, Caller::Root) => true,
-        (PrincipalRef::User(n), Caller::User { name, .. }) => n == name,
-        (
-            PrincipalRef::Session {
-                role: r,
-                session: s,
-            },
-            Caller::Role { role, session, .. },
-        ) => r == role && s == session,
-        _ => false,
-    }
+    matches!(
+        (principal, caller),
+        (PrincipalRef::Anyone, _) | (PrincipalRef::Account, Caller::Root)
+    )
 }
 
 fn statement_principal(
@@ -1084,7 +1077,7 @@ mod tests {
         );
         assert_eq!(
             ask(&user("alice", &[]), Some(&not_alice), "s3:GetObject", OBJ),
-            Allow
+            ExplicitDeny
         );
         assert_eq!(
             ask(&Caller::Anonymous, Some(&not_alice), "s3:GetObject", OBJ),
@@ -1985,9 +1978,8 @@ mod tests {
         assert_eq!(list(&user("alice", &[])), ExplicitDeny);
     }
 
-    // unverified (controller ruling): `NotPrincipal` exempts a session only by its session ARN.
-    // unverified: AWS documents that the account ARN must be listed too for a user or session to
-    // be exempt; Mucket exempts a user or session whose own ARN alone is listed.
+    // source: observed on AWS 2026-12-02 run 6 (403 AccessDenied "…with an explicit deny in a resource-based policy": GetObject by an IAM user under a bucket-policy Deny whose NotPrincipal lists the user ARN and the account ARN (runs 3-6), or the user ARN alone (run 6))
+    // unverified: a role session listed by its session ARN (with or without the role and account ARNs) is denied as a user is; AWS documents that it is exempt
     #[test]
     fn not_principal_matches_exactly() {
         let deny_except = |principal: &str| {
@@ -2003,8 +1995,18 @@ mod tests {
         let s = role("r", "s1", &[], None);
         let get = |caller: &Caller, p: &Policy| ask(caller, Some(p), "s3:GetObject", OBJ);
         assert_eq!(get(&s, &deny_except("role/r")), ExplicitDeny);
-        assert_eq!(get(&s, &deny_except("role/r,session/r/s1")), Allow);
-        assert_eq!(get(&s, &deny_except("session/r/s1")), Allow);
+        assert_eq!(get(&s, &deny_except("role/r,session/r/s1")), ExplicitDeny);
+        assert_eq!(get(&s, &deny_except("session/r/s1")), ExplicitDeny);
+        assert_eq!(
+            get(&s, &deny_except("account,role/r,session/r/s1")),
+            ExplicitDeny
+        );
+        let alice = user("alice", &[]);
+        assert_eq!(get(&alice, &deny_except("user/alice")), ExplicitDeny);
+        assert_eq!(
+            get(&alice, &deny_except("account,user/alice")),
+            ExplicitDeny
+        );
         assert_eq!(get(&s, &deny_except("account")), ExplicitDeny);
         assert_eq!(
             get(&user("alice", &[]), &deny_except("account")),
@@ -2542,13 +2544,7 @@ mod tests {
     }
 
     fn exempt(principal: &str, who: Who) -> bool {
-        matches!(
-            (principal, who),
-            ("*", _)
-                | ("account" | "root", Who::Root)
-                | ("user/alice", Who::Alice)
-                | ("session/r/s1", Who::SessionRS1)
-        )
+        matches!((principal, who), ("*", _) | ("account" | "root", Who::Root))
     }
 
     #[test]

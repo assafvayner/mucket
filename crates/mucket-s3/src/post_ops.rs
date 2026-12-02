@@ -218,6 +218,7 @@ impl PostService {
         if form.get("bucket").is_some_and(|b| b != target.bucket) {
             return Err(invalid_field("bucket").into());
         }
+        sanitize_content_type(&mut form.fields);
         check_stored_fields(&form.fields)?;
         let tagging = form.get("tagging").map(form_tagging).transpose()?;
         let algorithm = checksum_algorithm_field(&form.fields)?.map(str::to_owned);
@@ -477,10 +478,24 @@ fn file_range(policy: Option<SizeRange>, limit: u64) -> SizeRange {
     }
 }
 
+/// S3 stores a Content-Type field with each CR and each LF replaced by a space (observed:
+/// `text/plain\r\nx: y` is stored as `text/plain  x: y`); every other control byte is still
+/// refused by `check_stored_fields`. Applied after the policy check, which sees the field as sent.
+fn sanitize_content_type(fields: &mut [(String, String)]) {
+    for (name, value) in fields {
+        if name == "content-type" && value.contains(['\r', '\n']) {
+            *value = value.replace(['\r', '\n'], " ");
+        }
+    }
+}
+
 /// Fields stored as object headers must be renderable as response headers, as a request header
 /// carrying them would have had to be: system headers visible ASCII (space and tab allowed),
 /// `x-amz-meta-<name>` a header name with a non-empty `<name>` and a value that is a header value
-/// (non-ASCII is RFC 2047-encoded on the way out). The value is never echoed.
+/// (non-ASCII is RFC 2047-encoded on the way out). The value is never echoed. A Content-MD5 or
+/// checksum value that is not header text gets S3's answer for an invalid one (observed); every
+/// other field 400 InvalidArgument, where S3 accepts some of them (deviation
+/// post-unrenderable-fields).
 fn check_stored_fields(fields: &[(String, String)]) -> S3Result<()> {
     for (name, value) in fields {
         let ok = if let Some(meta) = name.strip_prefix("x-amz-meta-") {
@@ -493,9 +508,22 @@ fn check_stored_fields(fields: &[(String, String)]) -> S3Result<()> {
         } else {
             true
         };
-        if !ok {
-            return Err(invalid_field(name));
+        if ok {
+            continue;
         }
+        if name == "content-md5" {
+            return Err(s3_error!(
+                InvalidDigest,
+                "The Content-MD5 you specified was invalid."
+            ));
+        }
+        if CHECKSUM_FIELDS.contains(&name.as_str()) {
+            return Err(s3_error!(
+                InvalidRequest,
+                "Value for {name} header is invalid."
+            ));
+        }
+        return Err(invalid_field(name));
     }
     Ok(())
 }
@@ -892,6 +920,36 @@ mod tests {
         assert!(out[1].is_err());
         assert_eq!(verdict, SIZE_TOO_LARGE);
         assert_eq!(file_range(None, MAX_POST_OBJECT_SIZE).max, 5 << 30);
+    }
+
+    #[test]
+    fn unrenderable_fields() {
+        let field = |name: &str, value: &str| vec![(name.to_owned(), value.to_owned())];
+        let mut crlf = field("content-type", "text/plain\r\nx: y");
+        sanitize_content_type(&mut crlf);
+        assert_eq!(crlf, field("content-type", "text/plain  x: y"));
+        assert!(check_stored_fields(&crlf).is_ok());
+        let mut ctl = field("content-type", "text/plain\u{1}");
+        sanitize_content_type(&mut ctl);
+        let code = |fields: &[(String, String)]| {
+            check_stored_fields(fields).err().map(|e| e.code().clone())
+        };
+        assert_eq!(code(&ctl), Some(s3s::S3ErrorCode::InvalidArgument));
+        let mut meta = field("x-amz-meta-m", "a\r\nb");
+        sanitize_content_type(&mut meta);
+        assert_eq!(code(&meta), Some(s3s::S3ErrorCode::InvalidArgument));
+        assert_eq!(
+            code(&field("content-md5", "\u{e9}")),
+            Some(s3s::S3ErrorCode::InvalidDigest)
+        );
+        assert_eq!(
+            code(&field("x-amz-checksum-crc32", "AAAA\r\n")),
+            Some(s3s::S3ErrorCode::InvalidRequest)
+        );
+        assert_eq!(
+            code(&field("x-amz-storage-class", "STANDARD\u{1}")),
+            Some(s3s::S3ErrorCode::InvalidArgument)
+        );
     }
 
     #[test]

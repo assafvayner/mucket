@@ -577,7 +577,8 @@ async fn website_methods() {
 
 // source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: website GET /missing with only public s3:GetObject)
 // source: observed on AWS 2026-11-30 run 3 (404: website HEAD /missing with x-amz-error-code/-message/-detail-key and no Content-Type or Content-Length; GET /missing with Content-Type and Content-Length and no x-amz-error-*)
-// unverified: HEAD of a redirect (/docs) answers the status and headers GET does; AWS's transfer-encoding: chunked on the bodyless HEAD 404 is not asserted
+// source: observed on AWS 2026-12-02 run 6 (302: website GET /docs with Location /docs/, x-amz-error-code Found, x-amz-error-message "Resource Found", Content-Type text/html; charset=utf-8 and a 333-byte body; HEAD /docs with the same Location and x-amz-error-* and no Content-Type or Content-Length)
+// unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body)
 #[tokio::test]
 async fn website_head_matches_get() {
     let t = case("website_head_matches_get").await;
@@ -592,13 +593,11 @@ async fn website_head_matches_get() {
     }
     t.destroy_bucket(&bucket).await;
 
-    let comparable = |resp: &RawResponse| {
+    let error_headers = |resp: &RawResponse| -> Vec<(String, String)> {
         let mut headers: Vec<(String, String)> = resp
             .headers
             .iter()
-            .filter(|(name, _)| {
-                !matches!(name.as_str(), "date" | "x-amz-request-id" | "x-amz-id-2")
-            })
+            .filter(|(name, _)| name.as_str().starts_with("x-amz-error-"))
             .map(|(name, value)| {
                 (
                     name.as_str().to_owned(),
@@ -613,14 +612,6 @@ async fn website_head_matches_get() {
         unreachable!()
     };
     assert_page(missing, StatusCode::NOT_FOUND, "NoSuchKey", "GET /missing");
-    assert_eq!(docs.status, StatusCode::FOUND, "{}", body(docs));
-    assert_eq!(docs.header("location"), Some("/docs/"));
-    let error_headers = |resp: &RawResponse| -> Vec<(String, String)> {
-        comparable(resp)
-            .into_iter()
-            .filter(|(name, _)| name.starts_with("x-amz-error-"))
-            .collect()
-    };
     assert!(!missing.body.is_empty());
     assert_eq!(
         missing.header("content-length"),
@@ -643,10 +634,33 @@ async fn website_head_matches_get() {
         ],
         "HEAD /missing"
     );
-    assert_eq!(docs_head.status, docs.status, "/docs");
-    assert_eq!(comparable(docs_head), comparable(docs), "/docs");
-    assert!(docs_head.body.is_empty(), "/docs");
+    let found = [
+        ("x-amz-error-code".to_owned(), "Found".to_owned()),
+        (
+            "x-amz-error-message".to_owned(),
+            "Resource Found".to_owned(),
+        ),
+    ];
+    assert_eq!(docs.status, StatusCode::FOUND, "{}", body(docs));
+    assert_eq!(docs.header("location"), Some("/docs/"));
+    assert_eq!(error_headers(docs), found, "GET /docs");
+    if t.is_aws {
+        assert_eq!(
+            docs.header("content-type"),
+            Some("text/html; charset=utf-8"),
+            "GET /docs"
+        );
+        assert!(!docs.body.is_empty(), "GET /docs");
+    } else {
+        assert_eq!(docs.header("content-type"), None, "GET /docs");
+        assert!(docs.body.is_empty(), "GET /docs");
+    }
+    assert_eq!(docs_head.status, StatusCode::FOUND, "HEAD /docs");
     assert_eq!(docs_head.header("location"), Some("/docs/"));
+    assert_eq!(error_headers(docs_head), found, "HEAD /docs");
+    assert_eq!(docs_head.header("content-type"), None, "HEAD /docs");
+    assert_eq!(docs_head.header("content-length"), None, "HEAD /docs");
+    assert!(docs_head.body.is_empty(), "HEAD /docs");
 }
 
 // unverified: the website endpoint honours If-None-Match (304 with ETag) and Range (206)

@@ -151,7 +151,7 @@ fn rows() -> Vec<Row> {
         cond(S, ListObjectsV2("list-type=2&max-keys=50"), r#""s3:ListBucket""#, B, C::MaxKeys, DENIED),
         cond(A, GetObject, r#""s3:GetObject""#, O, C::Secure(true), (200, None)),
         cond(A, GetObject, r#""s3:GetObject""#, O, C::Secure(false), DENIED),
-        not_principal(U, (200, None)),
+        not_principal(U, DENIED),
         not_principal(S, DENIED),
         not_principal(A, DENIED),
         row(A, MultipartEndToEnd, r#""s3:PutObject""#, O, DENIED),
@@ -470,12 +470,13 @@ async fn fixture(t: &Target, row: &Row) -> Ctx {
 // tagging follow a "*" grant like any object or bucket action (only the three bucket-policy
 // actions answer 405 to callers outside the account); GetObjectAttributes with a versionId needs
 // s3:GetObjectVersion + s3:GetObjectVersionAttributes (the API page says "if the bucket is
-// versioned"); aws:SecureTransport is false over plain HTTP; NotPrincipal listing a user and the
-// account ARN exempts that user only; anonymous ListParts and AbortMultipartUpload need their own
-// actions, not s3:PutObject; an anonymous stub read (GetBucketAcl) follows a "*" grant of its action;
+// versioned"); aws:SecureTransport is false over plain HTTP; anonymous ListParts and
+// AbortMultipartUpload need their own actions, not s3:PutObject; an anonymous stub read
+// (GetBucketAcl) follows a "*" grant of its action;
 // GetObjectAttributes with a versionId is refused to anonymous callers as without one (run 2 saw
 // anonymous GetObjectAttributes and CreateMultipartUpload refused under a "*" grant).
 // source: observed on AWS 2026-11-30 run 3 (400 MalformedPolicy: a bucket policy granting s3:CreateBucket, Detail s3:CreateBucket)
+// source: observed on AWS 2026-12-02 run 6 (403 AccessDenied "…with an explicit deny in a resource-based policy": GetObject by an IAM user under a bucket-policy Deny whose NotPrincipal lists the user ARN and the account ARN (runs 3-6), or the user ARN alone (run 6))
 #[tokio::test]
 async fn authorization_matrix() {
     let t = case("authorization_matrix").await;
@@ -547,33 +548,6 @@ async fn authorization_matrix() {
             })
             .await;
         let after = snapshot(&t, &ctx).await;
-        if t.is_aws && row.not_principal_deny && row.who == Who::User {
-            // RC3 probe: the same Deny with NotPrincipal naming only the user.
-            let only_user = format!(
-                r#"{{"Effect":"Deny","NotPrincipal":{{"AWS":"{user_arn}"}},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{}/*"}}"#,
-                ctx.bucket
-            );
-            let public = format!(
-                r#"{{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::{}/*"}}"#,
-                ctx.bucket
-            );
-            let put = t
-                .put_public_policy(
-                    &ctx.bucket,
-                    &document(&[harmless(&ctx.bucket), only_user, public]),
-                )
-                .await;
-            let probe = t
-                .settle(|| async {
-                    let got = attempt(&t, creds, &ctx, row.op).await;
-                    if got.0 == expect { Ok(got) } else { Err(got) }
-                })
-                .await;
-            eprintln!(
-                "AWS-PROBE: RC3 user GetObject under a Deny with NotPrincipal naming only the user ARN (PutBucketPolicy {}): {probe:?}",
-                put.status
-            );
-        }
         for name in [&ctx.bucket, &ctx.empty, &ctx.new] {
             let exists = t
                 .raw()

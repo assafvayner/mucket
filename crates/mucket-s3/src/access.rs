@@ -33,16 +33,15 @@ use crate::versions::selector;
 const EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
 /// The ListBuckets resource: matched by `*` and `arn:aws:s3:::*`, never by a bucket's ARN.
 const ALL_BUCKETS: &str = "arn:aws:s3:::*";
-/// 1,000 entries of a 1,024-byte key, every byte up to 5 bytes once XML-escaped, plus version ids
-/// and markup; DeleteObjects' real maximum is undocumented.
-const DELETE_OBJECTS_CAP: u64 = 8 * 1024 * 1024;
-/// An anonymous DeleteObjects body is read before any entry is decided: 1,000 entries (S3's
-/// maximum) of a 1,024-byte key with about 1 KiB each for the version id, markup and escaping.
-pub const ANONYMOUS_DELETE_OBJECTS_CAP: u64 = 2 * 1024 * 1024;
+/// AWS's own DeleteObjects limit (observed: `MaxMessageLengthBytes` 2048000).
+const DELETE_OBJECTS_CAP: u64 = 2_048_000;
+/// An anonymous DeleteObjects body is read before any entry is decided; its cap is AWS's own, as
+/// for every other caller.
+pub const ANONYMOUS_DELETE_OBJECTS_CAP: u64 = DELETE_OBJECTS_CAP;
 /// How long an anonymous DeleteObjects may take to deliver its whole body.
 pub const ANONYMOUS_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The bytes of anonymous DeleteObjects bodies all requests together may hold before their entries
-/// are decided: the per-request cap alone lets every connection buffer 2 MiB without credentials.
+/// are decided: the per-request cap alone lets every connection buffer about 2 MB without credentials.
 pub const ANONYMOUS_BODY_BUDGET: usize = 16 * 1024 * 1024;
 
 /// The per-request body state the server attaches to every request body: a whole-body deadline
@@ -730,9 +729,8 @@ fn replaces_tags(headers: &HeaderMap) -> bool {
 const BUCKET_POLICY_READ_CAP: u64 = 2 * MAX_BUCKET_POLICY_BYTES as u64;
 
 /// The largest body an operation accepts, enforced on the declared length before it is read.
-/// PutBucketTagging's is above the 131,073 bytes AWS accepted (its own limit is unknown) and fits
-/// 50 tags of 128 + 256 characters, each escaped as `&quot;`. PutBucketVersioning's is AWS's own
-/// (observed: `MaxMessageLengthBytes` 1024).
+/// PutBucketVersioning's, PutBucketTagging's and DeleteObjects' are AWS's own (observed:
+/// `MaxMessageLengthBytes` 1024, 163840 and 2048000).
 pub(crate) fn body_cap(op: &str) -> Option<u64> {
     match op {
         "PutBucketPolicy" => Some(BUCKET_POLICY_READ_CAP),
@@ -740,7 +738,7 @@ pub(crate) fn body_cap(op: &str) -> Option<u64> {
         "PutPublicAccessBlock" | "PutBucketAcl" | "PutObjectAcl" | "CreateBucket" => Some(4_096),
         "PutObjectTagging" => Some(16_384),
         "PutBucketCors" | "PutBucketEncryption" => Some(65_536),
-        "PutBucketTagging" => Some(262_144),
+        "PutBucketTagging" => Some(163_840),
         "PutBucketWebsite" => Some(131_072),
         "DeleteObjects" => Some(DELETE_OBJECTS_CAP),
         _ => None,
@@ -1992,7 +1990,7 @@ mod tests {
     async fn body_caps() {
         const DECODED: &str = "x-amz-decoded-content-length";
         assert_eq!(body_cap("PutBucketPolicy"), Some(40_960));
-        assert_eq!(body_cap("PutBucketTagging"), Some(262_144));
+        assert_eq!(body_cap("PutBucketTagging"), Some(163_840));
         assert_eq!(body_cap("PutBucketCors"), Some(65_536));
         assert_eq!(body_cap("PutBucketWebsite"), Some(131_072));
         assert_eq!(body_cap("PutPublicAccessBlock"), Some(4_096));
@@ -2001,7 +1999,7 @@ mod tests {
         assert_eq!(body_cap("PutObjectAcl"), Some(4_096));
         assert_eq!(body_cap("PutObjectTagging"), Some(16_384));
         assert_eq!(body_cap("PutBucketVersioning"), Some(1_024));
-        assert_eq!(body_cap("DeleteObjects"), Some(8 * 1024 * 1024));
+        assert_eq!(body_cap("DeleteObjects"), Some(2_048_000));
         assert_eq!(body_cap("PutObject"), None);
         assert_eq!(body_cap("CompleteMultipartUpload"), None);
         let mut long = HeaderMap::new();
@@ -2835,16 +2833,16 @@ mod tests {
                 (result, ext.get::<BodyDeadline>().unwrap().deadline())
             }
         };
-        let (result, deadline) = delete("2097152").await;
+        let (result, deadline) = delete("2048000").await;
         result.unwrap();
         assert!(deadline.is_some());
-        let (result, deadline) = delete("2097153").await;
+        let (result, deadline) = delete("2048001").await;
         assert_eq!(code(result), Some(S3ErrorCode::MaxMessageLengthExceeded));
         assert!(deadline.is_none());
         let mut ext = peer([10, 0, 0, 9], false);
         ext.insert(BodyDeadline::new(Duration::from_secs(10)));
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2097153"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2048000"));
         f.run(
             "DeleteObjects",
             &bucket,
@@ -2869,7 +2867,7 @@ mod tests {
             let (f, bucket) = (&f, &bucket);
             async move {
                 let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2097152"));
+                headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2048000"));
                 let mut ext = peer([10, 0, 0, 9], false);
                 ext.insert(BodyDeadline::new(Duration::from_secs(10)));
                 let result = f

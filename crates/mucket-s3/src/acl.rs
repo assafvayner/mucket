@@ -102,23 +102,35 @@ fn grantees(value: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-/// An `id` grantee must be the canonical id of an account, as S3 resolves grantees before it
-/// refuses the ACL (observed: a well-formed id of no account is 400 InvalidArgument). Mucket has
-/// one account, so every id other than `owner_id` is unknown. Unverified consequences: the
-/// comparison is exact, so the owner's id in uppercase is InvalidArgument; and only grant headers
-/// are resolved (a POST grant field is ignored), so an AccessControlPolicy body granting an id of no
-/// account still answers AccessControlListNotSupported.
-fn check_grantee_ids(value: &str, owner_id: &str) -> S3Result<()> {
-    for (kind, id) in grantees(value) {
-        if kind.eq_ignore_ascii_case("id")
-            && (id.len() != CANONICAL_ID_LEN
-                || !id.bytes().all(|b| b.is_ascii_hexdigit())
-                || id != owner_id)
-        {
-            return Err(s3_error!(InvalidArgument, "Invalid id"));
-        }
+/// A grantee id must be the canonical id of an account, as S3 resolves grantees before it refuses
+/// the ACL (observed: a well-formed id of no account is 400 InvalidArgument, in a grant header and
+/// in an AccessControlPolicy body). Mucket has one account, so every id other than `owner_id` is
+/// unknown. Unverified consequence: the comparison is exact, so the owner's id in uppercase is
+/// InvalidArgument. A POST grant field is ignored, not resolved.
+fn check_grantee_id(id: &str, owner_id: &str) -> S3Result<()> {
+    if id.len() != CANONICAL_ID_LEN || !id.bytes().all(|b| b.is_ascii_hexdigit()) || id != owner_id
+    {
+        return Err(s3_error!(InvalidArgument, "Invalid id"));
     }
     Ok(())
+}
+
+/// `check_grantee_id` of every `id` grantee of a grant header value.
+fn check_grantee_ids(value: &str, owner_id: &str) -> S3Result<()> {
+    grantees(value)
+        .filter(|(kind, _)| kind.eq_ignore_ascii_case("id"))
+        .try_for_each(|(_, id)| check_grantee_id(id, owner_id))
+}
+
+/// `check_grantee_id` of every grantee id of an AccessControlPolicy body; its message is the grant
+/// header's (the body's is unobserved).
+fn check_policy_grantees(policy: Option<&AccessControlPolicy>, owner_id: &str) -> S3Result<()> {
+    policy
+        .and_then(|p| p.grants.as_ref())
+        .into_iter()
+        .flatten()
+        .filter_map(|grant| grant.grantee.as_ref()?.id.as_deref())
+        .try_for_each(|id| check_grantee_id(id, owner_id))
 }
 
 /// `check_grantee_ids` of each grant header value.
@@ -260,6 +272,7 @@ pub(crate) async fn put_bucket_acl(
         &input.grant_write_acp,
     ]);
     check_grant_headers(&grants, &s3.owner_id)?;
+    check_policy_grantees(input.access_control_policy.as_ref(), &s3.owner_id)?;
     check_block_public_acls(
         s3,
         authz(&req)?,
@@ -305,6 +318,7 @@ pub(crate) async fn put_object_acl(
         &input.grant_write_acp,
     ]);
     check_grant_headers(&grants, &s3.owner_id)?;
+    check_policy_grantees(input.access_control_policy.as_ref(), &s3.owner_id)?;
     check_block_public_acls(
         s3,
         authz(&req)?,
@@ -495,6 +509,37 @@ mod tests {
             grants: Some(grants),
         };
         assert!(!public_acl(None, &[], Some(&mine)));
+    }
+
+    #[test]
+    fn policy_grantee_ids() {
+        let owner_id = "a".repeat(64);
+        let body = |id: &str| {
+            let (owner, mut grants) = owner_grant(&owner_id);
+            grants.push(Grant {
+                grantee: Some(Grantee {
+                    display_name: None,
+                    email_address: None,
+                    id: Some(id.to_owned()),
+                    type_: Type::from_static(Type::CANONICAL_USER),
+                    uri: None,
+                }),
+                permission: Some(Permission::from_static(Permission::READ)),
+            });
+            AccessControlPolicy {
+                owner: Some(owner),
+                grants: Some(grants),
+            }
+        };
+        assert!(check_policy_grantees(None, &owner_id).is_ok());
+        assert!(check_policy_grantees(Some(&body(&owner_id)), &owner_id).is_ok());
+        for id in ["0".repeat(64), "A".repeat(64), "abc".to_owned()] {
+            assert_eq!(
+                code(check_policy_grantees(Some(&body(&id)), &owner_id)),
+                Some(S3ErrorCode::InvalidArgument),
+                "{id}"
+            );
+        }
     }
 
     #[test]

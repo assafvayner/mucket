@@ -1302,8 +1302,9 @@ async fn post_content_type_from_field_only() {
 }
 
 // source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
-// source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time; Mucket answers 400 InvalidArgument, deviation post-content-type-crlf)
-// unverified: the other rows (a field name or value S3 cannot render as a header) are 400 InvalidArgument "Invalid value for POST form field <name>" and store nothing; whether AWS stores the object for the CRLF value, and with which Content-Type (recorded as an AWS-PROBE line)
+// source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time)
+// source: observed on AWS 2026-12-02 run 6 (204 and stored with Content-Type "text/plain  x: y": a Content-Type field of "text/plain\r\nx: y"; 204 and stored: a metadata field named "x-amz-meta-a b(é)" or "x-amz-meta-", x-amz-meta-m "a\r\nb", cache-control "a\0b", content-disposition "é", content-encoding "\x01", content-language "e\x7fn", expires "zz\n", x-amz-website-redirect-location "/a\0"; 400 InvalidDigest "The Content-MD5 you specified was invalid.": content-md5 "é"; 400 InvalidRequest "Value for x-amz-checksum-crc32 header is invalid.": x-amz-checksum-crc32 "AAAA\r\n"; 400 without an error code: x-amz-storage-class "STANDARD\x01"; none of the refused ones stored)
+// unverified: what AWS stores for the 9 fields it accepts and Mucket refuses (deviation post-unrenderable-fields; every HEAD header is recorded as an AWS-PROBE line); AWS's error code for an x-amz-storage-class field holding a control byte (its 400 had no parsable code; Mucket answers 400 InvalidArgument "Invalid value for POST form field x-amz-storage-class")
 #[tokio::test]
 async fn post_unrenderable_fields_are_refused() {
     let t = case("post_unrenderable_fields_are_refused").await;
@@ -1336,36 +1337,66 @@ async fn post_unrenderable_fields_are_refused() {
 
     if t.is_aws {
         for (name, value, resp, stored) in &answers {
+            let headers: Vec<String> = stored
+                .headers
+                .iter()
+                .map(|(n, v)| format!("{n}: {v:?}"))
+                .collect();
             eprintln!(
-                "AWS-PROBE: POST field {name:?} = {value:?}: {} {:?} {:?}; HEAD {} content-type {:?}",
+                "AWS-PROBE: POST field {name:?} = {value:?}: {} {:?} {:?}; HEAD {} {headers:?}",
                 resp.status,
                 resp.error_code(),
                 resp.error_field("Message"),
                 stored.status,
-                stored.header("content-type")
             );
         }
     }
     for (name, _, resp, stored) in answers {
-        if t.is_aws && name == "Content-Type" {
-            assert_eq!(
-                resp.status,
-                StatusCode::NO_CONTENT,
-                "{name:?}: {:?}",
-                resp.body
-            );
-            continue;
-        }
-        assert_eq!(status_and_code(&resp), bad("InvalidArgument"), "{name:?}");
-        assert_eq!(
-            message(&resp),
-            format!(
-                "Invalid value for POST form field {}",
-                name.to_ascii_lowercase()
+        let refused = |code: &str, text: &str| {
+            assert_eq!(status_and_code(&resp), bad(code), "{name:?}");
+            assert_eq!(message(&resp), text, "{name:?}");
+            assert_eq!(stored.status, StatusCode::NOT_FOUND, "{name:?}");
+        };
+        match name {
+            "Content-Type" => {
+                assert_eq!(
+                    resp.status,
+                    StatusCode::NO_CONTENT,
+                    "{name:?}: {:?}",
+                    resp.body
+                );
+                assert_eq!(stored.status, StatusCode::OK, "{name:?}");
+                assert_eq!(stored.header("content-type"), Some("text/plain  x: y"));
+            }
+            "content-md5" => refused(
+                "InvalidDigest",
+                "The Content-MD5 you specified was invalid.",
             ),
-            "{name:?}"
-        );
-        assert_eq!(stored.status, StatusCode::NOT_FOUND, "{name:?}");
+            "x-amz-checksum-crc32" => refused(
+                "InvalidRequest",
+                "Value for x-amz-checksum-crc32 header is invalid.",
+            ),
+            "x-amz-storage-class" if t.is_aws => {
+                assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{name:?}");
+                assert_eq!(stored.status, StatusCode::NOT_FOUND, "{name:?}");
+            }
+            _ if t.is_aws => {
+                assert_eq!(
+                    resp.status,
+                    StatusCode::NO_CONTENT,
+                    "{name:?}: {:?}",
+                    resp.body
+                );
+                assert_eq!(stored.status, StatusCode::OK, "{name:?}");
+            }
+            _ => refused(
+                "InvalidArgument",
+                &format!(
+                    "Invalid value for POST form field {}",
+                    name.to_ascii_lowercase()
+                ),
+            ),
+        }
     }
 }
 
@@ -1740,8 +1771,8 @@ fn header_padded_form(key: &str) -> String {
     body
 }
 
-/// `header_padded_form` with a single 10-byte `X-Pad` part header: whether AWS refuses any part
-/// header other than Content-Disposition and Content-Type, whatever its size (RC6 probe).
+/// `header_padded_form` with a single 10-byte `X-Pad` part header: parsed, then refused to the
+/// anonymous caller like any form.
 fn one_pad_form(key: &str) -> String {
     let mut body =
         format!("--b0und4ry\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{key}\r\n");
@@ -1754,37 +1785,32 @@ fn one_pad_form(key: &str) -> String {
 
 // source: observed on AWS 2026-11-30 run 3 (400 MalformedPOSTRequest: a form with 30,000 bytes of part headers before the file)
 // source: observed on AWS 2026-12-02 run 5 (400 MalformedPOSTRequest: 30,000 bytes of X-Pad part headers before the file, a 3rd time)
-// unverified: whether AWS refuses the form for its part-header bytes or for any part header other than Content-Disposition and Content-Type (a form with one 10-byte X-Pad header is recorded as an AWS-PROBE line); Mucket answers MaxPostPreDataLengthExceeded for part headers and framing over 28,672 bytes before the file (deviation post-pre-file-part-headers)
+// source: observed on AWS 2026-12-02 run 6 (403 AccessDenied, not stored: an anonymous POST with one 10-byte X-Pad part header before the file)
+// unverified: AWS's threshold for part headers and framing before the file (Mucket refuses over 28,672 bytes, deviation post-pre-file-part-headers)
 #[tokio::test]
 async fn post_pre_file_framing_is_capped() {
     let t = case("post_pre_file_framing_is_capped").await;
     let bucket = t.fresh_bucket().await;
     let padded = raw_post(&t, &format!("/{bucket}"), header_padded_form("pad/a")).await;
     let stored = exists(&t, &bucket, "pad/a").await;
-    let one_pad = if t.is_aws {
-        let resp = raw_post(&t, &format!("/{bucket}"), one_pad_form("pad/b")).await;
-        Some((resp, exists(&t, &bucket, "pad/b").await))
-    } else {
-        None
-    };
+    let one_pad = raw_post(&t, &format!("/{bucket}"), one_pad_form("pad/b")).await;
+    let one_pad_stored = exists(&t, &bucket, "pad/b").await;
     t.destroy_bucket(&bucket).await;
 
-    if let Some((resp, stored)) = &one_pad {
-        eprintln!(
-            "AWS-PROBE: anonymous POST with one 10-byte X-Pad part header before the file: {} {:?} {:?}; stored: {stored}",
-            resp.status,
-            resp.error_code(),
-            resp.error_field("Message")
-        );
-    }
-    assert_eq!(padded.status, StatusCode::BAD_REQUEST, "{:?}", padded.body);
-    let code = padded.error_code().unwrap_or_default();
-    if t.is_aws {
-        assert_eq!(code, "MalformedPOSTRequest");
-    } else {
-        assert!(code.starts_with("MaxPostPreDataLengthExceeded"), "{code}");
-    }
+    assert_eq!(
+        status_and_code(&padded),
+        bad("MalformedPOSTRequest"),
+        "{:?}",
+        padded.body
+    );
     assert!(!stored);
+    assert_eq!(
+        status_and_code(&one_pad),
+        denied("AccessDenied"),
+        "{:?}",
+        one_pad.body
+    );
+    assert!(!one_pad_stored);
 }
 
 #[tokio::test]
