@@ -1,6 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use conformance::{RawResponse, Target, case, put, random_bucket_name};
+use conformance::{RawResponse, Target, case, put, random_bucket_name, run_deadline_passed};
 use http::{HeaderMap, Method, StatusCode};
 use mucket_s3::digest_body;
 
@@ -56,7 +56,43 @@ async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> Raw
     panic!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}");
 }
 
-// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted, while AWS refused 262,144; PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap other than PutBucketVersioning's, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+/// AWS's PutBucketTagging limit, between the 131,073 bytes it accepted (run 4) and the 262,144 it
+/// refused (run 5): a bisection of at most 17 requests, stopped at `CONFORMANCE_DEADLINE` or at
+/// an answer that is neither a success nor MaxMessageLengthExceeded. Never fails the test.
+async fn bisect_bucket_tagging(t: &Target, bucket: &str) -> String {
+    let path = format!("/{bucket}?tagging");
+    let (mut accepted, mut refused) = (131_073, 262_144);
+    let (mut requests, mut limit_field) = (0, None);
+    let mut stop = None;
+    while refused - accepted > 1 {
+        if run_deadline_passed() {
+            stop = Some("stopped at the run deadline".to_owned());
+            break;
+        }
+        let size = accepted + (refused - accepted) / 2;
+        let resp = send_over(t, Method::PUT, &path, padded(TAGGING, size)).await;
+        requests += 1;
+        if resp.status.is_success() {
+            accepted = size;
+        } else if resp.error_code().as_deref() == Some("MaxMessageLengthExceeded") {
+            refused = size;
+            limit_field = resp.error_field("MaxMessageLengthBytes").or(limit_field);
+        } else {
+            stop = Some(format!(
+                "stopped at {size} bytes: {} {:?}",
+                resp.status,
+                resp.error_code()
+            ));
+            break;
+        }
+    }
+    format!(
+        "largest accepted {accepted} bytes, smallest refused {refused} bytes, MaxMessageLengthBytes {limit_field:?}, {requests} requests{}",
+        stop.map(|s| format!(", {s}")).unwrap_or_default()
+    )
+}
+
+// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted, while AWS refused 262,144 (the limit between them is bisected and recorded as an AWS-PROBE line); PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap other than PutBucketVersioning's, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 // source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 // source: observed on AWS 2026-12-01 run 4 (204: PutBucketTagging of 131,073 bytes)
@@ -149,6 +185,11 @@ async fn oversized_xml_bodies_are_refused() {
         let within = send(&t, method, &path, padded(body, cap)).await;
         results.push((op, over, within, ok));
     }
+    let tagging_limit = if t.is_aws {
+        Some(bisect_bucket_tagging(&t, &bucket).await)
+    } else {
+        None
+    };
     t.track_bucket(&new_bucket);
     let create_over = t
         .raw()
@@ -168,6 +209,9 @@ async fn oversized_xml_bodies_are_refused() {
         t.forget_bucket(&new_bucket);
     }
 
+    if let Some(limit) = &tagging_limit {
+        eprintln!("AWS-PROBE: PutBucketTagging limit: {limit}");
+    }
     if t.is_aws {
         for (op, over, within, _) in &results {
             for (what, resp) in [("one byte over", over), ("at", within)] {

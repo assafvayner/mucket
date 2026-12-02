@@ -1740,18 +1740,50 @@ fn header_padded_form(key: &str) -> String {
     body
 }
 
+/// `header_padded_form` with a single 10-byte `X-Pad` part header: whether AWS refuses any part
+/// header other than Content-Disposition and Content-Type, whatever its size (RC6 probe).
+fn one_pad_form(key: &str) -> String {
+    let mut body =
+        format!("--b0und4ry\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{key}\r\n");
+    body.push_str(
+        "--b0und4ry\r\nContent-Disposition: form-data; name=\"x-ignore-0\"\r\nX-Pad: pppppppppp\r\n\r\nv\r\n",
+    );
+    body.push_str(&raw_form(None, true));
+    body
+}
+
 // source: observed on AWS 2026-11-30 run 3 (400 MalformedPOSTRequest: a form with 30,000 bytes of part headers before the file)
+// source: observed on AWS 2026-12-02 run 5 (400 MalformedPOSTRequest: 30,000 bytes of X-Pad part headers before the file, a 3rd time)
+// unverified: whether AWS refuses the form for its part-header bytes or for any part header other than Content-Disposition and Content-Type (a form with one 10-byte X-Pad header is recorded as an AWS-PROBE line); Mucket answers MaxPostPreDataLengthExceeded for part headers and framing over 28,672 bytes before the file (deviation post-pre-file-part-headers)
 #[tokio::test]
 async fn post_pre_file_framing_is_capped() {
     let t = case("post_pre_file_framing_is_capped").await;
     let bucket = t.fresh_bucket().await;
     let padded = raw_post(&t, &format!("/{bucket}"), header_padded_form("pad/a")).await;
     let stored = exists(&t, &bucket, "pad/a").await;
+    let one_pad = if t.is_aws {
+        let resp = raw_post(&t, &format!("/{bucket}"), one_pad_form("pad/b")).await;
+        Some((resp, exists(&t, &bucket, "pad/b").await))
+    } else {
+        None
+    };
     t.destroy_bucket(&bucket).await;
 
+    if let Some((resp, stored)) = &one_pad {
+        eprintln!(
+            "AWS-PROBE: anonymous POST with one 10-byte X-Pad part header before the file: {} {:?} {:?}; stored: {stored}",
+            resp.status,
+            resp.error_code(),
+            resp.error_field("Message")
+        );
+    }
     assert_eq!(padded.status, StatusCode::BAD_REQUEST, "{:?}", padded.body);
     let code = padded.error_code().unwrap_or_default();
-    assert!(code.starts_with("MaxPostPreDataLengthExceeded"), "{code}");
+    if t.is_aws {
+        assert_eq!(code, "MalformedPOSTRequest");
+    } else {
+        assert!(code.starts_with("MaxPostPreDataLengthExceeded"), "{code}");
+    }
     assert!(!stored);
 }
 

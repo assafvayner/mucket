@@ -1357,6 +1357,12 @@ fn past_deadline(now: SystemTime, deadline: Option<SystemTime>) -> bool {
     deadline.is_some_and(|deadline| now >= deadline)
 }
 
+/// Whether `CONFORMANCE_DEADLINE` has passed: an optional loop (a probe) stops there instead of
+/// panicking.
+pub fn run_deadline_passed() -> bool {
+    past_deadline(SystemTime::now(), *RUN_DEADLINE)
+}
+
 /// Panics past `CONFORMANCE_DEADLINE`, before `what` starts: a test, or the creation of a bucket,
 /// user or role. A test that is not waiting would otherwise go on, and libtest would start the
 /// queued ones, until the time box kills the binary without cleanup.

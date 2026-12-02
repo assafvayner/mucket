@@ -1948,7 +1948,7 @@ verified = true
 ops = ["GetObject", "ListObjectsV2", "PutObject"]
 verified = true
 
-# unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted, while AWS refused 262,144; PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap other than PutBucketVersioning's, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+# unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted, while AWS refused 262,144 (the limit between them is bisected and recorded as an AWS-PROBE line); PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap other than PutBucketVersioning's, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
 # source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 # source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 # source: observed on AWS 2026-12-01 run 4 (204: PutBucketTagging of 131,073 bytes)
@@ -2636,11 +2636,13 @@ verified = true
 ops = ["PostObject", "HeadObject"]
 verified = true
 
-# unverified: a form whose part headers and framing before the file exceed 28,672 bytes is refused like one whose fields exceed 20,480 bytes (MaxPostPreDataLengthExceeded…), although its field bytes are within the limit
 # source: observed on AWS 2026-11-30 run 3 (400 MalformedPOSTRequest: a form with 30,000 bytes of part headers before the file)
+# source: observed on AWS 2026-12-02 run 5 (400 MalformedPOSTRequest: 30,000 bytes of X-Pad part headers before the file, a 3rd time)
+# unverified: whether AWS refuses the form for its part-header bytes or for any part header other than Content-Disposition and Content-Type (a form with one 10-byte X-Pad header is recorded as an AWS-PROBE line); Mucket answers MaxPostPreDataLengthExceeded for part headers and framing over 28,672 bytes before the file (deviation post-pre-file-part-headers)
 [post_pre_file_framing_is_capped]
 ops = ["PostObject", "HeadObject"]
 verified = false
+deviation = "post-pre-file-part-headers: Mucket refuses a POST form with more than 28,672 bytes of part headers and framing before the file with 400 MaxPostPreDataLengthExceeded; AWS answers 400 MalformedPOSTRequest (observed in runs 3, 4 and 5), and whether it refuses any part header other than Content-Disposition and Content-Type, whatever its size, is not yet known"
 
 # unverified: an unparseable x-amz-date field answers 400 InvalidArgument; a policy field that is not a base64 JSON policy answers 400 InvalidPolicyDocument
 # verified: aws 2026-11-30 run2

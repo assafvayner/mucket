@@ -1946,17 +1946,53 @@ async fn copy_requires_read_on_source() {
     .await;
     let copied_v1 = get_body(&t, &dst, "v").await;
 
+    // RC3 probe: `fresh` holds only the destination write and is named by its own bucket-policy
+    // statement; its key has never been refused on the source.
+    let fresh = t.user_with_policy(Some(&write)).await;
     let principal = format!(r#"{{"AWS":"{}"}}"#, user_arn(&t, &user.name));
     let grant = format!(
         r#"{{"Effect":"Allow","Principal":{principal},"Action":"s3:GetObject","Resource":"{src_objects}"}}"#
     );
+    let fresh_grant = format!(
+        r#"{{"Effect":"Allow","Principal":{{"AWS":"{}"}},"Action":"s3:GetObject","Resource":"{src_objects}"}}"#,
+        user_arn(&t, &fresh.name)
+    );
     let by_bucket_policy = put_bucket_policy(
         &t,
         &src,
-        &format!(r#"{{"Version":"2012-10-17","Statement":[{grant}]}}"#),
+        &format!(r#"{{"Version":"2012-10-17","Statement":[{grant},{fresh_grant}]}}"#),
     )
     .await;
-    let through_policy = settled(&t, || copy(&s3, &source, &dst, "p", None), Result::is_ok).await;
+    let direct_read = settled(
+        &t,
+        || async {
+            done(s3_outcome(
+                s3.get_object().bucket(&src).key("k").send().await,
+            ))
+        },
+        Result::is_ok,
+    )
+    .await;
+    let fresh_s3 = t.s3_as(&fresh.creds);
+    let (through_policy, fresh_copy) = tokio::join!(
+        settled_change(&t, || copy(&s3, &source, &dst, "p", None), Result::is_ok),
+        settled(
+            &t,
+            || copy(&fresh_s3, &source, &dst, "f", None),
+            Result::is_ok
+        ),
+    );
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: RC3 direct GET src/k by a user granted s3:GetObject only by a bucket-policy statement naming its ARN: {direct_read:?}"
+        );
+        eprintln!(
+            "AWS-PROBE: RC3 copy from src/k by that user (key refused on src before), after up to 5 min: {through_policy:?}"
+        );
+        eprintln!(
+            "AWS-PROBE: RC3 copy from src/k by a user named in its own bucket-policy statement whose key was never refused on src: {fresh_copy:?}"
+        );
+    }
     let deny = format!(
         r#"{{"Effect":"Deny","Principal":{principal},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{src}/k"}}"#
     );
@@ -1972,10 +2008,14 @@ async fn copy_requires_read_on_source() {
     delete_bucket_policy(&t, &src).await;
     t.destroy_bucket(&src).await;
     t.destroy_bucket(&dst).await;
-    for name in [&user.name, &reader.name, &version_reader.name] {
+    for name in [&user.name, &reader.name, &version_reader.name, &fresh.name] {
         t.destroy_user(name).await;
     }
 
+    if !t.is_aws {
+        assert_eq!(direct_read, Ok(()));
+        assert_eq!(fresh_copy, Ok(()));
+    }
     assert!(sdk_denied(&unreadable), "without read: {unreadable:?}");
     assert!(!absent, "a denied copy wrote the destination");
     assert_eq!(readable, Ok(()));

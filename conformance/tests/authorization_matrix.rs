@@ -308,15 +308,20 @@ fn request(t: &Target, creds: Option<&Creds>, ctx: &Ctx, op: Op) -> RawRequest {
     if creds.is_none() { req.unsigned() } else { req }
 }
 
-fn outcome(op: Op, resp: &RawResponse) -> (u16, Option<String>) {
-    let code = match op {
-        Op::DeleteObjects if resp.status == StatusCode::OK => element(&resp.body, "Code"),
-        _ => resp.error_code(),
+/// `(status, code)` and the error's Message (only reported, never compared).
+type Answer = ((u16, Option<String>), Option<String>);
+
+fn outcome(op: Op, resp: &RawResponse) -> Answer {
+    let (code, message) = match op {
+        Op::DeleteObjects if resp.status == StatusCode::OK => {
+            (element(&resp.body, "Code"), element(&resp.body, "Message"))
+        }
+        _ => (resp.error_code(), resp.error_field("Message")),
     };
-    (resp.status.as_u16(), code)
+    ((resp.status.as_u16(), code), message)
 }
 
-async fn attempt(t: &Target, creds: Option<&Creds>, ctx: &Ctx, op: Op) -> (u16, Option<String>) {
+async fn attempt(t: &Target, creds: Option<&Creds>, ctx: &Ctx, op: Op) -> Answer {
     let first = request(t, creds, ctx, op).send().await;
     let Op::MultipartEndToEnd = op else {
         return outcome(op, &first);
@@ -538,10 +543,37 @@ async fn authorization_matrix() {
         let got = t
             .settle(|| async {
                 let got = attempt(&t, creds, &ctx, row.op).await;
-                if got == expect { Ok(got) } else { Err(got) }
+                if got.0 == expect { Ok(got) } else { Err(got) }
             })
             .await;
         let after = snapshot(&t, &ctx).await;
+        if t.is_aws && row.not_principal_deny && row.who == Who::User {
+            // RC3 probe: the same Deny with NotPrincipal naming only the user.
+            let only_user = format!(
+                r#"{{"Effect":"Deny","NotPrincipal":{{"AWS":"{user_arn}"}},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{}/*"}}"#,
+                ctx.bucket
+            );
+            let public = format!(
+                r#"{{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::{}/*"}}"#,
+                ctx.bucket
+            );
+            let put = t
+                .put_public_policy(
+                    &ctx.bucket,
+                    &document(&[harmless(&ctx.bucket), only_user, public]),
+                )
+                .await;
+            let probe = t
+                .settle(|| async {
+                    let got = attempt(&t, creds, &ctx, row.op).await;
+                    if got.0 == expect { Ok(got) } else { Err(got) }
+                })
+                .await;
+            eprintln!(
+                "AWS-PROBE: RC3 user GetObject under a Deny with NotPrincipal naming only the user ARN (PutBucketPolicy {}): {probe:?}",
+                put.status
+            );
+        }
         for name in [&ctx.bucket, &ctx.empty, &ctx.new] {
             let exists = t
                 .raw()
@@ -582,7 +614,14 @@ async fn authorization_matrix() {
         }
         match got {
             Ok(_) => {}
-            Err(got) => failures.push(format!("{what}: expected {expect:?}, got {got:?}")),
+            Err((got, message)) => {
+                if t.is_aws {
+                    eprintln!("AWS-PROBE: matrix {what}: {got:?} Message {message:?}");
+                }
+                failures.push(format!(
+                    "{what}: expected {expect:?}, got {got:?} (Message {message:?})"
+                ))
+            }
         }
         let refused = expect.0 >= 400 || expect.1.is_some();
         if refused && before != after {
