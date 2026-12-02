@@ -117,10 +117,10 @@ V="rcv-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 run "versioning: mkdir" "${RC[@]}" mkdir "m:${V}"
 run "backend versioning Enabled" "${RC[@]}" backend versioning "m:${V}" Enabled
 STEP="versioning status"
-[[ "$(boxed "${RC[@]}" backend versioning "m:${V}")" == Enabled ]]
+[[ "$(boxed "${RC[@]}" backend versioning "m:${V}" | tr -d '"')" == Enabled ]]
 run "backend versioning Suspended" "${RC[@]}" backend versioning "m:${V}" Suspended
 STEP="versioning status"
-[[ "$(boxed "${RC[@]}" backend versioning "m:${V}")" == Suspended ]]
+[[ "$(boxed "${RC[@]}" backend versioning "m:${V}" | tr -d '"')" == Suspended ]]
 run "versioning: rmdir" "${RC[@]}" rmdir "m:${V}"
 ok "versioning toggled Enabled -> Suspended"
 
