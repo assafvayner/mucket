@@ -32,7 +32,7 @@ A second A/B the same way (`FSYNC=off`, `SIZES=5000`, `CONCURRENCIES=32`, `OPS=p
 | 5 KB put c32, fsync off | 1,714–1,869 req/s | 1,527–1,537 req/s |
 | 1 GB multipart put, part concurrency 8 | 138–139 MiB/s | 137 MiB/s |
 
-- **Regression: CPU-bound small-object requests are slower**: cached 5 KB GETs about 20 %, 5 KB PUTs with fsync off about 15 %. Small cached GETs (CPU-bound at 100 % in both), and p90 at c32 rose from 6–15 ms to 50 ms, the size of a delayed-ACK stall under CPU saturation. It is about 65 µs more server CPU per request; 2a49aa3 predates versioning and all IAM and bucket-policy evaluation (Plans 3–4), which every request now runs. Not bisected (255 commits); the cause of the p90 rise is not investigated. On an idle server, 20 sequential anonymous GETs of a 5 KB object on one keep-alive connection (curl) took 0.5 ms each after the first (1.3 ms).
+- **Regression: CPU-bound small-object requests are slower** (server CPU at 100 % in both images): cached 5 KB GETs about 20 % (about 65 µs more server CPU per request), cached 5 MB GETs at c8 about 6 %, 5 KB PUTs with fsync off about 15 % (about 100 µs per request). 2a49aa3 predates versioning and all IAM and bucket-policy evaluation (Plans 3–4), which every request now runs. Not bisected (255 commits). p90 of 5 KB GETs at c32 rose from 6–15 ms to 50 ms; its cause is not investigated. On an idle server, 20 sequential anonymous GETs of a 5 KB object on one keep-alive connection (curl) took 0.5 ms each after the first (1.3 ms).
 - Every fsync- or EBS-bound cell measured is unchanged.
 
 ## After Plan 2 (2026-11-27)
