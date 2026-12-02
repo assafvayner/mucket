@@ -38,5 +38,10 @@ http-body = "1"
 md-5.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }
 
+# Runs the journal-checking unit tests of crash_load under `cargo test`.
+[[example]]
+name = "crash_load"
+test = true
+
 [lints]
 workspace = true

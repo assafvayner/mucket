@@ -11,7 +11,8 @@
 # reported, not failed).
 # Every container and volume it creates is named mucket-crash-<random>-... and removed on exit;
 # it creates no networks and prunes nothing.
-# Environment: CYCLES (default 10), MAX_MINUTES (default 20; hard time box of the whole run),
+# Environment: CYCLES (default 10), MAX_MINUTES (default 20, at most 30; hard time box of the
+# whole run, final checks included),
 # WORKERS (default 16), CHECK_IMAGE (image with python3, default python:3.12-slim-bookworm).
 set -euo pipefail
 
@@ -22,7 +23,8 @@ CYCLES="${CYCLES:-10}"
 MAX_MINUTES="${MAX_MINUTES:-20}"
 WORKERS="${WORKERS:-16}"
 CHECK_IMAGE="${CHECK_IMAGE:-python:3.12-slim-bookworm}"
-FINAL_RESERVE_S=120
+FINAL_RESERVE_S=180
+((MAX_MINUTES >= 1 && MAX_MINUTES <= 30)) || { echo "MAX_MINUTES must be 1-30" >&2; exit 1; }
 DEADLINE_S=$(($(date +%s) + MAX_MINUTES * 60))
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="mucket-crash-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
@@ -39,7 +41,7 @@ VERDICT=""
 
 cleanup() {
     local status=$?
-    [[ -z "${LOAD_PID}" ]] || kill -KILL "${LOAD_PID}" 2>/dev/null || true
+    [[ -z "${LOAD_PID}" ]] || kill -KILL -- "-${LOAD_PID}" 2>/dev/null || true
     for name in ${CONTAINERS[@]+"${CONTAINERS[@]}"}; do
         docker rm --force --volumes "${name}" >/dev/null 2>&1 || true
     done
@@ -64,6 +66,15 @@ fail() {
 
 remaining() {
     echo $((DEADLINE_S - $(date +%s)))
+}
+
+# capped CAP : seconds a wait may last, at most CAP and never past the deadline (at least 1).
+capped() {
+    local r
+    r="$(remaining)"
+    ((r < $1)) || r="$1"
+    ((r > 1)) || r=1
+    echo "${r}"
 }
 
 # boxed CMD... : runs CMD, killed at the deadline; a step cut off by the deadline fails the run.
@@ -91,10 +102,20 @@ wait_healthy() {
     fail "${SERVER} not healthy after 90s: ${status}"
 }
 
-crash_load() {
-    CRASH_ENDPOINT="http://$(docker port "${SERVER}" 9000/tcp | head -n 1)" \
-        CRASH_ACCESS_KEY="${ACCESS_KEY}" CRASH_SECRET_KEY="${SECRET_KEY}" CRASH_REGION=us-east-1 \
-        boxed "${CRASH_BIN}" "$@"
+crash_env() {
+    export CRASH_ENDPOINT="http://$(docker port "${SERVER}" 9000/tcp | head -n 1)"
+    export CRASH_ACCESS_KEY="${ACCESS_KEY}" CRASH_SECRET_KEY="${SECRET_KEY}" CRASH_REGION=us-east-1
+}
+
+# verify : runs crash_load verify, prints its output, sets VERIFIED; fails the run on violations.
+verify() {
+    local out rc=0
+    crash_env
+    out="$(boxed "${CRASH_BIN}" verify "${JOURNAL}")" || rc=$?
+    echo "${out}"
+    ((rc == 0)) || fail "verify after $1"
+    VERIFIED="$(sed -n 's/^verified \([0-9]*\) acked ops$/\1/p' <<<"${out}")"
+    [[ -n "${VERIFIED}" ]] || fail "verify after $1 printed no verified count"
 }
 
 echo "time box: ${MAX_MINUTES} minutes, ${CYCLES} cycles, ${WORKERS} workers"
@@ -113,32 +134,44 @@ echo "started ${SERVER}"
 wait_healthy
 
 done_cycles=0
-verified=""
+VERIFIED=0
 for cycle in $(seq 1 "${CYCLES}"); do
-    if (($(remaining) < FINAL_RESERVE_S + 60)); then
+    if (($(remaining) < FINAL_RESERVE_S + 90)); then
         echo "time box: stopping after ${done_cycles} cycles"
         break
     fi
     run_s=$((5 + RANDOM % 16))
     echo "== cycle ${cycle}: load for ${run_s}s, then SIGKILL"
-    crash_load load "${JOURNAL}" --workers "${WORKERS}" --seconds 300 &
+    crash_env
+    # timeout makes itself a process group leader, so the group holds the load and nothing else.
+    timeout "$(capped 300)" "${CRASH_BIN}" load "${JOURNAL}" --workers "${WORKERS}" --seconds 300 \
+        >"${TMP}/load.out" 2>&1 &
     LOAD_PID=$!
     sleep "${run_s}"
     state="$(docker inspect --format '{{.State.Status}} oom={{.State.OOMKilled}}' "${SERVER}")"
     [[ "${state}" == running* ]] || fail "${SERVER} died under load before the kill: ${state}"
-    docker kill --signal KILL "${SERVER}" >/dev/null
+    boxed docker kill --signal KILL "${SERVER}" >/dev/null
     echo "killed ${SERVER}"
     rc=0
-    timeout 60 tail --pid "${LOAD_PID}" -f /dev/null || rc=$?
-    ((rc == 0)) || { kill -KILL "${LOAD_PID}" 2>/dev/null || true; echo "load did not stop; killed it"; }
-    wait "${LOAD_PID}" || echo "load exited $?"
+    timeout "$(capped 60)" tail --pid "${LOAD_PID}" -f /dev/null || rc=$?
+    if ((rc != 0)); then
+        kill -KILL -- "-${LOAD_PID}" 2>/dev/null || true
+        cat "${TMP}/load.out"
+        fail "load did not stop within 60s of the kill"
+    fi
+    rc=0
+    wait "${LOAD_PID}" || rc=$?
     LOAD_PID=""
-    docker start "${SERVER}" >/dev/null
+    cat "${TMP}/load.out"
+    ((rc == 0)) || fail "load exited ${rc} in cycle ${cycle}"
+    acked="$(sed -n 's/^load run .* done: \([0-9]*\) ops acked.*/\1/p' "${TMP}/load.out")"
+    [[ "${acked:-0}" -gt 0 ]] || fail "load acked no ops in cycle ${cycle}"
+    boxed docker start "${SERVER}" >/dev/null
     wait_healthy
     echo "restarted ${SERVER}"
-    out="$(crash_load verify "${JOURNAL}")" || { echo "${out}"; fail "verify after cycle ${cycle}"; }
-    echo "${out}"
-    verified="$(sed -n 's/^verified \([0-9]*\) acked ops$/\1/p' <<<"${out}")"
+    before="${VERIFIED}"
+    verify "cycle ${cycle}"
+    ((VERIFIED > before)) || fail "verified count did not grow in cycle ${cycle} (${before} -> ${VERIFIED})"
     done_cycles="${cycle}"
 done
 ((done_cycles > 0)) || fail "time box left no room for a cycle"
@@ -146,17 +179,16 @@ done
 echo "== final restart and on-disk checks"
 boxed docker stop --time 35 "${SERVER}" >/dev/null
 since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-docker start "${SERVER}" >/dev/null
+boxed docker start "${SERVER}" >/dev/null
 wait_healthy
-for _ in $(seq 1 30); do
+for _ in $(seq 1 "$(capped 30)"); do
     gc="$(docker logs --since "${since}" "${SERVER}" 2>&1 | grep 'garbage collection finished' | tail -n 1)" || true
     [[ -z "${gc}" ]] || break
     sleep 1
 done
 echo "startup gc: ${gc:-no gc line within 30s}"
-out="$(crash_load verify "${JOURNAL}")" || { echo "${out}"; fail "verify after final restart"; }
-verified="$(sed -n 's/^verified \([0-9]*\) acked ops$/\1/p' <<<"${out}")"
-echo "final verify: ${verified} acked ops"
+verify "final restart"
+((VERIFIED > 0)) || fail "no acked ops verified"
 boxed docker stop --time 35 "${SERVER}" >/dev/null
 code="$(docker inspect --format '{{.State.ExitCode}}' "${SERVER}")"
 [[ "${code}" == 0 ]] || fail "${SERVER} exited ${code} on stop"
@@ -187,11 +219,21 @@ refs = set(db.execute(
     "JOIN buckets b ON b.id = u.bucket_id"
 ))
 dangling = sorted(refs - files.keys())
+sized = db.execute(
+    "SELECT b.uuid, v.blob_id, v.size FROM versions v JOIN buckets b ON b.id = v.bucket_id "
+    "WHERE v.blob_id IS NOT NULL "
+    "UNION ALL SELECT b.uuid, vp.blob_id, vp.size FROM version_parts vp "
+    "JOIN versions v ON v.seq = vp.seq JOIN buckets b ON b.id = v.bucket_id "
+    "UNION ALL SELECT b.uuid, p.blob_id, p.size FROM parts p "
+    "JOIN uploads u ON u.upload_id = p.upload_id JOIN buckets b ON b.id = u.bucket_id"
+).fetchall()
+wrong_size = [(u, b, s, files[(u, b)]) for u, b, s in sized if (u, b) in files and files[(u, b)] != s]
 orphans = files.keys() - refs
 print("blob files:", len(files), "referenced:", len(refs))
 print("dangling references:", len(dangling), dangling[:10])
+print("rows whose blob size differs:", len(wrong_size), wrong_size[:10])
 print("orphan blob files:", len(orphans), "bytes:", sum(files[o] for o in orphans))
-ok = integrity == ["ok"] and not tmp and not dangling
+ok = integrity == ["ok"] and not tmp and not dangling and not wrong_size
 sys.exit(0 if ok else 1)
 PY
 chmod 0644 "${TMP}/check.py"
@@ -202,4 +244,4 @@ boxed docker run --name "${CHECK}" --network none --user 10001:10001 \
     "${CHECK_IMAGE}" python3 -I /check.py || check_rc=$?
 ((check_rc == 0)) || fail "on-disk checks after ${done_cycles} cycles (see above)"
 
-VERDICT="PASS: crash test ${done_cycles} cycles, ${verified} acked ops verified"
+VERDICT="PASS: crash test ${done_cycles} cycles, ${VERIFIED} acked ops verified"

@@ -131,6 +131,8 @@ struct Rec {
     version_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     err: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
 }
 
 struct Journal(Mutex<File>);
@@ -170,11 +172,12 @@ impl Journal {
         });
     }
 
-    fn fail(&self, id: &str, err: String) {
+    fn fail<E: ProvideErrorMetadata + Error + 'static>(&self, id: &str, e: &E) {
         self.write(&Rec {
             ev: "fail".into(),
             id: id.into(),
-            err: Some(err),
+            err: Some(describe(e)),
+            code: e.code().map(str::to_owned),
             ..Rec::default()
         });
     }
@@ -285,7 +288,7 @@ impl Worker {
                 true
             }
             Err(e) => {
-                self.journal.fail(&id, describe(&e));
+                self.journal.fail(&id, &e);
                 false
             }
         }
@@ -309,7 +312,7 @@ impl Worker {
                 true
             }
             Err(e) => {
-                self.journal.fail(&id, describe(&e));
+                self.journal.fail(&id, &e);
                 false
             }
         }
@@ -371,7 +374,7 @@ impl Worker {
                 true
             }
             Err(e) => {
-                self.journal.fail(&id, describe(&e));
+                self.journal.fail(&id, &e);
                 false
             }
         }
@@ -393,7 +396,7 @@ impl Worker {
         {
             Ok(out) => out.upload_id().unwrap_or_default().to_owned(),
             Err(e) => {
-                self.journal.fail(&id, describe(&e));
+                self.journal.fail(&id, &e);
                 return false;
             }
         };
@@ -420,7 +423,7 @@ impl Worker {
                         .build(),
                 ),
                 Err(e) => {
-                    self.journal.fail(&id, describe(&e));
+                    self.journal.fail(&id, &e);
                     return false;
                 }
             }
@@ -448,7 +451,7 @@ impl Worker {
                     true
                 }
                 Err(e) => {
-                    self.journal.fail(&id, describe(&e));
+                    self.journal.fail(&id, &e);
                     false
                 }
             };
@@ -479,7 +482,7 @@ impl Worker {
                 true
             }
             Err(e) => {
-                self.journal.fail(&id, describe(&e));
+                self.journal.fail(&id, &e);
                 false
             }
         }
@@ -565,25 +568,34 @@ impl std::fmt::Display for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             State::Gone => write!(f, "absent"),
-            State::Object { sha256, size } => write!(f, "{size} B sha256 {}", &sha256[..16]),
+            State::Object { sha256, size } => {
+                write!(f, "{size} B sha256 {}", &sha256[..sha256.len().min(16)])
+            }
         }
     }
 }
 
+/// The state a key is known to have reached: its last acked op, or what a clean verify saw.
+struct Baseline {
+    id: String,
+    state: State,
+    etag: Option<String>,
+}
+
 #[derive(Default)]
 struct KeyHistory {
-    acked: Option<(String, State)>,
+    baseline: Option<Baseline>,
     pending: Vec<(String, State)>,
     started: HashSet<(String, u64)>,
-    acked_versions: Vec<(String, String, State)>,
+    known_versions: Vec<(String, String, State)>,
 }
 
 impl KeyHistory {
     fn allowed(&self) -> Vec<State> {
         let mut out = vec![
-            self.acked
+            self.baseline
                 .as_ref()
-                .map(|(_, s)| s.clone())
+                .map(|b| b.state.clone())
                 .unwrap_or(State::Gone),
         ];
         out.extend(self.pending.iter().map(|(_, s)| s.clone()));
@@ -591,8 +603,8 @@ impl KeyHistory {
     }
 
     fn describe_allowed(&self) -> String {
-        let acked = match &self.acked {
-            Some((id, s)) => format!("last acked {id}: {s}"),
+        let base = match &self.baseline {
+            Some(b) => format!("baseline {}: {}", b.id, b.state),
             None => "never acked: absent".to_owned(),
         };
         let pending: Vec<String> = self
@@ -600,172 +612,232 @@ impl KeyHistory {
             .iter()
             .map(|(id, s)| format!("{id}: {s}"))
             .collect();
-        format!("{acked}; unacked since: [{}]", pending.join(", "))
+        format!("{base}; unacked since: [{}]", pending.join(", "))
     }
 }
 
+#[derive(Default)]
 struct Model {
     keys: BTreeMap<(String, String), KeyHistory>,
+    /// Upload ids of acked CompleteMultipartUpload (`mpu`) and AbortMultipartUpload
+    /// (`mpu_abort`) ops.
+    finished_uploads: HashMap<String, String>,
+    anomalies: Vec<String>,
     acked: u64,
     started: u64,
-    unacked_tail: u64,
     fails: BTreeMap<String, u64>,
 }
 
-fn read_journal(path: &str) -> Result<Model> {
-    let text = std::fs::read_to_string(path)?;
+impl Model {
+    fn unacked_tail(&self) -> usize {
+        self.keys.values().map(|h| h.pending.len()).sum()
+    }
+}
+
+fn state_of(rec: &Rec) -> State {
+    match rec.op.as_deref() {
+        Some("delete" | "gone" | "marker") => State::Gone,
+        _ => State::Object {
+            sha256: rec.sha256.clone().unwrap_or_default(),
+            size: rec.size.unwrap_or_default(),
+        },
+    }
+}
+
+fn parse_journal(text: &str) -> Result<Model> {
     let lines: Vec<&str> = text.lines().collect();
     let mut starts: HashMap<String, Rec> = HashMap::new();
-    let mut model = Model {
-        keys: BTreeMap::new(),
-        acked: 0,
-        started: 0,
-        unacked_tail: 0,
-        fails: BTreeMap::new(),
-    };
+    let mut model = Model::default();
     for (n, line) in lines.iter().enumerate() {
+        let at = n + 1;
         let rec: Rec = match serde_json::from_str(line) {
             Ok(r) => r,
-            Err(e) if n + 1 == lines.len() => {
+            Err(e) if at == lines.len() => {
                 println!("ignoring truncated last journal line: {e}");
                 break;
             }
-            Err(e) => return Err(format!("journal line {}: {e}", n + 1).into()),
+            Err(e) => return Err(format!("journal line {at}: {e}").into()),
+        };
+        let slot = |model: &mut Model, rec: &Rec| -> Result<(String, String)> {
+            match (&rec.bucket, &rec.key) {
+                (Some(b), Some(k)) => {
+                    model.keys.entry((b.clone(), k.clone())).or_default();
+                    Ok((b.clone(), k.clone()))
+                }
+                _ => Err(format!("journal line {at}: {} without bucket and key", rec.ev).into()),
+            }
         };
         match rec.ev.as_str() {
             "start" => {
                 model.started += 1;
-                let (Some(op), Some(bucket), Some(key)) = (&rec.op, &rec.bucket, &rec.key) else {
-                    return Err(format!("journal line {}: incomplete start", n + 1).into());
-                };
-                let hist = model.keys.entry((bucket.clone(), key.clone())).or_default();
-                if let (Some(hash), Some(size)) = (&rec.sha256, rec.size)
-                    && op != "mpu_abort"
-                {
-                    hist.started.insert((hash.clone(), size));
-                }
+                let slot = slot(&mut model, &rec)?;
+                let op = rec
+                    .op
+                    .clone()
+                    .ok_or_else(|| format!("journal line {at}: start without op"))?;
                 if op != "mpu_abort" {
-                    let state = if op == "delete" {
-                        State::Gone
-                    } else {
-                        State::Object {
-                            sha256: rec.sha256.clone().unwrap_or_default(),
-                            size: rec.size.unwrap_or_default(),
-                        }
-                    };
-                    hist.pending.push((rec.id.clone(), state));
+                    let hist = model.keys.get_mut(&slot).expect("slot exists");
+                    if let (Some(hash), Some(size)) = (&rec.sha256, rec.size) {
+                        hist.started.insert((hash.clone(), size));
+                    }
+                    hist.pending.push((rec.id.clone(), state_of(&rec)));
                 }
                 starts.insert(rec.id.clone(), rec);
             }
             "ack" => {
                 model.acked += 1;
-                let start = starts.get(&rec.id).ok_or_else(|| {
-                    format!("journal line {}: ack of unknown op {}", n + 1, rec.id)
-                })?;
-                if start.op.as_deref() == Some("mpu_abort") {
+                let start = starts
+                    .get(&rec.id)
+                    .ok_or_else(|| format!("journal line {at}: ack of unknown op {}", rec.id))?;
+                let op = start.op.clone().unwrap_or_default();
+                if let ("mpu" | "mpu_abort", Some(upload_id)) = (op.as_str(), &start.src) {
+                    model.finished_uploads.insert(upload_id.clone(), op.clone());
+                }
+                if op == "mpu_abort" {
                     continue;
                 }
-                let hist = model
-                    .keys
-                    .get_mut(&(start.bucket.clone().unwrap(), start.key.clone().unwrap()))
-                    .expect("start recorded the key");
+                let slot = (start.bucket.clone().unwrap(), start.key.clone().unwrap());
+                let hist = model.keys.get_mut(&slot).expect("start recorded the key");
                 let state = hist
                     .pending
                     .iter()
                     .find(|(id, _)| *id == rec.id)
                     .map(|(_, s)| s.clone())
-                    .ok_or_else(|| format!("journal line {}: ack of op {} twice", n + 1, rec.id))?;
+                    .ok_or_else(|| format!("journal line {at}: ack of op {} twice", rec.id))?;
                 hist.pending.clear();
                 if let Some(vid) = &rec.version_id
-                    && start.bucket.as_deref() == Some(VERSIONED)
+                    && slot.0 == VERSIONED
                 {
-                    hist.acked_versions
+                    hist.known_versions
                         .push((rec.id.clone(), vid.clone(), state.clone()));
                 }
-                hist.acked = Some((rec.id.clone(), state));
+                hist.baseline = Some(Baseline {
+                    id: rec.id.clone(),
+                    state,
+                    etag: rec.etag.clone(),
+                });
             }
             "fail" => {
                 *model
                     .fails
                     .entry(rec.err.clone().unwrap_or_default())
                     .or_default() += 1;
+                if let Some(code) = &rec.code {
+                    model
+                        .anomalies
+                        .push(format!("op {} failed with S3 error {code}", rec.id));
+                }
             }
-            other => return Err(format!("journal line {}: unknown event {other}", n + 1).into()),
+            "observed" => {
+                let slot = slot(&mut model, &rec)?;
+                let hist = model.keys.get_mut(&slot).expect("slot exists");
+                hist.pending.clear();
+                hist.baseline = Some(Baseline {
+                    id: format!("observed (line {at})"),
+                    state: state_of(&rec),
+                    etag: rec.etag.clone(),
+                });
+            }
+            "observed_version" => {
+                let slot = slot(&mut model, &rec)?;
+                let hist = model.keys.get_mut(&slot).expect("slot exists");
+                let vid = rec
+                    .version_id
+                    .clone()
+                    .ok_or_else(|| format!("journal line {at}: observed_version without id"))?;
+                if !hist.known_versions.iter().any(|(_, v, _)| *v == vid) {
+                    hist.known_versions.push((
+                        format!("observed (line {at})"),
+                        vid,
+                        state_of(&rec),
+                    ));
+                }
+            }
+            other => return Err(format!("journal line {at}: unknown event {other}").into()),
         }
     }
-    model.unacked_tail = model.keys.values().map(|h| h.pending.len() as u64).sum();
     Ok(model)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 struct Fetched {
-    sha256: String,
+    /// None for HEAD.
+    sha256: Option<String>,
     size: u64,
+    etag: Option<String>,
     version_id: Option<String>,
 }
 
-async fn fetch(
-    client: &Client,
-    bucket: &str,
-    key: &str,
-    version_id: Option<&str>,
-) -> std::result::Result<Option<Fetched>, String> {
-    let res = client
-        .get_object()
-        .bucket(bucket)
-        .key(key)
-        .set_version_id(version_id.map(str::to_owned))
-        .send()
-        .await;
-    let out = match res {
-        Ok(out) => out,
-        Err(e) if e.code() == Some("NoSuchKey") => return Ok(None),
-        Err(e) => return Err(format!("GetObject: {}", describe(&e))),
-    };
-    let version_id = out.version_id().map(str::to_owned);
-    let bytes = out
-        .body
-        .collect()
-        .await
-        .map_err(|e| format!("reading body: {e}"))?
-        .into_bytes();
-    Ok(Some(Fetched {
-        sha256: sha256(&bytes),
-        size: bytes.len() as u64,
-        version_id,
-    }))
+type Fetch = std::result::Result<Option<Fetched>, String>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Job {
+    Get(String, Option<String>),
+    Head(String),
 }
 
-type FetchJob = (String, String, Option<String>);
+async fn fetch(client: &Client, bucket: &str, job: &Job) -> Fetch {
+    match job {
+        Job::Head(key) => match client.head_object().bucket(bucket).key(key).send().await {
+            Ok(out) => Ok(Some(Fetched {
+                sha256: None,
+                size: out.content_length().unwrap_or_default() as u64,
+                etag: out.e_tag().map(str::to_owned),
+                version_id: out.version_id().map(str::to_owned),
+            })),
+            Err(e) if matches!(e.code(), Some("NotFound" | "NoSuchKey")) => Ok(None),
+            Err(e) => Err(format!("HeadObject: {}", describe(&e))),
+        },
+        Job::Get(key, version_id) => {
+            let res = client
+                .get_object()
+                .bucket(bucket)
+                .key(key)
+                .set_version_id(version_id.clone())
+                .send()
+                .await;
+            let out = match res {
+                Ok(out) => out,
+                Err(e) if e.code() == Some("NoSuchKey") => return Ok(None),
+                Err(e) => return Err(format!("GetObject: {}", describe(&e))),
+            };
+            let etag = out.e_tag().map(str::to_owned);
+            let version_id = out.version_id().map(str::to_owned);
+            let bytes = out
+                .body
+                .collect()
+                .await
+                .map_err(|e| format!("reading body: {e}"))?
+                .into_bytes();
+            Ok(Some(Fetched {
+                sha256: Some(sha256(&bytes)),
+                size: bytes.len() as u64,
+                etag,
+                version_id,
+            }))
+        }
+    }
+}
 
-async fn fetch_all(
-    client: &Client,
-    jobs: Vec<FetchJob>,
-) -> HashMap<FetchJob, std::result::Result<Option<Fetched>, String>> {
-    let limit = Arc::new(Semaphore::new(VERIFY_CONCURRENCY));
-    let mut set = JoinSet::new();
-    for job in jobs {
-        let client = client.clone();
-        let limit = limit.clone();
-        set.spawn(async move {
-            let _permit = limit.acquire_owned().await.expect("semaphore open");
-            let res = fetch(&client, &job.0, &job.1, job.2.as_deref()).await;
-            (job, res)
-        });
-    }
-    let mut out = HashMap::new();
-    while let Some(res) = set.join_next().await {
-        let (job, fetched) = res.expect("fetch task");
-        out.insert(job, fetched);
-    }
-    out
+#[derive(Default)]
+struct ListedVersion {
+    key: String,
+    version_id: String,
+    size: u64,
+    latest: bool,
 }
 
 #[derive(Default)]
 struct Listing {
     objects: BTreeMap<String, (u64, String)>,
-    versions: Vec<(String, String, u64, bool)>,
+    versions: Vec<ListedVersion>,
     markers: Vec<(String, String, bool)>,
+}
+
+#[derive(Default)]
+struct Observation {
+    listing: Listing,
+    fetched: HashMap<Job, Fetch>,
 }
 
 async fn list(client: &Client, bucket: &str) -> Result<Listing> {
@@ -804,12 +876,12 @@ async fn list(client: &Client, bucket: &str) -> Result<Listing> {
             .await
             .map_err(|e| format!("ListObjectVersions {bucket}: {}", describe(&e)))?;
         for v in out.versions() {
-            listing.versions.push((
-                v.key().unwrap_or_default().to_owned(),
-                v.version_id().unwrap_or_default().to_owned(),
-                v.size().unwrap_or_default() as u64,
-                v.is_latest().unwrap_or_default(),
-            ));
+            listing.versions.push(ListedVersion {
+                key: v.key().unwrap_or_default().to_owned(),
+                version_id: v.version_id().unwrap_or_default().to_owned(),
+                size: v.size().unwrap_or_default() as u64,
+                latest: v.is_latest().unwrap_or_default(),
+            });
         }
         for m in out.delete_markers() {
             listing.markers.push((
@@ -827,219 +899,361 @@ async fn list(client: &Client, bucket: &str) -> Result<Listing> {
     Ok(listing)
 }
 
-async fn verify_bucket(
-    client: &Client,
-    bucket: &str,
-    model: &Model,
-    violations: &mut Vec<String>,
-) -> Result<u64> {
-    let listing = list(client, bucket).await?;
-    let journal_keys: BTreeSet<&String> = model
+fn bucket_keys(bucket: &str, model: &Model, listing: &Listing) -> BTreeSet<String> {
+    model
         .keys
         .keys()
         .filter(|(b, _)| b == bucket)
-        .map(|(_, k)| k)
-        .collect();
-    let all_keys: BTreeSet<String> = journal_keys
-        .iter()
-        .map(|k| (*k).clone())
+        .map(|(_, k)| k.clone())
         .chain(listing.objects.keys().cloned())
-        .chain(listing.versions.iter().map(|v| v.0.clone()))
+        .chain(listing.versions.iter().map(|v| v.key.clone()))
         .chain(listing.markers.iter().map(|m| m.0.clone()))
-        .collect();
+        .collect()
+}
 
-    let mut jobs: Vec<FetchJob> = all_keys
-        .iter()
-        .map(|k| (bucket.to_owned(), k.clone(), None))
-        .collect();
+async fn observe(client: &Client, bucket: &str, model: &Model) -> Result<Observation> {
+    let listing = list(client, bucket).await?;
+    let mut jobs: Vec<Job> = Vec::new();
+    for key in bucket_keys(bucket, model, &listing) {
+        jobs.push(Job::Get(key.clone(), None));
+        jobs.push(Job::Head(key));
+    }
     if bucket == VERSIONED {
         jobs.extend(
             listing
                 .versions
                 .iter()
-                .map(|v| (bucket.to_owned(), v.0.clone(), Some(v.1.clone()))),
+                .map(|v| Job::Get(v.key.clone(), Some(v.version_id.clone()))),
         );
     }
-    let fetched = fetch_all(client, jobs).await;
-    let mut checked = 0;
+    let limit = Arc::new(Semaphore::new(VERIFY_CONCURRENCY));
+    let mut set = JoinSet::new();
+    for job in jobs {
+        let (client, limit, bucket) = (client.clone(), limit.clone(), bucket.to_owned());
+        set.spawn(async move {
+            let _permit = limit.acquire_owned().await.expect("semaphore open");
+            let res = fetch(&client, &bucket, &job).await;
+            (job, res)
+        });
+    }
+    let mut fetched = HashMap::new();
+    while let Some(res) = set.join_next().await {
+        let (job, res) = res?;
+        fetched.insert(job, res);
+    }
+    Ok(Observation { listing, fetched })
+}
 
+fn lookup<'a>(obs: &'a Observation, job: &Job) -> std::result::Result<Option<&'a Fetched>, String> {
+    match obs.fetched.get(job) {
+        Some(Ok(f)) => Ok(f.as_ref()),
+        Some(Err(e)) => Err(e.clone()),
+        None => Err("not fetched".to_owned()),
+    }
+}
+
+fn fetched_state(f: Option<&Fetched>) -> State {
+    match f {
+        None => State::Gone,
+        Some(f) => State::Object {
+            sha256: f.sha256.clone().unwrap_or_default(),
+            size: f.size,
+        },
+    }
+}
+
+/// Checks one bucket's listings and fetches against the model; returns the violations.
+fn check_bucket(bucket: &str, model: &Model, obs: &Observation) -> Vec<String> {
+    let mut v = Vec::new();
+    let listing = &obs.listing;
     let empty = KeyHistory::default();
-    for key in &all_keys {
-        let hist = model
-            .keys
-            .get(&(bucket.to_owned(), key.clone()))
-            .unwrap_or(&empty);
-        if !journal_keys.contains(key) {
-            violations.push(format!(
-                "{bucket}/{key}: listed but never written by the load"
-            ));
-        }
-        let got = match &fetched[&(bucket.to_owned(), key.clone(), None)] {
+    for key in bucket_keys(bucket, model, listing) {
+        let hist = match model.keys.get(&(bucket.to_owned(), key.clone())) {
+            Some(h) => h,
+            None => {
+                v.push(format!(
+                    "{bucket}/{key}: listed but never written by the load"
+                ));
+                &empty
+            }
+        };
+        let got = match lookup(obs, &Job::Get(key.clone(), None)) {
             Ok(got) => got,
             Err(e) => {
-                violations.push(format!("{bucket}/{key}: GET failed: {e}"));
+                v.push(format!("{bucket}/{key}: GET failed: {e}"));
                 continue;
             }
         };
-        checked += 1;
-        let listed = listing.objects.get(key);
-        let state = match got {
-            None => State::Gone,
-            Some(f) => State::Object {
-                sha256: f.sha256.clone(),
-                size: f.size,
-            },
-        };
-        match (got, listed) {
-            (None, Some(_)) => violations.push(format!(
+        let state = fetched_state(got);
+        match (got, listing.objects.get(&key)) {
+            (None, Some(_)) => v.push(format!(
                 "{bucket}/{key}: listed by ListObjectsV2 but GET is 404"
             )),
-            (Some(f), None) => violations.push(format!(
+            (Some(f), None) => v.push(format!(
                 "{bucket}/{key}: GET returns {} B but ListObjectsV2 omits it",
                 f.size
             )),
-            (Some(f), Some((size, _))) if *size != f.size => violations.push(format!(
-                "{bucket}/{key}: ListObjectsV2 size {size}, GET returned {} B",
-                f.size
-            )),
-            _ => {}
+            (Some(f), Some((size, etag))) => {
+                if *size != f.size {
+                    v.push(format!(
+                        "{bucket}/{key}: ListObjectsV2 size {size}, GET returned {} B",
+                        f.size
+                    ));
+                }
+                if f.etag.as_deref() != Some(etag.as_str()) {
+                    v.push(format!(
+                        "{bucket}/{key}: ListObjectsV2 ETag {etag}, GET ETag {:?}",
+                        f.etag
+                    ));
+                }
+            }
+            (None, None) => {}
         }
-        if let Some(f) = got
-            && !hist.started.contains(&(f.sha256.clone(), f.size))
-        {
-            violations.push(format!(
-                "{bucket}/{key}: GET returned {} B (sha256 {}) matching no started write",
-                f.size, f.sha256
-            ));
+        match lookup(obs, &Job::Head(key.clone())) {
+            Err(e) => v.push(format!("{bucket}/{key}: HEAD failed: {e}")),
+            Ok(head) => match (head, got) {
+                (None, None) => {}
+                (Some(h), Some(g))
+                    if h.size == g.size && h.etag == g.etag && h.version_id == g.version_id => {}
+                (h, g) => v.push(format!(
+                    "{bucket}/{key}: HEAD {} disagrees with GET {}",
+                    describe_meta(h),
+                    describe_meta(g)
+                )),
+            },
+        }
+        if let Some(f) = got {
+            let hash = f.sha256.clone().unwrap_or_default();
+            if !hist.started.contains(&(hash.clone(), f.size)) {
+                v.push(format!(
+                    "{bucket}/{key}: GET returned {} B (sha256 {hash}) matching no started write",
+                    f.size
+                ));
+            }
         }
         if !hist.allowed().contains(&state) {
-            violations.push(format!(
+            v.push(format!(
                 "{bucket}/{key}: current state {state}, expected one of ({})",
                 hist.describe_allowed()
+            ));
+        }
+        if let (Some(f), Some(base)) = (got, &hist.baseline)
+            && base.state == state
+            && !hist.pending.iter().any(|(_, s)| *s == state)
+            && let Some(etag) = &base.etag
+            && f.etag.as_ref() != Some(etag)
+        {
+            v.push(format!(
+                "{bucket}/{key}: ETag {:?}, {} recorded {etag}",
+                f.etag, base.id
             ));
         }
 
         let latest: Vec<String> = listing
             .versions
             .iter()
-            .filter(|v| &v.0 == key && v.3)
-            .map(|v| v.1.clone())
+            .filter(|lv| lv.key == key && lv.latest)
+            .map(|lv| lv.version_id.clone())
             .chain(
                 listing
                     .markers
                     .iter()
-                    .filter(|m| &m.0 == key && m.2)
+                    .filter(|m| m.0 == key && m.2)
                     .map(|m| format!("marker:{}", m.1)),
             )
             .collect();
-        let has_any = listing.versions.iter().any(|v| &v.0 == key)
-            || listing.markers.iter().any(|m| &m.0 == key);
+        let has_version = listing.versions.iter().any(|lv| lv.key == key);
+        let has_any = has_version || listing.markers.iter().any(|m| m.0 == key);
         if has_any && latest.len() != 1 {
-            violations.push(format!(
+            v.push(format!(
                 "{bucket}/{key}: ListObjectVersions marks {} entries latest: {latest:?}",
                 latest.len()
             ));
         }
-        if bucket == VERSIONED
-            && let [latest] = &latest[..]
-        {
-            match got {
-                Some(f) if f.version_id.as_deref() != Some(latest.as_str()) => {
-                    violations.push(format!(
+        if got.is_some() && !has_version {
+            v.push(format!(
+                "{bucket}/{key}: GET succeeds but ListObjectVersions lists no version"
+            ));
+        }
+        if bucket == PLAIN && got.is_none() && has_any {
+            v.push(format!(
+                "{bucket}/{key}: ListObjectVersions lists it but GET is 404"
+            ));
+        }
+        if bucket == VERSIONED {
+            if let Some(f) = got {
+                let vid = f.version_id.clone().unwrap_or_default();
+                if has_version
+                    && !listing
+                        .versions
+                        .iter()
+                        .any(|lv| lv.key == key && lv.version_id == vid)
+                {
+                    v.push(format!(
+                        "{bucket}/{key}: GET returned version {vid}, not listed by ListObjectVersions"
+                    ));
+                }
+            }
+            if let [latest] = &latest[..] {
+                match got {
+                    Some(f) if f.version_id.as_deref() != Some(latest.as_str()) => v.push(format!(
                         "{bucket}/{key}: GET returned version {:?}, ListObjectVersions latest is {latest}",
                         f.version_id
-                    ))
+                    )),
+                    None if !latest.starts_with("marker:") => v.push(format!(
+                        "{bucket}/{key}: GET is 404, ListObjectVersions latest is version {latest}"
+                    )),
+                    _ => {}
                 }
-                None if !latest.starts_with("marker:") => violations.push(format!(
-                    "{bucket}/{key}: GET is 404, ListObjectVersions latest is version {latest}"
-                )),
-                _ => {}
             }
-        }
-        if bucket == PLAIN && got.is_some() != has_any {
-            violations.push(format!(
-                "{bucket}/{key}: ListObjectVersions {} it, GET {}",
-                if has_any { "lists" } else { "omits" },
-                if got.is_some() { "succeeds" } else { "is 404" }
-            ));
         }
     }
 
     if bucket == PLAIN {
         if !listing.markers.is_empty() {
-            violations.push(format!(
+            v.push(format!(
                 "{bucket}: unversioned bucket lists {} delete markers",
                 listing.markers.len()
             ));
         }
-        return Ok(checked);
+        return v;
     }
 
-    for (key, vid, size, _) in &listing.versions {
+    for lv in &listing.versions {
+        let (key, vid) = (&lv.key, &lv.version_id);
         let hist = model
             .keys
             .get(&(bucket.to_owned(), key.clone()))
             .unwrap_or(&empty);
-        match &fetched[&(bucket.to_owned(), key.clone(), Some(vid.clone()))] {
-            Err(e) => violations.push(format!("{bucket}/{key}?versionId={vid}: GET failed: {e}")),
-            Ok(None) => violations.push(format!(
+        match lookup(obs, &Job::Get(key.clone(), Some(vid.clone()))) {
+            Err(e) => v.push(format!("{bucket}/{key}?versionId={vid}: GET failed: {e}")),
+            Ok(None) => v.push(format!(
                 "{bucket}/{key}?versionId={vid}: listed version but GET is 404"
             )),
             Ok(Some(f)) => {
-                checked += 1;
-                if f.size != *size {
-                    violations.push(format!(
-                        "{bucket}/{key}?versionId={vid}: listed size {size}, GET returned {} B",
-                        f.size
+                let hash = f.sha256.clone().unwrap_or_default();
+                if f.size != lv.size {
+                    v.push(format!(
+                        "{bucket}/{key}?versionId={vid}: listed size {}, GET returned {} B",
+                        lv.size, f.size
                     ));
                 }
-                if !hist.started.contains(&(f.sha256.clone(), f.size)) {
-                    violations.push(format!(
-                        "{bucket}/{key}?versionId={vid}: GET returned {} B (sha256 {}) matching no started write",
-                        f.size, f.sha256
+                if !hist.started.contains(&(hash.clone(), f.size)) {
+                    v.push(format!(
+                        "{bucket}/{key}?versionId={vid}: GET returned {} B (sha256 {hash}) matching no started write",
+                        f.size
                     ));
                 }
             }
         }
     }
     for ((_, key), hist) in model.keys.iter().filter(|((b, _), _)| b == bucket) {
-        for (id, vid, state) in &hist.acked_versions {
+        for (id, vid, state) in &hist.known_versions {
             match state {
                 State::Gone => {
                     if !listing.markers.iter().any(|m| &m.0 == key && &m.1 == vid) {
-                        violations.push(format!(
-                            "{bucket}/{key}: acked delete marker {vid} (op {id}) not listed"
+                        v.push(format!(
+                            "{bucket}/{key}: delete marker {vid} ({id}) not listed"
                         ));
                     }
                 }
-                State::Object { sha256, size } => {
-                    if !listing.versions.iter().any(|v| &v.0 == key && &v.1 == vid) {
-                        violations.push(format!(
-                            "{bucket}/{key}: acked version {vid} (op {id}) not listed"
-                        ));
+                State::Object { .. } => {
+                    if !listing
+                        .versions
+                        .iter()
+                        .any(|lv| &lv.key == key && &lv.version_id == vid)
+                    {
+                        v.push(format!("{bucket}/{key}: version {vid} ({id}) not listed"));
                         continue;
                     }
-                    if let Ok(Some(f)) =
-                        &fetched[&(bucket.to_owned(), key.clone(), Some(vid.clone()))]
-                        && (&f.sha256 != sha256 || f.size != *size)
+                    if let Ok(Some(f)) = lookup(obs, &Job::Get(key.clone(), Some(vid.clone())))
+                        && fetched_state(Some(f)) != *state
                     {
-                        violations.push(format!(
-                            "{bucket}/{key}?versionId={vid}: acked {size} B sha256 {sha256} (op {id}), GET returned {} B sha256 {}",
-                            f.size, f.sha256
+                        v.push(format!(
+                            "{bucket}/{key}?versionId={vid}: {id} recorded {state}, GET returned {}",
+                            fetched_state(Some(f))
                         ));
                     }
                 }
             }
         }
     }
-    Ok(checked)
+    v
 }
 
-async fn verify_uploads(
-    client: &Client,
-    bucket: &str,
-    violations: &mut Vec<String>,
-) -> Result<u64> {
+fn describe_meta(f: Option<&Fetched>) -> String {
+    match f {
+        None => "404".to_owned(),
+        Some(f) => format!("{} B ETag {:?} version {:?}", f.size, f.etag, f.version_id),
+    }
+}
+
+/// Checks the in-progress uploads listed for a bucket: none may be one whose Complete or Abort
+/// was acked.
+fn check_uploads(bucket: &str, model: &Model, uploads: &[(String, String)]) -> Vec<String> {
+    uploads
+        .iter()
+        .filter_map(|(key, id)| {
+            model.finished_uploads.get(id).map(|op| {
+                let what = if op == "mpu" {
+                    "acked CompleteMultipartUpload but the upload is still listed"
+                } else {
+                    "acked AbortMultipartUpload lost: the upload is listed again"
+                };
+                format!("{bucket}/{key}: upload {id}: {what}")
+            })
+        })
+        .collect()
+}
+
+/// Records what a clean verify saw, so the next verify holds the server to it.
+fn observations(bucket: &str, model: &Model, obs: &Observation) -> Vec<Rec> {
+    let mut out = Vec::new();
+    let base = |ev: &str, key: &str, op: &str| Rec {
+        ev: ev.into(),
+        bucket: Some(bucket.into()),
+        key: Some(key.into()),
+        op: Some(op.into()),
+        ..Rec::default()
+    };
+    for (b, key) in model.keys.keys() {
+        if b != bucket {
+            continue;
+        }
+        if let Ok(got) = lookup(obs, &Job::Get(key.clone(), None)) {
+            out.push(match got {
+                None => base("observed", key, "gone"),
+                Some(f) => Rec {
+                    sha256: f.sha256.clone(),
+                    size: Some(f.size),
+                    etag: f.etag.clone(),
+                    ..base("observed", key, "object")
+                },
+            });
+        }
+    }
+    for lv in &obs.listing.versions {
+        if let Ok(Some(f)) = lookup(obs, &Job::Get(lv.key.clone(), Some(lv.version_id.clone())))
+            && bucket == VERSIONED
+        {
+            out.push(Rec {
+                sha256: f.sha256.clone(),
+                size: Some(f.size),
+                version_id: Some(lv.version_id.clone()),
+                ..base("observed_version", &lv.key, "object")
+            });
+        }
+    }
+    for (key, vid, _) in &obs.listing.markers {
+        out.push(Rec {
+            version_id: Some(vid.clone()),
+            ..base("observed_version", key, "marker")
+        });
+    }
+    out
+}
+
+async fn list_uploads(client: &Client, bucket: &str) -> Result<Vec<(String, String)>> {
     let mut uploads = Vec::new();
     let (mut key_marker, mut id_marker) = (None, None);
     loop {
@@ -1063,58 +1277,69 @@ async fn verify_uploads(
         key_marker = out.next_key_marker().map(str::to_owned);
         id_marker = out.next_upload_id_marker().map(str::to_owned);
     }
-    for (key, upload_id) in &uploads {
-        if let Err(e) = client
-            .abort_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(upload_id)
-            .send()
-            .await
-        {
+    Ok(uploads)
+}
+
+async fn verify(path: &str) -> Result<bool> {
+    let model = parse_journal(&std::fs::read_to_string(path)?)?;
+    let client = client(true)?;
+    let mut violations = model.anomalies.clone();
+    let (mut unfinished, mut lost) = (0, 0);
+    for bucket in BUCKETS {
+        let uploads = list_uploads(&client, bucket).await?;
+        let found = check_uploads(bucket, &model, &uploads);
+        lost += found.len();
+        unfinished += uploads.len() - found.len();
+        violations.extend(found);
+        for (key, upload_id) in &uploads {
+            if let Err(e) = client
+                .abort_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(upload_id)
+                .send()
+                .await
+            {
+                violations.push(format!(
+                    "{bucket}/{key}: AbortMultipartUpload {upload_id}: {}",
+                    describe(&e)
+                ));
+            }
+        }
+        let left = list_uploads(&client, bucket).await?;
+        if !left.is_empty() {
             violations.push(format!(
-                "{bucket}/{key}: AbortMultipartUpload {upload_id}: {}",
-                describe(&e)
+                "{bucket}: {} multipart uploads still listed after aborting all",
+                left.len()
             ));
         }
     }
-    let left = client
-        .list_multipart_uploads()
-        .bucket(bucket)
-        .send()
-        .await
-        .map_err(|e| format!("ListMultipartUploads {bucket}: {}", describe(&e)))?;
-    if !left.uploads().is_empty() {
-        violations.push(format!(
-            "{bucket}: {} multipart uploads still listed after aborting all",
-            left.uploads().len()
-        ));
-    }
-    Ok(uploads.len() as u64)
-}
-
-async fn verify(journal: &str) -> Result<bool> {
-    let model = read_journal(journal)?;
-    let client = client(true)?;
-    let mut violations = Vec::new();
     let mut checked = 0;
-    let mut aborted = 0;
+    let mut observed = Vec::new();
     for bucket in BUCKETS {
-        checked += verify_bucket(&client, bucket, &model, &mut violations).await?;
-        aborted += verify_uploads(&client, bucket, &mut violations).await?;
+        let obs = observe(&client, bucket, &model).await?;
+        checked += obs.fetched.len();
+        violations.extend(check_bucket(bucket, &model, &obs));
+        observed.extend(observations(bucket, &model, &obs));
     }
-    let pending_ops: u64 = model.started - model.acked;
     println!(
-        "journal: {} ops started, {} acked, {} never acked ({} of them after their key's last ack)",
-        model.started, model.acked, pending_ops, model.unacked_tail
+        "journal: {} ops started, {} acked, {} never acked ({} of them after their key's baseline)",
+        model.started,
+        model.acked,
+        model.started - model.acked,
+        model.unacked_tail()
     );
     for (err, n) in &model.fails {
         println!("  failed op error {n}x: {err}");
     }
     println!(
-        "checked {checked} objects and versions; aborted {aborted} in-progress multipart uploads"
+        "checked {checked} GETs and HEADs; aborted {unfinished} unfinished multipart uploads, {lost} listed despite an acked Complete or Abort"
     );
     if violations.is_empty() {
+        let journal = Journal::open(path)?;
+        for rec in &observed {
+            journal.write(rec);
+        }
         println!("verified {} acked ops", model.acked);
         Ok(true)
     } else {
@@ -1141,13 +1366,9 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.first().map(String::as_str) {
         Some("load") if args.len() >= 2 => {
-            let run = || -> Result<(u64, u64)> {
-                Ok((
-                    flag(&args, "--workers", 16)?,
-                    flag(&args, "--seconds", 600)?,
-                ))
-            };
-            match run() {
+            let parsed =
+                flag(&args, "--workers", 16).and_then(|w| Ok((w, flag(&args, "--seconds", 600)?)));
+            match parsed {
                 Ok((workers, seconds)) => load(&args[1], workers as usize, seconds)
                     .await
                     .map(|()| true),
@@ -1164,5 +1385,418 @@ async fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    fn line(rec: Rec) -> String {
+        serde_json::to_string(&rec).unwrap() + "\n"
+    }
+
+    fn start(id: &str, op: &str, bucket: &str, key: &str, hash: Option<(&str, u64)>) -> String {
+        line(Rec {
+            ev: "start".into(),
+            id: id.into(),
+            op: Some(op.into()),
+            bucket: Some(bucket.into()),
+            key: Some(key.into()),
+            sha256: hash.map(|h| h.0.into()),
+            size: hash.map(|h| h.1),
+            ..Rec::default()
+        })
+    }
+
+    fn start_upload(id: &str, op: &str, upload_id: &str) -> String {
+        line(Rec {
+            ev: "start".into(),
+            id: id.into(),
+            op: Some(op.into()),
+            bucket: Some(PLAIN.into()),
+            key: Some("k".into()),
+            sha256: Some(A.into()),
+            size: Some(10),
+            src: Some(upload_id.into()),
+            ..Rec::default()
+        })
+    }
+
+    fn ack(id: &str, etag: Option<&str>, vid: Option<&str>) -> String {
+        line(Rec {
+            ev: "ack".into(),
+            id: id.into(),
+            etag: etag.map(str::to_owned),
+            version_id: vid.map(str::to_owned),
+            ..Rec::default()
+        })
+    }
+
+    fn fail(id: &str, code: Option<&str>) -> String {
+        line(Rec {
+            ev: "fail".into(),
+            id: id.into(),
+            err: Some("dispatch failure".into()),
+            code: code.map(str::to_owned),
+            ..Rec::default()
+        })
+    }
+
+    fn obj(hash: &str, size: u64, etag: &str, vid: Option<&str>) -> Fetched {
+        Fetched {
+            sha256: Some(hash.into()),
+            size,
+            etag: Some(etag.into()),
+            version_id: vid.map(str::to_owned),
+        }
+    }
+
+    /// A consistent observation of the plain bucket: `k` holds `got` (or nothing).
+    fn plain_obs(got: Option<Fetched>) -> Observation {
+        let mut obs = Observation::default();
+        if let Some(f) = &got {
+            obs.listing
+                .objects
+                .insert("k".into(), (f.size, f.etag.clone().unwrap()));
+            obs.listing.versions.push(ListedVersion {
+                key: "k".into(),
+                version_id: "null".into(),
+                size: f.size,
+                latest: true,
+            });
+        }
+        let head = got.clone().map(|f| Fetched { sha256: None, ..f });
+        obs.fetched.insert(Job::Get("k".into(), None), Ok(got));
+        obs.fetched.insert(Job::Head("k".into()), Ok(head));
+        obs
+    }
+
+    /// A consistent observation of the versioned bucket: `k` has `versions` (oldest first, the
+    /// last one latest).
+    fn versioned_obs(versions: &[(&str, &str, u64)]) -> Observation {
+        let mut obs = Observation::default();
+        for (i, (vid, hash, size)) in versions.iter().enumerate() {
+            let latest = i + 1 == versions.len();
+            obs.listing.versions.push(ListedVersion {
+                key: "k".into(),
+                version_id: (*vid).into(),
+                size: *size,
+                latest,
+            });
+            let f = obj(hash, *size, &format!("e-{vid}"), Some(vid));
+            obs.fetched.insert(
+                Job::Get("k".into(), Some((*vid).into())),
+                Ok(Some(f.clone())),
+            );
+            if latest {
+                obs.listing
+                    .objects
+                    .insert("k".into(), (*size, format!("e-{vid}")));
+                obs.fetched.insert(
+                    Job::Head("k".into()),
+                    Ok(Some(Fetched {
+                        sha256: None,
+                        ..f.clone()
+                    })),
+                );
+                obs.fetched.insert(Job::Get("k".into(), None), Ok(Some(f)));
+            }
+        }
+        if versions.is_empty() {
+            obs.fetched.insert(Job::Get("k".into(), None), Ok(None));
+            obs.fetched.insert(Job::Head("k".into()), Ok(None));
+        }
+        obs
+    }
+
+    fn check_plain(journal: &str, got: Option<Fetched>) -> Vec<String> {
+        check_bucket(PLAIN, &parse_journal(journal).unwrap(), &plain_obs(got))
+    }
+
+    fn has(violations: &[String], needle: &str) -> bool {
+        violations.iter().any(|v| v.contains(needle))
+    }
+
+    fn two_puts() -> String {
+        start("p0", "put", PLAIN, "k", Some((A, 10)))
+            + &ack("p0", Some("ea"), None)
+            + &start("p1", "put", PLAIN, "k", Some((B, 20)))
+            + &ack("p1", Some("eb"), None)
+    }
+
+    #[test]
+    fn consistent_state_passes() {
+        assert_eq!(
+            check_plain(&two_puts(), Some(obj(B, 20, "eb", Some("null")))),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn rollback_to_earlier_acked_put_is_reported() {
+        let v = check_plain(&two_puts(), Some(obj(A, 10, "ea", Some("null"))));
+        assert!(has(&v, "expected one of"), "{v:?}");
+    }
+
+    #[test]
+    fn lost_acked_put_is_reported_unless_a_delete_was_in_flight() {
+        let v = check_plain(&two_puts(), None);
+        assert!(has(&v, "current state absent"), "{v:?}");
+        let journal = two_puts() + &start("d", "delete", PLAIN, "k", None) + &fail("d", None);
+        assert_eq!(check_plain(&journal, None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn resurrection_after_acked_delete_is_reported() {
+        let journal = two_puts() + &start("d", "delete", PLAIN, "k", None) + &ack("d", None, None);
+        let v = check_plain(&journal, Some(obj(B, 20, "eb", Some("null"))));
+        assert!(has(&v, "expected one of"), "{v:?}");
+    }
+
+    #[test]
+    fn torn_object_is_reported() {
+        let v = check_plain(&two_puts(), Some(obj(C, 5, "ex", Some("null"))));
+        assert!(has(&v, "matching no started write"), "{v:?}");
+
+        let journal =
+            start("p", "put", VERSIONED, "k", Some((A, 10))) + &ack("p", Some("e-v1"), Some("v1"));
+        let mut obs = versioned_obs(&[("v1", A, 10), ("v2", A, 10)]);
+        obs.fetched.insert(
+            Job::Get("k".into(), Some("v2".into())),
+            Ok(Some(obj(C, 10, "e-v2", Some("v2")))),
+        );
+        let v = check_bucket(VERSIONED, &parse_journal(&journal).unwrap(), &obs);
+        assert!(
+            has(&v, "k?versionId=v2: GET returned 10 B (sha256 cccc"),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn any_in_flight_state_or_the_acked_one_passes_and_nothing_else() {
+        let journal = start("p0", "put", PLAIN, "k", Some((A, 10)))
+            + &ack("p0", Some("ea"), None)
+            + &start("s1", "put", PLAIN, "k", Some((B, 20)))
+            + &fail("s1", None)
+            + &start("s2", "delete", PLAIN, "k", None);
+        assert!(check_plain(&journal, Some(obj(A, 10, "ea", Some("null")))).is_empty());
+        assert!(check_plain(&journal, Some(obj(B, 20, "eb", Some("null")))).is_empty());
+        assert!(check_plain(&journal, None).is_empty());
+        let unstarted = start("p0", "put", PLAIN, "k", Some((A, 10)))
+            + &ack("p0", Some("ea"), None)
+            + &start("p1", "put", PLAIN, "k", Some((C, 30)))
+            + &ack("p1", Some("ec"), None)
+            + &start("s1", "put", PLAIN, "k", Some((B, 20)));
+        let v = check_plain(&unstarted, Some(obj(A, 10, "ea", Some("null"))));
+        assert!(has(&v, "expected one of"), "{v:?}");
+    }
+
+    #[test]
+    fn acked_etag_must_match() {
+        let v = check_plain(&two_puts(), Some(obj(B, 20, "other", Some("null"))));
+        assert!(has(&v, "recorded eb"), "{v:?}");
+    }
+
+    #[test]
+    fn versioned_acked_versions_and_markers_must_be_listed_and_intact() {
+        let journal = start("p1", "put", VERSIONED, "k", Some((A, 10)))
+            + &ack("p1", Some("e-v1"), Some("v1"))
+            + &start("p2", "put", VERSIONED, "k", Some((B, 20)))
+            + &ack("p2", Some("e-v2"), Some("v2"));
+        let model = parse_journal(&journal).unwrap();
+        assert_eq!(
+            check_bucket(
+                VERSIONED,
+                &model,
+                &versioned_obs(&[("v1", A, 10), ("v2", B, 20)])
+            ),
+            Vec::<String>::new()
+        );
+        let v = check_bucket(VERSIONED, &model, &versioned_obs(&[("v2", B, 20)]));
+        assert!(has(&v, "version v1 (p1) not listed"), "{v:?}");
+
+        let mut obs = versioned_obs(&[("v1", A, 10), ("v2", B, 20)]);
+        obs.fetched.insert(
+            Job::Get("k".into(), Some("v1".into())),
+            Ok(Some(obj(B, 20, "e-v1", Some("v1")))),
+        );
+        obs.listing.versions[0].size = 20;
+        let v = check_bucket(VERSIONED, &model, &obs);
+        assert!(has(&v, "p1 recorded 10 B"), "{v:?}");
+
+        let journal =
+            journal + &start("d", "delete", VERSIONED, "k", None) + &ack("d", None, Some("m1"));
+        let model = parse_journal(&journal).unwrap();
+        let mut obs = versioned_obs(&[("v1", A, 10), ("v2", B, 20)]);
+        obs.listing.versions[1].latest = false;
+        obs.listing.objects.clear();
+        obs.fetched.insert(Job::Get("k".into(), None), Ok(None));
+        obs.fetched.insert(Job::Head("k".into()), Ok(None));
+        let v = check_bucket(VERSIONED, &model, &obs);
+        assert!(has(&v, "delete marker m1 (d) not listed"), "{v:?}");
+        obs.listing.markers.push(("k".into(), "m1".into(), true));
+        assert_eq!(check_bucket(VERSIONED, &model, &obs), Vec::<String>::new());
+    }
+
+    #[test]
+    fn listing_disagreements_are_reported() {
+        let journal = two_puts();
+        let model = parse_journal(&journal).unwrap();
+        let good = || plain_obs(Some(obj(B, 20, "eb", Some("null"))));
+
+        let mut obs = good();
+        obs.fetched.insert(Job::Get("k".into(), None), Ok(None));
+        obs.fetched.insert(Job::Head("k".into()), Ok(None));
+        assert!(has(
+            &check_bucket(PLAIN, &model, &obs),
+            "listed by ListObjectsV2 but GET is 404"
+        ));
+
+        let mut obs = good();
+        obs.listing.objects.clear();
+        assert!(has(
+            &check_bucket(PLAIN, &model, &obs),
+            "ListObjectsV2 omits it"
+        ));
+
+        let mut obs = good();
+        obs.listing.objects.insert("k".into(), (21, "eb".into()));
+        assert!(has(
+            &check_bucket(PLAIN, &model, &obs),
+            "ListObjectsV2 size 21"
+        ));
+
+        let mut obs = good();
+        obs.listing.objects.insert("k".into(), (20, "zz".into()));
+        assert!(has(
+            &check_bucket(PLAIN, &model, &obs),
+            "ListObjectsV2 ETag zz"
+        ));
+
+        let mut obs = good();
+        obs.fetched.insert(Job::Head("k".into()), Ok(None));
+        assert!(has(
+            &check_bucket(PLAIN, &model, &obs),
+            "HEAD 404 disagrees with GET"
+        ));
+
+        let mut obs = good();
+        obs.listing.versions.push(ListedVersion {
+            key: "k".into(),
+            version_id: "null".into(),
+            size: 20,
+            latest: true,
+        });
+        assert!(has(
+            &check_bucket(PLAIN, &model, &obs),
+            "marks 2 entries latest"
+        ));
+
+        let mut obs = good();
+        obs.listing.versions.clear();
+        assert!(has(
+            &check_bucket(PLAIN, &model, &obs),
+            "ListObjectVersions lists no version"
+        ));
+
+        let journal = start("p1", "put", VERSIONED, "k", Some((A, 10)))
+            + &ack("p1", Some("e-v1"), Some("v1"))
+            + &start("p2", "put", VERSIONED, "k", Some((B, 20)));
+        let model = parse_journal(&journal).unwrap();
+        let mut obs = versioned_obs(&[("v1", A, 10), ("v2", B, 20)]);
+        obs.listing.versions.pop();
+        obs.listing.versions[0].latest = true;
+        let v = check_bucket(VERSIONED, &model, &obs);
+        assert!(has(&v, "GET returned version v2, not listed"), "{v:?}");
+        assert!(has(&v, "ListObjectVersions latest is v1"), "{v:?}");
+
+        let mut obs = versioned_obs(&[("v1", A, 10)]);
+        obs.listing.versions.clear();
+        let v = check_bucket(VERSIONED, &model, &obs);
+        assert!(has(&v, "ListObjectVersions lists no version"), "{v:?}");
+    }
+
+    #[test]
+    fn unknown_listed_key_is_reported() {
+        let mut obs = plain_obs(None);
+        obs.listing.objects.insert("stray".into(), (1, "e".into()));
+        let v = check_bucket(PLAIN, &parse_journal(&two_puts()).unwrap(), &obs);
+        assert!(
+            has(&v, "stray: listed but never written by the load"),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn listed_upload_with_acked_complete_or_abort_is_reported() {
+        let journal = start_upload("m1", "mpu", "u1")
+            + &ack("m1", Some("e"), None)
+            + &start_upload("m2", "mpu_abort", "u2")
+            + &ack("m2", None, None)
+            + &start_upload("m3", "mpu_abort", "u3");
+        let model = parse_journal(&journal).unwrap();
+        let uploads = [
+            ("k".to_owned(), "u1".to_owned()),
+            ("k".to_owned(), "u2".to_owned()),
+            ("k".to_owned(), "u3".to_owned()),
+            ("k".to_owned(), "u4".to_owned()),
+        ];
+        let v = check_uploads(PLAIN, &model, &uploads);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(has(&v, "u1: acked CompleteMultipartUpload"));
+        assert!(has(&v, "u2: acked AbortMultipartUpload lost"));
+    }
+
+    #[test]
+    fn journal_parsing() {
+        let journal = two_puts();
+        let truncated = format!("{journal}{{\"ev\":\"sta");
+        assert_eq!(parse_journal(&truncated).unwrap().acked, 2);
+        let middle = format!("{{\"ev\":\"sta\n{journal}");
+        assert!(parse_journal(&middle).is_err());
+        assert!(parse_journal(&ack("nope", None, None)).is_err());
+
+        let journal = start_upload("m", "mpu_abort", "u") + &ack("m", None, None);
+        let model = parse_journal(&journal).unwrap();
+        let hist = &model.keys[&(PLAIN.to_owned(), "k".to_owned())];
+        assert!(hist.baseline.is_none() && hist.pending.is_empty() && hist.started.is_empty());
+
+        let journal = two_puts() + &start("s", "put", PLAIN, "k", Some((C, 30))) + &fail("s", None);
+        let model = parse_journal(&journal).unwrap();
+        assert_eq!(
+            model.keys[&(PLAIN.to_owned(), "k".to_owned())]
+                .pending
+                .len(),
+            1
+        );
+        assert!(model.anomalies.is_empty());
+
+        let model = parse_journal(&(two_puts() + &fail("x", Some("InternalError")))).unwrap();
+        assert!(has(&model.anomalies, "S3 error InternalError"));
+    }
+
+    #[test]
+    fn observed_state_becomes_the_baseline() {
+        let journal = two_puts() + &start("s", "put", PLAIN, "k", Some((C, 30))) + &fail("s", None);
+        let model = parse_journal(&journal).unwrap();
+        let obs = plain_obs(Some(obj(C, 30, "ec", Some("null"))));
+        assert!(check_bucket(PLAIN, &model, &obs).is_empty());
+        let observed: String = observations(PLAIN, &model, &obs)
+            .into_iter()
+            .map(line)
+            .collect();
+        let model = parse_journal(&(journal + &observed)).unwrap();
+        let v = check_bucket(
+            PLAIN,
+            &model,
+            &plain_obs(Some(obj(B, 20, "eb", Some("null")))),
+        );
+        assert!(has(&v, "expected one of"), "{v:?}");
+        assert!(check_bucket(PLAIN, &model, &obs).is_empty());
     }
 }
