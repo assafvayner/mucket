@@ -1943,15 +1943,55 @@ fn signature_mismatch_report(resp: &RawResponse, canonical: &str, sent: &[u8]) -
     if field("Code").as_deref() != Some("SignatureDoesNotMatch") {
         return None;
     }
+    let redacted = |name: &str| field(name).map(|v| redact_tokens(&v));
+    let shown = &sent[..sent.len().min(MISMATCH_BODY_SHOWN)];
     Some(format!(
-        "SignatureDoesNotMatch\nAWS Message: {:?}\nAWS RequestId: {:?}\nAWS CanonicalRequest: {:?}\nAWS StringToSign: {:?}\nharness canonical request:\n{canonical}\nharness Content-Length: {}\nharness body: {:?}",
+        "SignatureDoesNotMatch\nAWS Message: {:?}\nAWS RequestId: {:?}\nAWS CanonicalRequest: {:?}\nAWS StringToSign: {:?}\nharness canonical request:\n{}\nharness Content-Length: {}\nharness body: {:?} ({} bytes total)",
         field("Message"),
         field("RequestId"),
-        field("CanonicalRequest"),
-        field("StringToSign"),
+        redacted("CanonicalRequest"),
+        redacted("StringToSign"),
+        redact_tokens(canonical),
         sent.len(),
-        String::from_utf8_lossy(sent),
+        String::from_utf8_lossy(shown),
+        sent.len(),
     ))
+}
+
+/// The most bytes of a request body a signature-mismatch report prints.
+const MISMATCH_BODY_SHOWN: usize = 2_048;
+
+/// `text` with the value of every session token replaced by `<redacted>`: an
+/// `x-amz-security-token:` header line and an `X-Amz-Security-Token=` query parameter.
+fn redact_tokens(text: &str) -> String {
+    const HEADER: &str = "x-amz-security-token:";
+    const PARAM: &str = "x-amz-security-token=";
+    text.split('\n')
+        .map(|line| {
+            if line.len() >= HEADER.len()
+                && line.is_char_boundary(HEADER.len())
+                && line[..HEADER.len()].eq_ignore_ascii_case(HEADER)
+            {
+                return format!("{}<redacted>", &line[..HEADER.len()]);
+            }
+            let lower = line.to_ascii_lowercase();
+            let mut out = String::new();
+            let mut rest = 0;
+            for (start, _) in lower.match_indices(PARAM) {
+                if start < rest {
+                    continue;
+                }
+                let value = start + PARAM.len();
+                let end = line[value..].find('&').map_or(line.len(), |i| value + i);
+                out.push_str(&line[rest..value]);
+                out.push_str("<redacted>");
+                rest = end;
+            }
+            out.push_str(&line[rest..]);
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `s3-website-<region>.amazonaws.com` for the older regions, `s3-website.<region>.amazonaws.com`
@@ -2516,6 +2556,49 @@ mod tests {
             );
             assert_eq!(canonical_request(&raw), canonical_request(sdk), "{what}");
         }
+    }
+
+    #[test]
+    fn mismatch_report_redacts_session_tokens() {
+        let creds = Creds {
+            access_key: KEY.to_owned(),
+            secret_key: SECRET.to_owned(),
+            session_token: Some("SECRET-TOKEN".to_owned()),
+        };
+        let req = RawClient::new(ENDPOINT, IAM_REGION, "iam", &creds, None)
+            .request(Method::POST, "/")
+            .form(&[("Action", "ListRoles"), ("Version", "2010-05-08")])
+            .into_http();
+        let canonical = canonical_request(&req).expect("signed");
+        assert!(canonical.contains("x-amz-security-token:SECRET-TOKEN"));
+        let aws =
+            "POST\n/\nX-Amz-Security-Token=SECRET-TOKEN&a=b\nx-amz-security-token:SECRET-TOKEN\n";
+        let aws = aws.replace('&', "&amp;");
+        let body = format!(
+            "<ErrorResponse><Error><Code>SignatureDoesNotMatch</Code><CanonicalRequest>{aws}</CanonicalRequest><StringToSign>{aws}</StringToSign></Error></ErrorResponse>"
+        );
+        let resp = RawResponse {
+            status: StatusCode::FORBIDDEN,
+            headers: HeaderMap::new(),
+            body: Bytes::from(body),
+        };
+        let sent = vec![b'a'; 3_000];
+        let report = signature_mismatch_report(&resp, &canonical, &sent).expect("report");
+        assert!(!report.contains("SECRET-TOKEN"), "{report}");
+        assert!(
+            report.contains("x-amz-security-token:<redacted>"),
+            "{report}"
+        );
+        assert!(
+            report.contains("X-Amz-Security-Token=<redacted>&a=b"),
+            "{report}"
+        );
+        assert!(report.contains("(3000 bytes total)"), "{report}");
+        assert!(
+            report.contains(&format!("{:?}", "a".repeat(2_048))),
+            "{report}"
+        );
+        assert!(!report.contains(&"a".repeat(2_049)), "{report}");
     }
 
     #[test]
