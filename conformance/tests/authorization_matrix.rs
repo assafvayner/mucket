@@ -69,12 +69,22 @@ struct Row {
     grant: &'static str,
     on: On,
     cond: Cond,
-    /// A bucket-policy `Deny` of `s3:GetObject` for everyone but the user and the account.
-    not_principal_deny: bool,
+    /// A bucket-policy `Deny` of `s3:GetObject` for everyone but the principals it lists.
+    not_principal_deny: NotPrincipal,
     /// The grant is an action bucket policies refuse: its PutBucketPolicy answers 400
     /// MalformedPolicy naming the action, and the row runs under the `harmless` policy alone.
     refused_grant: bool,
     expect: (u16, Option<&'static str>),
+}
+
+/// What the `NotPrincipal` of a row's bucket-policy `Deny` lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotPrincipal {
+    None,
+    /// The user's ARN and the account ARN.
+    UserAndAccount,
+    /// The session's ARN, its role's ARN and the account ARN.
+    SessionRoleAndAccount,
 }
 
 const DENIED: (u16, Option<&str>) = (403, Some("AccessDenied"));
@@ -85,11 +95,12 @@ fn rows() -> Vec<Row> {
     use On::{Bucket as B, Empty as E, New as N, Objects as O};
     use Op::*;
     use Who::{Anonymous as A, Session as S, User as U};
-    let row = |who, op, grant, on, expect| Row { who, op, grant, on, cond: C::None, not_principal_deny: false, refused_grant: false, expect };
-    let cond = |who, op, grant, on, cond, expect| Row { who, op, grant, on, cond, not_principal_deny: false, refused_grant: false, expect };
-    let not_principal = |who, expect| Row {
-        who, op: GetObject, grant: r#""s3:GetObject""#, on: O, cond: C::None, not_principal_deny: true, refused_grant: false, expect,
+    let row = |who, op, grant, on, expect| Row { who, op, grant, on, cond: C::None, not_principal_deny: NotPrincipal::None, refused_grant: false, expect };
+    let cond = |who, op, grant, on, cond, expect| Row { who, op, grant, on, cond, not_principal_deny: NotPrincipal::None, refused_grant: false, expect };
+    let listing = |who, listed, expect| Row {
+        who, op: GetObject, grant: r#""s3:GetObject""#, on: O, cond: C::None, not_principal_deny: listed, refused_grant: false, expect,
     };
+    let not_principal = |who, expect| listing(who, NotPrincipal::UserAndAccount, expect);
     let mut rows = Vec::new();
     for who in [U, S, A] {
         let refused_to_anonymous = |ok: (u16, Option<&'static str>)| {
@@ -154,6 +165,7 @@ fn rows() -> Vec<Row> {
         not_principal(U, DENIED),
         not_principal(S, DENIED),
         not_principal(A, DENIED),
+        listing(S, NotPrincipal::SessionRoleAndAccount, DENIED),
         row(A, MultipartEndToEnd, r#""s3:PutObject""#, O, DENIED),
         row(A, MultipartEndToEnd, r#""s3:GetObject""#, O, DENIED),
         row(A, ListParts, r#""s3:ListMultipartUploadParts""#, O, (200, None)),
@@ -502,6 +514,7 @@ async fn authorization_matrix() {
     t.await_key(&session).await;
     let user_arn = format!("arn:aws:iam::{}:user/{}", t.account_id, user.name);
     let account_arn = format!("arn:aws:iam::{}:root", t.account_id);
+    let session_arn = format!("arn:aws:sts::{}:assumed-role/{role}/matrix", t.account_id);
 
     let mut failures = Vec::new();
     for row in rows() {
@@ -513,9 +526,17 @@ async fn authorization_matrix() {
             Who::Session => t.put_role_policy(&role, &statement).await,
             Who::Anonymous => bucket_statements.push(statement),
         }
-        if row.not_principal_deny {
+        let listed = match row.not_principal_deny {
+            NotPrincipal::None => None,
+            NotPrincipal::UserAndAccount => Some(format!(r#""{user_arn}","{account_arn}""#)),
+            NotPrincipal::SessionRoleAndAccount => Some(format!(
+                r#""{session_arn}","{}","{account_arn}""#,
+                t.role_arn(&role)
+            )),
+        };
+        if let Some(listed) = listed {
             bucket_statements.push(format!(
-                r#"{{"Effect":"Deny","NotPrincipal":{{"AWS":["{user_arn}","{account_arn}"]}},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{}/*"}}"#,
+                r#"{{"Effect":"Deny","NotPrincipal":{{"AWS":[{listed}]}},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{}/*"}}"#,
                 ctx.bucket
             ));
             if row.who != Who::Anonymous {
@@ -564,8 +585,8 @@ async fn authorization_matrix() {
         }
 
         let what = format!(
-            "{:?} {:?} grant {} {:?}",
-            row.who, row.op, row.grant, row.cond
+            "{:?} {:?} grant {} {:?} NotPrincipal {:?}",
+            row.who, row.op, row.grant, row.cond, row.not_principal_deny
         );
         if put_policy.status != StatusCode::NO_CONTENT {
             failures.push(format!("{what}: bucket policy {:?}", put_policy.body));

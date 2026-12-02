@@ -642,7 +642,7 @@ async fn raw_post(t: &Target, path: &str, body: String) -> RawResponse {
 }
 
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: body with no part)
-// unverified: the message for a body with no part; the answers to the rows after it
+// unverified: the message for a body with no part; the answers to the rows after it; the exact code and message for one 21,000-byte field before the file (earlier runs passed a prefix check; asserted as AWS answered 250 fields of 100 bytes in run 7)
 #[tokio::test]
 async fn post_malformed_requests() {
     let t = case("post_malformed_requests").await;
@@ -677,9 +677,16 @@ async fn post_malformed_requests() {
     );
     assert_eq!(status_and_code(&no_file), bad("InvalidArgument"));
     assert_eq!(status_and_code(&junk), bad("InvalidArgument"));
-    assert_eq!(too_large.status, StatusCode::BAD_REQUEST);
-    let code = too_large.error_code().unwrap_or_default();
-    assert!(code.starts_with("MaxPostPreDataLengthExceeded"), "{code}");
+    assert_eq!(
+        status_and_code(&too_large),
+        bad("MaxPostPreDataLengthExceeded"),
+        "{:?}",
+        too_large.body
+    );
+    assert_eq!(
+        message(&too_large),
+        "Your POST request fields preceeding the upload file was too large."
+    );
     assert_eq!(
         status_and_code(&object_url),
         (

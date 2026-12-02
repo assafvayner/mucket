@@ -310,7 +310,6 @@ pub(crate) async fn put_object_acl(
     check_put_object_acl(&req.input)?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
     let input = &req.input;
-    selector(&s3.store, input.version_id.as_deref())?;
     if let Some(acl) = &input.acl {
         known_canned(&OBJECT_CANNED_ACLS, acl.as_str())?;
     }
@@ -347,6 +346,7 @@ pub(crate) async fn put_object_acl(
         &object_arn(&input.bucket, &input.key),
     )
     .await?;
+    selector(&s3.store, input.version_id.as_deref())?;
     Err(acl_not_supported())
 }
 

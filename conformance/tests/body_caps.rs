@@ -68,12 +68,14 @@ async fn try_send_over(
     Err(format!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}"))
 }
 
-// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096); the refusals over the PutObjectTagging, PutPublicAccessBlock and CreateBucket caps are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; DeleteObjects of exactly 2,048,000 bytes is accepted; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets; every MaxMessageLengthExceeded names the cap that refused the body in MaxMessageLengthBytes, as AWS's refusals do
+// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepts one byte more; CreateBucket 4,096, where AWS's MalformedXML answers a body of spaces, not its size); an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets; every MaxMessageLengthExceeded names the cap that refused the body in MaxMessageLengthBytes, as AWS's refusals do
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 // source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 // source: observed on AWS 2026-12-01 run 4 (204: PutBucketTagging of 131,073 bytes)
 // source: observed on AWS 2026-12-02 run 5 (400 MaxMessageLengthExceeded, MaxMessageLengthBytes 1024: PutBucketVersioning of 4,096 and 4,097 bytes)
 // source: observed on AWS 2026-12-02 run 6 (400 MaxMessageLengthExceeded, MaxMessageLengthBytes 163840: PutBucketTagging of 163,841 bytes, 163,840 accepted; MaxMessageLengthBytes 2048000: DeleteObjects of 8 MiB and 8 MiB + 1)
+// source: observed on AWS 2026-12-02 run 7 (200: DeleteObjects of exactly 2,048,000 bytes)
+// source: observed on AWS 2026-12-02 runs 5-7 (200: PutObjectTagging of 16,385 bytes and PutPublicAccessBlock of 4,097 bytes; 400 MalformedXML, bucket not created: CreateBucket with a body of 4,097 spaces, which is not XML, so this says nothing of a size cap)
 #[tokio::test]
 async fn oversized_xml_bodies_are_refused() {
     let t = case("oversized_xml_bodies_are_refused").await;
@@ -181,24 +183,6 @@ async fn oversized_xml_bodies_are_refused() {
         t.forget_bucket(&new_bucket);
     }
 
-    if t.is_aws {
-        for (op, over, within, ..) in &results {
-            for (what, resp) in [("one byte over", over), ("at", within)] {
-                eprintln!(
-                    "AWS-PROBE: {op} {what} Mucket's cap: {} {:?} MaxMessageLengthBytes {:?}",
-                    resp.status,
-                    resp.error_code(),
-                    resp.error_field("MaxMessageLengthBytes")
-                );
-            }
-        }
-        eprintln!(
-            "AWS-PROBE: CreateBucket one byte over Mucket's cap: {} {:?}; bucket created: {}",
-            create_over.status,
-            create_over.error_code(),
-            created.status == StatusCode::OK
-        );
-    }
     for (size, resp) in &bucket_tagging {
         assert_eq!(
             resp.status,
@@ -225,6 +209,7 @@ async fn oversized_xml_bodies_are_refused() {
     for (op, over, within, ok, cap) in &results {
         assert_eq!(within.status, *ok, "{op} within the cap: {:?}", within.body);
         if t.is_aws && matches!(*op, "PutObjectTagging" | "PutPublicAccessBlock") {
+            assert_eq!(over.status, *ok, "{op} one byte over: {:?}", over.body);
             continue;
         }
         assert_eq!(
@@ -244,13 +229,14 @@ async fn oversized_xml_bodies_are_refused() {
             "{op}"
         );
     }
-    if t.is_aws {
-        return;
-    }
     assert_eq!(create_over.status, StatusCode::BAD_REQUEST, "CreateBucket");
     assert_eq!(
         create_over.error_code().as_deref(),
-        Some("MaxMessageLengthExceeded"),
+        Some(if t.is_aws {
+            "MalformedXML"
+        } else {
+            "MaxMessageLengthExceeded"
+        }),
         "CreateBucket"
     );
     assert_eq!(
