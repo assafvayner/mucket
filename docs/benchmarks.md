@@ -6,6 +6,28 @@ Throughput and latency of the Mucket container at the recommended spec (256 MiB,
 
 > **Storage caveat.** All data lived on an **AWS EBS volume** (network-attached block storage, `Amazon Elastic Block Store`, 256 GB, NVMe-attached, ext4). Every disk write and every fsync is a network round trip. The ~230 PUT/s ceiling for small objects (fsync latency) and the ~120–140 MiB/s ceiling for large objects (EBS throughput) are properties of this volume, not of Mucket: on local NVMe/SSD both will be different (not measured). Volume type, provisioned IOPS and throughput could not be read without AWS credentials.
 
+## Readiness check (2026-12-02)
+
+Image `mucket:dev` built from 217fcbe, 256 MiB / 1 CPU, fsync on, same EBS host. The host was shared with another workload (load average 3–15), so every comparison below is an A/B run interleaved in the same window, not against the numbers further down.
+
+**`PHASES=REBENCH`** (one run, 22:48–22:59 UTC, nothing skipped, 0 errors; `dist/bench-20261202T224847Z`): the size-mix writes that were OOM-killed after Plan 2 completed (8.7 req/s, 85.7 MiB/s, anon peak 7 MiB). Its 5 MB put c8 (54 MiB/s) and multipart part concurrency 4/8 (72/69 MiB/s) were not reproduced by the A/B below and are host noise.
+
+**A/B, Plan 2 image (2a49aa3) against 217fcbe**, alternating, 3 runs each (`PHASES="custom MP"`, `SIZES="5000 5000000"`, `CONCURRENCIES="8 32"`, `OPS="put get"`, `MULTIPART_PART_CONCURRENCIES=4`; `dist/bench-20261202T2302*` to `T2321*`), range over the 3 runs:
+
+| Cell | 2a49aa3 | 217fcbe |
+| --- | --- | --- |
+| 5 KB get c8 (cached) | 3,781–3,951 req/s | 3,008–3,048 req/s |
+| 5 KB get c32 (cached) | 3,472–3,864 req/s, p90 6–15 ms | 3,096–3,139 req/s, p90 50 ms |
+| 5 MB get c8 (cached) | 591–598 MiB/s | 553–557 MiB/s |
+| 5 MB get c32 (cached) | 1,077–1,087 MiB/s | 1,083–1,104 MiB/s |
+| 5 KB put c8 / c32 | 249–251 / 224–251 req/s | 247–250 / 246–247 req/s |
+| 5 MB put c8 / c32 | 120–121 / 117–118 MiB/s | 121–122 / 117–120 MiB/s |
+| 1 GB multipart put, part concurrency 4 | 140 MiB/s | 139 MiB/s |
+| GET of that object | 128 MiB/s | 128 MiB/s |
+
+- **Regression: small cached GETs are about 20 % slower** (CPU-bound at 100 % in both), and p90 at c32 rose from 6–15 ms to 50 ms, the size of a delayed-ACK stall under CPU saturation. It is about 65 µs more server CPU per request; 2a49aa3 predates versioning and all IAM and bucket-policy evaluation (Plans 3–4), which every request now runs. Not bisected (255 commits). Not a keep-alive stall: 20 sequential anonymous GETs of a 5 KB object on one keep-alive connection (curl) took 0.5 ms each after the first (1.3 ms).
+- Every fsync- or EBS-bound cell is unchanged.
+
 ## After Plan 2 (2026-11-27)
 
 A rebench of `main` at 2a49aa3 (multipart upload, CopyObject, CRC64NVME computed on every PutObject, and hyper's read buffer / write queue and request head capped at 64 KiB in `crates/mucket/src/server.rs`), plus the first multipart measurements. Everything below *After Plan 2* is the **baseline** (pre-Plan-2) and is kept unchanged.
