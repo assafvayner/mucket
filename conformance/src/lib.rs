@@ -30,6 +30,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use mucket::{Config, LogFormat, MaxConnections, Server, purge_expired_sessions};
 use mucket_store::Store;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rand::Rng as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -1640,12 +1641,11 @@ impl RawRequest {
         self
     }
 
-    /// An `application/x-www-form-urlencoded` body of `pairs` with the `Content-Type` the AWS SDK
-    /// sends for IAM and STS.
+    /// An `application/x-www-form-urlencoded` body of `pairs` (`form_body`) with the
+    /// `Content-Type` the AWS SDK sends for IAM and STS. The signature hashes these same bytes.
     pub fn form(self, pairs: &[(&str, &str)]) -> Self {
-        let body = serde_urlencoded::to_string(pairs).expect("encoding form");
         self.header("content-type", "application/x-www-form-urlencoded")
-            .body(body)
+            .body(form_body(pairs))
     }
 
     pub fn unsigned(mut self) -> Self {
@@ -1849,6 +1849,30 @@ impl RawRequest {
         let (instructions, _signature) = sign(signable, &params).expect("signing").into_parts();
         instructions.apply_to_request_http1x(req);
     }
+}
+
+/// RFC 3986 unreserved characters, the only ones SigV4 leaves unescaped.
+const SIGV4_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+/// A Query-protocol form body as the AWS SDK writes it: `name=value` pairs joined by `&`, each
+/// percent-encoded per SigV4 (RFC 3986, uppercase hex: `+` `/` `=` are `%2B` `%2F` `%3D`, a space
+/// `%20`, `~` kept). `serde_urlencoded` writes a space as `+`, keeps `*` and escapes `~`.
+pub fn form_body(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "{}={}",
+                utf8_percent_encode(name, SIGV4_UNRESERVED),
+                utf8_percent_encode(value, SIGV4_UNRESERVED)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// The SigV4 canonical request of a signed request, rebuilt from its `Authorization` header's
@@ -2428,6 +2452,14 @@ mod tests {
         let create = slot.lock().unwrap().take().expect("CreateUser captured");
         let _refused = iam.list_users().marker(marker).max_items(1).send().await;
         let list = slot.lock().unwrap().take().expect("ListUsers captured");
+        let odd_marker = "a b*~\u{e9}+/=";
+        let _refused = iam
+            .list_roles()
+            .marker(odd_marker)
+            .max_items(1)
+            .send()
+            .await;
+        let roles = slot.lock().unwrap().take().expect("ListRoles captured");
 
         for (what, sdk, params) in [
             (
@@ -2450,6 +2482,16 @@ mod tests {
                     ("MaxItems", "1"),
                 ],
             ),
+            (
+                "ListRoles",
+                &roles,
+                vec![
+                    ("Action", "ListRoles"),
+                    ("Version", "2010-05-08"),
+                    ("Marker", odd_marker),
+                    ("MaxItems", "1"),
+                ],
+            ),
         ] {
             let body = String::from_utf8(sdk.body().to_vec()).unwrap();
             assert!(body.contains('%'), "{what}: {body}");
@@ -2467,6 +2509,60 @@ mod tests {
             );
             assert_eq!(canonical_request(&raw), canonical_request(sdk), "{what}");
         }
+    }
+
+    #[test]
+    fn form_body_escapes_as_sigv4() {
+        assert_eq!(
+            form_body(&[
+                ("Action", "ListRoles"),
+                ("Marker", "AAEAAQ+/b=="),
+                ("X", "a b*~\u{e9}-_."),
+            ]),
+            "Action=ListRoles&Marker=AAEAAQ%2B%2Fb%3D%3D&X=a%20b%2A~%C3%A9-_."
+        );
+    }
+
+    /// A Marker holding `+`, `/` and `=` reaches Mucket signed and decoded intact: the page after
+    /// it starts at the first role name above it, not at one above a marker with `+` read as a
+    /// space.
+    #[tokio::test]
+    async fn iam_marker_with_escaped_characters_round_trips() {
+        let t = Target::mucket();
+        let prefix = random_role_name();
+        let trust = format!(
+            r#"{{"Effect":"Allow","Principal":{{"AWS":"arn:aws:iam::{}:root"}},"Action":"sts:AssumeRole"}}"#,
+            t.account_id
+        );
+        let (before, after) = (format!("{prefix}+."), format!("{prefix}+0"));
+        for name in [&before, &after] {
+            t.create_role(name, &trust, None).await;
+        }
+        let marker = format!("{prefix}+/b==");
+        let resp = t
+            .raw_iam()
+            .request(Method::POST, "/")
+            .form(&[
+                ("Action", "ListRoles"),
+                ("Version", "2010-05-08"),
+                ("Marker", &marker),
+                ("MaxItems", "1"),
+            ])
+            .send()
+            .await;
+        for name in [&before, &after] {
+            t.destroy_role(name).await;
+        }
+
+        let text = std::str::from_utf8(&resp.body).unwrap();
+        assert_eq!(resp.status, StatusCode::OK, "{text}");
+        let doc = roxmltree::Document::parse(text).unwrap();
+        let names: Vec<&str> = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "RoleName")
+            .filter_map(|n| n.text())
+            .collect();
+        assert_eq!(names, [after.as_str()], "{text}");
     }
 
     #[tokio::test]

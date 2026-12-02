@@ -4,7 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aws_sdk_iam::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_iam::operation::RequestId;
 use aws_sdk_iam::types::Role;
-use conformance::{RawClient, RawResponse, Target, case, random_role_name, random_user_name};
+use conformance::{
+    RawClient, RawResponse, Target, case, form_body, random_role_name, random_user_name,
+};
 use http::{Method, StatusCode};
 use sha2::{Digest as _, Sha256};
 
@@ -66,10 +68,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-fn form_bytes(pairs: &[(&str, &str)]) -> String {
-    serde_urlencoded::to_string(pairs).unwrap()
 }
 
 #[tokio::test]
@@ -244,7 +242,7 @@ async fn iam_request_with_tampered_body_is_rejected() {
     t.track_user(&signed_name);
     t.track_user(&sent_name);
     let form = |name: &str| {
-        form_bytes(&bounded(
+        form_body(&bounded(
             &t,
             &[
                 ("Action", "CreateUser"),

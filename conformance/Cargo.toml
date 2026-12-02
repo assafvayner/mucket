@@ -17,6 +17,7 @@ futures-util.workspace = true
 mucket = { path = "../crates/mucket" }
 mucket-s3 = { path = "../crates/mucket-s3" }
 mucket-store = { path = "../crates/mucket-store", features = ["test-hooks"] }
+percent-encoding = "2"
 bytes = "1"
 http.workspace = true
 hyper.workspace = true
@@ -35,7 +36,6 @@ toml = "0.8"
 aws-smithy-checksums = "0.65"
 http-body = "1"
 md-5.workspace = true
-percent-encoding = "2"
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }
 
 [lints]

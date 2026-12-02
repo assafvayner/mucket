@@ -1905,6 +1905,7 @@ async fn copy(
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 // source: observed on AWS 2026-12-02 run 6 (200: CopyObject by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its ARN, once a direct GET by that user succeeded; runs 3-5 refused it within 60 s of PutBucketPolicy: propagation)
+// unverified: a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its user ARN can GET and copy it (Mucket: 200, asserted on Mucket only; on AWS the direct GET and the copy under that grant are AWS-PROBE lines, single-shot): AWS answered inconsistently, run 6 200 once a direct GET succeeded, run 7 403 AccessDenied on the direct GET after 60 s of settling, run 8 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action" on the direct GET after 300 s (3 successes in a row never came), the same user having been refused a copy of that source earlier in the test
 #[tokio::test]
 async fn copy_requires_read_on_source() {
     let t = case("copy_requires_read_on_source").await;
@@ -1966,10 +1967,8 @@ async fn copy_requires_read_on_source() {
         let req = s3.get_object().bucket(&src).key("k");
         async move { done(s3_outcome(req.send().await)) }
     };
-    // The direct GET, settled as a change (3 successes in a row, at most 5 min, deadline-capped:
-    // run 7 still refused it after 60 s), shows the bucket policy has propagated; the copy is then
-    // tried once.
-    let direct_read = settled_change(&t, direct_get, Result::is_ok).await;
+    // Single-shot: on AWS both are AWS-PROBE lines (runs 6-8 disagree, see `unverified:`).
+    let direct_read = direct_get().await;
     let through_policy = copy(&s3, &source, &dst, "p", None).await;
     let deny = format!(
         r#"{{"Effect":"Deny","Principal":{principal},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{src}/k"}}"#
@@ -1991,6 +1990,10 @@ async fn copy_requires_read_on_source() {
     for name in [&user.name, &reader.name, &version_reader.name] {
         t.destroy_user(name).await;
     }
+    if t.is_aws {
+        eprintln!("AWS-PROBE: direct GET under the bucket-policy grant: {direct_read:?}");
+        eprintln!("AWS-PROBE: CopyObject under the bucket-policy grant: {through_policy:?}");
+    }
 
     assert!(sdk_denied(&unreadable), "without read: {unreadable:?}");
     assert!(!absent, "a denied copy wrote the destination");
@@ -2006,12 +2009,14 @@ async fn copy_requires_read_on_source() {
     assert_eq!(version_with, Ok(()));
     assert_eq!(copied_v1, b"one");
     assert_eq!(by_bucket_policy.status, StatusCode::NO_CONTENT);
-    assert_eq!(
-        direct_read,
-        Ok(()),
-        "direct GET under the bucket-policy grant"
-    );
-    assert_eq!(through_policy, Ok(()));
+    if !t.is_aws {
+        assert_eq!(
+            direct_read,
+            Ok(()),
+            "direct GET under the bucket-policy grant"
+        );
+        assert_eq!(through_policy, Ok(()));
+    }
     assert_eq!(with_deny.status, StatusCode::NO_CONTENT);
     assert!(
         sdk_denied(&direct_denied),
