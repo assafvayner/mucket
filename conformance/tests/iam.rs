@@ -1901,8 +1901,13 @@ async fn role_policy_size_limit() {
 }
 
 /// Role names and page sizes of a raw ListRoles walk with `MaxItems=1`. A page answered
-/// `SignatureDoesNotMatch` is the error `SignatureDoesNotMatch at Marker …`.
-async fn list_roles_one_by_one(raw: &RawClient) -> Result<(Vec<String>, Vec<usize>), String> {
+/// `SignatureDoesNotMatch` is the error `SignatureDoesNotMatch at Marker …`, after that Marker is
+/// sent once more through the SDK (`iam`) and its answer printed as an `AWS-PROBE:` line: refused
+/// there too points at AWS's handling of the Marker, answered there at the harness's request.
+async fn list_roles_one_by_one(
+    raw: &RawClient,
+    iam: &aws_sdk_iam::Client,
+) -> Result<(Vec<String>, Vec<usize>), String> {
     let mut seen = Vec::new();
     let mut pages = Vec::new();
     let mut marker: Option<String> = None;
@@ -1919,6 +1924,14 @@ async fn list_roles_one_by_one(raw: &RawClient) -> Result<(Vec<String>, Vec<usiz
         let text = String::from_utf8_lossy(&resp.body).into_owned();
         if resp.status != StatusCode::OK {
             if query_code(&resp).as_deref() == Some("SignatureDoesNotMatch") {
+                if let Some(marker) = &marker {
+                    let replay = iam.list_roles().marker(marker).max_items(1).send().await;
+                    let outcome = match &replay {
+                        Ok(out) => format!("OK, {} role(s)", out.roles().len()),
+                        Err(e) => format!("{:?} {:?}", e.code(), e.message()),
+                    };
+                    eprintln!("AWS-PROBE: ListRoles Marker {marker:?} through the SDK: {outcome}");
+                }
                 return Err(format!("SignatureDoesNotMatch at Marker {marker:?}"));
             }
             return Err(format!("{}: {text}", resp.status));
@@ -1958,7 +1971,7 @@ async fn list_roles_pagination() {
     // A walk refused with SignatureDoesNotMatch is reported as an `AWS-FLAKE:` line when the
     // settle actually retries it.
     let mismatch: Mutex<Option<String>> = Mutex::new(None);
-    let (raw, wanted, is_aws, mismatch) = (&raw, &names, t.is_aws, &mismatch);
+    let (raw, iam, wanted, is_aws, mismatch) = (&raw, &t.iam, &names, t.is_aws, &mismatch);
     let walked = t
         .settle(|| async move {
             if let Some(previous) = mismatch.lock().unwrap().take()
@@ -1966,7 +1979,7 @@ async fn list_roles_pagination() {
             {
                 eprintln!("AWS-FLAKE: ListRoles page: {previous}; retrying the walk");
             }
-            let (seen, pages) = list_roles_one_by_one(raw).await.inspect_err(|e| {
+            let (seen, pages) = list_roles_one_by_one(raw, iam).await.inspect_err(|e| {
                 if e.starts_with("SignatureDoesNotMatch") {
                     *mismatch.lock().unwrap() = Some(e.clone());
                 }

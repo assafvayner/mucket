@@ -1774,7 +1774,9 @@ impl RawRequest {
         let http = self.client.http.clone();
         let diagnose = self.client.retry_throttling && !self.expect_mismatch;
         let req = self.into_http();
-        let canonical = diagnose.then(|| canonical_request(&req)).flatten();
+        let canonical = diagnose
+            .then(|| Some((canonical_request(&req)?, req.body().clone())))
+            .flatten();
         let request = format!("{} {}", req.method(), req.uri());
         let req = reqwest::Request::try_from(req).expect("converting request");
         let resp = match http.execute(req).await {
@@ -1795,8 +1797,8 @@ impl RawRequest {
                     headers,
                     body,
                 };
-                if let Some(canonical) = &canonical
-                    && let Some(report) = signature_mismatch_report(&resp, canonical)
+                if let Some((canonical, sent)) = &canonical
+                    && let Some(report) = signature_mismatch_report(&resp, canonical, sent)
                 {
                     eprintln!("{request}: {report}");
                 }
@@ -1927,9 +1929,10 @@ fn canonical_request(req: &http::Request<Bytes>) -> Option<String> {
     ))
 }
 
-/// For a `SignatureDoesNotMatch` answer: AWS's `CanonicalRequest` and `StringToSign` (when its
-/// error body carries them) and the harness's own canonical request.
-fn signature_mismatch_report(resp: &RawResponse, canonical: &str) -> Option<String> {
+/// For a `SignatureDoesNotMatch` answer: AWS's `Message`, `RequestId`, `CanonicalRequest` and
+/// `StringToSign` (when its error body carries them), and the harness's own canonical request,
+/// Content-Length and body (`sent`).
+fn signature_mismatch_report(resp: &RawResponse, canonical: &str, sent: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(&resp.body).ok()?;
     let doc = roxmltree::Document::parse(text).ok()?;
     let field = |name: &str| {
@@ -1941,9 +1944,13 @@ fn signature_mismatch_report(resp: &RawResponse, canonical: &str) -> Option<Stri
         return None;
     }
     Some(format!(
-        "SignatureDoesNotMatch\nAWS CanonicalRequest: {:?}\nAWS StringToSign: {:?}\nharness canonical request:\n{canonical}",
+        "SignatureDoesNotMatch\nAWS Message: {:?}\nAWS RequestId: {:?}\nAWS CanonicalRequest: {:?}\nAWS StringToSign: {:?}\nharness canonical request:\n{canonical}\nharness Content-Length: {}\nharness body: {:?}",
+        field("Message"),
+        field("RequestId"),
         field("CanonicalRequest"),
         field("StringToSign"),
+        sent.len(),
+        String::from_utf8_lossy(sent),
     ))
 }
 
@@ -2523,9 +2530,10 @@ mod tests {
         );
     }
 
-    /// A Marker holding `+`, `/` and `=` reaches Mucket signed and decoded intact: the page after
-    /// it starts at the first role name above it, not at one above a marker with `+` read as a
-    /// space.
+    /// A Marker holding `+`, `/`, `=` and a space is written as SigV4 escapes them (`%2B`, `%2F`,
+    /// `%3D`, `%20`; the old `serde_urlencoded` body had `+` for the space) and reaches Mucket
+    /// signed and decoded intact: the page after it starts at the first role name above it, not at
+    /// one above a marker with `+` read as a space.
     #[tokio::test]
     async fn iam_marker_with_escaped_characters_round_trips() {
         let t = Target::mucket();
@@ -2538,22 +2546,25 @@ mod tests {
         for name in [&before, &after] {
             t.create_role(name, &trust, None).await;
         }
-        let marker = format!("{prefix}+/b==");
-        let resp = t
-            .raw_iam()
-            .request(Method::POST, "/")
-            .form(&[
-                ("Action", "ListRoles"),
-                ("Version", "2010-05-08"),
-                ("Marker", &marker),
-                ("MaxItems", "1"),
-            ])
-            .send()
-            .await;
+        let marker = format!("{prefix}+/b== x");
+        let params = [
+            ("Action", "ListRoles"),
+            ("Version", "2010-05-08"),
+            ("Marker", marker.as_str()),
+            ("MaxItems", "1"),
+        ];
+        let request = || t.raw_iam().request(Method::POST, "/").form(&params);
+        let sent = request().into_http();
+        let resp = request().send().await;
         for name in [&before, &after] {
             t.destroy_role(name).await;
         }
 
+        let body = std::str::from_utf8(sent.body()).unwrap();
+        assert!(
+            body.contains(&format!("&Marker={prefix}%2B%2Fb%3D%3D%20x&")),
+            "{body}"
+        );
         let text = std::str::from_utf8(&resp.body).unwrap();
         assert_eq!(resp.status, StatusCode::OK, "{text}");
         let doc = roxmltree::Document::parse(text).unwrap();

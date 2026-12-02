@@ -608,7 +608,7 @@ async fn create_bucket_refuses_acls() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: neither x-amz-acl private nor an owner-only AccessControlPolicy changes the ACL; a PutBucketAcl with neither a canned ACL, nor a grant header, nor a body and without Content-MD5 answers 400 InvalidRequest (the digest check comes first); a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also bucket-owner-read and bucket-owner-full-control, which are object-only) 400 InvalidArgument, a request without Content-MD5 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
+// unverified: neither x-amz-acl private nor an owner-only AccessControlPolicy changes the ACL; whether AWS's 400 MissingSecurityHeader body carries elements besides Code and Message (Mucket: none; recorded as an AWS-PROBE line); a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also bucket-owner-read and bucket-owner-full-control, which are object-only) 400 InvalidArgument, a request without Content-MD5 (the nothing request too: the digest check comes first) 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)
@@ -672,6 +672,14 @@ async fn put_bucket_acl_refuses_every_acl() {
     let after = bucket_acl(&t, &bucket).await;
     let unblocked = public_read_unblocked(&t, &raw, &bucket, &path).await;
     t.destroy_bucket(&bucket).await;
+
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: PutBucketAcl nothing: {} {}",
+            nothing.status,
+            String::from_utf8_lossy(&nothing.body)
+        );
+    }
 
     for (what, resp) in &refused {
         assert_not_supported(resp, what);
@@ -740,7 +748,7 @@ fn assert_form_errors(results: &[(&str, &str, RawResponse)]) {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: PutObjectAcl changes nothing; a Content-MD5 sent is checked against the body before anything else (Mucket answers a wrong one as PutBucketAcl does); a request without Content-MD5 that has a form error (a body with a canned ACL, a body without Owner, an unknown canned ACL) gets that error; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
+// unverified: PutObjectAcl changes nothing; a Content-MD5 sent is checked against the body before anything else (Mucket answers a wrong one as PutBucketAcl does); x-amz-sdk-checksum-algorithm without its checksum header answers 400 InvalidRequest before the ownership refusal; a request without Content-MD5 that has a form error (a body with a canned ACL, a body without Owner, an unknown canned ACL) gets that error; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)

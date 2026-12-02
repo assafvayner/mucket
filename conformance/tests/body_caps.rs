@@ -68,7 +68,7 @@ async fn try_send_over(
     Err(format!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}"))
 }
 
-// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepts one byte more; CreateBucket 4,096, where AWS's MalformedXML answers a body of spaces, not its size); an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets; every MaxMessageLengthExceeded names the cap that refused the body in MaxMessageLengthBytes, as AWS's refusals do
+// unverified: AWS's own limits for PutObjectTagging, PutPublicAccessBlock and CreateBucket bodies (Mucket's caps, deviation xml-body-caps: PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepts one byte more; CreateBucket 4,096, where AWS's MalformedXML answers a body of spaces, not its size)
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 // source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 // source: observed on AWS 2026-12-01 run 4 (204: PutBucketTagging of 131,073 bytes)
@@ -76,6 +76,7 @@ async fn try_send_over(
 // source: observed on AWS 2026-12-02 run 6 (400 MaxMessageLengthExceeded, MaxMessageLengthBytes 163840: PutBucketTagging of 163,841 bytes, 163,840 accepted; MaxMessageLengthBytes 2048000: DeleteObjects of 8 MiB and 8 MiB + 1)
 // source: observed on AWS 2026-12-02 run 7 (200: DeleteObjects of exactly 2,048,000 bytes)
 // source: observed on AWS 2026-12-02 runs 5-7 (200: PutObjectTagging of 16,385 bytes and PutPublicAccessBlock of 4,097 bytes; 400 MalformedXML, bucket not created: CreateBucket with a body of 4,097 spaces, which is not XML, so this says nothing of a size cap)
+// source: observed on AWS 2026-12-02 run 8 (every row asserted: 400 AccessControlListNotSupported: PutBucketAcl and PutObjectAcl with an owner-only AccessControlPolicy of 4,096 and 4,097 bytes; 204: PutBucketTagging of 65,537, 131,073 and 163,840 bytes; 400 MaxMessageLengthExceeded with MaxMessageLengthBytes the cap: PutBucketTagging of 163,841, PutBucketVersioning of 1,025 and DeleteObjects of 2,048,001 bytes; 200 within the cap: PutObjectTagging 16,384, PutPublicAccessBlock 4,096, PutBucketVersioning 1,024, DeleteObjects 2,048,000; 200: PutObjectTagging of 16,385 and PutPublicAccessBlock of 4,097 bytes; 400 MalformedXML, not created: CreateBucket with 4,097 spaces)
 #[tokio::test]
 async fn oversized_xml_bodies_are_refused() {
     let t = case("oversized_xml_bodies_are_refused").await;
