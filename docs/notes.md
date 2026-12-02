@@ -147,7 +147,7 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **Test expected:** `200` (the checksums the parts were uploaded with are used) when none is given.
 
-**AWS documents:** nothing that settles it; `InvalidRequest` for a missing part checksum is this project's unverified choice (`cases.toml`, `complete_part_checksum_claims`). The tests are not marked `fails_on_aws`.
+**AWS documents:** nothing that settles it; `InvalidRequest` for a missing part checksum is this project's unverified choice (`cases.toml`, `complete_part_checksum_claims`). The test is not marked `fails_on_aws`.
 
 ## s3-tests: key-with-control-character
 

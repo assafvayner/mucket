@@ -178,13 +178,13 @@ ops = ["PutObject", "HeadObject"]
 verified = true
 
 # unverified: Content-Encoding is returned as sent unless it holds aws-chunked, which is removed and the rest joined with ", "
-# source: s3-tests test_object_content_encoding_aws_chunked, not marked fails_on_aws; .superpowers/sdd/ready/task-2a-report.md item 1
+# source: s3-tests test_object_content_encoding_aws_chunked, not marked fails_on_aws
 [content_encoding_list_is_returned_as_sent]
 ops = ["PutObject", "HeadObject"]
 verified = false
 
 # unverified: an empty Content-MD5 on PutObject is 400 InvalidDigest and stores nothing
-# source: s3-tests test_object_create_bad_md5_empty, not marked fails_on_aws; AWS answers a malformed MD5 with InvalidDigest (content_md5_is_checked, run 2); .superpowers/sdd/ready/task-2a-report.md item 2
+# source: s3-tests test_object_create_bad_md5_empty, not marked fails_on_aws; AWS answers a malformed MD5 with InvalidDigest (content_md5_is_checked, run 2)
 [empty_content_md5_is_invalid_digest]
 ops = ["PutObject", "HeadObject"]
 verified = false

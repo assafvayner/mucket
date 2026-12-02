@@ -8,9 +8,9 @@ Throughput and latency of the Mucket container at the recommended spec (256 MiB,
 
 ## Readiness check (2026-12-02)
 
-Image `mucket:dev` built from 217fcbe, 256 MiB / 1 CPU, fsync on, same EBS host. The host was shared with another workload (load average 3–15), so every comparison below is an A/B run interleaved in the same window, not against the numbers further down.
+Image `mucket:dev` built from 217fcbe, 256 MiB / 1 CPU, fsync on unless stated, same EBS host. The host was shared with another workload (load average 3–15), so every comparison below is an A/B run interleaved in the same window, not against the numbers further down.
 
-**`PHASES=REBENCH`** (one run, 22:48–22:59 UTC, nothing skipped, 0 errors; `dist/bench-20261202T224847Z`): the size-mix writes that were OOM-killed after Plan 2 completed (8.7 req/s, 85.7 MiB/s, anon peak 7 MiB). Its 5 MB put c8 (54 MiB/s) and multipart part concurrency 4/8 (72/69 MiB/s) were not reproduced by the A/B below and are host noise.
+**`PHASES=REBENCH`** (one run, 22:48–22:59 UTC, nothing skipped, 0 errors; `dist/bench-20261202T224847Z`): the size-mix writes that were OOM-killed after Plan 2 completed (8.7 req/s, 85.7 MiB/s, anon peak 7 MiB). Its 5 MB put c8 (54 MiB/s) and multipart part concurrency 4/8 (72/69 MiB/s) were not reproduced by the A/B below and are host noise. Its 5 KB put c32 with fsync off (1,434 req/s, against 1,863 after Plan 2) was re-run in the second A/B below.
 
 **A/B, Plan 2 image (2a49aa3) against 217fcbe**, alternating, 3 runs each (`PHASES="custom MP"`, `SIZES="5000 5000000"`, `CONCURRENCIES="8 32"`, `OPS="put get"`, `MULTIPART_PART_CONCURRENCIES=4`; `dist/bench-20261202T2302*` to `T2321*`), range over the 3 runs:
 
@@ -25,8 +25,15 @@ Image `mucket:dev` built from 217fcbe, 256 MiB / 1 CPU, fsync on, same EBS host.
 | 1 GB multipart put, part concurrency 4 | 140 MiB/s | 139 MiB/s |
 | GET of that object | 128 MiB/s | 128 MiB/s |
 
-- **Regression: small cached GETs are about 20 % slower** (CPU-bound at 100 % in both), and p90 at c32 rose from 6–15 ms to 50 ms, the size of a delayed-ACK stall under CPU saturation. It is about 65 µs more server CPU per request; 2a49aa3 predates versioning and all IAM and bucket-policy evaluation (Plans 3–4), which every request now runs. Not bisected (255 commits). Not a keep-alive stall: 20 sequential anonymous GETs of a 5 KB object on one keep-alive connection (curl) took 0.5 ms each after the first (1.3 ms).
-- Every fsync- or EBS-bound cell is unchanged.
+A second A/B the same way (`FSYNC=off`, `SIZES=5000`, `CONCURRENCIES=32`, `OPS=put`, `MULTIPART_PART_CONCURRENCIES=8`; the multipart cell itself runs with fsync on):
+
+| Cell | 2a49aa3 | 217fcbe |
+| --- | --- | --- |
+| 5 KB put c32, fsync off | 1,714–1,869 req/s | 1,527–1,537 req/s |
+| 1 GB multipart put, part concurrency 8 | 138–139 MiB/s | 137 MiB/s |
+
+- **Regression: CPU-bound small-object requests are slower**: cached 5 KB GETs about 20 %, 5 KB PUTs with fsync off about 15 %. Small cached GETs (CPU-bound at 100 % in both), and p90 at c32 rose from 6–15 ms to 50 ms, the size of a delayed-ACK stall under CPU saturation. It is about 65 µs more server CPU per request; 2a49aa3 predates versioning and all IAM and bucket-policy evaluation (Plans 3–4), which every request now runs. Not bisected (255 commits); the cause of the p90 rise is not investigated. On an idle server, 20 sequential anonymous GETs of a 5 KB object on one keep-alive connection (curl) took 0.5 ms each after the first (1.3 ms).
+- Every fsync- or EBS-bound cell measured is unchanged.
 
 ## After Plan 2 (2026-11-27)
 
