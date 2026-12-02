@@ -2083,7 +2083,7 @@ ops = ["DeleteObjects", "PutBucketPolicy", "DeletePublicAccessBlock", "PutObject
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
-# source: observed on AWS 2026-11-30 run 3 (403 AccessDenied, "no identity-based policy allows the s3:GetObject action", after 60 s: CopyObject by a user whose s3:GetObject on the source comes only from a bucket policy naming its ARN)
+# source: observed on AWS 2026-12-02 run 6 (200: CopyObject by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its ARN, once a direct GET by that user succeeded; runs 3-5 refused it within 60 s of PutBucketPolicy: propagation)
 [copy_requires_read_on_source]
 ops = ["CopyObject", "PutBucketPolicy", "DeleteBucketPolicy", "GetObject", "HeadObject"]
 verified = false
@@ -2703,6 +2703,7 @@ ops = ["PutBucketWebsite", "PutBucketPolicy"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/WebsiteAccessPermissionsReqd.html
+# source: observed on AWS 2026-12-02 run 6 (403 AccessDenied page: website GET / after DeleteBucketPolicy, once settled)
 [website_needs_public_read]
 ops = ["PutBucketWebsite", "PutBucketPolicy", "DeleteBucketPolicy", "PutPublicAccessBlock"]
 verified = false
@@ -2752,7 +2753,7 @@ verified = true
 # source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: website GET /missing with only public s3:GetObject)
 # source: observed on AWS 2026-11-30 run 3 (404: website HEAD /missing with x-amz-error-code/-message/-detail-key and no Content-Type or Content-Length; GET /missing with Content-Type and Content-Length and no x-amz-error-*)
 # source: observed on AWS 2026-12-02 run 6 (302: website GET /docs with Location /docs/, x-amz-error-code Found, x-amz-error-message "Resource Found", Content-Type text/html; charset=utf-8 and a 333-byte body; HEAD /docs with the same Location and x-amz-error-* and no Content-Type or Content-Length)
-# unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body)
+# unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body; AWS's is recorded as an AWS-PROBE line)
 [website_head_matches_get]
 ops = ["PutBucketWebsite"]
 verified = false

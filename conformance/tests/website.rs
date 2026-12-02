@@ -256,6 +256,7 @@ async fn website_missing_key_is_404_with_public_get_object() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/WebsiteAccessPermissionsReqd.html
+// source: observed on AWS 2026-12-02 run 6 (403 AccessDenied page: website GET / after DeleteBucketPolicy, once settled)
 #[tokio::test]
 async fn website_needs_public_read() {
     let t = case("website_needs_public_read").await;
@@ -270,7 +271,7 @@ async fn website_needs_public_read() {
         .unwrap();
     let private = until_change(&t, || w.get("/"), status(StatusCode::FORBIDDEN)).await;
     t.public_read(&bucket, &["s3:GetObject"]).await;
-    let public_again = until(&t, || w.get("/"), status(StatusCode::OK)).await;
+    let public_again = until_change(&t, || w.get("/"), status(StatusCode::OK)).await;
     t.client
         .put_public_access_block()
         .bucket(&bucket)
@@ -578,7 +579,7 @@ async fn website_methods() {
 // source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: website GET /missing with only public s3:GetObject)
 // source: observed on AWS 2026-11-30 run 3 (404: website HEAD /missing with x-amz-error-code/-message/-detail-key and no Content-Type or Content-Length; GET /missing with Content-Type and Content-Length and no x-amz-error-*)
 // source: observed on AWS 2026-12-02 run 6 (302: website GET /docs with Location /docs/, x-amz-error-code Found, x-amz-error-message "Resource Found", Content-Type text/html; charset=utf-8 and a 333-byte body; HEAD /docs with the same Location and x-amz-error-* and no Content-Type or Content-Length)
-// unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body)
+// unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body; AWS's is recorded as an AWS-PROBE line)
 #[tokio::test]
 async fn website_head_matches_get() {
     let t = case("website_head_matches_get").await;
@@ -611,6 +612,13 @@ async fn website_head_matches_get() {
     let [(_, missing, missing_head), (_, docs, docs_head)] = &pairs[..] else {
         unreachable!()
     };
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: website GET /docs (302) body, {} bytes: {:?}",
+            docs.body.len(),
+            String::from_utf8_lossy(&docs.body)
+        );
+    }
     assert_page(missing, StatusCode::NOT_FOUND, "NoSuchKey", "GET /missing");
     assert!(!missing.body.is_empty());
     assert_eq!(

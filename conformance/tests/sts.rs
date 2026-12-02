@@ -157,12 +157,16 @@ where
     }
 }
 
-/// `t.assume_role` retried on AWS while the new user, role or policy propagates.
+/// `t.assume_role` retried on AWS while the new user, role or policy propagates; the session's key
+/// is then awaited, as a fresh session key can be refused right after its first use.
 async fn assume(t: &Target, as_creds: &Creds, role: &str, session: &str) -> Creds {
-    t.eventually(&format!("assuming {role} as {session}"), || {
-        t.assume_role(as_creds, role, session, None)
-    })
-    .await
+    let creds = t
+        .eventually(&format!("assuming {role} as {session}"), || {
+            t.assume_role(as_creds, role, session, None)
+        })
+        .await;
+    t.await_key(&creds).await;
+    creds
 }
 
 /// A role trusting `u` by ARN, with a role policy of `statements`.
@@ -526,10 +530,9 @@ async fn assume_role_refusals_and_limits() {
     let arn = t.role_arn(&role);
     let arn = arn.as_str();
     let long_arn = t.role_arn(&long_role);
-    t.eventually("assuming the role", || {
-        t.assume_role(&u.creds, &role, "warmup", None)
-    })
-    .await;
+    t.settle_change(|| t.assume_role(&u.creds, &role, "warmup", None))
+        .await
+        .unwrap_or_else(|e| panic!("assuming the role: {e:?}"));
     let unknown = t.role_arn(&random_role_name());
     let pad = "x".repeat(2100);
     let big_policy = format!(
@@ -706,7 +709,10 @@ async fn assume_role_chaining() {
     let c1 = assume(&t, &u.creds, &first, "one").await;
     let chained = t.settle(|| t.assume_role(&c1, &second, "two", None)).await;
     let identity = match &chained {
-        Ok(c2) => Some(t.sts_as(c2).get_caller_identity().send().await),
+        Ok(c2) => {
+            t.await_key(c2).await;
+            Some(t.sts_as(c2).get_caller_identity().send().await)
+        }
         Err(_) => None,
     };
     let too_long = assume_raw(
@@ -761,6 +767,7 @@ async fn session_policy_narrows_role() {
             t.assume_role(&u.creds, &role, "narrow", Some(&session_policy))
         })
         .await;
+    t.await_key(&c).await;
     let raw = t.raw_as(&c);
     let at = |key: &str| format!("/{bucket}/{key}");
     let get_a = get_as(&t, &c, &at("a/x"), StatusCode::OK).await;

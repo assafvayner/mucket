@@ -498,6 +498,7 @@ async fn authorization_matrix() {
         .settle(|| t.assume_role(&user.creds, &role, "matrix", None))
         .await
         .expect("AssumeRole");
+    t.await_key(&session).await;
     let user_arn = format!("arn:aws:iam::{}:user/{}", t.account_id, user.name);
     let account_arn = format!("arn:aws:iam::{}:root", t.account_id);
 

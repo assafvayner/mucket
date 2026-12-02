@@ -1444,15 +1444,20 @@ enum Why {
     IdentityDeny,
 }
 
-/// AWS's `AccessDenied` message for an IAM caller refused `action` on `resource`.
-fn not_authorized(caller: &str, action: &str, resource: &str, why: Why) -> String {
-    let reason = match why {
+/// The end of AWS's `AccessDenied` message: why `action` was refused.
+fn denial_reason(action: &str, why: Why) -> String {
+    match why {
         Why::NoIdentityAllow => {
             format!("because no identity-based policy allows the {action} action")
         }
         Why::ResourceDeny => "with an explicit deny in a resource-based policy".to_owned(),
         Why::IdentityDeny => "with an explicit deny in an identity-based policy".to_owned(),
-    };
+    }
+}
+
+/// AWS's `AccessDenied` message for an IAM caller refused `action` on `resource`.
+fn not_authorized(caller: &str, action: &str, resource: &str, why: Why) -> String {
+    let reason = denial_reason(action, why);
     format!(
         "User: {caller} is not authorized to perform: {action} on resource: \"{resource}\" {reason}"
     )
@@ -1899,7 +1904,7 @@ async fn copy(
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
-// source: observed on AWS 2026-11-30 run 3 (403 AccessDenied, "no identity-based policy allows the s3:GetObject action", after 60 s: CopyObject by a user whose s3:GetObject on the source comes only from a bucket policy naming its ARN)
+// source: observed on AWS 2026-12-02 run 6 (200: CopyObject by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its ARN, once a direct GET by that user succeeded; runs 3-5 refused it within 60 s of PutBucketPolicy: propagation)
 #[tokio::test]
 async fn copy_requires_read_on_source() {
     let t = case("copy_requires_read_on_source").await;
@@ -1947,50 +1952,24 @@ async fn copy_requires_read_on_source() {
     .await;
     let copied_v1 = get_body(&t, &dst, "v").await;
 
-    // RC3 probe: `fresh` holds only the destination write and is named by its own bucket-policy
-    // statement; its key has never been refused on the source.
-    let fresh = t.user_with_policy(Some(&write)).await;
     let principal = format!(r#"{{"AWS":"{}"}}"#, user_arn(&t, &user.name));
     let grant = format!(
         r#"{{"Effect":"Allow","Principal":{principal},"Action":"s3:GetObject","Resource":"{src_objects}"}}"#
     );
-    let fresh_grant = format!(
-        r#"{{"Effect":"Allow","Principal":{{"AWS":"{}"}},"Action":"s3:GetObject","Resource":"{src_objects}"}}"#,
-        user_arn(&t, &fresh.name)
-    );
     let by_bucket_policy = put_bucket_policy(
         &t,
         &src,
-        &format!(r#"{{"Version":"2012-10-17","Statement":[{grant},{fresh_grant}]}}"#),
+        &format!(r#"{{"Version":"2012-10-17","Statement":[{grant}]}}"#),
     )
     .await;
-    let fresh_s3 = t.s3_as(&fresh.creds);
-    let direct_get = |client: &aws_sdk_s3::Client| {
-        let req = client.get_object().bucket(&src).key("k");
+    let direct_get = || {
+        let req = s3.get_object().bucket(&src).key("k");
         async move { done(s3_outcome(req.send().await)) }
     };
-    // The direct GETs (at most 60 s each, deadline-capped) show the bucket policy has
-    // propagated; each copy is then tried once.
-    let (direct_read, fresh_direct_read) = tokio::join!(
-        settled(&t, || direct_get(&s3), Result::is_ok),
-        settled(&t, || direct_get(&fresh_s3), Result::is_ok),
-    );
+    // The direct GET (at most 60 s, deadline-capped) shows the bucket policy has propagated; the
+    // copy is then tried once.
+    let direct_read = settled(&t, direct_get, Result::is_ok).await;
     let through_policy = copy(&s3, &source, &dst, "p", None).await;
-    let fresh_copy = copy(&fresh_s3, &source, &dst, "f", None).await;
-    if t.is_aws {
-        eprintln!(
-            "AWS-PROBE: RC3 direct GET src/k by a user granted s3:GetObject only by a bucket-policy statement naming its ARN (key refused on src before): {direct_read:?}"
-        );
-        eprintln!(
-            "AWS-PROBE: RC3 copy from src/k by that user, one attempt after the direct GET settled: {through_policy:?}"
-        );
-        eprintln!(
-            "AWS-PROBE: RC3 direct GET src/k by a user named in its own bucket-policy statement whose key was never refused on src: {fresh_direct_read:?}"
-        );
-        eprintln!(
-            "AWS-PROBE: RC3 copy from src/k by that never-refused user, one attempt after its direct GET settled: {fresh_copy:?}"
-        );
-    }
     let deny = format!(
         r#"{{"Effect":"Deny","Principal":{principal},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{src}/k"}}"#
     );
@@ -2000,21 +1979,18 @@ async fn copy_requires_read_on_source() {
         &format!(r#"{{"Version":"2012-10-17","Statement":[{grant},{deny}]}}"#),
     )
     .await;
-    let denied_by_policy =
-        settled_change(&t, || copy(&s3, &source, &dst, "d", None), sdk_denied).await;
+    // Settled on the direct GET, which writes nothing: a copy retried while the Deny propagates
+    // can succeed and write the destination.
+    let direct_denied = settled_change(&t, direct_get, sdk_denied).await;
+    let denied_by_policy = copy(&s3, &source, &dst, "d", None).await;
     let denied_absent = exists(&t, &dst, "d").await;
     delete_bucket_policy(&t, &src).await;
     t.destroy_bucket(&src).await;
     t.destroy_bucket(&dst).await;
-    for name in [&user.name, &reader.name, &version_reader.name, &fresh.name] {
+    for name in [&user.name, &reader.name, &version_reader.name] {
         t.destroy_user(name).await;
     }
 
-    if !t.is_aws {
-        assert_eq!(direct_read, Ok(()));
-        assert_eq!(fresh_direct_read, Ok(()));
-        assert_eq!(fresh_copy, Ok(()));
-    }
     assert!(sdk_denied(&unreadable), "without read: {unreadable:?}");
     assert!(!absent, "a denied copy wrote the destination");
     assert_eq!(readable, Ok(()));
@@ -2029,8 +2005,17 @@ async fn copy_requires_read_on_source() {
     assert_eq!(version_with, Ok(()));
     assert_eq!(copied_v1, b"one");
     assert_eq!(by_bucket_policy.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        direct_read,
+        Ok(()),
+        "direct GET under the bucket-policy grant"
+    );
     assert_eq!(through_policy, Ok(()));
     assert_eq!(with_deny.status, StatusCode::NO_CONTENT);
+    assert!(
+        sdk_denied(&direct_denied),
+        "direct GET under the bucket-policy Deny: {direct_denied:?}"
+    );
     assert!(
         sdk_denied(&denied_by_policy),
         "bucket-policy Deny: {denied_by_policy:?}"
@@ -2317,13 +2302,14 @@ impl VersionDenyRows {
     }
 
     /// AWS leaves `s3:VersionId` out of a copy source's and a DeleteObjects entry's request context
-    /// (observed, run 5): the Deny refuses only the direct GET of w1, with an explicit-deny message
-    /// naming `policy` ("resource-based" or "identity-based").
-    fn assert_aws_rows(&self, policy: &str) {
+    /// (observed, run 5): the Deny refuses only the direct GET of w1, with the explicit-deny message
+    /// of `why` (`ResourceDeny` or `IdentityDeny`).
+    fn assert_aws_rows(&self, why: Why) {
+        let reason = denial_reason("s3:GetObjectVersion", why);
         assert_eq!(self.direct_w2, Ok(()));
         assert!(
             matches!(&self.direct_w1, Err(f) if sdk_denied(&self.direct_w1)
-                && f.message.as_deref().is_some_and(|m| m.contains(&format!("with an explicit deny in a {policy} policy")))),
+                && f.message.as_deref().is_some_and(|m| m.contains(&reason))),
             "direct GET of w1: {:?}",
             self.direct_w1
         );
@@ -2537,8 +2523,8 @@ async fn version_id_condition_on_delete_entries_and_copy_sources() {
         bucket_deny.body
     );
     if t.is_aws {
-        by_bucket_rows.assert_aws_rows("resource-based");
-        by_identity_rows.assert_aws_rows("identity-based");
+        by_bucket_rows.assert_aws_rows(Why::ResourceDeny);
+        by_identity_rows.assert_aws_rows(Why::IdentityDeny);
     } else {
         for (rows, denied, bucket, why) in [
             (
