@@ -329,7 +329,7 @@ fn padded_policy(t: &Target, bucket: &str, len: usize) -> String {
     text
 }
 
-// unverified: AWS's limit is unknown: it accepted a compact 20,481-byte policy in runs 2, 3 and 4; Mucket refuses a parsed policy over 20,480 bytes with MaxMessageLengthExceeded (deviation xml-body-caps, asserted on Mucket only; the 20,600-byte answer on AWS is recorded as an AWS-PROBE line)
+// unverified: AWS's limit is unknown: it accepted a compact 20,481-byte policy in runs 2 to 5; Mucket refuses a parsed policy over 20,480 bytes with MaxMessageLengthExceeded (deviation xml-body-caps, asserted on Mucket only; the 20,600-byte answer on AWS is recorded as an AWS-PROBE line)
 // source: observed on AWS 2026-11-30 run 3 (204: PutBucketPolicy of 20,481 bytes)
 // source: observed on AWS 2026-12-01 run 4 (204: PutBucketPolicy of 20,481 bytes, a third time)
 #[tokio::test]

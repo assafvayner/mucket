@@ -5,8 +5,8 @@
 ## Verification status
 
 - Conformance cases: 492
-- Verified against AWS S3: 410
-- Not yet verified: 82
+- Verified against AWS S3: 421
+- Not yet verified: 71
 - Expectation from a cited source (`# source:`): 259
 - Not yet verified, expectation chosen while planning (`# unverified:`): 22
 - No annotation: 121
@@ -58,6 +58,7 @@
 - `unsupported-operations`: Mucket answers 501 NotImplemented for operations it does not implement (3 cases)
 - `versioning-unsupported-inputs`: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented); AWS applies them (1 case)
 - `website-bare-endpoint`: Mucket answers 404 NoSuchBucket for a website request whose Host is the bare website domain; AWS redirects it to its product page (2 cases)
+- `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes once the policy parses (a body over 40,960 bytes is refused unread; AWS accepted a compact 20,481-byte policy in four runs and a 20,600-byte one in run 5, and its own limit is not known); PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketCors and PutBucketEncryption 65,536 bytes each (AWS accepted a 4,097-byte PutBucketEncryption body); PutBucketTagging 262,144 bytes (AWS accepted a 131,073-byte body); PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB (2 MiB for an anonymous caller, whose body must also arrive within 10 seconds); every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read (a bucket policy over 20,480 bytes only after it parses), and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies (1 case)
 - `xml-body-trailer-unsupported`: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption (trailing checksums on XML request bodies are not implemented); S3 behavior unverified (1 case)
 
 ## By design
@@ -66,7 +67,6 @@
 - `no-throttling`: Mucket is strongly consistent and never answers SlowDown or applies request-rate limits; AWS throttles
 - `secrets-unencrypted`: Mucket stores the secret keys of access keys and of temporary (session) credentials unencrypted in meta.sqlite in the data directory, a file with mode 0600, because SigV4 verification needs the secret itself; protect the data directory like a credentials file
 - `single-account-region`: Mucket has one account and one region; there is no cross-account or cross-region behaviour
-- `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes once the policy parses (a body over 40,960 bytes is refused unread; AWS accepted a compact 20,481-byte policy in three runs, and its own limit is not known); PutPublicAccessBlock, PutBucketVersioning and CreateBucket 4,096 bytes each; PutObjectTagging 16,384 bytes; PutBucketCors and PutBucketEncryption 65,536 bytes each (AWS accepted a 4,097-byte PutBucketEncryption body); PutBucketTagging 262,144 bytes (AWS accepted a 131,073-byte body); PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB (2 MiB for an anonymous caller, whose body must also arrive within 10 seconds); every other XML body 20 MiB, an outer bound that also applies to the capped operations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read (a bucket policy over 20,480 bytes only after it parses), and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies
 
 ## Container image relaxations
 
