@@ -189,14 +189,31 @@ deadline=$(($(date +%s) + MAX_MINUTES * 60))
 export CONFORMANCE_DEADLINE=$((deadline - CLEANUP_MARGIN))
 run_lane B "${LANE_B[@]}" &
 lane_b=$!
+# Lane B must not outlive the script: on any exit (an error, Ctrl-C) it is killed with its
+# children (its `timeout`, cargo and test processes), which are in its process group only when
+# job control is on, so they are listed by parent.
+stop_lane_b() {
+    local pids
+    pids="$(pgrep -P "${lane_b}" 2>/dev/null || true)"
+    kill "${lane_b}" ${pids} 2>/dev/null || true
+}
+trap stop_lane_b EXIT INT TERM
 run_lane main "${main_lane[@]}"
-wait "${lane_b}" || true
+lane_b_status=0
+wait "${lane_b}" || lane_b_status=$?
+trap - EXIT INT TERM
+# A lane B that died before recording its end (set -e) leaves its unstarted binaries unaccounted
+# for: count it as incomplete, so the run ends nonzero.
+if ((lane_b_status != 0)); then
+    echo "died lane B exited ${lane_b_status} before it finished" >>"${LOG%.log}.B.state"
+fi
 for name in "${binaries[@]}"; do
     binlog="${LOG%.log}.${name}.log"
     [[ ! -f "${binlog}" ]] || cat "${binlog}" >>"${LOG}"
 done
 incomplete="$(sed -n 's/^incomplete //p' "${LOG%.log}.main.state" "${LOG%.log}.B.state")"
 skipped_binaries="$(sed -n 's/^skipped //p' "${LOG%.log}.main.state" "${LOG%.log}.B.state")"
+lane_died="$(sed -n 's/^died //p' "${LOG%.log}.B.state")"
 
 cases="$(sed -n 's/^\[\([a-z0-9_]*\)\]$/\1/p' conformance/cases.toml | sort -u)"
 passed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. ok$/\1/p' "${LOG}" | sort -u | comm -12 - <(echo "${cases}"))"
@@ -278,10 +295,13 @@ echo
 if [[ -n "${incomplete}" ]]; then
     echo "INCOMPLETE: the ${MAX_MINUTES}-minute box ended in $(tr '\n' ' ' <<<"${incomplete}")"
 fi
+if [[ -n "${lane_died}" ]]; then
+    echo "INCOMPLETE: ${lane_died}"
+fi
 if [[ -n "${skipped_binaries}" ]]; then
     echo "INCOMPLETE: binaries not started for lack of time: $(sed '/^$/d' <<<"${skipped_binaries}" | tr '\n' ' ')"
 fi
 if [[ -n "${deadline_hit}" ]]; then
     echo "INCOMPLETE: $(count "${deadline_hit}") tests stopped at the AWS run deadline"
 fi
-[[ -z "${failed}" && -z "${incomplete}" && -z "${skipped_binaries}" && -z "${deadline_hit}" ]]
+[[ -z "${failed}" && -z "${incomplete}" && -z "${skipped_binaries}" && -z "${deadline_hit}" && -z "${lane_died}" ]]
