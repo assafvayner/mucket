@@ -2431,7 +2431,18 @@ async fn version_id_condition_on_delete_entries_and_copy_sources() {
     let s3 = t.s3_as(&user.creds);
     let from_v1 = format!("{src}/k?versionId={v1}");
     let from_v2 = format!("{src}/k?versionId={v2}");
-    let copy_v1 = settled(&t, || copy(&s3, &from_v1, &dst, "c1", None), Result::is_ok).await;
+    // The direct GET of v1, allowed on both targets, shows the policy has propagated; the copy
+    // of v1 is then tried once (AWS refuses it, so waiting on it would only burn the settle).
+    let direct_v1 = settled(
+        &t,
+        || async {
+            let req = s3.get_object().bucket(&src).key("k").version_id(&v1);
+            done(s3_outcome(req.send().await))
+        },
+        Result::is_ok,
+    )
+    .await;
+    let copy_v1 = copy(&s3, &from_v1, &dst, "c1", None).await;
     let copy_v2 = copy(&s3, &from_v2, &dst, "c2", None).await;
     let copied = (exists(&t, &dst, "c1").await, exists(&t, &dst, "c2").await);
     let report = delete_entries(
@@ -2548,6 +2559,7 @@ async fn version_id_condition_on_delete_entries_and_copy_sources() {
         }
     }
 
+    assert_eq!(direct_v1, Ok(()), "direct GET of v1");
     let mut denied_copies = vec![("V2", &copy_v2)];
     if t.is_aws {
         denied_copies.push(("V1", &copy_v1));

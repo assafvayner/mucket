@@ -263,15 +263,18 @@ async fn iam_request_with_tampered_body_is_rejected() {
     );
     let tampered = call(&raw, &sent_pairs)
         .payload_hash(&signed_hash)
+        .expect_signature_mismatch()
         .send()
         .await;
     let claimed = call(&raw, &sent_pairs)
         .header("x-amz-content-sha256", &signed_hash)
         .payload_hash(&signed_hash)
+        .expect_signature_mismatch()
         .send()
         .await;
     let wrong_secret = call(&raw, &sent_pairs)
         .sign_with(&t.access_key, "not-the-secret")
+        .expect_signature_mismatch()
         .send()
         .await;
     let unknown_key = call(&raw, &sent_pairs)
@@ -1898,8 +1901,12 @@ async fn role_policy_size_limit() {
     );
 }
 
-/// Role names and page sizes of a raw ListRoles walk with `MaxItems=1`.
-async fn list_roles_one_by_one(raw: &RawClient) -> Result<(Vec<String>, Vec<usize>), String> {
+/// Role names and page sizes of a raw ListRoles walk with `MaxItems=1`. On AWS a page answered
+/// `SignatureDoesNotMatch` (the caller retries the walk) is reported as an `AWS-FLAKE:` line.
+async fn list_roles_one_by_one(
+    raw: &RawClient,
+    is_aws: bool,
+) -> Result<(Vec<String>, Vec<usize>), String> {
     let mut seen = Vec::new();
     let mut pages = Vec::new();
     let mut marker: Option<String> = None;
@@ -1915,6 +1922,11 @@ async fn list_roles_one_by_one(raw: &RawClient) -> Result<(Vec<String>, Vec<usiz
         let resp = call(raw, &params).send().await;
         let text = String::from_utf8_lossy(&resp.body).into_owned();
         if resp.status != StatusCode::OK {
+            if is_aws && query_code(&resp).as_deref() == Some("SignatureDoesNotMatch") {
+                eprintln!(
+                    "AWS-FLAKE: ListRoles page with Marker {marker:?}: SignatureDoesNotMatch; retrying the walk"
+                );
+            }
             return Err(format!("{}: {text}", resp.status));
         }
         let doc = roxmltree::Document::parse(&text).map_err(|e| format!("{e}: {text}"))?;
@@ -1949,10 +1961,10 @@ async fn list_roles_pagination() {
         t.fresh_role(&trust).await,
     ];
     let raw = t.raw_iam();
-    let (raw, wanted) = (&raw, &names);
+    let (raw, wanted, is_aws) = (&raw, &names, t.is_aws);
     let walked = t
         .settle(|| async move {
-            let (seen, pages) = list_roles_one_by_one(raw).await?;
+            let (seen, pages) = list_roles_one_by_one(raw, is_aws).await?;
             if wanted.iter().all(|n| seen.contains(n)) {
                 Ok((seen, pages))
             } else {

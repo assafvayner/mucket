@@ -21,16 +21,20 @@
 #   CONFORMANCE_ALLOW_NO_BOUNDARY  1 starts without CONFORMANCE_IAM_BOUNDARY (no pre-flight; under
 #                        the runbook policy every user and role creation then fails)
 #   CONFORMANCE_WEBSITE_SUFFIX  overrides the website endpoint suffix of the region
-#   MAX_MINUTES          time box of the test run (default 30); the test binaries run one at a
-#                        time in value order, so the box cuts the least valuable last
+#   MAX_MINUTES          time box of the test run (default 30). Two lanes run from its start:
+#                        the main lane runs the binaries one at a time in value order
+#                        (authorization_matrix last), so the box cuts the least valuable last;
+#                        lane B runs the S3-wait-bound binaries (LANE_B: few IAM principals, long
+#                        waits for replaced bucket configurations) next to it, one at a time
 #
 # The script exports CONFORMANCE_DEADLINE (unix seconds: the end of the box minus
 # CLEANUP_MARGIN): past it every AWS wait of the harness panics, so a test unwinds and deletes
 # what it created before `timeout` kills its binary. A binary is not started when less than its
-# minimum (min_seconds) is left; its cases are listed as not run.
+# minimum (min_seconds: CLEANUP_MARGIN plus its own need) is left; its cases are listed as not
+# run.
 #
-# Output: dist/aws-verify/<UTC>.log (full cargo output, with the captured output of passing
-# tests), then the passed, failed and not-run cases, the cases to review by hand (their test
+# Output: dist/aws-verify/<UTC>.log (the build output, then each binary's full cargo output, with
+# the captured output of passing tests, in lane order; each binary also has <UTC>.<name>.log), then the passed, failed and not-run cases, the cases to review by hand (their test
 # mentions is_aws or expire_session, so a pass may be an early return), the command that
 # continues with what did not pass, an aws_sweep dry run with --min-age 0s listing what the run
 # leaked, the count of AWS-FLAKE: lines (a test retried an AWS transient) and every AWS-PROBE:
@@ -39,9 +43,16 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MAX_MINUTES="${MAX_MINUTES:-30}"
+# The main lane: the fast binaries, then the rest by value; any binary listed nowhere runs before
+# authorization_matrix, which is last (one case, about 630 s).
 ORDER=(objects get_semantics list_v2 list_v1 multipart multipart_checksums copy checksums
     conditional_writes tagging versioning list_versions delete_objects attributes storage_class
-    buckets auth)
+    buckets auth sts iam stubs expected_owner body_caps bucket_policy public_access_block
+    redirect_location op_table coverage anonymous acl_writes post_object authz)
+LAST=authorization_matrix
+# Lane B: bound by S3's wait for a replaced bucket subresource (about 200 s each), creating few
+# IAM principals, so they run next to the main lane without adding IAM throttling.
+LANE_B=(website cors encryption website_config)
 
 # Seconds between CONFORMANCE_DEADLINE and the end of the box, for Drop cleanup to run; the same
 # as BOX_MARGIN in conformance/src/lib.rs, which caps Drop's wait at the end of the box.
@@ -49,16 +60,27 @@ CLEANUP_MARGIN=90
 
 die() { echo "aws-verify: $*" >&2; exit 2; }
 
-# The least time a binary needs to be worth starting: its longest single wait plus cleanup.
+# The least time a binary needs to be worth starting: CLEANUP_MARGIN (the tests stop at
+# CONFORMANCE_DEADLINE, that much before the box ends) plus its own longest wait.
 min_seconds() {
     case "$1" in
-        website) echo 400 ;;
-        *) echo 60 ;;
+        website) echo $((CLEANUP_MARGIN + 400)) ;;
+        *) echo $((CLEANUP_MARGIN + 60)) ;;
+    esac
+}
+
+# Test threads per binary: authz's tests mostly wait for IAM propagation, and its IAM calls go
+# through the SDK's throttling retry or THROTTLE_RETRIES.
+threads() {
+    case "$1" in
+        authz) echo 8 ;;
+        *) echo 4 ;;
     esac
 }
 
 [[ "${1:-}" == "--i-accept-the-cost" ]] || die "refusing to start: the first argument must be --i-accept-the-cost (this run is billed to your AWS account)"
 shift
+ARGS=("$@")
 [[ "${CONFORMANCE_TARGET:-}" == "aws" ]] || die "refusing to start: CONFORMANCE_TARGET must be aws"
 [[ -n "${AWS_REGION:-}" ]] || die "refusing to start: AWS_REGION must be set"
 for tool in aws cargo timeout tee; do
@@ -101,14 +123,16 @@ else
     done
 fi
 
-binaries=("${ORDER[@]}")
+main_lane=("${ORDER[@]}")
 for file in conformance/tests/*.rs; do
     name="$(basename "${file}" .rs)"
-    [[ " ${ORDER[*]} " == *" ${name} "* ]] || binaries+=("${name}")
+    [[ " ${ORDER[*]} ${LAST} ${LANE_B[*]} " == *" ${name} "* ]] || main_lane+=("${name}")
 done
-for name in "${ORDER[@]}"; do
+main_lane+=("${LAST}")
+for name in "${ORDER[@]}" "${LAST}" "${LANE_B[@]}"; do
     [[ -f "conformance/tests/${name}.rs" ]] || die "conformance/tests/${name}.rs does not exist"
 done
+binaries=("${main_lane[@]}" "${LANE_B[@]}")
 tests=()
 for name in "${binaries[@]}"; do tests+=(--test "${name}"); done
 
@@ -121,30 +145,58 @@ echo "building the test binaries (outside the time box)"
 cargo test -p conformance --no-run "${tests[@]}" >>"${LOG}" 2>&1 \
     || die "building the test binaries failed; the compiler output is in ${LOG}"
 
+# Runs the binaries of one lane in order, each into ${LOG%.log}.<name>.log (the main lane also
+# to the terminal; lane B prints only its start and end lines). Records "skipped <name>" and
+# "incomplete <name>" (the box ended in it, or before it started) in ${LOG%.log}.<lane>.state.
+run_lane() {
+    local lane="$1" name left status binlog
+    shift
+    local state="${LOG%.log}.${lane}.state"
+    : >"${state}"
+    for name in "$@"; do
+        binlog="${LOG%.log}.${name}.log"
+        left=$((deadline - $(date +%s)))
+        if ((left <= 0)); then
+            echo "incomplete ${name}" >>"${state}"
+            break
+        fi
+        if ((left < $(min_seconds "${name}"))); then
+            echo "=== ${name} skipped ($(date -u +%H:%M:%SZ), lane ${lane}, ${left} s left, needs $(min_seconds "${name}") s)" \
+                | tee "${binlog}"
+            echo "skipped ${name}" >>"${state}"
+            continue
+        fi
+        echo "=== ${name} ($(date -u +%H:%M:%SZ), lane ${lane}, ${left} s left)" | tee "${binlog}"
+        status=0
+        if [[ "${lane}" == "main" ]]; then
+            timeout "${left}" cargo test -p conformance --no-fail-fast --test "${name}" -- \
+                --show-output --test-threads "$(threads "${name}")" ${ARGS[@]+"${ARGS[@]}"} \
+                2>&1 | tee -a "${binlog}" || status=$?
+        else
+            timeout "${left}" cargo test -p conformance --no-fail-fast --test "${name}" -- \
+                --show-output --test-threads "$(threads "${name}")" ${ARGS[@]+"${ARGS[@]}"} \
+                >>"${binlog}" 2>&1 || status=$?
+            echo "=== ${name} ended ($(date -u +%H:%M:%SZ), lane ${lane}, exit ${status}): $(grep '^test result' "${binlog}" | tail -1 || true)"
+        fi
+        if ((status == 124)); then
+            echo "incomplete ${name}" >>"${state}"
+            break
+        fi
+    done
+}
+
 deadline=$(($(date +%s) + MAX_MINUTES * 60))
 export CONFORMANCE_DEADLINE=$((deadline - CLEANUP_MARGIN))
-incomplete=""
-skipped_binaries=""
+run_lane B "${LANE_B[@]}" &
+lane_b=$!
+run_lane main "${main_lane[@]}"
+wait "${lane_b}" || true
 for name in "${binaries[@]}"; do
-    left=$((deadline - $(date +%s)))
-    if ((left <= 0)); then
-        incomplete="${name}"
-        break
-    fi
-    if ((left < $(min_seconds "${name}"))); then
-        echo "=== ${name} skipped (${left} s left, needs $(min_seconds "${name}") s)" | tee -a "${LOG}"
-        skipped_binaries+="${name}"$'\n'
-        continue
-    fi
-    echo "=== ${name} (${left} s left)" | tee -a "${LOG}"
-    status=0
-    timeout "${left}" cargo test -p conformance --no-fail-fast --test "${name}" -- --show-output --test-threads 4 "$@" \
-        2>&1 | tee -a "${LOG}" || status=$?
-    if ((status == 124)); then
-        incomplete="${name}"
-        break
-    fi
+    binlog="${LOG%.log}.${name}.log"
+    [[ ! -f "${binlog}" ]] || cat "${binlog}" >>"${LOG}"
 done
+incomplete="$(sed -n 's/^incomplete //p' "${LOG%.log}.main.state" "${LOG%.log}.B.state")"
+skipped_binaries="$(sed -n 's/^skipped //p' "${LOG%.log}.main.state" "${LOG%.log}.B.state")"
 
 cases="$(sed -n 's/^\[\([a-z0-9_]*\)\]$/\1/p' conformance/cases.toml | sort -u)"
 passed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. ok$/\1/p' "${LOG}" | sort -u | comm -12 - <(echo "${cases}"))"
@@ -203,7 +255,7 @@ section "review by hand before marking verified (the test or a helper it calls m
 # this run's passes, so each continuation run skips everything that has passed so far.
 skipped=""
 prev=""
-for arg in "$@"; do
+for arg in ${ARGS[@]+"${ARGS[@]}"}; do
     [[ "${prev}" != "--skip" ]] || skipped+="${arg}"$'\n'
     prev="${arg}"
 done
@@ -224,7 +276,7 @@ grep 'AWS-PROBE:' "${LOG}" | sort -u || echo "  none"
 
 echo
 if [[ -n "${incomplete}" ]]; then
-    echo "INCOMPLETE: the ${MAX_MINUTES}-minute box ended in ${incomplete}"
+    echo "INCOMPLETE: the ${MAX_MINUTES}-minute box ended in $(tr '\n' ' ' <<<"${incomplete}")"
 fi
 if [[ -n "${skipped_binaries}" ]]; then
     echo "INCOMPLETE: binaries not started for lack of time: $(sed '/^$/d' <<<"${skipped_binaries}" | tr '\n' ' ')"

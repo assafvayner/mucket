@@ -79,6 +79,9 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(300);
 /// The time between `CONFORMANCE_DEADLINE` and the end of `scripts/aws-verify.sh`'s box
 /// (`CLEANUP_MARGIN` there): what Drop cleanup has before the binary is killed.
 const BOX_MARGIN: Duration = Duration::from_secs(90);
+/// How long before the box's `timeout` kill Drop stops waiting for cleanup, so that its "not done"
+/// line is printed and flushed before the binary is killed.
+const KILL_SLACK: Duration = Duration::from_secs(5);
 /// The longest one AWS request may take (an SDK operation attempt, or a raw request), so that a
 /// hung request cannot outlast the cleanup margin.
 const AWS_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1377,11 +1380,12 @@ fn check_run_deadline(what: &str, now: SystemTime, deadline: Option<SystemTime>)
     );
 }
 
-/// How long Drop waits for cleanup: `CLEANUP_TIMEOUT`, cut to the end of the time box.
+/// How long Drop waits for cleanup: `CLEANUP_TIMEOUT`, cut to `KILL_SLACK` before the end of the
+/// time box.
 fn cleanup_wait(now: SystemTime, deadline: Option<SystemTime>) -> Duration {
     match deadline {
         None => CLEANUP_TIMEOUT,
-        Some(deadline) => (deadline + BOX_MARGIN)
+        Some(deadline) => (deadline + BOX_MARGIN - KILL_SLACK)
             .duration_since(now)
             .unwrap_or_default()
             .min(CLEANUP_TIMEOUT),
@@ -1583,6 +1587,8 @@ pub struct RawRequest {
     payload_hash: Option<String>,
     region: Option<String>,
     presigned: bool,
+    /// The request is meant to fail its signature check: no diagnostic is printed for it.
+    expect_mismatch: bool,
 }
 
 impl RawClient {
@@ -1618,6 +1624,7 @@ impl RawClient {
             payload_hash: None,
             region: None,
             presigned: false,
+            expect_mismatch: false,
         }
     }
 }
@@ -1676,6 +1683,13 @@ impl RawRequest {
     /// signing name is `s3`).
     pub fn payload_hash(mut self, value: &str) -> Self {
         self.payload_hash = Some(value.to_owned());
+        self
+    }
+
+    /// Marks a request built to fail its signature check (a tampered body, a wrong secret): an
+    /// IAM or STS `SignatureDoesNotMatch` answer to it prints no diagnostic.
+    pub fn expect_signature_mismatch(mut self) -> Self {
+        self.expect_mismatch = true;
         self
     }
 
@@ -1758,9 +1772,9 @@ impl RawRequest {
 
     async fn send_once(self) -> Result<RawResponse, SendError> {
         let http = self.client.http.clone();
-        let on_aws_query = self.client.retry_throttling;
+        let diagnose = self.client.retry_throttling && !self.expect_mismatch;
         let req = self.into_http();
-        let canonical = on_aws_query.then(|| canonical_request(&req)).flatten();
+        let canonical = diagnose.then(|| canonical_request(&req)).flatten();
         let request = format!("{} {}", req.method(), req.uri());
         let req = reqwest::Request::try_from(req).expect("converting request");
         let resp = match http.execute(req).await {
@@ -2541,8 +2555,8 @@ mod tests {
         assert_eq!(cleanup_wait(now, Some(far)), CLEANUP_TIMEOUT);
         assert_eq!(
             cleanup_wait(now, Some(now)),
-            BOX_MARGIN,
-            "at the deadline, until the box ends"
+            BOX_MARGIN - KILL_SLACK,
+            "at the deadline, until shortly before the box ends"
         );
         let long_past = now - Duration::from_secs(3_600);
         assert_eq!(cleanup_wait(now, Some(long_past)), Duration::ZERO);
