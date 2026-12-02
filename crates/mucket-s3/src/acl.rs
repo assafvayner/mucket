@@ -28,6 +28,15 @@ const BUCKET_CANNED_ACLS: [&str; 4] = [
     BucketCannedACL::PUBLIC_READ_WRITE,
     BucketCannedACL::AUTHENTICATED_READ,
 ];
+/// PutBucketAcl also knows `aws-exec-read` (a bucket and object canned ACL): AWS refuses it with
+/// the ownership answer, not as an unknown canned ACL (observed, run 8).
+const PUT_BUCKET_CANNED_ACLS: [&str; 5] = [
+    BucketCannedACL::PRIVATE,
+    BucketCannedACL::PUBLIC_READ,
+    BucketCannedACL::PUBLIC_READ_WRITE,
+    BucketCannedACL::AUTHENTICATED_READ,
+    ObjectCannedACL::AWS_EXEC_READ,
+];
 
 /// Every bucket is `BucketOwnerEnforced`: S3 refuses every ACL write, and any ACL on an object
 /// write that would grant more than the bucket owner already has.
@@ -38,12 +47,12 @@ pub(crate) fn acl_not_supported() -> S3Error {
     )
 }
 
-/// A PutBucketAcl with neither a canned ACL, nor a grant header, nor a body (observed, run 7).
-// unverified: the message, from AWS's error-code list (run 7 recorded only the code).
+/// A PutBucketAcl with neither a canned ACL, nor a grant header, nor a body (observed: the code
+/// in run 7, the message in run 8).
 fn missing_acl() -> S3Error {
     s3_error!(
         MissingSecurityHeader,
-        "Your request is missing a required header."
+        "Your request was missing a required header"
     )
 }
 
@@ -260,7 +269,7 @@ pub(crate) async fn put_bucket_acl(
     verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
     let input = &req.input;
     if let Some(acl) = &input.acl {
-        known_canned(&BUCKET_CANNED_ACLS, acl.as_str())?;
+        known_canned(&PUT_BUCKET_CANNED_ACLS, acl.as_str())?;
     }
     check_acl_form(
         input.access_control_policy.as_ref(),
@@ -302,13 +311,14 @@ pub(crate) async fn put_bucket_acl(
 }
 
 /// Refused before the key is looked up: ownership is a bucket setting, so the answer for a
-/// missing key tells nothing about it (observed, run 7).
+/// missing key tells nothing about it (observed, run 7). Content-MD5 is not required: the
+/// refusal comes first (observed, run 8); a digest sent is still checked.
 pub(crate) async fn put_object_acl(
     s3: &MucketS3,
     req: S3Request<PutObjectAclInput>,
 ) -> S3Result<S3Response<PutObjectAclOutput>> {
     check_put_object_acl(&req.input)?;
-    verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
+    verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
     let input = &req.input;
     if let Some(acl) = &input.acl {
         known_canned(&OBJECT_CANNED_ACLS, acl.as_str())?;
@@ -550,13 +560,40 @@ mod tests {
     }
 
     #[test]
+    fn put_bucket_acl_canned_acls() {
+        for known in [
+            "private",
+            "public-read",
+            "public-read-write",
+            "authenticated-read",
+            "aws-exec-read",
+        ] {
+            assert!(
+                known_canned(&PUT_BUCKET_CANNED_ACLS, known).is_ok(),
+                "{known}"
+            );
+        }
+        for unknown in ["bucket-owner-read", "bucket-owner-full-control", "bogus"] {
+            assert_eq!(
+                code(known_canned(&PUT_BUCKET_CANNED_ACLS, unknown)),
+                Some(S3ErrorCode::InvalidArgument),
+                "{unknown}"
+            );
+        }
+        assert_eq!(
+            code(known_canned(&BUCKET_CANNED_ACLS, "aws-exec-read")),
+            Some(S3ErrorCode::InvalidArgument)
+        );
+    }
+
+    #[test]
     fn missing_acl_answer() {
         let err = missing_acl();
         assert_eq!(*err.code(), S3ErrorCode::MissingSecurityHeader);
         assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
         assert_eq!(
             err.message(),
-            Some("Your request is missing a required header.")
+            Some("Your request was missing a required header")
         );
     }
 
