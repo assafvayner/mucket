@@ -189,19 +189,14 @@ deadline=$(($(date +%s) + MAX_MINUTES * 60))
 export CONFORMANCE_DEADLINE=$((deadline - CLEANUP_MARGIN))
 run_lane B "${LANE_B[@]}" &
 lane_b=$!
-# Lane B must not outlive the script: on any exit (an error, Ctrl-C) it is killed with its
-# children (its `timeout`, cargo and test processes), which are in its process group only when
-# job control is on, so they are listed by parent.
-stop_lane_b() {
-    local pids
-    pids="$(pgrep -P "${lane_b}" 2>/dev/null || true)"
-    kill "${lane_b}" ${pids} 2>/dev/null || true
-}
-trap stop_lane_b EXIT INT TERM
+# Lane B is never killed: killing it would kill its test binaries mid-test, with no unwind and so
+# no Drop cleanup. It is bounded by its own `timeout` and CONFORMANCE_DEADLINE; if the main lane
+# exits early (an error), the script waits for lane B before it exits.
+trap 'wait "${lane_b}" 2>/dev/null || true' EXIT
 run_lane main "${main_lane[@]}"
 lane_b_status=0
 wait "${lane_b}" || lane_b_status=$?
-trap - EXIT INT TERM
+trap - EXIT
 # A lane B that died before recording its end (set -e) leaves its unstarted binaries unaccounted
 # for: count it as incomplete, so the run ends nonzero.
 if ((lane_b_status != 0)); then
