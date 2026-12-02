@@ -341,7 +341,7 @@ impl Access {
         if anonymous && rule.deferred {
             let length = declared_length(headers).unwrap_or(0);
             if length > ANONYMOUS_DELETE_OBJECTS_CAP {
-                return Err(too_big());
+                return Err(too_big(ANONYMOUS_DELETE_OBJECTS_CAP));
             }
             let permit = u32::try_from(length)
                 .ok()
@@ -762,15 +762,23 @@ fn exceeds_body_cap(op: &str, headers: &HeaderMap) -> bool {
     matches!((body_cap(op), declared_length(headers)), (Some(cap), Some(len)) if len > cap)
 }
 
-fn too_big() -> S3Error {
-    s3_error!(MaxMessageLengthExceeded, "Your request was too big.")
+/// AWS's refusal of a body over `cap` bytes, which names the cap in `MaxMessageLengthBytes`
+/// (observed for PutBucketVersioning).
+pub(crate) fn too_big(cap: u64) -> S3Error {
+    with_elements(
+        s3_error!(MaxMessageLengthExceeded, "Your request was too big."),
+        &[("MaxMessageLengthBytes", &cap.to_string())],
+    )
 }
 
 /// Refused before authorization, except an ACL write: once authorized it gets the refusal every
 /// ACL write gets (`decide`), without its body being read.
 fn check_body_cap(op: &str, headers: &HeaderMap) -> S3Result<()> {
-    if exceeds_body_cap(op, headers) && !matches!(op, "PutBucketAcl" | "PutObjectAcl") {
-        return Err(too_big());
+    if let Some(cap) = body_cap(op)
+        && exceeds_body_cap(op, headers)
+        && !matches!(op, "PutBucketAcl" | "PutObjectAcl")
+    {
+        return Err(too_big(cap));
     }
     Ok(())
 }

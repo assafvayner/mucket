@@ -37,6 +37,18 @@ async fn send(t: &Target, method: Method, path: &str, body: Vec<u8>) -> RawRespo
 /// then closed, so a client still writing a large body can see a reset instead of the answer
 /// (docs/notes.md); only that failure is retried, at most `OVER_ATTEMPTS` times.
 async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> RawResponse {
+    try_send_over(t, method, path, body)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// `send_over` that returns a transport failure, or `OVER_ATTEMPTS` resets, instead of panicking.
+async fn try_send_over(
+    t: &Target,
+    method: Method,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<RawResponse, String> {
     let md5 = content_md5(&body);
     let mut resets = Vec::new();
     while resets.len() < OVER_ATTEMPTS {
@@ -48,17 +60,18 @@ async fn send_over(t: &Target, method: Method, path: &str, body: Vec<u8>) -> Raw
             .try_send()
             .await
         {
-            Ok(resp) => return resp,
+            Ok(resp) => return Ok(resp),
             Err(e) if e.is_reset_while_sending() => resets.push(e.to_string()),
-            Err(e) => panic!("{e}"),
+            Err(e) => return Err(e.to_string()),
         }
     }
-    panic!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}");
+    Err(format!("no answer in {OVER_ATTEMPTS} attempts: {resets:?}"))
 }
 
 /// AWS's PutBucketTagging limit, between the 131,073 bytes it accepted (run 4) and the 262,144 it
-/// refused (run 5): a bisection of at most 17 requests, stopped at `CONFORMANCE_DEADLINE` or at
-/// an answer that is neither a success nor MaxMessageLengthExceeded. Never fails the test.
+/// refused (run 5): a bisection of at most 17 requests, stopped at `CONFORMANCE_DEADLINE`, at a
+/// transport failure or at an answer that is neither a success nor MaxMessageLengthExceeded.
+/// Never fails the test.
 async fn bisect_bucket_tagging(t: &Target, bucket: &str) -> String {
     let path = format!("/{bucket}?tagging");
     let (mut accepted, mut refused) = (131_073, 262_144);
@@ -70,7 +83,13 @@ async fn bisect_bucket_tagging(t: &Target, bucket: &str) -> String {
             break;
         }
         let size = accepted + (refused - accepted) / 2;
-        let resp = send_over(t, Method::PUT, &path, padded(TAGGING, size)).await;
+        let resp = match try_send_over(t, Method::PUT, &path, padded(TAGGING, size)).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                stop = Some(format!("stopped at {size} bytes: {e}"));
+                break;
+            }
+        };
         requests += 1;
         if resp.status.is_success() {
             accepted = size;
@@ -92,7 +111,7 @@ async fn bisect_bucket_tagging(t: &Target, bucket: &str) -> String {
     )
 }
 
-// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted, while AWS refused 262,144 (the limit between them is bisected and recorded as an AWS-PROBE line); PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap other than PutBucketVersioning's, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+// unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted, while AWS refused 262,144 (the limit between them is bisected and recorded as an AWS-PROBE line); PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap other than PutBucketVersioning's, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets; every MaxMessageLengthExceeded names the cap that refused the body in MaxMessageLengthBytes, as AWS's PutBucketVersioning refusal does
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 // source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 // source: observed on AWS 2026-12-01 run 4 (204: PutBucketTagging of 131,073 bytes)
@@ -183,7 +202,7 @@ async fn oversized_xml_bodies_are_refused() {
     for (op, method, path, body, cap, ok) in rows {
         let over = send_over(&t, method.clone(), &path, padded(body, cap + 1)).await;
         let within = send(&t, method, &path, padded(body, cap)).await;
-        results.push((op, over, within, ok));
+        results.push((op, over, within, ok, cap));
     }
     let tagging_limit = if t.is_aws {
         Some(bisect_bucket_tagging(&t, &bucket).await)
@@ -213,7 +232,7 @@ async fn oversized_xml_bodies_are_refused() {
         eprintln!("AWS-PROBE: PutBucketTagging limit: {limit}");
     }
     if t.is_aws {
-        for (op, over, within, _) in &results {
+        for (op, over, within, ..) in &results {
             for (what, resp) in [("one byte over", over), ("at", within)] {
                 eprintln!(
                     "AWS-PROBE: {op} {what} Mucket's cap: {} {:?} MaxMessageLengthBytes {:?}",
@@ -253,7 +272,7 @@ async fn oversized_xml_bodies_are_refused() {
             );
         }
     }
-    for (op, over, within, ok) in &results {
+    for (op, over, within, ok, cap) in &results {
         if t.is_aws && *op == "PutBucketTagging" {
             continue;
         }
@@ -272,13 +291,11 @@ async fn oversized_xml_bodies_are_refused() {
             Some("MaxMessageLengthExceeded"),
             "{op}"
         );
-        if t.is_aws {
-            assert_eq!(
-                over.error_field("MaxMessageLengthBytes").as_deref(),
-                Some("1024"),
-                "{op}"
-            );
-        }
+        assert_eq!(
+            over.error_field("MaxMessageLengthBytes"),
+            Some(cap.to_string()),
+            "{op}"
+        );
     }
     if t.is_aws {
         return;

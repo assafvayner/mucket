@@ -62,6 +62,8 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const FORM_DATA: &[u8] = b"multipart/form-data";
 const XML_BODY_LIMIT: usize = 20 * 1024 * 1024;
+// The literal in MAX_MESSAGE_LENGTH_EXCEEDED.
+const _: () = assert!(XML_BODY_LIMIT == 20_971_520);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an IAM or STS request may take to deliver its form body, which is read before the
 /// request is authenticated.
@@ -79,7 +81,8 @@ const REQUEST_TIMEOUT_MESSAGE: &str = "Your socket connection to the server was 
 const MAX_MESSAGE_LENGTH_EXCEEDED: &str = concat!(
     r#"<?xml version="1.0" encoding="UTF-8"?>"#,
     "<Error><Code>MaxMessageLengthExceeded</Code>",
-    "<Message>Your request was too big.</Message></Error>",
+    "<Message>Your request was too big.</Message>",
+    "<MaxMessageLengthBytes>20971520</MaxMessageLengthBytes></Error>",
 );
 
 #[derive(Debug, thiserror::Error)]

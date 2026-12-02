@@ -13,6 +13,7 @@ use s3s::dto::{
 };
 use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 
+use crate::access::too_big;
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
 use crate::http_error::with_elements;
@@ -47,10 +48,7 @@ pub(crate) async fn put_bucket_policy(
         }
     })?;
     if req.input.policy.len() > MAX_BUCKET_POLICY_BYTES {
-        return Err(s3_error!(
-            MaxMessageLengthExceeded,
-            "Your request was too big."
-        ));
+        return Err(too_big(MAX_BUCKET_POLICY_BYTES as u64));
     }
     check_principals_exist(&s3.store, &policy).await?;
     if bucket

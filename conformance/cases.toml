@@ -1948,7 +1948,7 @@ verified = true
 ops = ["GetObject", "ListObjectsV2", "PutObject"]
 verified = true
 
-# unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted, while AWS refused 262,144 (the limit between them is bisected and recorded as an AWS-PROBE line); PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap other than PutBucketVersioning's, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets
+# unverified: AWS's answer to an XML body over these sizes is not documented (Mucket's caps, deviation xml-body-caps: PutBucketTagging 262,144, raised above the 131,073 bytes AWS accepted, while AWS refused 262,144 (the limit between them is bisected and recorded as an AWS-PROBE line); PutObjectTagging 16,384 and PutPublicAccessBlock 4,096, while AWS accepted one byte more; CreateBucket 4,096, DeleteObjects 8 MiB); the refusals over a cap other than PutBucketVersioning's, and PutBucketTagging at 262,144 bytes, are asserted on Mucket only and recorded on AWS as AWS-PROBE lines; an oversized PutObjectAcl and an owner-only ACL body within the cap get the 400 AccessControlListNotSupported every ACL write gets; every MaxMessageLengthExceeded names the cap that refused the body in MaxMessageLengthBytes, as AWS's PutBucketVersioning refusal does
 # source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: PutBucketAcl over 4,096 bytes)
 # source: observed on AWS 2026-11-30 run 3 (204: PutBucketTagging of 65,537 bytes)
 # source: observed on AWS 2026-12-01 run 4 (204: PutBucketTagging of 131,073 bytes)
@@ -1956,6 +1956,7 @@ verified = true
 [oversized_xml_bodies_are_refused]
 ops = ["PutBucketTagging", "PutObjectTagging", "PutPublicAccessBlock", "PutBucketVersioning", "PutBucketAcl", "PutObjectAcl", "DeleteObjects", "CreateBucket", "HeadBucket", "ListBuckets"]
 verified = false
+deviation = "xml-body-caps: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes once the policy parses (a body over 40,960 bytes is refused unread; AWS accepted a compact 20,481-byte policy in four runs and a 20,600-byte one in run 5, and its own limit is not known); PutPublicAccessBlock 4,096 bytes (AWS accepted 4,097) and CreateBucket 4,096 bytes; PutObjectTagging 16,384 bytes (AWS accepted 16,385); PutBucketCors and PutBucketEncryption 65,536 bytes each (AWS accepted a 4,097-byte PutBucketEncryption body); PutBucketTagging 262,144 bytes (AWS accepted a 131,073-byte body and refused a 262,144-byte one); PutBucketWebsite 131,072 bytes; DeleteObjects 8 MiB (2 MiB for an anonymous caller, whose body must also arrive within 10 seconds); every other XML body 20 MiB, an outer bound that also applies to the capped operations. PutBucketVersioning's 1,024 bytes is AWS's own limit (observed), not a deviation. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read (a bucket policy over 20,480 bytes only after it parses), and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies"
 
 # unverified: an IAM user without policies is denied every S3 operation, ListBuckets included
 # verified: aws 2026-11-30 run3
@@ -2038,6 +2039,7 @@ verified = true
 ops = ["PutObject", "CreateMultipartUpload", "GetObject"]
 verified = true
 
+# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html (the initiator may list the parts of its upload)
 # unverified: only an IAM user's long-term key is exempt as initiator, and only such a caller gets NoSuchUpload for a missing upload before the denial (role sessions, GetSessionToken credentials and session-policy callers keep the 403); a user deleted and recreated under the same name is the initiator of the old user's uploads
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 # source: observed on AWS 2026-11-30 run 3 (200: ListParts by the upload's initiator without s3:ListMultipartUploadParts)
@@ -2601,7 +2603,7 @@ verified = true
 
 # source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
 # source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time; Mucket answers 400 InvalidArgument, deviation post-content-type-crlf)
-# unverified: the other rows (a field name or value S3 cannot render as a header) are 400 InvalidArgument "Invalid value for POST form field <name>" and store nothing; the Content-Type AWS stores for the CRLF value (recorded as an AWS-PROBE line)
+# unverified: the other rows (a field name or value S3 cannot render as a header) are 400 InvalidArgument "Invalid value for POST form field <name>" and store nothing; whether AWS stores the object for the CRLF value, and with which Content-Type (recorded as an AWS-PROBE line)
 [post_unrenderable_fields_are_refused]
 ops = ["PostObject", "HeadObject"]
 verified = false
