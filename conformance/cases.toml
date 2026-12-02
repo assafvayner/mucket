@@ -1957,9 +1957,10 @@ verified = true
 # source: observed on AWS 2026-12-02 run 6 (400 MaxMessageLengthExceeded, MaxMessageLengthBytes 163840: PutBucketTagging of 163,841 bytes, 163,840 accepted; MaxMessageLengthBytes 2048000: DeleteObjects of 8 MiB and 8 MiB + 1)
 # source: observed on AWS 2026-12-02 run 7 (200: DeleteObjects of exactly 2,048,000 bytes)
 # source: observed on AWS 2026-12-02 runs 5-7 (200: PutObjectTagging of 16,385 bytes and PutPublicAccessBlock of 4,097 bytes; 400 MalformedXML, bucket not created: CreateBucket with a body of 4,097 spaces, which is not XML, so this says nothing of a size cap)
+# verified: aws 2026-12-02 run8
 [oversized_xml_bodies_are_refused]
 ops = ["PutBucketTagging", "PutObjectTagging", "PutPublicAccessBlock", "PutBucketVersioning", "PutBucketAcl", "PutObjectAcl", "DeleteObjects", "CreateBucket", "HeadBucket", "ListBuckets"]
-verified = false
+verified = true
 deviation = "xml-body-caps: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes once the policy parses (a body over 40,960 bytes is refused unread; AWS accepted a compact 20,481-byte policy in four runs and a 20,600-byte one in run 5, and its own limit is not known); PutPublicAccessBlock 4,096 bytes (AWS accepted 4,097) and CreateBucket 4,096 bytes (AWS answers a 4,097-byte body of spaces with 400 MalformedXML, not a size refusal, so its own limit is not known); PutObjectTagging 16,384 bytes (AWS accepted 16,385); PutBucketCors and PutBucketEncryption 65,536 bytes each (AWS accepted a 4,097-byte PutBucketEncryption body); PutBucketWebsite 131,072 bytes; every other XML body 20 MiB, an outer bound that also applies to the capped operations. PutBucketVersioning's 1,024 bytes, PutBucketTagging's 163,840 bytes and DeleteObjects' 2,048,000 bytes (for an anonymous caller too, whose body must also arrive within 10 seconds) are AWS's own limits (observed), not deviations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read (a bucket policy over 20,480 bytes only after it parses), and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies"
 
 # unverified: an IAM user without policies is denied every S3 operation, ListBuckets included
