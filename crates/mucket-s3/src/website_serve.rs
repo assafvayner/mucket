@@ -458,8 +458,8 @@ fn internal(req: &WebsiteRequest, bucket: &str, error: impl Display) -> PageErro
 
 /// A 302 carries `x-amz-error-code: Found` and `x-amz-error-message: Resource Found` on GET and
 /// HEAD, and a HEAD no Content-Length (observed for the directory redirect). Its GET body is empty
-/// where S3 sends an HTML page (deviation website-redirect-body). Other statuses: no
-/// `x-amz-error-*` (unverified).
+/// where S3 sends an HTML page (deviation website-redirect-body). Unverified: a routing rule's 302
+/// carries the same headers; other statuses carry no `x-amz-error-*`.
 fn redirect(req: &WebsiteRequest, bucket: &str, to: &Redirection) -> Result<Response, PageError> {
     let location =
         HeaderValue::from_str(&to.location).map_err(|error| internal(req, bucket, error))?;

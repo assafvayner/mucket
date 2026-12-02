@@ -480,7 +480,8 @@ fn file_range(policy: Option<SizeRange>, limit: u64) -> SizeRange {
 
 /// S3 stores a Content-Type field with each CR and each LF replaced by a space (observed:
 /// `text/plain\r\nx: y` is stored as `text/plain  x: y`); every other control byte is still
-/// refused by `check_stored_fields`. Applied after the policy check, which sees the field as sent.
+/// refused by `check_stored_fields`. Applied after the policy check, which sees the field as sent
+/// (unverified: AWS's order is unobserved).
 fn sanitize_content_type(fields: &mut [(String, String)]) {
     for (name, value) in fields {
         if name == "content-type" && value.contains(['\r', '\n']) {

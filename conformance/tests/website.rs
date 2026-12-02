@@ -579,7 +579,7 @@ async fn website_methods() {
 // source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: website GET /missing with only public s3:GetObject)
 // source: observed on AWS 2026-11-30 run 3 (404: website HEAD /missing with x-amz-error-code/-message/-detail-key and no Content-Type or Content-Length; GET /missing with Content-Type and Content-Length and no x-amz-error-*)
 // source: observed on AWS 2026-12-02 run 6 (302: website GET /docs with Location /docs/, x-amz-error-code Found, x-amz-error-message "Resource Found", Content-Type text/html; charset=utf-8 and a 333-byte body; HEAD /docs with the same Location and x-amz-error-* and no Content-Type or Content-Length)
-// unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body; AWS's is recorded as an AWS-PROBE line)
+// unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body; AWS's is recorded as an AWS-PROBE line); a routing rule's 302 carries x-amz-error-code Found and x-amz-error-message Resource Found as the directory redirect does (Mucket adds them to every 302)
 #[tokio::test]
 async fn website_head_matches_get() {
     let t = case("website_head_matches_get").await;
@@ -669,6 +669,28 @@ async fn website_head_matches_get() {
     assert_eq!(docs_head.header("content-type"), None, "HEAD /docs");
     assert_eq!(docs_head.header("content-length"), None, "HEAD /docs");
     assert!(docs_head.body.is_empty(), "HEAD /docs");
+    let names = |resp: &RawResponse| -> Vec<String> {
+        let mut names: Vec<String> = resp
+            .headers
+            .keys()
+            .map(|name| name.as_str().to_owned())
+            .filter(|name| {
+                !matches!(
+                    name.as_str(),
+                    "date"
+                        | "x-amz-request-id"
+                        | "x-amz-id-2"
+                        | "content-type"
+                        | "content-length"
+                        | "transfer-encoding"
+                )
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    assert_eq!(names(docs_head), names(docs), "/docs header names");
 }
 
 // unverified: the website endpoint honours If-None-Match (304 with ETag) and Range (206)

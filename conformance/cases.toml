@@ -2607,7 +2607,7 @@ verified = true
 # source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
 # source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time)
 # source: observed on AWS 2026-12-02 run 6 (204 and stored with Content-Type "text/plain  x: y": a Content-Type field of "text/plain\r\nx: y"; 204 and stored: a metadata field named "x-amz-meta-a b(é)" or "x-amz-meta-", x-amz-meta-m "a\r\nb", cache-control "a\0b", content-disposition "é", content-encoding "\x01", content-language "e\x7fn", expires "zz\n", x-amz-website-redirect-location "/a\0"; 400 InvalidDigest "The Content-MD5 you specified was invalid.": content-md5 "é"; 400 InvalidRequest "Value for x-amz-checksum-crc32 header is invalid.": x-amz-checksum-crc32 "AAAA\r\n"; 400 without an error code: x-amz-storage-class "STANDARD\x01"; none of the refused ones stored)
-# unverified: what AWS stores for the 9 fields it accepts and Mucket refuses (deviation post-unrenderable-fields; every HEAD header is recorded as an AWS-PROBE line); AWS's error code for an x-amz-storage-class field holding a control byte (its 400 had no parsable code; Mucket answers 400 InvalidArgument "Invalid value for POST form field x-amz-storage-class")
+# unverified: what AWS stores for the 9 fields it accepts and Mucket refuses (deviation post-unrenderable-fields; every HEAD header is recorded as an AWS-PROBE line); AWS's error code for an x-amz-storage-class field holding a control byte (its 400 had no parsable code; Mucket answers 400 InvalidArgument "Invalid value for POST form field x-amz-storage-class"); whether AWS checks a policy condition on Content-Type against the field as sent or with CR and LF replaced (Mucket checks it as sent and replaces them after)
 [post_unrenderable_fields_are_refused]
 ops = ["PostObject", "HeadObject"]
 verified = false
@@ -2645,7 +2645,7 @@ verified = true
 # source: observed on AWS 2026-11-30 run 3 (400 MalformedPOSTRequest: a form with 30,000 bytes of part headers before the file)
 # source: observed on AWS 2026-12-02 run 5 (400 MalformedPOSTRequest: 30,000 bytes of X-Pad part headers before the file, a 3rd time)
 # source: observed on AWS 2026-12-02 run 6 (403 AccessDenied, not stored: an anonymous POST with one 10-byte X-Pad part header before the file)
-# unverified: AWS's threshold for part headers and framing before the file (Mucket refuses over 28,672 bytes, deviation post-pre-file-part-headers)
+# unverified: AWS's threshold for part headers and framing before the file (Mucket refuses over 28,672 bytes, deviation post-pre-file-part-headers); AWS's answer to many small fields whose framing passes 28,672 bytes before they total 20,480 (Mucket: MalformedPOSTRequest; recorded as an AWS-PROBE line)
 # verified: aws 2026-12-02 run6
 [post_pre_file_framing_is_capped]
 ops = ["PostObject", "HeadObject"]
@@ -2753,7 +2753,7 @@ verified = true
 # source: observed on AWS 2026-11-30 run 2 (404 NoSuchKey: website GET /missing with only public s3:GetObject)
 # source: observed on AWS 2026-11-30 run 3 (404: website HEAD /missing with x-amz-error-code/-message/-detail-key and no Content-Type or Content-Length; GET /missing with Content-Type and Content-Length and no x-amz-error-*)
 # source: observed on AWS 2026-12-02 run 6 (302: website GET /docs with Location /docs/, x-amz-error-code Found, x-amz-error-message "Resource Found", Content-Type text/html; charset=utf-8 and a 333-byte body; HEAD /docs with the same Location and x-amz-error-* and no Content-Type or Content-Length)
-# unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body; AWS's is recorded as an AWS-PROBE line)
+# unverified: AWS's transfer-encoding: chunked on the bodyless HEAD 404 and 302 is not asserted; the 302 GET page's content (Mucket's body is empty, deviation website-redirect-body; AWS's is recorded as an AWS-PROBE line); a routing rule's 302 carries x-amz-error-code Found and x-amz-error-message Resource Found as the directory redirect does (Mucket adds them to every 302)
 [website_head_matches_get]
 ops = ["PutBucketWebsite"]
 verified = false

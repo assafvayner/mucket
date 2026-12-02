@@ -1304,7 +1304,7 @@ async fn post_content_type_from_field_only() {
 // source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
 // source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time)
 // source: observed on AWS 2026-12-02 run 6 (204 and stored with Content-Type "text/plain  x: y": a Content-Type field of "text/plain\r\nx: y"; 204 and stored: a metadata field named "x-amz-meta-a b(é)" or "x-amz-meta-", x-amz-meta-m "a\r\nb", cache-control "a\0b", content-disposition "é", content-encoding "\x01", content-language "e\x7fn", expires "zz\n", x-amz-website-redirect-location "/a\0"; 400 InvalidDigest "The Content-MD5 you specified was invalid.": content-md5 "é"; 400 InvalidRequest "Value for x-amz-checksum-crc32 header is invalid.": x-amz-checksum-crc32 "AAAA\r\n"; 400 without an error code: x-amz-storage-class "STANDARD\x01"; none of the refused ones stored)
-// unverified: what AWS stores for the 9 fields it accepts and Mucket refuses (deviation post-unrenderable-fields; every HEAD header is recorded as an AWS-PROBE line); AWS's error code for an x-amz-storage-class field holding a control byte (its 400 had no parsable code; Mucket answers 400 InvalidArgument "Invalid value for POST form field x-amz-storage-class")
+// unverified: what AWS stores for the 9 fields it accepts and Mucket refuses (deviation post-unrenderable-fields; every HEAD header is recorded as an AWS-PROBE line); AWS's error code for an x-amz-storage-class field holding a control byte (its 400 had no parsable code; Mucket answers 400 InvalidArgument "Invalid value for POST form field x-amz-storage-class"); whether AWS checks a policy condition on Content-Type against the field as sent or with CR and LF replaced (Mucket checks it as sent and replaces them after)
 #[tokio::test]
 async fn post_unrenderable_fields_are_refused() {
     let t = case("post_unrenderable_fields_are_refused").await;
@@ -1783,10 +1783,25 @@ fn one_pad_form(key: &str) -> String {
     body
 }
 
+/// 250 `x-ignore-*` fields of 100 bytes before the file: Σ(fields) ≈ 28 KB, framing ≈ 14 KB. Mucket's
+/// 28,672-byte pre-file budget trips (MalformedPOSTRequest) before Σ(fields) reaches 20,480.
+fn many_fields_form(key: &str) -> String {
+    let mut body =
+        format!("--b0und4ry\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{key}\r\n");
+    for i in 0..250 {
+        body.push_str(&format!(
+            "--b0und4ry\r\nContent-Disposition: form-data; name=\"x-ignore-{i}\"\r\n\r\n{}\r\n",
+            "v".repeat(100)
+        ));
+    }
+    body.push_str(&raw_form(None, true));
+    body
+}
+
 // source: observed on AWS 2026-11-30 run 3 (400 MalformedPOSTRequest: a form with 30,000 bytes of part headers before the file)
 // source: observed on AWS 2026-12-02 run 5 (400 MalformedPOSTRequest: 30,000 bytes of X-Pad part headers before the file, a 3rd time)
 // source: observed on AWS 2026-12-02 run 6 (403 AccessDenied, not stored: an anonymous POST with one 10-byte X-Pad part header before the file)
-// unverified: AWS's threshold for part headers and framing before the file (Mucket refuses over 28,672 bytes, deviation post-pre-file-part-headers)
+// unverified: AWS's threshold for part headers and framing before the file (Mucket refuses over 28,672 bytes, deviation post-pre-file-part-headers); AWS's answer to many small fields whose framing passes 28,672 bytes before they total 20,480 (Mucket: MalformedPOSTRequest; recorded as an AWS-PROBE line)
 #[tokio::test]
 async fn post_pre_file_framing_is_capped() {
     let t = case("post_pre_file_framing_is_capped").await;
@@ -1795,8 +1810,22 @@ async fn post_pre_file_framing_is_capped() {
     let stored = exists(&t, &bucket, "pad/a").await;
     let one_pad = raw_post(&t, &format!("/{bucket}"), one_pad_form("pad/b")).await;
     let one_pad_stored = exists(&t, &bucket, "pad/b").await;
+    let many_fields = if t.is_aws {
+        let resp = raw_post(&t, &format!("/{bucket}"), many_fields_form("pad/c")).await;
+        Some((resp, exists(&t, &bucket, "pad/c").await))
+    } else {
+        None
+    };
     t.destroy_bucket(&bucket).await;
 
+    if let Some((resp, stored)) = &many_fields {
+        eprintln!(
+            "AWS-PROBE: anonymous POST with 250 x-ignore fields of 100 bytes before the file: {} {:?} {:?}; stored: {stored}",
+            resp.status,
+            resp.error_code(),
+            resp.error_field("Message")
+        );
+    }
     assert_eq!(
         status_and_code(&padded),
         bad("MalformedPOSTRequest"),
