@@ -186,8 +186,9 @@ verified = true
 
 # source: observed on AWS 2026-12-03 run 9 (200 and HeadObject Content-Encoding as sent: "deflate, gzip" and "deflate,gzip"; "gzip, aws-chunked" on a PUT whose body is not aws-chunked is stored as sent)
 # source: s3-tests test_object_content_encoding_aws_chunked expects "gzip" for such a PUT (tagged rgw-specific)
+# unverified: a plain-body PUT with two Content-Encoding headers (deflate, then gzip) is 200 and stored as "deflate,gzip"; CreateMultipartUpload and CopyObject with MetadataDirective REPLACE (no aws-chunked body) store "gzip, aws-chunked" as sent
 [content_encoding_list_is_returned_as_sent]
-ops = ["PutObject", "HeadObject"]
+ops = ["PutObject", "HeadObject", "CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "CopyObject"]
 verified = false
 
 # unverified: on a PUT whose body really is aws-chunked (a raw unsigned-trailer body sent with Content-Encoding "gzip, aws-chunked", and an SDK upload of a file with Content-Encoding gzip and its default CRC32 trailer, which sends Content-Encoding twice: gzip, then aws-chunked; Mucket joins repeated Content-Encoding headers with "," before s3s, which refuses a repeated header), the aws-chunked coding is removed and HeadObject answers Content-Encoding gzip

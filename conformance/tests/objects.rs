@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, MetadataDirective};
 use conformance::{RawResponse, case, get_body, put};
 use http::{Method, StatusCode};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -153,6 +154,7 @@ async fn system_and_user_metadata_round_trip() {
     assert_eq!(metadata.get("color").map(String::as_str), Some("blue"));
 }
 
+// unverified: a plain-body PUT with two Content-Encoding headers (deflate, then gzip) is 200 and stored as "deflate,gzip"; CreateMultipartUpload and CopyObject with MetadataDirective REPLACE (no aws-chunked body) store "gzip, aws-chunked" as sent
 #[tokio::test]
 async fn content_encoding_list_is_returned_as_sent() {
     let t = case("content_encoding_list_is_returned_as_sent").await;
@@ -167,6 +169,63 @@ async fn content_encoding_list_is_returned_as_sent() {
     let spaced = put("spaced", "deflate, gzip").await;
     let tight = put("tight", "deflate,gzip").await;
     let chunked = put("chunked", "gzip, aws-chunked").await;
+    let twice = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/twice"))
+        .header("content-encoding", "deflate")
+        .header("content-encoding", "gzip")
+        .body("x")
+        .send()
+        .await;
+    let upload = t
+        .client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key("multipart")
+        .content_encoding("gzip, aws-chunked")
+        .send()
+        .await
+        .unwrap();
+    let id = upload.upload_id().unwrap();
+    let part = t
+        .client
+        .upload_part()
+        .bucket(&bucket)
+        .key("multipart")
+        .upload_id(id)
+        .part_number(1)
+        .body(ByteStream::from_static(b"x"))
+        .send()
+        .await
+        .unwrap();
+    let completed = t
+        .client
+        .complete_multipart_upload()
+        .bucket(&bucket)
+        .key("multipart")
+        .upload_id(id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .parts(
+                    CompletedPart::builder()
+                        .part_number(1)
+                        .set_e_tag(part.e_tag().map(str::to_owned))
+                        .build(),
+                )
+                .build(),
+        )
+        .send()
+        .await;
+    let copied = t
+        .client
+        .copy_object()
+        .bucket(&bucket)
+        .key("copy")
+        .copy_source(format!("{bucket}/tight"))
+        .metadata_directive(MetadataDirective::Replace)
+        .content_encoding("gzip, aws-chunked")
+        .send()
+        .await;
     let head = |key: &'static str| {
         t.raw()
             .request(Method::HEAD, &format!("/{bucket}/{key}"))
@@ -175,6 +234,9 @@ async fn content_encoding_list_is_returned_as_sent() {
     let spaced_head = head("spaced").await;
     let tight_head = head("tight").await;
     let chunked_head = head("chunked").await;
+    let twice_head = head("twice").await;
+    let multipart_head = head("multipart").await;
+    let copy_head = head("copy").await;
     t.destroy_bucket(&bucket).await;
 
     for put in [&spaced, &tight, &chunked] {
@@ -189,6 +251,17 @@ async fn content_encoding_list_is_returned_as_sent() {
         chunked_head.header("content-encoding"),
         Some("gzip, aws-chunked")
     );
+    assert_eq!(twice.status, StatusCode::OK, "{:?}", twice.body);
+    assert_eq!(twice_head.header("content-encoding"), Some("deflate,gzip"));
+    completed.unwrap();
+    copied.unwrap();
+    for (what, resp) in [("multipart", &multipart_head), ("copy", &copy_head)] {
+        assert_eq!(
+            resp.header("content-encoding"),
+            Some("gzip, aws-chunked"),
+            "{what}"
+        );
+    }
 }
 
 // unverified: on a PUT whose body really is aws-chunked (a raw unsigned-trailer body sent with Content-Encoding "gzip, aws-chunked", and an SDK upload of a file with Content-Encoding gzip and its default CRC32 trailer, which sends Content-Encoding twice: gzip, then aws-chunked; Mucket joins repeated Content-Encoding headers with "," before s3s, which refuses a repeated header), the aws-chunked coding is removed and HeadObject answers Content-Encoding gzip
