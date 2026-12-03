@@ -656,7 +656,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
                         let target = request_target(vh_bucket.as_deref(), req.uri().path());
                         answer_preflight(&store, target, req).await
                     } else if negative_presigned_expiry(req.uri()) {
-                        expired_presigned_url(req.method())
+                        negative_expires(req.method())
                     } else if is_post_form(req.method(), req.headers()) {
                         let (mut parts, body) = req.into_parts();
                         if let Some(target) = request_target(vh_bucket.as_deref(), parts.uri.path())
@@ -1044,9 +1044,8 @@ fn message_too_large() -> HttpResponse {
     resp
 }
 
-/// A SigV4 presigned URL whose single `X-Amz-Expires` is a negative number. s3s reads the value as a
-/// `u32` and refuses it as malformed (`400 AuthorizationQueryParametersError`); S3 answers it as an
-/// expired URL.
+/// A SigV4 presigned URL whose single `X-Amz-Expires` is a negative number. s3s refuses it with
+/// the right code but a generic message.
 fn negative_presigned_expiry(uri: &Uri) -> bool {
     let Some(query) = uri.query() else {
         return false;
@@ -1069,11 +1068,15 @@ fn negative_presigned_expiry(uri: &Uri) -> bool {
             .is_some_and(|v| v < 0)
 }
 
-/// s3s's answer to an expired presigned URL, serialized as s3s serializes it.
-fn expired_presigned_url(method: &Method) -> HttpResponse {
-    let mut resp = s3_error!(AccessDenied, "Request has expired")
-        .to_http_response()
-        .expect("serializing an error document");
+/// S3's answer to a negative `X-Amz-Expires` (observed, 2026-12-03), serialized as s3s serializes
+/// its errors.
+fn negative_expires(method: &Method) -> HttpResponse {
+    let mut resp = s3_error!(
+        AuthorizationQueryParametersError,
+        "X-Amz-Expires must be non-negative"
+    )
+    .to_http_response()
+    .expect("serializing an error document");
     if method == Method::HEAD {
         resp.headers_mut().remove(TRANSFER_ENCODING);
         *resp.body_mut() = Body::empty();
@@ -1166,11 +1169,11 @@ mod tests {
     }
 
     #[test]
-    fn expired_presigned_url_is_403_and_bodyless_for_head() {
-        let resp = expired_presigned_url(&Method::PUT);
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        let head = expired_presigned_url(&Method::HEAD);
-        assert_eq!(head.status(), StatusCode::FORBIDDEN);
+    fn negative_expires_is_400_and_bodyless_for_head() {
+        let resp = negative_expires(&Method::PUT);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let head = negative_expires(&Method::HEAD);
+        assert_eq!(head.status(), StatusCode::BAD_REQUEST);
         assert!(head.body().is_end_stream());
     }
 

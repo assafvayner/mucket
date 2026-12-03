@@ -90,5 +90,5 @@ CreateBucketMetadataConfiguration, CreateBucketMetadataTableConfiguration, Creat
 ## Secondary signal: Ceph s3-tests
 
 - Suite: ceph/s3-tests at `5b39871`, `test_s3.py` and `test_headers.py`, AWS-compatible markers
-- Expected failures: 232
-- By reason: acl 87, deviation 47, multi-account 9, not-implemented 44, rgw-specific 45
+- Expected failures: 233
+- By reason: acl 87, deviation 47, multi-account 9, not-implemented 44, rgw-specific 46

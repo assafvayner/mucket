@@ -1981,10 +1981,12 @@ deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImple
 ops = ["GetObject"]
 verified = false
 
-# unverified: a presigned PutObject URL with X-Amz-Expires=-1000 is 403 AccessDenied "Request has expired", as a URL past its expiry is, and stores nothing (the same URL with X-Amz-Expires=300 is 200); X-Amz-Expires 604801 or not a number is 400 AuthorizationQueryParametersError
-# source: s3-tests test_object_raw_put_authenticated_expired, not marked fails_on_aws
-# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html (X-Amz-Expires: an integer from 1 to 604800 seconds; the answer to a negative value is not documented)
-[presigned_negative_expires_has_expired]
+# source: observed on AWS 2026-12-03 run 9 (400: a presigned PutObject URL with X-Amz-Expires=-1000)
+# source: observed on AWS 2026-12-03 (controller probe): 400 AuthorizationQueryParametersError "X-Amz-Expires must be non-negative" for a presigned URL with X-Amz-Expires=-1000
+# source: s3-tests test_object_raw_put_authenticated_expired expects 403 (tagged rgw-specific)
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html (X-Amz-Expires: an integer from 1 to 604800 seconds)
+# unverified: a URL past its expiry is 403 AccessDenied "Request has expired"; X-Amz-Expires 604801 or not a number is 400 AuthorizationQueryParametersError; none of these stores anything (the same URL with X-Amz-Expires=300 is 200)
+[presigned_negative_expires_is_invalid]
 ops = ["PutObject", "HeadObject"]
 verified = false
 

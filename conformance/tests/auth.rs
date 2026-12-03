@@ -333,12 +333,14 @@ fn presigned_with_expires(
     format!("{}{path}?{query}&X-Amz-Signature={signature}", t.endpoint)
 }
 
-// source: s3-tests test_object_raw_put_authenticated_expired, not marked fails_on_aws
-// source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html (X-Amz-Expires: an integer from 1 to 604800 seconds; the answer to a negative value is not documented)
-// unverified: a presigned PutObject URL with X-Amz-Expires=-1000 is 403 AccessDenied "Request has expired", as a URL past its expiry is, and stores nothing (the same URL with X-Amz-Expires=300 is 200); X-Amz-Expires 604801 or not a number is 400 AuthorizationQueryParametersError
+// source: observed on AWS 2026-12-03 run 9 (400: a presigned PutObject URL with X-Amz-Expires=-1000)
+// source: observed on AWS 2026-12-03 (controller probe): 400 AuthorizationQueryParametersError "X-Amz-Expires must be non-negative" for a presigned URL with X-Amz-Expires=-1000
+// source: s3-tests test_object_raw_put_authenticated_expired expects 403 (tagged rgw-specific)
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html (X-Amz-Expires: an integer from 1 to 604800 seconds)
+// unverified: a URL past its expiry is 403 AccessDenied "Request has expired"; X-Amz-Expires 604801 or not a number is 400 AuthorizationQueryParametersError; none of these stores anything (the same URL with X-Amz-Expires=300 is 200)
 #[tokio::test]
-async fn presigned_negative_expires_has_expired() {
-    let t = case("presigned_negative_expires_has_expired").await;
+async fn presigned_negative_expires_is_invalid() {
+    let t = case("presigned_negative_expires_is_invalid").await;
     let bucket = t.fresh_bucket().await;
     let path = format!("/{bucket}/k");
     let http = reqwest::Client::new();
@@ -367,15 +369,21 @@ async fn presigned_negative_expires_has_expired() {
     let [negative, expired, too_long, not_a_number] = &answers[..] else {
         unreachable!()
     };
-    for (what, resp) in [("-1000", negative), ("past expiry", expired)] {
-        assert_eq!(resp.status, StatusCode::FORBIDDEN, "{what}");
-        assert_eq!(resp.error_code().as_deref(), Some("AccessDenied"), "{what}");
-        assert_eq!(
-            resp.error_field("Message").as_deref(),
-            Some("Request has expired"),
-            "{what}"
-        );
-    }
+    assert_eq!(negative.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        negative.error_code().as_deref(),
+        Some("AuthorizationQueryParametersError")
+    );
+    assert_eq!(
+        negative.error_field("Message").as_deref(),
+        Some("X-Amz-Expires must be non-negative")
+    );
+    assert_eq!(expired.status, StatusCode::FORBIDDEN);
+    assert_eq!(expired.error_code().as_deref(), Some("AccessDenied"));
+    assert_eq!(
+        expired.error_field("Message").as_deref(),
+        Some("Request has expired")
+    );
     for (what, resp) in [("604801", too_long), ("soon", not_a_number)] {
         assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{what}");
         assert_eq!(
