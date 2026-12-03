@@ -35,7 +35,7 @@
 - `health-endpoint`: Mucket answers GET and HEAD /-/health without authentication; AWS has no such endpoint (1 case)
 - `iam-sts-subset`: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header (4 cases)
 - `if-match-unquoted`: Mucket answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified (1 case)
-- `invalid-argument-detail`: Mucket's InvalidArgument error bodies carry Code and Message only, except POST's repeated-key and credential-region answers; AWS adds ArgumentName and ArgumentValue elements (3 cases)
+- `invalid-argument-detail`: Mucket's InvalidArgument error bodies carry Code and Message only, except POST's repeated-key and credential-region answers; AWS adds ArgumentName and ArgumentValue elements (4 cases)
 - `key-too-long-detail`: Mucket's DeleteObjects KeyTooLongError body carries Code and Message only; AWS adds Size and MaxSizeAllowed elements (1 case)
 - `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them (2 cases)
 - `list-versions-xml-order`: s3s serializes every DeleteMarker element before every Version element in ListObjectVersions; S3 interleaves them in key order, newest first (SDK clients parse them into separate lists and see no difference) (2 cases)
@@ -90,5 +90,5 @@ CreateBucketMetadataConfiguration, CreateBucketMetadataTableConfiguration, Creat
 ## Secondary signal: Ceph s3-tests
 
 - Suite: ceph/s3-tests at `5b39871`, `test_s3.py` and `test_headers.py`, AWS-compatible markers
-- Expected failures: 231
-- By reason: acl 87, deviation 47, multi-account 9, not-implemented 44, rgw-specific 44
+- Expected failures: 232
+- By reason: acl 87, deviation 47, multi-account 9, not-implemented 44, rgw-specific 45
