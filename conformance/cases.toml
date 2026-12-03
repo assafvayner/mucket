@@ -196,10 +196,10 @@ verified = false
 ops = ["PutObject", "HeadObject"]
 verified = false
 
-# unverified: GetObject of the key "\u{ae}\u{8a}-" (U+008A is a C1 control; sent %C2%AE%C2%8A-) in an empty bucket is 400 InvalidURI "Couldn't parse the specified URI."; HeadObject of it is 400; GetObject of a missing key with other non-ASCII characters ("\u{ae}-\u{e9}") is 404 NoSuchKey
+# unverified: GetObject of the key "\u{ae}\u{8a}-" (U+008A is a C1 control; sent %C2%AE%C2%8A-) in an empty bucket is 400 InvalidURI "Couldn't parse the specified URI."; HeadObject of it is 400; GetObject of a missing key with other non-ASCII characters ("\u{ae}-\u{e9}") is 404 NoSuchKey; PutObject of the C1 key is 200 (Mucket refuses only GetObject and HeadObject of it; whether S3 refuses the PUT is the open question)
 # source: s3-tests test_object_read_unreadable, not marked fails_on_aws
 [key_with_c1_control_is_invalid_uri]
-ops = ["GetObject", "HeadObject"]
+ops = ["GetObject", "HeadObject", "PutObject"]
 verified = false
 
 # source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x"; third observation)
