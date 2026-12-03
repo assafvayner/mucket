@@ -1044,7 +1044,7 @@ fn message_too_large() -> HttpResponse {
     resp
 }
 
-/// A SigV4 presigned URL whose `X-Amz-Expires` is a negative number. s3s reads the value as a
+/// A SigV4 presigned URL whose single `X-Amz-Expires` is a negative number. s3s reads the value as a
 /// `u32` and refuses it as malformed (`400 AuthorizationQueryParametersError`); S3 answers it as an
 /// expired URL.
 fn negative_presigned_expiry(uri: &Uri) -> bool {
@@ -1053,10 +1053,14 @@ fn negative_presigned_expiry(uri: &Uri) -> bool {
     };
     let pairs: Vec<(String, String)> = serde_urlencoded::from_str(query).unwrap_or_default();
     let value = |name: &str| {
-        pairs
+        let mut values = pairs
             .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
+            .filter(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str());
+        match (values.next(), values.next()) {
+            (Some(v), None) => Some(v),
+            _ => None,
+        }
     };
     value("X-Amz-Signature").is_some()
         && value("X-Amz-Algorithm") == Some("AWS4-HMAC-SHA256")
@@ -1151,6 +1155,8 @@ mod tests {
             assert!(!negative_presigned_expiry(&url(expires)), "{expires}");
         }
         for uri in [
+            "/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=-1&X-Amz-Expires=-1&X-Amz-Signature=00",
+            "/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=-1&X-Amz-Signature=00&X-Amz-Signature=00",
             "/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=-1",
             "/b/k?X-Amz-Algorithm=AWS4-ECDSA-P256-SHA256&X-Amz-Expires=-1&X-Amz-Signature=00",
             "/b/k",
