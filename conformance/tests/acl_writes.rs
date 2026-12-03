@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, SystemTime};
 
 use aws_sdk_s3::types::{Permission, Type};
@@ -24,6 +25,13 @@ const GRANT_HEADERS: [&str; 4] = [
     "x-amz-grant-write-acp",
 ];
 const PUBLIC_CANNED: [&str; 3] = ["public-read", "public-read-write", "authenticated-read"];
+/// The canned ACLs PutBucketAcl refuses as AccessControlListNotSupported on an ACL-disabled bucket.
+const OWNER_ONLY_CANNED: [&str; 4] = [
+    "private",
+    "aws-exec-read",
+    "bucket-owner-read",
+    "bucket-owner-full-control",
+];
 const BLOCKED_PUBLIC_ACLS: &str =
     "because public ACLs are prevented by the BlockPublicAcls setting in S3 Block Public Access.";
 const MALFORMED_GRANT: &str = "id=\"0123456789abcdef\"";
@@ -608,7 +616,7 @@ async fn create_bucket_refuses_acls() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: neither x-amz-acl private nor an owner-only AccessControlPolicy changes the ACL; whether AWS's 400 MissingSecurityHeader body carries elements besides Code and Message (Mucket: none; recorded as an AWS-PROBE line); a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL (also bucket-owner-read and bucket-owner-full-control, which are object-only) 400 InvalidArgument, a request without Content-MD5 (the nothing request too: the digest check comes first) 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
+// unverified: neither x-amz-acl private nor an owner-only AccessControlPolicy changes the ACL; whether AWS's 400 MissingSecurityHeader body carries elements besides Code and Message (Mucket: none; recorded as an AWS-PROBE line); a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL 400 InvalidArgument, a request without Content-MD5 (the nothing request too: the digest check comes first) 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)
@@ -616,6 +624,8 @@ async fn create_bucket_refuses_acls() {
 // source: observed on AWS 2026-12-02 run 6 (400 InvalidArgument: PutBucketAcl and PutObjectAcl with an AccessControlPolicy granting FULL_CONTROL to a well-formed canonical id of no account)
 // source: observed on AWS 2026-12-02 run 7 (400 MissingSecurityHeader: PutBucketAcl with no canned ACL, no grant header and no body)
 // source: observed on AWS 2026-12-02 run 8 (400 AccessControlListNotSupported: x-amz-acl aws-exec-read; 400 MissingSecurityHeader "Your request was missing a required header": PutBucketAcl with no canned ACL, no grant header and no body)
+// source: observed on AWS 2026-12-03 run 9 (400 AccessControlListNotSupported: x-amz-acl bucket-owner-read)
+// source: observed on AWS 2026-12-03 (controller probe): 400 AccessControlListNotSupported "The bucket does not allow ACLs" for x-amz-acl bucket-owner-read, bucket-owner-full-control and private on a new bucket
 #[tokio::test]
 async fn put_bucket_acl_refuses_every_acl() {
     let t = case("put_bucket_acl_refuses_every_acl").await;
@@ -623,35 +633,18 @@ async fn put_bucket_acl_refuses_every_acl() {
     let owner = owner_id(&t).await;
     let raw = t.raw();
     let path = format!("/{bucket}?acl");
-    let mut refused = vec![
-        (
-            "x-amz-acl: private".to_owned(),
-            put_acl(&raw, &path, &[("x-amz-acl", "private")], None).await,
-        ),
-        (
-            "owner-only AccessControlPolicy".to_owned(),
-            put_acl(&raw, &path, &[], Some(&owner_only_xml(&owner))).await,
-        ),
-    ];
-    let mut blocked = Vec::new();
-    for acl in PUBLIC_CANNED {
-        blocked.push((
-            format!("x-amz-acl: {acl}"),
-            put_acl(&raw, &path, &[("x-amz-acl", acl)], None).await,
-        ));
+    let mut canned = Vec::new();
+    for acl in OWNER_ONLY_CANNED.into_iter().chain(PUBLIC_CANNED) {
+        canned.push((acl, put_acl(&raw, &path, &[("x-amz-acl", acl)], None).await));
     }
-    blocked.push((
+    let mut refused = vec![(
+        "owner-only AccessControlPolicy".to_owned(),
+        put_acl(&raw, &path, &[], Some(&owner_only_xml(&owner))).await,
+    )];
+    let blocked = [(
         "owner and AllUsers READ".to_owned(),
         put_acl(&raw, &path, &[], Some(&public_xml(&owner))).await,
-    ));
-    refused.push((
-        "x-amz-acl: aws-exec-read".to_owned(),
-        put_acl(&raw, &path, &[("x-amz-acl", "aws-exec-read")], None).await,
-    ));
-    let mut object_only = Vec::new();
-    for acl in ["bucket-owner-read", "bucket-owner-full-control"] {
-        object_only.push((acl, put_acl(&raw, &path, &[("x-amz-acl", acl)], None).await));
-    }
+    )];
     let mut unknown_grantee = Vec::new();
     for header in GRANT_HEADERS.iter().chain(&["x-amz-grant-write"]) {
         unknown_grantee.push((
@@ -681,6 +674,21 @@ async fn put_bucket_acl_refuses_every_acl() {
         );
     }
 
+    let wrong: Vec<&str> = canned
+        .iter()
+        .filter(|(acl, resp)| {
+            catch_unwind(AssertUnwindSafe(|| {
+                if PUBLIC_CANNED.contains(acl) {
+                    assert_blocked(resp, acl);
+                } else {
+                    assert_not_supported(resp, acl);
+                }
+            }))
+            .is_err()
+        })
+        .map(|(acl, _)| *acl)
+        .collect();
+    assert!(wrong.is_empty(), "x-amz-acl answered otherwise: {wrong:?}");
     for (what, resp) in &refused {
         assert_not_supported(resp, what);
     }
@@ -697,9 +705,6 @@ async fn put_bucket_acl_refuses_every_acl() {
         Some("Your request was missing a required header"),
         "nothing"
     );
-    for (acl, resp) in &object_only {
-        assert_code(resp, "InvalidArgument", acl);
-    }
     assert_form_errors(&other);
     assert_eq!(after, owner_full_control(&owner));
 }
