@@ -494,7 +494,7 @@ pub(crate) async fn copy_object(
     let tags = replaced_tags.unwrap_or_else(|| source.version.meta.tags.clone());
     let mut meta = match metadata {
         Directive::Replace => {
-            let meta = object_meta!(input, storage_class, tags);
+            let meta = object_meta!(input, storage_class, tags, false);
             check_renderable(&meta)?;
             meta
         }

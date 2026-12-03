@@ -621,6 +621,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         if fold_repeated(req.headers_mut(), EXPECTED_BUCKET_OWNER) {
             req.extensions_mut().insert(FoldedExpectedOwner);
         }
+        fold_repeated(req.headers_mut(), "content-encoding");
         let uri = req.uri().clone();
         supply_amz_date(req.headers_mut(), &uri);
         let is_preflight = req.method() == Method::OPTIONS;

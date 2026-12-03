@@ -19,13 +19,18 @@ fn reject(present: bool, header: &str) -> S3Result<()> {
     Ok(())
 }
 
+/// The request declares an aws-chunked body, which s3s decodes on a signed request.
+pub(crate) fn streaming_payload(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("x-amz-content-sha256")
+        .iter()
+        .any(|v| v.as_bytes().starts_with(b"STREAMING-"))
+}
+
 /// s3s decodes an aws-chunked body only while it verifies a signature, so an unsigned one would
 /// reach the store with its chunk framing.
 pub fn check_unsigned_streaming(headers: &HeaderMap) -> S3Result<()> {
-    let streaming = headers
-        .get_all("x-amz-content-sha256")
-        .iter()
-        .any(|v| v.as_bytes().starts_with(b"STREAMING-"));
+    let streaming = streaming_payload(headers);
     let chunked = headers
         .get_all(http::header::CONTENT_ENCODING)
         .iter()

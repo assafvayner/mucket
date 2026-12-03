@@ -185,7 +185,54 @@ async fn content_encoding_list_is_returned_as_sent() {
         Some("deflate, gzip")
     );
     assert_eq!(tight_head.header("content-encoding"), Some("deflate,gzip"));
-    assert_eq!(chunked_head.header("content-encoding"), Some("gzip"));
+    assert_eq!(
+        chunked_head.header("content-encoding"),
+        Some("gzip, aws-chunked")
+    );
+}
+
+// unverified: on a PUT whose body really is aws-chunked (a raw unsigned-trailer body sent with Content-Encoding "gzip, aws-chunked", and an SDK upload of a file with Content-Encoding gzip and its default CRC32 trailer, which sends Content-Encoding twice: gzip, then aws-chunked; Mucket joins repeated Content-Encoding headers with "," before s3s, which refuses a repeated header), the aws-chunked coding is removed and HeadObject answers Content-Encoding gzip
+#[tokio::test]
+async fn aws_chunked_coding_is_removed_from_a_chunked_body() {
+    let t = case("aws_chunked_coding_is_removed_from_a_chunked_body").await;
+    let bucket = t.fresh_bucket().await;
+    let raw = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/raw"))
+        .header("content-encoding", "gzip, aws-chunked")
+        .header("x-amz-decoded-content-length", "11")
+        .header("x-amz-trailer", "x-amz-checksum-crc32")
+        .payload_hash("STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+        .body("b\r\nhello world\r\n0\r\nx-amz-checksum-crc32:DUoRhQ==\r\n\r\n")
+        .send()
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("body");
+    std::fs::write(&path, b"hello world").unwrap();
+    let sdk = t
+        .client
+        .put_object()
+        .bucket(&bucket)
+        .key("sdk")
+        .content_encoding("gzip")
+        .body(ByteStream::from_path(&path).await.unwrap())
+        .send()
+        .await;
+    let head = |key: &'static str| {
+        t.raw()
+            .request(Method::HEAD, &format!("/{bucket}/{key}"))
+            .send()
+    };
+    let raw_head = head("raw").await;
+    let sdk_head = head("sdk").await;
+    let raw_body = get_body(&t, &bucket, "raw").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(raw.status, StatusCode::OK, "{:?}", raw.body);
+    sdk.unwrap();
+    assert_eq!(raw_body, b"hello world");
+    assert_eq!(raw_head.header("content-encoding"), Some("gzip"));
+    assert_eq!(sdk_head.header("content-encoding"), Some("gzip"));
 }
 
 #[tokio::test]

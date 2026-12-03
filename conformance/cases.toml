@@ -184,10 +184,15 @@ verified = true
 ops = ["PutObject", "HeadObject"]
 verified = true
 
-# unverified: Content-Encoding is returned as sent unless it holds aws-chunked, which is removed and the rest joined with ", "
-# source: s3-tests test_object_content_encoding_aws_chunked, not marked fails_on_aws
+# source: observed on AWS 2026-12-03 run 9 (200 and HeadObject Content-Encoding as sent: "deflate, gzip" and "deflate,gzip"; "gzip, aws-chunked" on a PUT whose body is not aws-chunked is stored as sent)
+# source: s3-tests test_object_content_encoding_aws_chunked expects "gzip" for such a PUT (tagged rgw-specific)
 [content_encoding_list_is_returned_as_sent]
 ops = ["PutObject", "HeadObject"]
+verified = false
+
+# unverified: on a PUT whose body really is aws-chunked (a raw unsigned-trailer body sent with Content-Encoding "gzip, aws-chunked", and an SDK upload of a file with Content-Encoding gzip and its default CRC32 trailer, which sends Content-Encoding twice: gzip, then aws-chunked; Mucket joins repeated Content-Encoding headers with "," before s3s, which refuses a repeated header), the aws-chunked coding is removed and HeadObject answers Content-Encoding gzip
+[aws_chunked_coding_is_removed_from_a_chunked_body]
+ops = ["PutObject", "HeadObject", "GetObject"]
 verified = false
 
 # unverified: an empty Content-MD5 on PutObject is 400 InvalidDigest and stores nothing

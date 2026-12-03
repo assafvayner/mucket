@@ -27,11 +27,14 @@ const MAX_USER_METADATA_SIZE: usize = 2048;
 const AWS_CHUNKED: &str = "aws-chunked";
 const VERSION_ID: &str = "x-amz-version-id";
 
-/// `Content-Encoding` as S3 stores it: the `aws-chunked` transfer coding is removed.
-pub(crate) fn stored_content_encoding(value: &str) -> Option<String> {
-    if !value
-        .split(',')
-        .any(|c| c.trim().eq_ignore_ascii_case(AWS_CHUNKED))
+/// `Content-Encoding` as S3 stores it: verbatim, except that the `aws-chunked` coding is removed
+/// when the body really was aws-chunked (`chunked_body`); AWS stores `gzip, aws-chunked` as sent on
+/// a plain body (observed, run 9).
+pub(crate) fn stored_content_encoding(value: &str, chunked_body: bool) -> Option<String> {
+    if !chunked_body
+        || !value
+            .split(',')
+            .any(|c| c.trim().eq_ignore_ascii_case(AWS_CHUNKED))
     {
         return (!value.trim().is_empty()).then(|| value.to_owned());
     }
@@ -802,29 +805,22 @@ mod tests {
     }
 
     #[test]
-    fn aws_chunked_is_not_stored() {
-        assert_eq!(stored_content_encoding("aws-chunked"), None);
+    fn aws_chunked_is_removed_from_a_chunked_body_only() {
+        let chunked = |value| stored_content_encoding(value, true);
+        assert_eq!(chunked("aws-chunked"), None);
+        assert_eq!(chunked("aws-chunked,gzip"), Some("gzip".to_owned()));
+        assert_eq!(chunked("gzip, aws-chunked"), Some("gzip".to_owned()));
         assert_eq!(
-            stored_content_encoding("aws-chunked,gzip"),
-            Some("gzip".to_owned())
-        );
-        assert_eq!(
-            stored_content_encoding("gzip, aws-chunked"),
-            Some("gzip".to_owned())
-        );
-        assert_eq!(
-            stored_content_encoding("aws-chunked,gzip,deflate"),
+            chunked("aws-chunked,gzip,deflate"),
             Some("gzip, deflate".to_owned())
         );
-        assert_eq!(stored_content_encoding("gzip"), Some("gzip".to_owned()));
-        assert_eq!(
-            stored_content_encoding("deflate, gzip"),
-            Some("deflate, gzip".to_owned())
-        );
-        assert_eq!(
-            stored_content_encoding("deflate,gzip"),
-            Some("deflate,gzip".to_owned())
-        );
+        for plain in ["gzip", "deflate, gzip", "deflate,gzip"] {
+            assert_eq!(chunked(plain), Some(plain.to_owned()));
+        }
+        for sent in ["aws-chunked", "gzip, aws-chunked", "deflate,gzip"] {
+            assert_eq!(stored_content_encoding(sent, false), Some(sent.to_owned()));
+        }
+        assert_eq!(stored_content_encoding(" ", false), None);
     }
 
     #[test]

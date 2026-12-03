@@ -74,7 +74,7 @@ pub(crate) async fn create_multipart_upload(
     if input.key.len() > MAX_KEY_LEN {
         return Err(s3_error!(KeyTooLongError));
     }
-    let meta = object_meta!(input, storage_class, tags);
+    let meta = object_meta!(input, storage_class, tags, false);
     check_renderable(&meta)?;
     let upload = s3
         .store

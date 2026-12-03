@@ -122,6 +122,7 @@ s3tests/functional/test_s3.py::test_object_acl_full_control_verify_attributes  #
 s3tests/functional/test_s3.py::test_object_anon_put_write_access  # acl
 s3tests/functional/test_s3.py::test_object_checksum_crc64nvme  # rgw-specific
 s3tests/functional/test_s3.py::test_object_checksum_sha256  # rgw-specific
+s3tests/functional/test_s3.py::test_object_content_encoding_aws_chunked  # rgw-specific
 s3tests/functional/test_s3.py::test_object_copy_canned_acl  # acl
 s3tests/functional/test_s3.py::test_object_copy_not_owned_bucket  # multi-account
 s3tests/functional/test_s3.py::test_object_copy_not_owned_object_bucket  # acl
