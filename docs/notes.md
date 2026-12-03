@@ -113,15 +113,3 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **Revisit with:** a client report of resets on rejected uploads.
 
-## s3-tests: complete-missing-part-checksum
-
-**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_get_multipart_checksum_object_attributes`. Suspected defect, recorded, not fixed.
-
-**Request:** an upload created with `x-amz-checksum-algorithm: SHA256` (COMPOSITE), parts uploaded with their SHA256, then `CompleteMultipartUpload` whose `<Part>` entries carry no `ChecksumSHA256`.
-
-**Mucket answered:** `400 InvalidRequest` "The upload was created using a sha256 checksum. The complete request must include the checksum for each part. It was missing for part 1 in the request."
-
-**Test expected:** `200` (the checksums the parts were uploaded with are used) when none is given.
-
-**AWS documents:** nothing that settles it; `InvalidRequest` for a missing part checksum is this project's unverified choice (`cases.toml`, `complete_part_checksum_claims`). The test is not marked `fails_on_aws`.
-

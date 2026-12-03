@@ -83,7 +83,7 @@ s3tests/functional/test_s3.py::test_expected_bucket_owner  # acl
 s3tests/functional/test_s3.py::test_get_authpublic_acl_bucket_policy_status  # acl
 s3tests/functional/test_s3.py::test_get_bucket_encryption_s3  # rgw-specific
 s3tests/functional/test_s3.py::test_get_bucket_policy_status  # rgw-specific
-s3tests/functional/test_s3.py::test_get_multipart_checksum_object_attributes  # bug:complete-missing-part-checksum
+s3tests/functional/test_s3.py::test_get_multipart_checksum_object_attributes  # rgw-specific
 s3tests/functional/test_s3.py::test_get_multipart_object_attributes  # rgw-specific
 s3tests/functional/test_s3.py::test_get_nonpublicpolicy_acl_bucket_policy_status  # rgw-specific
 s3tests/functional/test_s3.py::test_get_nonpublicpolicy_principal_bucket_policy_status  # multi-account
