@@ -1,0 +1,38 @@
+[package]
+name = "s3s-sigv4"
+version = "0.17.0"
+description = "AWS Signature Version 4: parsing, canonicalization, and signing"
+readme = "../../README.md"
+keywords = ["s3", "aws", "signature", "sigv4"]
+categories = ["cryptography", "web-programming"]
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[features]
+openssl = ["dep:openssl"]
+
+[target.'cfg(not(windows))'.dependencies]
+openssl = { workspace = true, optional = true }
+
+[dependencies]
+arrayvec.workspace = true
+base64-simd.workspace = true
+hex-simd.workspace = true
+hmac.workspace = true
+jiff.workspace = true
+nom.workspace = true
+serde.workspace = true
+sha2.workspace = true
+smallvec.workspace = true
+std-next.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

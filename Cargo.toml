@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/mucket-store", "crates/mucket-s3", "crates/mucket-iam", "crates/mucket", "conformance", "bench"]
+exclude = ["vendor"]
 # `cargo build` / `cargo build --release` at the root: the product crates only, so `conformance` (which
 # enables `mucket-store/test-hooks`) is built only with `--workspace` or `-p conformance`.
 default-members = ["crates/mucket-store", "crates/mucket-s3", "crates/mucket-iam", "crates/mucket", "bench"]
@@ -31,6 +32,10 @@ hmac = "0.13"
 sha2 = "0.11"
 futures-util = { version = "0.3", default-features = false }
 tokio-util = { version = "0.7", features = ["io"] }
+
+[patch.crates-io]
+s3s = { path = "vendor/s3s" }
+s3s-sigv4 = { path = "vendor/s3s-sigv4" }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
