@@ -137,15 +137,3 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **AWS documents:** the object key naming guide lists control characters among the characters that "might require special handling"; it does not say they are refused. The test is not marked `fails_on_aws`. Unverified either way.
 
-## s3-tests: presigned-negative-expires
-
-**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_object_raw_put_authenticated_expired`. Suspected defect, recorded, not fixed.
-
-**Request:** a presigned `PUT` URL generated with `ExpiresIn=-1000` (`X-Amz-Expires=-1000`).
-
-**Mucket answered:** `400 AuthorizationQueryParametersError`.
-
-**Test expected:** `403` (the request has expired).
-
-**AWS documents:** `X-Amz-Expires` ranges from 1 to 604800 seconds; the status for a negative value is not documented. The test is not marked `fails_on_aws`. Unverified.
-

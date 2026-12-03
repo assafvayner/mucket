@@ -6,8 +6,9 @@ use aws_sigv4::http_request::{
     SignableBody, SignableRequest, SignatureLocation, SigningSettings, sign,
 };
 use aws_sigv4::sign::v4;
-use conformance::{Target, case, put, random_bucket_name};
+use conformance::{RawResponse, Target, case, put, random_bucket_name};
 use http::{Method, StatusCode};
+use sha2::{Digest as _, Sha256};
 
 #[tokio::test]
 async fn health_endpoint() {
@@ -259,6 +260,94 @@ fn presigned_url(t: &Target, path: &str, service: &str) -> String {
     let mut req = http::Request::builder().uri(&url).body(()).unwrap();
     instructions.apply_to_request_http1x(&mut req);
     req.uri().to_string()
+}
+
+/// A presigned `method` URL for `path` signed at `time` with this literal `X-Amz-Expires`, which the
+/// AWS SDK cannot write when it is negative or not a number.
+fn presigned_with_expires(
+    t: &Target,
+    method: &Method,
+    path: &str,
+    time: SystemTime,
+    expires: &str,
+) -> String {
+    let (_, timestamp) = signing_dates(time);
+    let scope = format!("{}/{}/s3/aws4_request", &timestamp[..8], t.region);
+    let host = t
+        .endpoint
+        .split("://")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches('/');
+    let credential = format!("{}/{scope}", t.access_key).replace('/', "%2F");
+    let query = format!(
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={credential}&X-Amz-Date={timestamp}\
+         &X-Amz-Expires={expires}&X-Amz-SignedHeaders=host"
+    );
+    let canonical = format!("{method}\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+    let digest: String = Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{digest}");
+    let key = v4::generate_signing_key(&t.secret_key, time, &t.region, "s3");
+    let signature = v4::calculate_signature(key, string_to_sign.as_bytes());
+    format!("{}{path}?{query}&X-Amz-Signature={signature}", t.endpoint)
+}
+
+// source: s3-tests test_object_raw_put_authenticated_expired, not marked fails_on_aws
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html (X-Amz-Expires: an integer from 1 to 604800 seconds; the answer to a negative value is not documented)
+// unverified: a presigned PutObject URL with X-Amz-Expires=-1000 is 403 AccessDenied "Request has expired", as a URL past its expiry is, and stores nothing (the same URL with X-Amz-Expires=300 is 200); X-Amz-Expires 604801 or not a number is 400 AuthorizationQueryParametersError
+#[tokio::test]
+async fn presigned_negative_expires_has_expired() {
+    let t = case("presigned_negative_expires_has_expired").await;
+    let bucket = t.fresh_bucket().await;
+    let path = format!("/{bucket}/k");
+    let http = reqwest::Client::new();
+    let now = SystemTime::now();
+    let mut answers = Vec::new();
+    for (time, expires) in [
+        (now, "-1000"),
+        (now - Duration::from_secs(10), "1"),
+        (now, "604801"),
+        (now, "soon"),
+    ] {
+        let url = presigned_with_expires(&t, &Method::PUT, &path, time, expires);
+        let resp = http.put(url).body("foo").send().await.unwrap();
+        answers.push(RawResponse {
+            status: resp.status(),
+            headers: resp.headers().clone(),
+            body: resp.bytes().await.unwrap(),
+        });
+    }
+    let control =
+        presigned_with_expires(&t, &Method::PUT, &format!("/{bucket}/control"), now, "300");
+    let control = http.put(control).body("foo").send().await.unwrap().status();
+    let stored = t.client.head_object().bucket(&bucket).key("k").send().await;
+    t.destroy_bucket(&bucket).await;
+
+    let [negative, expired, too_long, not_a_number] = &answers[..] else {
+        unreachable!()
+    };
+    for (what, resp) in [("-1000", negative), ("past expiry", expired)] {
+        assert_eq!(resp.status, StatusCode::FORBIDDEN, "{what}");
+        assert_eq!(resp.error_code().as_deref(), Some("AccessDenied"), "{what}");
+        assert_eq!(
+            resp.error_field("Message").as_deref(),
+            Some("Request has expired"),
+            "{what}"
+        );
+    }
+    for (what, resp) in [("604801", too_long), ("soon", not_a_number)] {
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("AuthorizationQueryParametersError"),
+            "{what}"
+        );
+    }
+    assert_eq!(control, StatusCode::OK);
+    assert!(stored.is_err());
 }
 
 // unverified: an S3 request presigned with a credential scope for another service is refused, also when an Authorization header naming s3 rides along; Mucket answers 403 AccessDenied (AWS's code for it is not documented, so the AWS run returns early)

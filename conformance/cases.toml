@@ -1958,6 +1958,13 @@ deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImple
 ops = ["GetObject"]
 verified = false
 
+# unverified: a presigned PutObject URL with X-Amz-Expires=-1000 is 403 AccessDenied "Request has expired", as a URL past its expiry is, and stores nothing (the same URL with X-Amz-Expires=300 is 200); X-Amz-Expires 604801 or not a number is 400 AuthorizationQueryParametersError
+# source: s3-tests test_object_raw_put_authenticated_expired, not marked fails_on_aws
+# source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html (X-Amz-Expires: an integer from 1 to 604800 seconds; the answer to a negative value is not documented)
+[presigned_negative_expires_has_expired]
+ops = ["PutObject", "HeadObject"]
+verified = false
+
 # unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to HEAD of a part, the three object-tagging operations and a missing version; s3:ListBucket is decided without s3:prefix, so a caller whose ListBucket grant is conditioned on a prefix gets 403 for a missing key under that prefix
 # source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: anonymous GetObjectAttributes, "Request has no authentication!")
 # verified: aws 2026-11-30 run3

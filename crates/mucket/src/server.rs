@@ -40,7 +40,7 @@ use s3s::crypto::{Checksum as _, Sha256};
 use s3s::host::{DomainError, S3Host as _, SingleDomain};
 use s3s::region::{InvalidRegion, Region};
 use s3s::service::{S3Service, S3ServiceBuilder};
-use s3s::{Body, HttpError, HttpResponse};
+use s3s::{Body, HttpError, HttpResponse, s3_error};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
@@ -655,6 +655,8 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
                     Ok::<_, HttpError>(if is_preflight {
                         let target = request_target(vh_bucket.as_deref(), req.uri().path());
                         answer_preflight(&store, target, req).await
+                    } else if negative_presigned_expiry(req.uri()) {
+                        expired_presigned_url(req.method())
                     } else if is_post_form(req.method(), req.headers()) {
                         let (mut parts, body) = req.into_parts();
                         if let Some(target) = request_target(vh_bucket.as_deref(), parts.uri.path())
@@ -1042,6 +1044,39 @@ fn message_too_large() -> HttpResponse {
     resp
 }
 
+/// A SigV4 presigned URL whose `X-Amz-Expires` is a negative number. s3s reads the value as a
+/// `u32` and refuses it as malformed (`400 AuthorizationQueryParametersError`); S3 answers it as an
+/// expired URL.
+fn negative_presigned_expiry(uri: &Uri) -> bool {
+    let Some(query) = uri.query() else {
+        return false;
+    };
+    let pairs: Vec<(String, String)> = serde_urlencoded::from_str(query).unwrap_or_default();
+    let value = |name: &str| {
+        pairs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    };
+    value("X-Amz-Signature").is_some()
+        && value("X-Amz-Algorithm") == Some("AWS4-HMAC-SHA256")
+        && value("X-Amz-Expires")
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|v| v < 0)
+}
+
+/// s3s's answer to an expired presigned URL, serialized as s3s serializes it.
+fn expired_presigned_url(method: &Method) -> HttpResponse {
+    let mut resp = s3_error!(AccessDenied, "Request has expired")
+        .to_http_response()
+        .expect("serializing an error document");
+    if method == Method::HEAD {
+        resp.headers_mut().remove(TRANSFER_ENCODING);
+        *resp.body_mut() = Body::empty();
+    }
+    resp
+}
+
 /// S3's answer to a request body that stopped arriving; the rest of the body is never read, so
 /// the connection ends with the response.
 fn request_timeout() -> HttpResponse {
@@ -1100,6 +1135,38 @@ pub(crate) fn header_value(value: String) -> HeaderValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_negative_presigned_expiry_is_caught() {
+        let url = |expires: &str| -> Uri {
+            format!(
+                "/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires={expires}&X-Amz-Signature=00"
+            )
+            .parse()
+            .unwrap()
+        };
+        assert!(negative_presigned_expiry(&url("-1000")));
+        assert!(negative_presigned_expiry(&url("-1")));
+        for expires in ["0", "-0", "1", "604801", "soon", "", "-1.5"] {
+            assert!(!negative_presigned_expiry(&url(expires)), "{expires}");
+        }
+        for uri in [
+            "/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=-1",
+            "/b/k?X-Amz-Algorithm=AWS4-ECDSA-P256-SHA256&X-Amz-Expires=-1&X-Amz-Signature=00",
+            "/b/k",
+        ] {
+            assert!(!negative_presigned_expiry(&uri.parse().unwrap()), "{uri}");
+        }
+    }
+
+    #[test]
+    fn expired_presigned_url_is_403_and_bodyless_for_head() {
+        let resp = expired_presigned_url(&Method::PUT);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let head = expired_presigned_url(&Method::HEAD);
+        assert_eq!(head.status(), StatusCode::FORBIDDEN);
+        assert!(head.body().is_end_stream());
+    }
 
     #[test]
     fn repeated_header_values_are_folded() {
