@@ -574,7 +574,7 @@ async fn complete_part_checksum_claims() {
 
 // source: complete_part_checksum_claims (the CRC32 COMPOSITE variant: 400 InvalidRequest for a <Part> without its checksum), verified on AWS runs 3 to 8
 // source: s3-tests test_get_multipart_checksum_object_attributes (SHA256 COMPOSITE, Complete without part checksums; tagged rgw-specific because of the verified CRC32 case)
-// unverified: Complete of a SHA256 COMPOSITE upload whose <Part> lacks ChecksumSHA256 is 400 InvalidRequest, as for CRC32; Mucket only: the message "The upload was created using a sha256 checksum. The complete request must include the checksum for each part. It was missing for part 1 in the request."
+// unverified: Mucket only: the message of the 400 InvalidRequest for a SHA256 COMPOSITE Complete whose <Part> lacks ChecksumSHA256 is "The upload was created using a sha256 checksum. The complete request must include the checksum for each part. It was missing for part 1 in the request."
 #[tokio::test]
 async fn complete_sha256_part_without_checksum_is_invalid() {
     let t = case("complete_sha256_part_without_checksum_is_invalid").await;
