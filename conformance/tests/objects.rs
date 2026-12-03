@@ -211,35 +211,29 @@ async fn empty_content_md5_is_invalid_digest() {
     assert_eq!(head.status, StatusCode::NOT_FOUND);
 }
 
-// source: s3-tests test_object_read_unreadable, not marked fails_on_aws
-// unverified: GetObject of the key "\u{ae}\u{8a}-" (U+008A is a C1 control; sent %C2%AE%C2%8A-) in an empty bucket is 400 InvalidURI "Couldn't parse the specified URI."; HeadObject of it is 400; GetObject of a missing key with other non-ASCII characters ("\u{ae}-\u{e9}") is 404 NoSuchKey; PutObject of the C1 key is 200 (Mucket refuses only GetObject and HeadObject of it; whether S3 refuses the PUT is the open question)
+// source: observed on AWS 2026-12-03 run 9 (404: GetObject of the missing key "\u{ae}\u{8a}-", U+008A being a C1 control, sent %C2%AE%C2%8A-)
+// source: s3-tests test_object_read_unreadable expects 400 InvalidURI (tagged rgw-specific)
+// unverified: the 404 is NoSuchKey and HeadObject of the missing key is 404; PutObject of the key is 200, and GetObject and HeadObject of it then answer 200 with its body
 #[tokio::test]
-async fn key_with_c1_control_is_invalid_uri() {
-    let t = case("key_with_c1_control_is_invalid_uri").await;
+async fn key_with_c1_control_is_an_ordinary_key() {
+    let t = case("key_with_c1_control_is_an_ordinary_key").await;
     let bucket = t.fresh_bucket().await;
-    let request =
-        |method: Method, key: &str| t.raw().request(method, &format!("/{bucket}/{key}")).send();
-    let get = request(Method::GET, "%C2%AE%C2%8A-").await;
-    let head = request(Method::HEAD, "%C2%AE%C2%8A-").await;
-    let other = request(Method::GET, "%C2%AE-%C3%A9").await;
-    let put = t
-        .raw()
-        .request(Method::PUT, &format!("/{bucket}/%C2%AE%C2%8A-"))
-        .body("x")
-        .send()
-        .await;
+    let path = format!("/{bucket}/%C2%AE%C2%8A-");
+    let request = |method: Method| t.raw().request(method, &path).send();
+    let missing_get = request(Method::GET).await;
+    let missing_head = request(Method::HEAD).await;
+    let put = t.raw().request(Method::PUT, &path).body("x").send().await;
+    let get = request(Method::GET).await;
+    let head = request(Method::HEAD).await;
     t.destroy_bucket(&bucket).await;
 
-    assert_eq!(get.status, StatusCode::BAD_REQUEST);
-    assert_eq!(get.error_code().as_deref(), Some("InvalidURI"));
-    assert_eq!(
-        get.error_field("Message").as_deref(),
-        Some("Couldn't parse the specified URI.")
-    );
-    assert_eq!(head.status, StatusCode::BAD_REQUEST);
-    assert_eq!(other.status, StatusCode::NOT_FOUND);
-    assert_eq!(other.error_code().as_deref(), Some("NoSuchKey"));
+    assert_eq!(missing_get.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_get.error_code().as_deref(), Some("NoSuchKey"));
+    assert_eq!(missing_head.status, StatusCode::NOT_FOUND);
     assert_eq!(put.status, StatusCode::OK, "{:?}", put.error_code());
+    assert_eq!(get.status, StatusCode::OK);
+    assert_eq!(&get.body[..], b"x");
+    assert_eq!(head.status, StatusCode::OK);
 }
 
 #[tokio::test]

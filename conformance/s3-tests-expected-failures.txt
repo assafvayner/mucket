@@ -181,6 +181,7 @@ s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_out_max_range  
 s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_out_positive_range  # acl
 s3tests/functional/test_s3.py::test_object_raw_get_x_amz_expires_out_range_zero  # acl
 s3tests/functional/test_s3.py::test_object_raw_put_authenticated_expired  # rgw-specific
+s3tests/functional/test_s3.py::test_object_read_unreadable  # rgw-specific
 s3tests/functional/test_s3.py::test_object_set_get_unicode_metadata  # rgw-specific
 s3tests/functional/test_s3.py::test_object_write_with_chunked_transfer_encoding  # rgw-specific
 s3tests/functional/test_s3.py::test_post_object_anonymous_request  # acl

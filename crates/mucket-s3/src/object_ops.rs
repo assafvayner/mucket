@@ -367,21 +367,10 @@ fn invalid_part_number() -> S3Error {
     err
 }
 
-/// A key holding a C1 control character (U+0080 to U+009F) is `400 InvalidURI` on GetObject and
-/// HeadObject (s3-tests `test_object_read_unreadable`, not marked `fails_on_aws`). Other operations
-/// and C0 controls are not refused: nothing known says S3 refuses them.
-fn check_readable_key(key: &str) -> S3Result<()> {
-    if key.chars().any(|c| ('\u{80}'..='\u{9f}').contains(&c)) {
-        return Err(s3_error!(InvalidURI, "Couldn't parse the specified URI."));
-    }
-    Ok(())
-}
-
 pub(crate) async fn get_object(
     s3: &MucketS3,
     mut req: S3Request<GetObjectInput>,
 ) -> S3Result<S3Response<GetObjectOutput>> {
-    check_readable_key(&req.input.key)?;
     check_get_object(&req.input)?;
     let part = requested_part(req.input.part_number, req.input.range.is_some())?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
@@ -492,7 +481,6 @@ pub(crate) async fn head_object(
     s3: &MucketS3,
     mut req: S3Request<HeadObjectInput>,
 ) -> S3Result<S3Response<HeadObjectOutput>> {
-    check_readable_key(&req.input.key)?;
     check_head_object(&req.input)?;
     let part = requested_part(req.input.part_number, req.input.range.is_some())?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
