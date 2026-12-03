@@ -8,6 +8,7 @@ mod idle_body;
 mod request_id;
 mod server;
 mod sessions;
+mod sigv4_date;
 mod website_listener;
 mod write_stall;
 

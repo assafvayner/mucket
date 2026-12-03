@@ -51,6 +51,7 @@ use crate::budget::{connection_budget, container_memory_limit};
 use crate::config::{Config, MaxConnections};
 use crate::idle_body::{BODY_IDLE_TIMEOUT, IdleTimeoutBody};
 use crate::request_id::{rewrap_query_error, stamp_error_body};
+use crate::sigv4_date::{X_AMZ_DATE, supply_amz_date};
 use crate::website_listener::WebsiteHttpService;
 use crate::write_stall::{WRITE_STALL_TIMEOUT, WriteStallIo};
 
@@ -523,6 +524,7 @@ fn s3_config(region: Region) -> S3Config {
     config.sig_v4_allowed_services = ["s3", "sts", "iam"].map(str::to_owned).to_vec();
     config.xml_max_body_size = XML_BODY_LIMIT;
     config.expected_region = Some(region);
+    config.unsigned_amz_header_allowlist = vec![X_AMZ_DATE.to_owned()];
     config
 }
 
@@ -619,6 +621,8 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         if fold_repeated(req.headers_mut(), EXPECTED_BUCKET_OWNER) {
             req.extensions_mut().insert(FoldedExpectedOwner);
         }
+        let uri = req.uri().clone();
+        supply_amz_date(req.headers_mut(), &uri);
         let is_preflight = req.method() == Method::OPTIONS;
         let query = (!is_preflight && !is_post_form(req.method(), req.headers()))
             .then(|| query_service(req.headers()))

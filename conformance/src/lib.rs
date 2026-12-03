@@ -1588,6 +1588,8 @@ pub struct RawRequest {
     payload_hash: Option<String>,
     region: Option<String>,
     presigned: bool,
+    /// Signed by hand with the signing time in a `Date` header (`sign_with_date_header`).
+    date_signed: bool,
     /// The request is meant to fail its signature check: no diagnostic is printed for it.
     expect_mismatch: bool,
 }
@@ -1625,6 +1627,7 @@ impl RawClient {
             payload_hash: None,
             region: None,
             presigned: false,
+            date_signed: false,
             expect_mismatch: false,
         }
     }
@@ -1677,6 +1680,14 @@ impl RawRequest {
     pub fn presigned(mut self) -> Self {
         self.presigned = true;
         self
+    }
+
+    /// Signs by hand, as botocore does when a request has a `Date` header: `date` is sent as `Date`
+    /// and no `x-amz-date` is added. Every header of the request is signed; the string to sign
+    /// carries the signing time (`sign_at`, now by default), which `date` should name.
+    pub fn sign_with_date_header(mut self, date: &str) -> Self {
+        self.date_signed = true;
+        self.header("date", date)
     }
 
     /// Signs with this payload hash instead of the body's (sent as `x-amz-content-sha256` when the
@@ -1738,8 +1749,10 @@ impl RawRequest {
                 "conformance",
             )),
         };
-        if let Some(credentials) = credentials {
-            self.sign(&mut req, credentials);
+        match credentials {
+            Some(credentials) if self.date_signed => self.sign_by_hand(&mut req, &credentials),
+            Some(credentials) => self.sign(&mut req, credentials),
+            None => {}
         }
         req
     }
@@ -1851,6 +1864,78 @@ impl RawRequest {
         let (instructions, _signature) = sign(signable, &params).expect("signing").into_parts();
         instructions.apply_to_request_http1x(req);
     }
+}
+
+impl RawRequest {
+    fn sign_by_hand(&self, req: &mut http::Request<Bytes>, credentials: &Credentials) {
+        let time = self.time.unwrap_or_else(SystemTime::now);
+        let secs = time
+            .duration_since(UNIX_EPOCH)
+            .expect("time after epoch")
+            .as_secs();
+        let timestamp = DateTime::from_secs(secs as i64)
+            .fmt(DateTimeFormat::DateTime)
+            .expect("formatting the signing time")
+            .replace(['-', ':'], "");
+        let region = self.region.as_deref().unwrap_or(&self.client.region);
+        let service = &self.client.service;
+        let scope = format!("{}/{region}/{service}/aws4_request", &timestamp[..8]);
+        let payload = self
+            .payload_hash
+            .clone()
+            .unwrap_or_else(|| hex(&Sha256::digest(req.body())));
+        let headers = req.headers_mut();
+        if service == "s3" {
+            headers.insert("x-amz-content-sha256", header_value(&payload));
+        }
+        if let Some(token) = credentials.session_token() {
+            headers.insert("x-amz-security-token", header_value(token));
+        }
+        let mut names: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
+        names.sort_unstable();
+        let canonical_headers: String = names
+            .iter()
+            .map(|name| {
+                let values: Vec<&str> = headers
+                    .get_all(*name)
+                    .iter()
+                    .map(|v| v.to_str().expect("ASCII header value").trim())
+                    .collect();
+                format!("{name}:{}\n", values.join(","))
+            })
+            .collect();
+        let signed = names.join(";");
+        let mut query: Vec<&str> = req
+            .uri()
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .collect();
+        query.sort_unstable();
+        let canonical = format!(
+            "{}\n{}\n{}\n{canonical_headers}\n{signed}\n{payload}",
+            req.method(),
+            req.uri().path(),
+            query.join("&"),
+        );
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
+            hex(&Sha256::digest(canonical.as_bytes()))
+        );
+        let key = v4::generate_signing_key(credentials.secret_access_key(), time, region, service);
+        let signature = v4::calculate_signature(key, string_to_sign.as_bytes());
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}",
+            credentials.access_key_id()
+        );
+        req.headers_mut()
+            .insert(http::header::AUTHORIZATION, header_value(&authorization));
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// RFC 3986 unreserved characters, the only ones SigV4 leaves unescaped.

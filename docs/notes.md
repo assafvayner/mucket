@@ -125,18 +125,6 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **AWS documents:** nothing about an empty token; the test is not marked `fails_on_aws`, so S3 treats an empty token as the start of the listing.
 
-## s3-tests: sigv4-date-header
-
-**Seen:** Ceph s3-tests, `s3tests/functional/test_headers.py::test_object_create_date_and_amz_date` and `::test_object_create_amz_date_and_no_date`. Suspected defect, recorded, not fixed (the check is in s3s's SigV4 code).
-
-**Request:** a SigV4 `PutObject` whose signing time comes from the `Date` header and that carries no `X-Amz-Date` (botocore, given both headers by the test, sends `Date: <RFC 1123 date>` and signs `date;host;…`).
-
-**Mucket answered:** `400 InvalidRequest` "missing header: x-amz-date"; a `curl` request with a `Date` header and `--aws-sigv4` gets `400 InvalidRequest` "invalid header: authorization".
-
-**Test expected:** `200`.
-
-**AWS documents:** "The date can be specified using either the HTTP `Date` or the `x-amz-date` header. If both headers are present, `x-amz-date` takes precedence" (Signature Version 4, *Authenticating Requests: Using the Authorization Header*).
-
 ## s3-tests: complete-missing-part-checksum
 
 **Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_get_multipart_checksum_object_attributes`. Suspected defect, recorded, not fixed.

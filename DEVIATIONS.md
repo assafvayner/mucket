@@ -4,10 +4,10 @@
 
 ## Verification status
 
-- Conformance cases: 494
+- Conformance cases: 495
 - Verified against AWS S3: 429
-- Not yet verified: 65
-- Expectation from a cited source (`# source:`): 261
+- Not yet verified: 66
+- Expectation from a cited source (`# source:`): 262
 - Not yet verified, expectation chosen while planning (`# unverified:`): 22
 - No annotation: 121
 
@@ -90,5 +90,5 @@ CreateBucketMetadataConfiguration, CreateBucketMetadataTableConfiguration, Creat
 ## Secondary signal: Ceph s3-tests
 
 - Suite: ceph/s3-tests at `5b39871`, `test_s3.py` and `test_headers.py`, AWS-compatible markers
-- Expected failures: 236
-- By reason: acl 87, bug 6, deviation 47, multi-account 9, not-implemented 44, rgw-specific 43
+- Expected failures: 234
+- By reason: acl 87, bug 4, deviation 47, multi-account 9, not-implemented 44, rgw-specific 43

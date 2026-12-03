@@ -1,6 +1,7 @@
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_credential_types::Credentials;
+use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use aws_sigv4::http_request::{
     SignableBody, SignableRequest, SignatureLocation, SigningSettings, sign,
 };
@@ -89,6 +90,70 @@ async fn skewed_clock() {
         .await;
     assert_eq!(resp.status, StatusCode::FORBIDDEN);
     assert_eq!(resp.error_code().as_deref(), Some("RequestTimeTooSkewed"));
+}
+
+/// `time` in whole seconds: RFC 1123 (`GMT`) and ISO 8601 basic.
+fn signing_dates(time: SystemTime) -> (String, String) {
+    let secs = time.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let at = DateTime::from_secs(secs);
+    let http = at.fmt(DateTimeFormat::HttpDate).unwrap();
+    let basic = at
+        .fmt(DateTimeFormat::DateTime)
+        .unwrap()
+        .replace(['-', ':'], "");
+    (http, basic)
+}
+
+// source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-auth-using-authorization-header.html ("The date can be specified using either the HTTP Date or the x-amz-date header. If both headers are present, x-amz-date takes precedence.")
+// source: s3-tests test_object_create_date_and_amz_date and test_object_create_amz_date_and_no_date, not marked fails_on_aws
+// unverified: a SigV4 PutObject signed over a Date header (RFC 1123, GMT or botocore's -0000) and no x-amz-date is 200; with both, x-amz-date is the signing time; a Date that is not the signing time is 403 SignatureDoesNotMatch
+#[tokio::test]
+async fn date_header_is_the_signing_time() {
+    let t = case("date_header_is_the_signing_time").await;
+    let bucket = t.fresh_bucket().await;
+    let now = SystemTime::now();
+    let (date, amz_date) = signing_dates(now);
+    let (earlier, _) = signing_dates(now - Duration::from_secs(2));
+    let put = |key: &str| {
+        t.raw()
+            .request(Method::PUT, &format!("/{bucket}/{key}"))
+            .body("x")
+            .sign_at(now)
+    };
+    let gmt = put("gmt").sign_with_date_header(&date).send().await;
+    let numeric = date.replace(" GMT", " -0000");
+    let numeric = put("numeric").sign_with_date_header(&numeric).send().await;
+    let both = put("both")
+        .header("x-amz-date", &amz_date)
+        .sign_with_date_header(&earlier)
+        .send()
+        .await;
+    let other_time = put("other-time")
+        .sign_with_date_header(&earlier)
+        .expect_signature_mismatch()
+        .send()
+        .await;
+    let mut stored = Vec::new();
+    for key in ["gmt", "numeric", "both", "other-time"] {
+        let head = t.client.head_object().bucket(&bucket).key(key).send().await;
+        stored.push(head.is_ok());
+    }
+    t.destroy_bucket(&bucket).await;
+
+    for (what, resp) in [("GMT", &gmt), ("-0000", &numeric), ("both", &both)] {
+        assert_eq!(
+            resp.status,
+            StatusCode::OK,
+            "{what}: {:?}",
+            resp.error_code()
+        );
+    }
+    assert_eq!(other_time.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        other_time.error_code().as_deref(),
+        Some("SignatureDoesNotMatch")
+    );
+    assert_eq!(stored, [true, true, true, false]);
 }
 
 #[tokio::test]
