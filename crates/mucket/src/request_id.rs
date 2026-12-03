@@ -13,12 +13,32 @@ pub(crate) const MAX_ERROR_BODY: u64 = 64 * 1024;
 const ERROR: &str = "Error";
 const REQUEST_ID: &str = "RequestId";
 const HOST_ID: &str = "HostId";
+const CODE: &str = "Code";
+const MESSAGE: &str = "Message";
+
+/// An error document's `Message` replaced when its `Code` is `code`.
+#[derive(Clone, Copy)]
+pub(crate) struct MessageRewrite {
+    pub code: &'static str,
+    pub message: &'static str,
+}
 
 pub(crate) async fn stamp_error_body(
+    method: &Method,
+    resp: HttpResponse,
+    request_id: &str,
+    host_id: &str,
+) -> Result<HttpResponse, HttpError> {
+    stamp_error_body_with(method, resp, request_id, host_id, None).await
+}
+
+/// [`stamp_error_body`], also applying `rewrite`.
+pub(crate) async fn stamp_error_body_with(
     method: &Method,
     mut resp: HttpResponse,
     request_id: &str,
     host_id: &str,
+    rewrite: Option<MessageRewrite>,
 ) -> Result<HttpResponse, HttpError> {
     let elements = take_elements(&mut resp);
     if !should_stamp(method, &resp) {
@@ -32,7 +52,7 @@ pub(crate) async fn stamp_error_body(
         .store_all_limited(MAX_ERROR_BODY as usize)
         .await
         .map_err(HttpError::from_std_error)?;
-    if let Some(stamped) = with_ids(&body, &elements, request_id, host_id) {
+    if let Some(stamped) = with_ids(&body, &elements, request_id, host_id, rewrite) {
         resp.headers_mut()
             .insert(CONTENT_LENGTH, HeaderValue::from(stamped.len()));
         *resp.body_mut() = Body::from(stamped);
@@ -102,19 +122,23 @@ fn should_stamp(method: &Method, resp: &HttpResponse) -> bool {
 }
 
 /// Streams `xml` through unchanged, except that an `Error` root gets `elements` and then its
-/// `RequestId`/`HostId` children replaced by the given ids, appended last.
+/// `RequestId`/`HostId` children replaced by the given ids, appended last, and a `Message` that
+/// follows the `Code` of `rewrite` replaced by its message.
 /// Returns `None` when the body is not a well-formed `Error` document.
 fn with_ids(
     xml: &[u8],
     elements: &[(String, String)],
     request_id: &str,
     host_id: &str,
+    rewrite: Option<MessageRewrite>,
 ) -> Option<Vec<u8>> {
     let mut reader = Reader::from_reader(xml);
     let mut writer = Writer::new(Vec::with_capacity(xml.len() + 128));
     let mut depth = 0usize;
     let mut skip_until: Option<usize> = None;
     let mut saw_root = false;
+    let mut in_code = false;
+    let mut code_matches = false;
 
     loop {
         let event = reader.read_event().ok()?;
@@ -135,8 +159,25 @@ fn with_ids(
                     skip_until = Some(depth);
                     continue;
                 }
+                in_code = depth == 2 && start.name().as_ref() == CODE;
+                if let Some(rewrite) = rewrite
+                    && code_matches
+                    && depth == 2
+                    && start.name().as_ref() == MESSAGE
+                {
+                    writer
+                        .create_element(MESSAGE)
+                        .write_text_content(BytesText::new(rewrite.message))
+                        .ok()?;
+                    skip_until = Some(depth);
+                    continue;
+                }
+            }
+            Event::Text(text) if in_code && skip_until.is_none() => {
+                code_matches = rewrite.is_some_and(|r| &text[..] == r.code);
             }
             Event::End(_) => {
+                in_code = false;
                 let closing = depth;
                 depth = depth.checked_sub(1)?;
                 if let Some(target) = skip_until {
@@ -211,7 +252,8 @@ mod tests {
     const DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 
     fn stamp(xml: &str) -> Option<String> {
-        with_ids(xml.as_bytes(), &[], "REQ123", "aG9zdA+/=").map(|v| String::from_utf8(v).unwrap())
+        with_ids(xml.as_bytes(), &[], "REQ123", "aG9zdA+/=", None)
+            .map(|v| String::from_utf8(v).unwrap())
     }
 
     #[test]
@@ -311,6 +353,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rewrites_the_message_of_the_named_code_only() {
+        let rewrite = Some(MessageRewrite {
+            code: "X",
+            message: "new & improved",
+        });
+        let stamp = |body: &'static [u8], method: Method| async move {
+            let mut resp =
+                stamp_error_body_with(&method, error_response(body.to_vec()), "R", "H", rewrite)
+                    .await
+                    .unwrap();
+            String::from_utf8(resp.body_mut().take_bytes().unwrap().to_vec()).unwrap()
+        };
+        assert_eq!(
+            stamp(
+                b"<Error><Code>X</Code><Message>old</Message></Error>",
+                Method::GET
+            )
+            .await,
+            "<Error><Code>X</Code><Message>new &amp; improved</Message>\
+             <RequestId>R</RequestId><HostId>H</HostId></Error>"
+        );
+        assert_eq!(
+            stamp(
+                b"<Error><Code>Y</Code><Message>old</Message></Error>",
+                Method::GET
+            )
+            .await,
+            "<Error><Code>Y</Code><Message>old</Message><RequestId>R</RequestId><HostId>H</HostId></Error>"
+        );
+        assert_eq!(
+            stamp(
+                b"<Error><Code>X</Code><Message>old</Message></Error>",
+                Method::HEAD
+            )
+            .await,
+            "<Error><Code>X</Code><Message>old</Message></Error>"
+        );
     }
 
     #[tokio::test]

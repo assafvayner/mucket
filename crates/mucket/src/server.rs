@@ -40,7 +40,7 @@ use s3s::crypto::{Checksum as _, Sha256};
 use s3s::host::{DomainError, S3Host as _, SingleDomain};
 use s3s::region::{InvalidRegion, Region};
 use s3s::service::{S3Service, S3ServiceBuilder};
-use s3s::{Body, HttpError, HttpResponse, s3_error};
+use s3s::{Body, HttpError, HttpResponse};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
@@ -50,7 +50,7 @@ use crate::body_digest::DigestBody;
 use crate::budget::{connection_budget, container_memory_limit};
 use crate::config::{Config, MaxConnections};
 use crate::idle_body::{BODY_IDLE_TIMEOUT, IdleTimeoutBody};
-use crate::request_id::{rewrap_query_error, stamp_error_body};
+use crate::request_id::{MessageRewrite, rewrap_query_error, stamp_error_body_with};
 use crate::sigv4_date::{X_AMZ_DATE, supply_amz_date};
 use crate::website_listener::WebsiteHttpService;
 use crate::write_stall::{WRITE_STALL_TIMEOUT, WriteStallIo};
@@ -624,6 +624,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         fold_repeated(req.headers_mut(), "content-encoding");
         let uri = req.uri().clone();
         supply_amz_date(req.headers_mut(), &uri);
+        let rewrite = negative_presigned_expiry(&uri).then_some(NEGATIVE_EXPIRES);
         let is_preflight = req.method() == Method::OPTIONS;
         let query = (!is_preflight && !is_post_form(req.method(), req.headers()))
             .then(|| query_service(req.headers()))
@@ -656,8 +657,6 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
                     Ok::<_, HttpError>(if is_preflight {
                         let target = request_target(vh_bucket.as_deref(), req.uri().path());
                         answer_preflight(&store, target, req).await
-                    } else if negative_presigned_expiry(req.uri()) {
-                        negative_expires(req.method())
                     } else if is_post_form(req.method(), req.headers()) {
                         let (mut parts, body) = req.into_parts();
                         if let Some(target) = request_target(vh_bucket.as_deref(), parts.uri.path())
@@ -705,7 +704,9 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
                     Some(service) => {
                         rewrap_query_error(&method, service, resp, &request_id).await?
                     }
-                    None => stamp_error_body(&method, resp, &request_id, &id_2).await?,
+                    None => {
+                        stamp_error_body_with(&method, resp, &request_id, &id_2, rewrite).await?
+                    }
                 };
                 mark_partial_head(&method, &mut resp);
                 if let Some(cors_probe) = &cors_probe
@@ -1045,8 +1046,14 @@ fn message_too_large() -> HttpResponse {
     resp
 }
 
-/// A SigV4 presigned URL whose single `X-Amz-Expires` is a negative number. s3s refuses it with
-/// the right code but a generic message.
+/// S3's message for a presigned URL whose `X-Amz-Expires` is negative (observed, 2026-12-03). s3s
+/// answers the same code, after the same earlier checks, with a generic message.
+const NEGATIVE_EXPIRES: MessageRewrite = MessageRewrite {
+    code: "AuthorizationQueryParametersError",
+    message: "X-Amz-Expires must be non-negative",
+};
+
+/// A SigV4 presigned URL whose single `X-Amz-Expires` is a negative number.
 fn negative_presigned_expiry(uri: &Uri) -> bool {
     let Some(query) = uri.query() else {
         return false;
@@ -1067,22 +1074,6 @@ fn negative_presigned_expiry(uri: &Uri) -> bool {
         && value("X-Amz-Expires")
             .and_then(|v| v.parse::<i64>().ok())
             .is_some_and(|v| v < 0)
-}
-
-/// S3's answer to a negative `X-Amz-Expires` (observed, 2026-12-03), serialized as s3s serializes
-/// its errors.
-fn negative_expires(method: &Method) -> HttpResponse {
-    let mut resp = s3_error!(
-        AuthorizationQueryParametersError,
-        "X-Amz-Expires must be non-negative"
-    )
-    .to_http_response()
-    .expect("serializing an error document");
-    if method == Method::HEAD {
-        resp.headers_mut().remove(TRANSFER_ENCODING);
-        *resp.body_mut() = Body::empty();
-    }
-    resp
 }
 
 /// S3's answer to a request body that stopped arriving; the rest of the body is never read, so
@@ -1167,15 +1158,6 @@ mod tests {
         ] {
             assert!(!negative_presigned_expiry(&uri.parse().unwrap()), "{uri}");
         }
-    }
-
-    #[test]
-    fn negative_expires_is_400_and_bodyless_for_head() {
-        let resp = negative_expires(&Method::PUT);
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let head = negative_expires(&Method::HEAD);
-        assert_eq!(head.status(), StatusCode::BAD_REQUEST);
-        assert!(head.body().is_end_stream());
     }
 
     #[test]
