@@ -394,6 +394,12 @@ verified = true
 ops = ["ListObjectsV2"]
 verified = true
 
+# unverified: an empty continuation-token is 200, lists from the start and is echoed as an empty ContinuationToken; IsTruncated and NextContinuationToken as for a listing without a token
+# source: s3-tests test_bucket_listv2_continuationtoken_empty, not marked fails_on_aws
+[empty_continuation_token_lists_from_the_start]
+ops = ["ListObjectsV2"]
+verified = false
+
 # source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
 # verified: aws 2026-11-30 run3
 [encoding_type_url]

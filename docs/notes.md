@@ -113,18 +113,6 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **Revisit with:** a client report of resets on rejected uploads.
 
-## s3-tests: listv2-empty-continuation-token
-
-**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_bucket_listv2_continuationtoken_empty`. Suspected defect, recorded, not fixed.
-
-**Request:** `ListObjectsV2` with `continuation-token=` (present, empty).
-
-**Mucket answered:** `400 InvalidArgument` "The continuation token provided is incorrect".
-
-**Test expected:** `200`, `ContinuationToken` echoed as `""`, the whole listing, `IsTruncated` false.
-
-**AWS documents:** nothing about an empty token; the test is not marked `fails_on_aws`, so S3 treats an empty token as the start of the listing.
-
 ## s3-tests: complete-missing-part-checksum
 
 **Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_get_multipart_checksum_object_attributes`. Suspected defect, recorded, not fixed.

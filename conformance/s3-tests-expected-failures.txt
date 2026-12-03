@@ -39,7 +39,6 @@ s3tests/functional/test_s3.py::test_bucket_list_prefix_unreadable  # rgw-specifi
 s3tests/functional/test_s3.py::test_bucket_list_return_data  # rgw-specific
 s3tests/functional/test_s3.py::test_bucket_list_return_data_versioning  # rgw-specific
 s3tests/functional/test_s3.py::test_bucket_listv2_both_continuationtoken_startafter  # rgw-specific
-s3tests/functional/test_s3.py::test_bucket_listv2_continuationtoken_empty  # bug:listv2-empty-continuation-token
 s3tests/functional/test_s3.py::test_bucket_listv2_encoding_basic  # rgw-specific
 s3tests/functional/test_s3.py::test_bucket_listv2_objects_anonymous  # acl
 s3tests/functional/test_s3.py::test_bucket_policy_acl  # acl

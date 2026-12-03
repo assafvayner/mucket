@@ -100,6 +100,8 @@ pub(crate) async fn list_objects_v2(
 
     let prefix = input.prefix.unwrap_or_default();
     let delimiter = input.delimiter.filter(|d| !d.is_empty());
+    // An empty `continuation-token` starts the listing from the beginning and is echoed empty.
+    let continuation = input.continuation_token.clone().filter(|t| !t.is_empty());
     let page = s3
         .store
         .list_objects(
@@ -108,7 +110,7 @@ pub(crate) async fn list_objects_v2(
                 prefix: prefix.clone(),
                 delimiter: delimiter.clone(),
                 start_after: input.start_after.clone(),
-                continuation: input.continuation_token.clone(),
+                continuation: continuation.clone(),
                 max_keys: page_size(max_keys),
             },
         )
@@ -132,7 +134,7 @@ pub(crate) async fn list_objects_v2(
         .collect();
     let start_after = input
         .start_after
-        .filter(|_| input.continuation_token.is_none())
+        .filter(|_| continuation.is_none())
         .map(text);
     let output = ListObjectsV2Output {
         name: Some(input.bucket),

@@ -324,6 +324,47 @@ async fn bad_continuation_token() {
     assert_eq!(err.raw_response().map(|r| r.status().as_u16()), Some(400));
 }
 
+// source: s3-tests test_bucket_listv2_continuationtoken_empty, not marked fails_on_aws
+// unverified: an empty continuation-token is 200, lists from the start and is echoed as an empty ContinuationToken; IsTruncated and NextContinuationToken as for a listing without a token
+#[tokio::test]
+async fn empty_continuation_token_lists_from_the_start() {
+    let t = case("empty_continuation_token_lists_from_the_start").await;
+    let keys = ["bar", "baz", "foo", "quxx"];
+    let bucket = fixture_bucket(&t, &keys).await;
+    let list = |query: &str| {
+        t.raw()
+            .request(
+                Method::GET,
+                &format!("/{bucket}?list-type=2&continuation-token={query}"),
+            )
+            .send()
+    };
+    let whole = list("").await;
+    let page = list("&max-keys=2").await;
+    let next = xml_texts(&page, &["NextContinuationToken"]);
+    let rest = t
+        .client
+        .list_objects_v2()
+        .bucket(&bucket)
+        .continuation_token(next.first().cloned().unwrap_or_default())
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    for resp in [&whole, &page] {
+        assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
+        assert_eq!(xml_texts(resp, &["ContinuationToken"]), [""]);
+    }
+    assert_eq!(xml_texts(&whole, &["Contents", "Key"]), keys);
+    assert_eq!(xml_texts(&whole, &["IsTruncated"]), ["false"]);
+    assert!(xml_texts(&whole, &["NextContinuationToken"]).is_empty());
+    assert_eq!(xml_texts(&page, &["Contents", "Key"]), ["bar", "baz"]);
+    assert_eq!(xml_texts(&page, &["IsTruncated"]), ["true"]);
+    let rest = rest.unwrap();
+    let rest: Vec<&str> = rest.contents().iter().filter_map(|o| o.key()).collect();
+    assert_eq!(rest, ["foo", "quxx"]);
+}
+
 // source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
 // unverified: Delimiter, StartAfter, Contents Key and CommonPrefixes use the same encoder as Prefix
 #[tokio::test]
