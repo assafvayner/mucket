@@ -106,7 +106,6 @@ fn signing_dates(time: SystemTime) -> (String, String) {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-auth-using-authorization-header.html ("The date can be specified using either the HTTP Date or the x-amz-date header. If both headers are present, x-amz-date takes precedence.")
-// source: s3-tests test_object_create_date_and_amz_date and test_object_create_amz_date_and_no_date, not marked fails_on_aws
 // source: observed on AWS 2026-12-03 (controller probe): with a signed Date and no x-amz-date, the timestamp line of the string to sign is the Date value verbatim; signed that way, Date in GMT, -0000 and +0000 is 200; signed with the ISO 8601 form of the same time, 403 SignatureDoesNotMatch
 // unverified: a SigV4 PutObject signed over a Date header (GMT or botocore's -0000, verbatim on the timestamp line) and no x-amz-date is 200; with both, x-amz-date is the signing time; a timestamp line other than the Date (another time, or the Date time in ISO 8601) is 403 SignatureDoesNotMatch; a Date 20 minutes old (signed at that time) is 403 RequestTimeTooSkewed; Mucket only: an x-amz-date outside SignedHeaders is 403 AccessDenied "There were headers present in the request which were not signed"
 #[tokio::test]

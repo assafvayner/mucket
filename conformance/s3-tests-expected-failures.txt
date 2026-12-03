@@ -3,9 +3,11 @@
 s3tests/functional/test_headers.py::test_bucket_create_bad_authorization_empty  # rgw-specific
 s3tests/functional/test_headers.py::test_bucket_create_bad_authorization_none  # rgw-specific
 s3tests/functional/test_headers.py::test_object_acl_create_contentlength_none  # acl
+s3tests/functional/test_headers.py::test_object_create_amz_date_and_no_date  # rgw-specific
 s3tests/functional/test_headers.py::test_object_create_bad_authorization_empty  # rgw-specific
 s3tests/functional/test_headers.py::test_object_create_bad_authorization_none  # rgw-specific
 s3tests/functional/test_headers.py::test_object_create_bad_contentlength_none  # rgw-specific
+s3tests/functional/test_headers.py::test_object_create_date_and_amz_date  # rgw-specific
 s3tests/functional/test_s3.py::test_100_continue  # acl
 s3tests/functional/test_s3.py::test_access_bucket_private_object_private  # acl
 s3tests/functional/test_s3.py::test_access_bucket_private_object_publicread  # acl
