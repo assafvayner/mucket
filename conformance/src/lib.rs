@@ -1590,6 +1590,8 @@ pub struct RawRequest {
     presigned: bool,
     /// Signed by hand with the signing time in a `Date` header (`sign_with_date_header`).
     date_signed: bool,
+    /// The timestamp line of a `sign_with_date_header` string to sign, instead of the request's own.
+    timestamp_line: Option<String>,
     /// Added after signing, so the signature does not cover them (`unsigned_header`).
     unsigned_headers: Vec<(String, String)>,
     /// The request is meant to fail its signature check: no diagnostic is printed for it.
@@ -1630,6 +1632,7 @@ impl RawClient {
             region: None,
             presigned: false,
             date_signed: false,
+            timestamp_line: None,
             unsigned_headers: Vec::new(),
             expect_mismatch: false,
         }
@@ -1686,11 +1689,18 @@ impl RawRequest {
     }
 
     /// Signs by hand, as botocore does when a request has a `Date` header: `date` is sent as `Date`
-    /// and no `x-amz-date` is added. Every header of the request is signed; the string to sign
-    /// carries the signing time (`sign_at`, now by default), which `date` should name.
+    /// and no `x-amz-date` is added. Every header of the request is signed; the timestamp line of
+    /// the string to sign is the `x-amz-date` header when the request has one, else `date`
+    /// verbatim, as S3 builds it. The credential scope date is that of `sign_at` (now by default).
     pub fn sign_with_date_header(mut self, date: &str) -> Self {
         self.date_signed = true;
         self.header("date", date)
+    }
+
+    /// Puts `line` on the timestamp line of the `sign_with_date_header` string to sign.
+    pub fn timestamp_line(mut self, line: &str) -> Self {
+        self.timestamp_line = Some(line.to_owned());
+        self
     }
 
     /// Adds a header after signing, so it is sent but not covered by the signature.
@@ -1887,13 +1897,21 @@ impl RawRequest {
             .duration_since(UNIX_EPOCH)
             .expect("time after epoch")
             .as_secs();
-        let timestamp = DateTime::from_secs(secs as i64)
+        let scope_date = DateTime::from_secs(secs as i64)
             .fmt(DateTimeFormat::DateTime)
             .expect("formatting the signing time")
-            .replace(['-', ':'], "");
+            .replace('-', "");
         let region = self.region.as_deref().unwrap_or(&self.client.region);
         let service = &self.client.service;
-        let scope = format!("{}/{region}/{service}/aws4_request", &timestamp[..8]);
+        let scope = format!("{}/{region}/{service}/aws4_request", &scope_date[..8]);
+        let timestamp = self.timestamp_line.clone().unwrap_or_else(|| {
+            let header = req
+                .headers()
+                .get("x-amz-date")
+                .or_else(|| req.headers().get("date"))
+                .expect("a Date header");
+            header.to_str().expect("ASCII date").to_owned()
+        });
         let payload = self
             .payload_hash
             .clone()

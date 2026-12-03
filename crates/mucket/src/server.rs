@@ -51,7 +51,6 @@ use crate::budget::{connection_budget, container_memory_limit};
 use crate::config::{Config, MaxConnections};
 use crate::idle_body::{BODY_IDLE_TIMEOUT, IdleTimeoutBody};
 use crate::request_id::{MessageRewrite, rewrap_query_error, stamp_error_body_with};
-use crate::sigv4_date::{X_AMZ_DATE, supply_amz_date};
 use crate::website_listener::WebsiteHttpService;
 use crate::write_stall::{WRITE_STALL_TIMEOUT, WriteStallIo};
 
@@ -524,7 +523,6 @@ fn s3_config(region: Region) -> S3Config {
     config.sig_v4_allowed_services = ["s3", "sts", "iam"].map(str::to_owned).to_vec();
     config.xml_max_body_size = XML_BODY_LIMIT;
     config.expected_region = Some(region);
-    config.unsigned_amz_header_allowlist = vec![X_AMZ_DATE.to_owned()];
     config
 }
 
@@ -622,9 +620,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
             req.extensions_mut().insert(FoldedExpectedOwner);
         }
         fold_repeated(req.headers_mut(), "content-encoding");
-        let uri = req.uri().clone();
-        supply_amz_date(req.headers_mut(), &uri);
-        let rewrite = negative_presigned_expiry(&uri).then_some(NEGATIVE_EXPIRES);
+        let rewrite = negative_presigned_expiry(req.uri()).then_some(NEGATIVE_EXPIRES);
         let is_preflight = req.method() == Method::OPTIONS;
         let query = (!is_preflight && !is_post_form(req.method(), req.headers()))
             .then(|| query_service(req.headers()))
