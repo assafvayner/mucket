@@ -24,7 +24,7 @@ fn future_size() {
     let sizes = [
         future_size!(S3Service::call,                           3200),
         future_size!(call,                                      1800),
-        future_size!(prepare,                                   1700),
+        future_size!(prepare,                                   1800),
         future_size!(SignatureContext::check,                    800),
         future_size!(SignatureContext::v2_check,                 300),
         future_size!(SignatureContext::v2_check_presigned_url,   200),

@@ -3,6 +3,7 @@
 
 //! x-amz-date
 
+use std::fmt;
 use std::fmt::Write as _;
 
 use arrayvec::ArrayString;
@@ -22,6 +23,9 @@ pub struct AmzDate {
     minute: u8,
     /// second
     second: u8,
+    /// The signed header value that is the timestamp line of the string to sign,
+    /// when it is not the ISO 8601 form
+    timestamp_line: Option<Box<str>>,
 }
 
 /// [`AmzDate`] parse error
@@ -36,6 +40,32 @@ impl AmzDate {
     /// Returns an error if the header is invalid
     pub fn parse(header: &str) -> Result<Self, ParseAmzDateError> {
         self::parser::parse(header).map_err(|_| ParseAmzDateError(()))
+    }
+
+    /// Creates `AmzDate` for a request timed by another signed header than
+    /// `x-amz-date`.
+    ///
+    /// S3 takes the time of a `SigV4` request without `x-amz-date` from its signed
+    /// HTTP `Date` header, and puts the header value verbatim on the timestamp line of
+    /// the string to sign. `timestamp_line` is that value, as received; `time` is the
+    /// instant the caller parsed from it, used for the credential-scope date and
+    /// [`AmzDate::to_time`] (truncated to the second). The string-to-sign functions of
+    /// this crate write `timestamp_line` instead of [`AmzDate::fmt_iso8601`].
+    ///
+    /// # Errors
+    /// Returns an error if `time` is before the year 0
+    pub fn from_timestamp_line(timestamp_line: &str, time: jiff::Timestamp) -> Result<Self, ParseAmzDateError> {
+        let dt = jiff::tz::TimeZone::UTC.to_datetime(time);
+        let field = |v: i8| u8::try_from(v).map_err(|_| ParseAmzDateError(()));
+        Ok(Self {
+            year: u16::try_from(dt.year()).map_err(|_| ParseAmzDateError(()))?,
+            month: field(dt.month())?,
+            day: field(dt.day())?,
+            hour: field(dt.hour())?,
+            minute: field(dt.minute())?,
+            second: field(dt.second())?,
+            timestamp_line: Some(timestamp_line.into()),
+        })
     }
 
     /// `{YYYY}{MM}{DD}T{HH}{MM}{SS}Z`
@@ -67,6 +97,15 @@ impl AmzDate {
         let mut buf = <ArrayString<8>>::new();
         write!(&mut buf, "{:04}{:02}{:02}", self.year, self.month, self.day).unwrap();
         buf
+    }
+
+    /// Writes the timestamp line of the string to sign: the value given to
+    /// [`AmzDate::from_timestamp_line`], or the ISO 8601 form.
+    pub(crate) fn write_timestamp_line(&self, w: &mut impl fmt::Write) -> fmt::Result {
+        match &self.timestamp_line {
+            Some(line) => w.write_str(line),
+            None => w.write_str(&self.fmt_iso8601()),
+        }
     }
 
     /// Converts to a UTC timestamp; returns `None` for out-of-range calendar values.
@@ -109,6 +148,7 @@ mod parser {
             hour,
             minute,
             second,
+            timestamp_line: None,
         })
     }
 
@@ -177,6 +217,32 @@ mod tests {
         assert!(AmzDate::parse("20130524Taa0000Z").is_err()); // hour
         assert!(AmzDate::parse("20130524T00aa00Z").is_err()); // minute
         assert!(AmzDate::parse("20130524T0000aaZ").is_err()); // second
+    }
+
+    #[test]
+    fn from_timestamp_line_keeps_the_line_and_the_time() {
+        let line = "Thu, 03 Dec 2026 01:25:45 -0000";
+        let time = jiff::Timestamp::from_second(1_796_261_145).unwrap();
+        let date = AmzDate::from_timestamp_line(line, time).unwrap();
+        assert_eq!(date.fmt_iso8601().as_str(), "20261203T012545Z");
+        assert_eq!(date.fmt_date().as_str(), "20261203");
+        assert_eq!(date.to_time(), Some(time));
+        let mut written = String::new();
+        date.write_timestamp_line(&mut written).unwrap();
+        assert_eq!(written, line);
+
+        let date = AmzDate::parse("20261203T012545Z").unwrap();
+        let mut written = String::new();
+        date.write_timestamp_line(&mut written).unwrap();
+        assert_eq!(written, "20261203T012545Z");
+    }
+
+    #[test]
+    fn from_timestamp_line_rejects_negative_years() {
+        let before_year_0 = jiff::Timestamp::from_second(-62_167_219_201).unwrap();
+        assert!(AmzDate::from_timestamp_line("x", before_year_0).is_err());
+        let year_0 = jiff::Timestamp::from_second(-62_167_219_200).unwrap();
+        assert!(AmzDate::from_timestamp_line("x", year_0).is_ok());
     }
 
     #[test]

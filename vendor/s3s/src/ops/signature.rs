@@ -119,6 +119,26 @@ fn extract_amz_date(hs: &HeaderMap) -> S3Result<Option<AmzDate>> {
     }
 }
 
+/// Returns the `SigV4` header-auth request time.
+///
+/// `x-amz-date` takes precedence. Without it, S3 takes the time from the `Date`
+/// header when `Date` is signed, and puts its value verbatim on the timestamp line
+/// of the string to sign.
+fn extract_sig_v4_header_auth_date(hs: &HeaderMap, signed_names: &[&str]) -> S3Result<AmzDate> {
+    if let Some(amz_date) = extract_amz_date(hs)? {
+        return Ok(amz_date);
+    }
+    if signed_names.iter().any(|name| name.eq_ignore_ascii_case("date"))
+        && let Some(val) = http::get_unique_header_str(hs, "date")
+    {
+        let parsed = crate::dto::Timestamp::parse_sigv4_date(val).map_err(|e| invalid_request!(e, "invalid header: date"))?;
+        let time = jiff::Timestamp::from_second(time::OffsetDateTime::from(parsed).unix_timestamp())
+            .map_err(|_| invalid_request!("invalid header: date"))?;
+        return AmzDate::from_timestamp_line(val, time).map_err(|e| invalid_request!(e, "invalid header: date"));
+    }
+    Err(invalid_request!("missing header: x-amz-date"))
+}
+
 pub(super) fn collect_signed_headers<'a>(
     hs: &'a HeaderMap,
     names: &[&'a str],
@@ -747,7 +767,7 @@ impl<'a> SignatureContext<'a> {
         let auth = require_auth(self.auth)?;
 
         // Reject stale requests before doing I/O work (secret key lookup).
-        let amz_date = extract_amz_date(self.hs)?.ok_or_else(|| invalid_request!("missing header: x-amz-date"))?;
+        let amz_date = extract_sig_v4_header_auth_date(self.hs, &authorization.signed_headers)?;
 
         // Per AWS SigV4 spec, the credential scope date must match the x-amz-date date.
         if authorization.credential.date != amz_date.fmt_date().as_str() {
