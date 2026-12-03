@@ -319,6 +319,41 @@ async fn upload_part_digests() {
     assert!(listed.parts().is_empty());
 }
 
+// unverified: an empty Content-MD5 on UploadPart is 400 InvalidDigest and stores no part
+// source: s3-tests test_object_create_bad_md5_empty (PutObject), not marked fails_on_aws; UploadPart shares PutObject's Content-MD5 check
+#[tokio::test]
+async fn upload_part_empty_content_md5_is_invalid_digest() {
+    let t = case("upload_part_empty_content_md5_is_invalid_digest").await;
+    let bucket = t.fresh_bucket().await;
+    let id = create(&t, &bucket, "k").await;
+    let empty_md5 = t
+        .raw()
+        .request(Method::PUT, &part_path(&bucket, "k", &id, 1))
+        .header("content-md5", "")
+        .body("hello")
+        .send()
+        .await;
+    let listed = t
+        .client
+        .list_parts()
+        .bucket(&bucket)
+        .key("k")
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    abort(&t, &bucket, "k", &id).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_error(
+        &empty_md5,
+        StatusCode::BAD_REQUEST,
+        "InvalidDigest",
+        "empty content-md5",
+    );
+    assert!(listed.parts().is_empty());
+}
+
 #[tokio::test]
 async fn sdk_default_upload_part_checksum() {
     let t = case("sdk_default_upload_part_checksum").await;

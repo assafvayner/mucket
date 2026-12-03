@@ -775,6 +775,12 @@ verified = true
 ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
 verified = true
 
+# unverified: an empty Content-MD5 on UploadPart is 400 InvalidDigest and stores no part
+# source: s3-tests test_object_create_bad_md5_empty (PutObject), not marked fails_on_aws; UploadPart shares PutObject's Content-MD5 check
+[upload_part_empty_content_md5_is_invalid_digest]
+ops = ["CreateMultipartUpload", "UploadPart", "ListParts", "AbortMultipartUpload"]
+verified = false
+
 # verified: aws 2026-11-30 run2
 [sdk_default_upload_part_checksum]
 ops = ["CreateMultipartUpload", "UploadPart", "AbortMultipartUpload"]
