@@ -10,28 +10,40 @@ use time::OffsetDateTime;
 /// On s3s's unsigned-header allowlist, so that `supply_amz_date` can add it unsigned.
 pub(crate) const X_AMZ_DATE: &str = "x-amz-date";
 /// Never signed by a client, so s3s refuses a request carrying it as having an unsigned `x-amz-*`
-/// header: added when the client's own `x-amz-date` is unsigned, which s3s refused before
-/// `x-amz-date` joined the allowlist.
+/// header: added when the client's own `x-amz-date` is not provably signed, which s3s refused
+/// before `x-amz-date` joined the allowlist. A client-sent one is removed first, so signing it
+/// cannot get an unsigned `x-amz-date` through.
 const UNSIGNED_AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-mucket-unsigned-date");
 
 /// Readies a request's headers for s3s's SigV4 check. A header-signed request without
-/// `x-amz-date` whose `Date` is signed gets an `x-amz-date` holding the `Date` time; it is not in
-/// `SignedHeaders`, so the canonical request still holds `Date` as sent while the string to sign
-/// uses its time. A client's `x-amz-date` that its signature does not cover stays refused.
+/// `x-amz-date` whose `Date` is signed (and whose `SignedHeaders` does not name `x-amz-date`) gets
+/// an `x-amz-date` holding the `Date` time; it is not in `SignedHeaders`, so the canonical request
+/// still holds `Date` as sent while the string to sign uses its time. A client's `x-amz-date` that
+/// its signature does not provably cover stays refused.
 pub(crate) fn supply_amz_date(headers: &mut HeaderMap, uri: &Uri) {
+    headers.remove(&UNSIGNED_AMZ_DATE);
     let presigned = query_value(uri, "X-Amz-Signature").is_some();
     if headers.contains_key(X_AMZ_DATE) {
         let signed = if presigned {
-            query_value(uri, "X-Amz-SignedHeaders").map(|names| signs(names.split(';')))
+            query_value(uri, "X-Amz-SignedHeaders")
+                .is_some_and(|names| names.split(';').any(is_x_amz_date))
         } else {
-            header_signed_names(headers).map(signs)
+            header_signed_names(headers).is_some_and(|names| names.iter().any(|n| is_x_amz_date(n)))
         };
-        if signed == Some(false) {
+        if !signed {
             headers.insert(UNSIGNED_AMZ_DATE, HeaderValue::from_static("1"));
         }
         return;
     }
-    if presigned || !header_signed_names(headers).is_some_and(signs_date) {
+    if presigned {
+        return;
+    }
+    let Some(names) = header_signed_names(headers) else {
+        return;
+    };
+    let date_is_the_signing_time = names.iter().any(|n| n.eq_ignore_ascii_case(DATE.as_str()))
+        && !names.iter().any(|n| is_x_amz_date(n));
+    if !date_is_the_signing_time {
         return;
     }
     let mut dates = headers.get_all(DATE).iter();
@@ -43,26 +55,24 @@ pub(crate) fn supply_amz_date(headers: &mut HeaderMap, uri: &Uri) {
     }
 }
 
-fn header_signed_names(headers: &HeaderMap) -> Option<std::str::Split<'_, char>> {
+/// The `SignedHeaders` of a single `AWS4-HMAC-SHA256` `Authorization` header; the algorithm may be
+/// followed by any ASCII whitespace, as s3s accepts.
+fn header_signed_names(headers: &HeaderMap) -> Option<Vec<&str>> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return None;
     };
-    value
-        .to_str()
-        .ok()?
-        .strip_prefix("AWS4-HMAC-SHA256 ")?
-        .split(',')
+    let rest = value.to_str().ok()?.strip_prefix("AWS4-HMAC-SHA256")?;
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    rest.split(',')
         .find_map(|part| part.trim().strip_prefix("SignedHeaders="))
-        .map(|names| names.split(';'))
+        .map(|names| names.split(';').collect())
 }
 
-fn signs<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
-    names.any(|name| name.eq_ignore_ascii_case(X_AMZ_DATE))
-}
-
-fn signs_date<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
-    names.any(|name| name.eq_ignore_ascii_case(DATE.as_str()))
+fn is_x_amz_date(name: &str) -> bool {
+    name.eq_ignore_ascii_case(X_AMZ_DATE)
 }
 
 fn query_value(uri: &Uri, name: &str) -> Option<String> {
@@ -205,6 +215,61 @@ mod tests {
 
         let mut hs = headers(&[("x-amz-date", "20261203T123456Z")]);
         supply_amz_date(&mut hs, &uri("/b/k"));
+        assert!(hs.contains_key(&UNSIGNED_AMZ_DATE));
+    }
+
+    #[test]
+    fn a_client_sent_guard_header_is_removed() {
+        let spoofing = "AWS4-HMAC-SHA256 Credential=k/20261203/us-east-1/s3/aws4_request, \
+                        SignedHeaders=host;x-amz-mucket-unsigned-date, Signature=00";
+        let mut hs = headers(&[
+            ("authorization", spoofing),
+            ("x-amz-mucket-unsigned-date", "1"),
+        ]);
+        supply_amz_date(&mut hs, &uri("/b/k"));
         assert!(!hs.contains_key(&UNSIGNED_AMZ_DATE));
+
+        let mut hs = headers(&[
+            ("authorization", spoofing),
+            ("x-amz-mucket-unsigned-date", "1"),
+            ("x-amz-date", "20261203T123456Z"),
+        ]);
+        supply_amz_date(&mut hs, &uri("/b/k"));
+        assert_eq!(hs.get_all(&UNSIGNED_AMZ_DATE).iter().count(), 1);
+    }
+
+    #[test]
+    fn whitespace_after_the_algorithm_is_any_ascii_whitespace() {
+        let tab = "AWS4-HMAC-SHA256\tCredential=k/20261203/us-east-1/s3/aws4_request, \
+                   SignedHeaders=date;host;x-amz-content-sha256, Signature=00";
+        let mut hs = headers(&[("authorization", tab), ("x-amz-date", "20261203T123456Z")]);
+        supply_amz_date(&mut hs, &uri("/b/k"));
+        assert!(hs.contains_key(&UNSIGNED_AMZ_DATE));
+
+        let mut hs = headers(&[
+            ("authorization", tab),
+            ("date", "Thu, 03 Dec 2026 12:34:56 GMT"),
+        ]);
+        supply_amz_date(&mut hs, &uri("/b/k"));
+        assert_eq!(hs.get(X_AMZ_DATE).unwrap(), "20261203T123456Z");
+
+        let glued = "AWS4-HMAC-SHA256Credential=k/20261203/us-east-1/s3/aws4_request, \
+                     SignedHeaders=date;host;x-amz-date, Signature=00";
+        let mut hs = headers(&[("authorization", glued), ("x-amz-date", "20261203T123456Z")]);
+        supply_amz_date(&mut hs, &uri("/b/k"));
+        assert!(hs.contains_key(&UNSIGNED_AMZ_DATE));
+    }
+
+    #[test]
+    fn a_signed_but_missing_x_amz_date_is_not_supplied() {
+        let names_it = "AWS4-HMAC-SHA256 Credential=k/20261203/us-east-1/s3/aws4_request, \
+                        SignedHeaders=date;host;x-amz-date, Signature=00";
+        let mut hs = headers(&[
+            ("authorization", names_it),
+            ("date", "Thu, 03 Dec 2026 12:34:56 GMT"),
+        ]);
+        let before = hs.clone();
+        supply_amz_date(&mut hs, &uri("/b/k"));
+        assert_eq!(hs, before);
     }
 }

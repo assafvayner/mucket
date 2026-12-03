@@ -1590,6 +1590,8 @@ pub struct RawRequest {
     presigned: bool,
     /// Signed by hand with the signing time in a `Date` header (`sign_with_date_header`).
     date_signed: bool,
+    /// Added after signing, so the signature does not cover them (`unsigned_header`).
+    unsigned_headers: Vec<(String, String)>,
     /// The request is meant to fail its signature check: no diagnostic is printed for it.
     expect_mismatch: bool,
 }
@@ -1628,6 +1630,7 @@ impl RawClient {
             region: None,
             presigned: false,
             date_signed: false,
+            unsigned_headers: Vec::new(),
             expect_mismatch: false,
         }
     }
@@ -1688,6 +1691,13 @@ impl RawRequest {
     pub fn sign_with_date_header(mut self, date: &str) -> Self {
         self.date_signed = true;
         self.header("date", date)
+    }
+
+    /// Adds a header after signing, so it is sent but not covered by the signature.
+    pub fn unsigned_header(mut self, name: &str, value: &str) -> Self {
+        self.unsigned_headers
+            .push((name.to_owned(), value.to_owned()));
+        self
     }
 
     /// Signs with this payload hash instead of the body's (sent as `x-amz-content-sha256` when the
@@ -1753,6 +1763,10 @@ impl RawRequest {
             Some(credentials) if self.date_signed => self.sign_by_hand(&mut req, &credentials),
             Some(credentials) => self.sign(&mut req, credentials),
             None => {}
+        }
+        for (name, value) in &self.unsigned_headers {
+            let name = HeaderName::from_bytes(name.as_bytes()).expect("valid header name");
+            req.headers_mut().append(name, header_value(value));
         }
         req
     }

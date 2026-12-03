@@ -107,7 +107,7 @@ fn signing_dates(time: SystemTime) -> (String, String) {
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-auth-using-authorization-header.html ("The date can be specified using either the HTTP Date or the x-amz-date header. If both headers are present, x-amz-date takes precedence.")
 // source: s3-tests test_object_create_date_and_amz_date and test_object_create_amz_date_and_no_date, not marked fails_on_aws
-// unverified: a SigV4 PutObject signed over a Date header (RFC 1123, GMT or botocore's -0000) and no x-amz-date is 200; with both, x-amz-date is the signing time; a Date that is not the signing time is 403 SignatureDoesNotMatch
+// unverified: a SigV4 PutObject signed over a Date header (RFC 1123, GMT or botocore's -0000) and no x-amz-date is 200; with both, x-amz-date is the signing time; a Date that is not the signing time is 403 SignatureDoesNotMatch; a Date 20 minutes old (signed at that time) is 403 RequestTimeTooSkewed; Mucket only: an x-amz-date outside SignedHeaders is 403 AccessDenied "There were headers present in the request which were not signed"
 #[tokio::test]
 async fn date_header_is_the_signing_time() {
     let t = case("date_header_is_the_signing_time").await;
@@ -134,8 +134,30 @@ async fn date_header_is_the_signing_time() {
         .expect_signature_mismatch()
         .send()
         .await;
+    let stale = now - Duration::from_secs(20 * 60);
+    let (stale_date, _) = signing_dates(stale);
+    let skewed = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/skewed"))
+        .body("x")
+        .sign_at(stale)
+        .sign_with_date_header(&stale_date)
+        .send()
+        .await;
+    let unsigned_amz_date = put("unsigned-amz-date")
+        .sign_with_date_header(&date)
+        .unsigned_header("x-amz-date", &amz_date)
+        .send()
+        .await;
     let mut stored = Vec::new();
-    for key in ["gmt", "numeric", "both", "other-time"] {
+    for key in [
+        "gmt",
+        "numeric",
+        "both",
+        "other-time",
+        "skewed",
+        "unsigned-amz-date",
+    ] {
         let head = t.client.head_object().bucket(&bucket).key(key).send().await;
         stored.push(head.is_ok());
     }
@@ -154,7 +176,23 @@ async fn date_header_is_the_signing_time() {
         other_time.error_code().as_deref(),
         Some("SignatureDoesNotMatch")
     );
-    assert_eq!(stored, [true, true, true, false]);
+    assert_eq!(skewed.status, StatusCode::FORBIDDEN);
+    assert_eq!(skewed.error_code().as_deref(), Some("RequestTimeTooSkewed"));
+    if !t.is_aws {
+        assert_eq!(unsigned_amz_date.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            unsigned_amz_date.error_code().as_deref(),
+            Some("AccessDenied")
+        );
+        assert_eq!(
+            unsigned_amz_date.error_field("Message").as_deref(),
+            Some("There were headers present in the request which were not signed")
+        );
+    }
+    assert_eq!(stored[..5], [true, true, true, false, false]);
+    if !t.is_aws {
+        assert!(!stored[5]);
+    }
 }
 
 #[tokio::test]
