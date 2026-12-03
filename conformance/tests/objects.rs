@@ -211,6 +211,30 @@ async fn empty_content_md5_is_invalid_digest() {
     assert_eq!(head.status, StatusCode::NOT_FOUND);
 }
 
+// source: s3-tests test_object_read_unreadable, not marked fails_on_aws
+// unverified: GetObject of the key "\u{ae}\u{8a}-" (U+008A is a C1 control; sent %C2%AE%C2%8A-) in an empty bucket is 400 InvalidURI "Couldn't parse the specified URI."; HeadObject of it is 400; GetObject of a missing key with other non-ASCII characters ("\u{ae}-\u{e9}") is 404 NoSuchKey
+#[tokio::test]
+async fn key_with_c1_control_is_invalid_uri() {
+    let t = case("key_with_c1_control_is_invalid_uri").await;
+    let bucket = t.fresh_bucket().await;
+    let request =
+        |method: Method, key: &str| t.raw().request(method, &format!("/{bucket}/{key}")).send();
+    let get = request(Method::GET, "%C2%AE%C2%8A-").await;
+    let head = request(Method::HEAD, "%C2%AE%C2%8A-").await;
+    let other = request(Method::GET, "%C2%AE-%C3%A9").await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(get.status, StatusCode::BAD_REQUEST);
+    assert_eq!(get.error_code().as_deref(), Some("InvalidURI"));
+    assert_eq!(
+        get.error_field("Message").as_deref(),
+        Some("Couldn't parse the specified URI.")
+    );
+    assert_eq!(head.status, StatusCode::BAD_REQUEST);
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+    assert_eq!(other.error_code().as_deref(), Some("NoSuchKey"));
+}
+
 #[tokio::test]
 async fn delete_missing_key_is_204() {
     let t = case("delete_missing_key_is_204").await;

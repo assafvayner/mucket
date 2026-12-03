@@ -125,15 +125,3 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **AWS documents:** nothing that settles it; `InvalidRequest` for a missing part checksum is this project's unverified choice (`cases.toml`, `complete_part_checksum_claims`). The test is not marked `fails_on_aws`.
 
-## s3-tests: key-with-control-character
-
-**Seen:** Ceph s3-tests, `s3tests/functional/test_s3.py::test_object_read_unreadable`. Suspected defect, recorded, not fixed.
-
-**Request:** `GetObject` of the key `'\xae\x8a-'` (botocore sends it UTF-8 percent-encoded: `%C2%AE%C2%8A-`, the second character being the C1 control U+008A) in an empty bucket.
-
-**Mucket answered:** `404 NoSuchKey`.
-
-**Test expected:** `400` with the message "Couldn't parse the specified URI." (S3's `InvalidURI`).
-
-**AWS documents:** the object key naming guide lists control characters among the characters that "might require special handling"; it does not say they are refused. The test is not marked `fails_on_aws`. Unverified either way.
-
