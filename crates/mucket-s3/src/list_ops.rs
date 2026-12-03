@@ -100,7 +100,6 @@ pub(crate) async fn list_objects_v2(
 
     let prefix = input.prefix.unwrap_or_default();
     let delimiter = input.delimiter.filter(|d| !d.is_empty());
-    // An empty `continuation-token` starts the listing from the beginning and is echoed empty.
     let continuation = input.continuation_token.clone().filter(|t| !t.is_empty());
     let page = s3
         .store
