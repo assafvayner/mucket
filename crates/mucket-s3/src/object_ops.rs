@@ -42,7 +42,6 @@ use crate::tagging::{TagSource, parse_tagging_header, tag_set, validate_tags};
 use crate::unsupported::{
     check_delete_object, check_delete_object_tagging, check_delete_objects, check_get_object,
     check_get_object_tagging, check_head_object, check_put_object, check_put_object_tagging,
-    streaming_payload,
 };
 use crate::versions::{selector, version_header};
 
@@ -92,8 +91,8 @@ pub(crate) fn check_content_md5_not_empty(headers: &HeaderMap) -> S3Result<()> {
 }
 
 /// Builds the stored `ObjectMeta` from the object headers of a `PutObjectInput` or
-/// `CreateMultipartUploadInput`, taking them out of the input. `$chunked_body`: the request body
-/// was aws-chunked.
+/// `CreateMultipartUploadInput`, taking them out of the input. `$chunked_body`: s3s decoded an
+/// aws-chunked request body (it then hands the request its trailing headers).
 macro_rules! object_meta {
     ($input:expr, $storage_class:expr, $tags:expr, $chunked_body:expr) => {{
         let input = &mut $input;
@@ -264,7 +263,7 @@ pub(crate) async fn put_object(
         return Err(s3_error!(KeyTooLongError));
     }
     let requested = checksum::requested(&HeaderChecksums::from(&input), &req.headers)?;
-    let mut meta = object_meta!(input, storage_class, tags, streaming_payload(&req.headers));
+    let mut meta = object_meta!(input, storage_class, tags, req.trailing_headers.is_some());
     check_renderable(&meta)?;
     let Ingested {
         blob,

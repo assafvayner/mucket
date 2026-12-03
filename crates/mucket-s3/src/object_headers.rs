@@ -28,7 +28,7 @@ const AWS_CHUNKED: &str = "aws-chunked";
 const VERSION_ID: &str = "x-amz-version-id";
 
 /// `Content-Encoding` as S3 stores it: verbatim, except that the `aws-chunked` coding is removed
-/// when the body really was aws-chunked (`chunked_body`); AWS stores `gzip, aws-chunked` as sent on
+/// when s3s decoded an aws-chunked body (`chunked_body`); AWS stores `gzip, aws-chunked` as sent on
 /// a plain body (observed, run 9).
 pub(crate) fn stored_content_encoding(value: &str, chunked_body: bool) -> Option<String> {
     if !chunked_body
