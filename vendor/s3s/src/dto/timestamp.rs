@@ -79,6 +79,8 @@ pub enum ParseTimestampError {
     Overflow,
     #[error("component range: {0}")]
     ComponentRange(#[from] time::error::ComponentRange),
+    #[error("invalid format")]
+    InvalidFormat,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +94,10 @@ pub enum FormatTimestampError {
 /// See <https://github.com/time-rs/time/issues/498>
 const RFC1123: &[FormatItem<'_>] =
     format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT");
+
+/// [`RFC1123`] without its zone
+const IMF_FIXDATE_WITHOUT_ZONE: &[FormatItem<'_>] =
+    format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second]");
 
 /// See <https://github.com/minio/minio-java/issues/1419>
 const RFC3339: &[FormatItem<'_>] = format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
@@ -134,6 +140,26 @@ impl Timestamp {
             },
         };
         Ok(Self(ans))
+    }
+
+    /// Parses the HTTP `Date` header that times an AWS Signature Version 4 request
+    /// without `x-amz-date`.
+    ///
+    /// The grammar is the IMF-fixdate of [`TimestampFormat::HttpDate`] with the zone
+    /// `GMT`, `-0000` or `+0000`; S3 accepts all three. As for
+    /// [`TimestampFormat::HttpDate`], the weekday is checked for spelling, not
+    /// against the date.
+    ///
+    /// # Errors
+    /// Returns [`ParseTimestampError::InvalidFormat`] when the zone is none of the three,
+    /// and the parse error of the date and time otherwise.
+    pub fn parse_sigv4_date(s: &str) -> Result<Self, ParseTimestampError> {
+        const ZONES: [&str; 3] = [" GMT", " -0000", " +0000"];
+        let rest = ZONES
+            .iter()
+            .find_map(|zone| s.strip_suffix(zone))
+            .ok_or(ParseTimestampError::InvalidFormat)?;
+        Ok(Self(time::PrimitiveDateTime::parse(rest, IMF_FIXDATE_WITHOUT_ZONE)?.assume_utc()))
     }
 
     /// Formats `Timestamp` into a writer
@@ -251,6 +277,52 @@ mod tests {
     fn parse_http_date_invalid() {
         let result = Timestamp::parse(TimestampFormat::HttpDate, "not-a-date");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn sigv4_date_accepts_the_three_utc_zones() {
+        for text in [
+            "Thu, 03 Dec 2026 01:25:45 GMT",
+            "Thu, 03 Dec 2026 01:25:45 -0000",
+            "Thu, 03 Dec 2026 01:25:45 +0000",
+            // The weekday is read but not checked against the date, as for the HTTP date.
+            "Fri, 03 Dec 2026 01:25:45 GMT",
+        ] {
+            let timestamp = Timestamp::parse_sigv4_date(text).unwrap_or_else(|error| panic!("{text:?}: {error}"));
+            assert_eq!(timestamp.0.unix_timestamp_nanos(), 1_796_261_145_000_000_000, "{text}");
+        }
+    }
+
+    #[test]
+    fn sigv4_date_rejects_other_zones_and_spellings() {
+        let cases = [
+            "Thu, 03 Dec 2026 01:25:45 +0100",
+            "Thu, 03 Dec 2026 01:25:45 -0100",
+            "Thu, 03 Dec 2026 01:25:45 UTC",
+            "Thu, 03 Dec 2026 01:25:45 UT",
+            "Thu, 03 Dec 2026 01:25:45 Z",
+            "Thu, 03 Dec 2026 01:25:45 gmt",
+            "Thu, 03 Dec 2026 01:25:45 +00:00",
+            "Thu, 03 Dec 2026 01:25:45 -0000 ",
+            "Thu, 03 Dec 2026 01:25:45",
+            "thu, 03 Dec 2026 01:25:45 GMT",
+            "Thu, 03 dec 2026 01:25:45 -0000",
+            "Thu, 3 Dec 2026 01:25:45 +0000",
+            "Thursday, 03-Dec-26 01:25:45 GMT",
+            "Thu Dec  3 01:25:45 2026",
+            "20261203T012545Z",
+            "",
+        ];
+        for text in cases {
+            assert!(Timestamp::parse_sigv4_date(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn http_date_keeps_rejecting_numeric_zones() {
+        for text in ["Thu, 03 Dec 2026 01:25:45 -0000", "Thu, 03 Dec 2026 01:25:45 +0000"] {
+            assert!(Timestamp::parse(TimestampFormat::HttpDate, text).is_err(), "{text:?}");
+        }
     }
 
     #[test]
