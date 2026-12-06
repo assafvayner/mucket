@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2023-2026 The s3s Authors
 
-//! x-amz-date
+//! The `SigV4` request time
 
 use std::fmt;
 use std::fmt::Write as _;
 
 use arrayvec::ArrayString;
 
-/// x-amz-date
+/// The `SigV4` request time: an `x-amz-date` value, or a `Date` header value with its
+/// verbatim timestamp line ([`AmzDate::from_timestamp_line`])
 #[derive(Debug, Clone)]
 pub struct AmzDate {
     /// year
@@ -42,19 +43,28 @@ impl AmzDate {
         self::parser::parse(header).map_err(|_| ParseAmzDateError(()))
     }
 
-    /// Creates `AmzDate` for a request timed by another signed header than
+    /// Creates `AmzDate` for a request timed by its HTTP `Date` header instead of
     /// `x-amz-date`.
     ///
-    /// S3 takes the time of a `SigV4` request without `x-amz-date` from its signed
-    /// HTTP `Date` header, and puts the header value verbatim on the timestamp line of
-    /// the string to sign. `timestamp_line` is that value, as received; `time` is the
-    /// instant the caller parsed from it, used for the credential-scope date and
-    /// [`AmzDate::to_time`] (truncated to the second). The string-to-sign functions of
-    /// this crate write `timestamp_line` instead of [`AmzDate::fmt_iso8601`].
+    /// `timestamp_line` is the header value as received, which the string-to-sign
+    /// functions write verbatim ([`AmzDate::write_timestamp_line`]); `time` is the
+    /// instant parsed from it, truncated to the second.
+    ///
+    /// # Security
+    ///
+    /// `time` MUST be the instant parsed from `timestamp_line`. This crate does not
+    /// parse the line, so it cannot check that: a caller that checks the clock skew
+    /// of `time` while the signature covers another line verifies a time the client
+    /// never signed.
     ///
     /// # Errors
-    /// Returns an error if `time` is before the year 0
+    /// Returns an error if `timestamp_line` is empty or holds a control character
+    /// other than a horizontal tab (a line feed would reshape the string to sign), or
+    /// if `time` is before the year 0
     pub fn from_timestamp_line(timestamp_line: &str, time: jiff::Timestamp) -> Result<Self, ParseAmzDateError> {
+        if timestamp_line.is_empty() || timestamp_line.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+            return Err(ParseAmzDateError(()));
+        }
         let dt = jiff::tz::TimeZone::UTC.to_datetime(time);
         let field = |v: i8| u8::try_from(v).map_err(|_| ParseAmzDateError(()));
         Ok(Self {
@@ -101,7 +111,10 @@ impl AmzDate {
 
     /// Writes the timestamp line of the string to sign: the value given to
     /// [`AmzDate::from_timestamp_line`], or the ISO 8601 form.
-    pub(crate) fn write_timestamp_line(&self, w: &mut impl fmt::Write) -> fmt::Result {
+    ///
+    /// # Errors
+    /// Returns an error if writing into `w` fails
+    pub fn write_timestamp_line(&self, w: &mut impl fmt::Write) -> fmt::Result {
         match &self.timestamp_line {
             Some(line) => w.write_str(line),
             None => w.write_str(&self.fmt_iso8601()),
@@ -235,6 +248,21 @@ mod tests {
         let mut written = String::new();
         date.write_timestamp_line(&mut written).unwrap();
         assert_eq!(written, "20261203T012545Z");
+    }
+
+    #[test]
+    fn from_timestamp_line_rejects_control_characters() {
+        let time = jiff::Timestamp::from_second(1_796_261_145).unwrap();
+        for line in [
+            "",
+            "Thu, 03 Dec 2026\n01:25:45 GMT",
+            "Thu, 03 Dec 2026 01:25:45 GMT\r",
+            "a\u{7f}b",
+            "a\0b",
+        ] {
+            assert!(AmzDate::from_timestamp_line(line, time).is_err(), "{line:?}");
+        }
+        assert!(AmzDate::from_timestamp_line("Thu,\t03 Dec 2026 01:25:45 GMT", time).is_ok());
     }
 
     #[test]

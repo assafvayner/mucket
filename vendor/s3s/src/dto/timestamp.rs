@@ -7,6 +7,7 @@ use std::io;
 use std::num::ParseIntError;
 use std::time::SystemTime;
 
+use jiff::fmt::rfc2822;
 use time::format_description::FormatItem;
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
@@ -79,8 +80,10 @@ pub enum ParseTimestampError {
     Overflow,
     #[error("component range: {0}")]
     ComponentRange(#[from] time::error::ComponentRange),
-    #[error("invalid format")]
+    #[error("invalid timestamp format")]
     InvalidFormat,
+    #[error("timestamp is out of range")]
+    OutOfRange,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,9 +98,11 @@ pub enum FormatTimestampError {
 const RFC1123: &[FormatItem<'_>] =
     format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT");
 
-/// [`RFC1123`] without its zone
-const IMF_FIXDATE_WITHOUT_ZONE: &[FormatItem<'_>] =
-    format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second]");
+/// The abbreviated weekday names of the HTTP date forms.
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/// The full weekday names of the RFC 850 form.
+const FULL_WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
 /// See <https://github.com/minio/minio-java/issues/1419>
 const RFC3339: &[FormatItem<'_>] = format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
@@ -143,23 +148,31 @@ impl Timestamp {
     }
 
     /// Parses the HTTP `Date` header that times an AWS Signature Version 4 request
-    /// without `x-amz-date`.
+    /// without `x-amz-date`, as leniently as S3 does.
     ///
-    /// The grammar is the IMF-fixdate of [`TimestampFormat::HttpDate`] with the zone
-    /// `GMT`, `-0000` or `+0000`; S3 accepts all three. As for
-    /// [`TimestampFormat::HttpDate`], the weekday is checked for spelling, not
-    /// against the date.
+    /// Unlike [`TimestampFormat::HttpDate`], which reads IMF-fixdate only, this
+    /// accepts the RFC 1123 / RFC 2822 form (case-insensitive names, a one- or
+    /// two-digit day, a four-digit year, a numeric offset or a zone name such as
+    /// `GMT`, `UTC` or `EST`, applied to the instant), the RFC 850 form
+    /// (`Thursday, 03-Dec-26 02:17:37 GMT`) and the asctime form
+    /// (`Thu Dec  3 02:17:58 2026`, read as UTC). The weekday is required and
+    /// checked for spelling, not against the date.
+    ///
+    /// `now` is the current time. It only resolves the two-digit year of the RFC
+    /// 850 form, by the rule of RFC 9110 §5.6.7: the latest year with those digits
+    /// that is at most 50 years after `now`. The function reads no clock.
     ///
     /// # Errors
-    /// Returns [`ParseTimestampError::InvalidFormat`] when the zone is none of the three,
-    /// and the parse error of the date and time otherwise.
-    pub fn parse_sigv4_date(s: &str) -> Result<Self, ParseTimestampError> {
-        const ZONES: [&str; 3] = [" GMT", " -0000", " +0000"];
-        let rest = ZONES
-            .iter()
-            .find_map(|zone| s.strip_suffix(zone))
-            .ok_or(ParseTimestampError::InvalidFormat)?;
-        Ok(Self(time::PrimitiveDateTime::parse(rest, IMF_FIXDATE_WITHOUT_ZONE)?.assume_utc()))
+    ///
+    /// Returns [`ParseTimestampError::InvalidFormat`] when the input is in none of
+    /// the three forms and [`ParseTimestampError::OutOfRange`] when a field is
+    /// outside its range.
+    pub fn parse_sigv4_date(s: &str, now: &Timestamp) -> Result<Self, ParseTimestampError> {
+        let now = jiff::Timestamp::from_second(now.0.unix_timestamp()).map_err(|_| ParseTimestampError::OutOfRange)?;
+        let instant = sigv4_date(s, now)?;
+        let instant =
+            time::OffsetDateTime::from_unix_timestamp(instant.as_second()).map_err(|_| ParseTimestampError::OutOfRange)?;
+        Ok(Self(instant))
     }
 
     /// Formats `Timestamp` into a writer
@@ -188,6 +201,107 @@ impl Timestamp {
         }
         Ok(())
     }
+}
+
+/// Parses the `Date` header that times a `SigV4` request without `x-amz-date`; see
+/// [`Timestamp::parse_sigv4_date`].
+///
+/// The RFC 1123 / RFC 2822 form goes to the RFC 2822 parser of the date library,
+/// except that the weekday is required and the year has four digits, as S3 refuses
+/// both. The library reads neither the RFC 850 nor the asctime form: their fields
+/// are handed to it in RFC 2822 order. An RFC 850 two-digit year is resolved by RFC
+/// 9110 §5.6.7 relative to `now`.
+fn sigv4_date(s: &str, now: jiff::Timestamp) -> Result<jiff::Timestamp, ParseTimestampError> {
+    let Some((weekday, rest)) = s.split_once(',') else {
+        return asctime(s);
+    };
+    let weekday = weekday.trim_ascii();
+    if is_weekday_name(weekday) {
+        let year = rest
+            .split_ascii_whitespace()
+            .nth(2)
+            .ok_or(ParseTimestampError::InvalidFormat)?;
+        if !is_digits(year, 4) {
+            return Err(ParseTimestampError::InvalidFormat);
+        }
+        parse_rfc2822(s)
+    } else if is_full_weekday_name(weekday) {
+        rfc850(rest, now)
+    } else {
+        Err(ParseTimestampError::InvalidFormat)
+    }
+}
+
+/// Reads `DD-Mmm-YY HH:MM:SS zone`, the part of an RFC 850 date after the weekday.
+fn rfc850(rest: &str, now: jiff::Timestamp) -> Result<jiff::Timestamp, ParseTimestampError> {
+    let (date, time_and_zone) = rest
+        .trim_ascii_start()
+        .split_once(|c: char| c.is_ascii_whitespace())
+        .ok_or(ParseTimestampError::InvalidFormat)?;
+    let mut parts = date.split('-');
+    let (Some(day), Some(month), Some(year), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Err(ParseTimestampError::InvalidFormat);
+    };
+    if !is_digits(year, 2) {
+        return Err(ParseTimestampError::InvalidFormat);
+    }
+    let year: i16 = year.parse().map_err(|_| ParseTimestampError::InvalidFormat)?;
+    let year = rfc850_year(year, jiff::tz::TimeZone::UTC.to_datetime(now).year());
+    parse_rfc2822(&format!("{day} {month} {year:04} {time_and_zone}"))
+}
+
+/// Resolves a two-digit year by RFC 9110 §5.6.7: the year with these last two digits
+/// that is at most 50 years after `now_year` and the latest such year.
+fn rfc850_year(two_digits: i16, now_year: i16) -> i16 {
+    let year = now_year - now_year.rem_euclid(100) + two_digits;
+    if year > now_year + 50 {
+        year - 100
+    } else if year + 100 <= now_year + 50 {
+        year + 100
+    } else {
+        year
+    }
+}
+
+/// Reads `Www Mmm D HH:MM:SS YYYY`, an asctime date, as UTC.
+fn asctime(s: &str) -> Result<jiff::Timestamp, ParseTimestampError> {
+    let mut fields = s.split_ascii_whitespace();
+    let (Some(weekday), Some(month), Some(day), Some(time), Some(year), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(ParseTimestampError::InvalidFormat);
+    };
+    if !is_weekday_name(weekday) || !is_digits(year, 4) {
+        return Err(ParseTimestampError::InvalidFormat);
+    }
+    parse_rfc2822(&format!("{day} {month} {year} {time} GMT"))
+}
+
+/// Parses with the RFC 2822 parser of the date library, without checking the
+/// weekday against the date.
+fn parse_rfc2822(s: &str) -> Result<jiff::Timestamp, ParseTimestampError> {
+    rfc2822::DateTimeParser::new()
+        .relaxed_weekday(true)
+        .parse_timestamp(s)
+        .map_err(|err| {
+            if err.is_range() {
+                ParseTimestampError::OutOfRange
+            } else {
+                ParseTimestampError::InvalidFormat
+            }
+        })
+}
+
+fn is_weekday_name(s: &str) -> bool {
+    WEEKDAYS.iter().any(|name| name.eq_ignore_ascii_case(s))
+}
+
+fn is_full_weekday_name(s: &str) -> bool {
+    FULL_WEEKDAYS.iter().any(|name| name.eq_ignore_ascii_case(s))
+}
+
+fn is_digits(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -280,49 +394,99 @@ mod tests {
     }
 
     #[test]
-    fn sigv4_date_accepts_the_three_utc_zones() {
+    fn http_date_keeps_rejecting_what_only_the_sigv4_date_accepts() {
         for text in [
-            "Thu, 03 Dec 2026 01:25:45 GMT",
-            "Thu, 03 Dec 2026 01:25:45 -0000",
-            "Thu, 03 Dec 2026 01:25:45 +0000",
-            // The weekday is read but not checked against the date, as for the HTTP date.
-            "Fri, 03 Dec 2026 01:25:45 GMT",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 06 Nov 1994 08:49:37 -0000",
+            "Sun, 06 Nov 1994 08:49:37 +0000",
         ] {
-            let timestamp = Timestamp::parse_sigv4_date(text).unwrap_or_else(|error| panic!("{text:?}: {error}"));
-            assert_eq!(timestamp.0.unix_timestamp_nanos(), 1_796_261_145_000_000_000, "{text}");
-        }
-    }
-
-    #[test]
-    fn sigv4_date_rejects_other_zones_and_spellings() {
-        let cases = [
-            "Thu, 03 Dec 2026 01:25:45 +0100",
-            "Thu, 03 Dec 2026 01:25:45 -0100",
-            "Thu, 03 Dec 2026 01:25:45 UTC",
-            "Thu, 03 Dec 2026 01:25:45 UT",
-            "Thu, 03 Dec 2026 01:25:45 Z",
-            "Thu, 03 Dec 2026 01:25:45 gmt",
-            "Thu, 03 Dec 2026 01:25:45 +00:00",
-            "Thu, 03 Dec 2026 01:25:45 -0000 ",
-            "Thu, 03 Dec 2026 01:25:45",
-            "thu, 03 Dec 2026 01:25:45 GMT",
-            "Thu, 03 dec 2026 01:25:45 -0000",
-            "Thu, 3 Dec 2026 01:25:45 +0000",
-            "Thursday, 03-Dec-26 01:25:45 GMT",
-            "Thu Dec  3 01:25:45 2026",
-            "20261203T012545Z",
-            "",
-        ];
-        for text in cases {
-            assert!(Timestamp::parse_sigv4_date(text).is_err(), "{text:?}");
-        }
-    }
-
-    #[test]
-    fn http_date_keeps_rejecting_numeric_zones() {
-        for text in ["Thu, 03 Dec 2026 01:25:45 -0000", "Thu, 03 Dec 2026 01:25:45 +0000"] {
             assert!(Timestamp::parse(TimestampFormat::HttpDate, text).is_err(), "{text:?}");
         }
+    }
+
+    /// The time of the S3 probes, 2026-12-03T02:17:37Z.
+    fn probe_time() -> Timestamp {
+        Timestamp(time::OffsetDateTime::from_unix_timestamp(1_796_264_257).unwrap())
+    }
+
+    /// The forms S3 accepted for the `SigV4` `Date` header in probes on 2026-12-03,
+    /// with the instant each one stands for.
+    #[test]
+    fn sigv4_date_accepts_what_s3_accepts() {
+        let cases = [
+            ("Thu, 03 Dec 2026 02:17:37 GMT", 1_796_264_257),
+            ("Thu, 03 Dec 2026 02:17:37 -0000", 1_796_264_257),
+            ("Thu, 03 Dec 2026 02:17:37 +0000", 1_796_264_257),
+            // The weekday is checked for spelling, not against the date.
+            ("Fri, 03 Dec 2026 02:17:37 GMT", 1_796_264_257),
+            ("thu, 03 Dec 2026 02:17:37 GMT", 1_796_264_257),
+            ("Thu, 03 dec 2026 02:17:37 GMT", 1_796_264_257),
+            ("Thu, 3 Dec 2026 02:17:49 GMT", 1_796_264_269),
+            ("Thu, 03 Dec 2026 02:17:37 UTC", 1_796_264_257),
+            // Zones and offsets move the instant.
+            ("Thu, 03 Dec 2026 02:17:37 EST", 1_796_282_257),
+            ("Thu, 03 Dec 2026 02:17:37 -0500", 1_796_282_257),
+            ("Thu, 03 Dec 2026 02:17:37 +0100", 1_796_260_657),
+            ("Thursday, 03-Dec-26 02:17:37 GMT", 1_796_264_257),
+            ("Thu Dec  3 02:17:58 2026", 1_796_264_278),
+        ];
+        for (text, expected) in cases {
+            let timestamp = Timestamp::parse_sigv4_date(text, &probe_time()).unwrap_or_else(|error| panic!("{text:?}: {error}"));
+            assert_eq!(timestamp.0.unix_timestamp_nanos(), expected * 1_000_000_000, "{text}");
+        }
+    }
+
+    /// The forms S3 refused with `AccessDenied` in the same probes.
+    #[test]
+    fn sigv4_date_refuses_what_s3_refuses() {
+        let cases = [
+            // Misspelled weekday.
+            "Thx, 03 Dec 2026 02:17:37 GMT",
+            // No weekday.
+            "03 Dec 2026 02:17:37 GMT",
+            // Two-digit year in the RFC 1123 form.
+            "Thu, 03 Dec 26 02:17:49 GMT",
+        ];
+        for text in cases {
+            assert!(
+                matches!(Timestamp::parse_sigv4_date(text, &probe_time()), Err(ParseTimestampError::InvalidFormat)),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sigv4_date_refuses_malformed_input() {
+        let cases = [
+            "",
+            "20261203T021737Z",
+            "Thu, 03 Dec 126 02:17:49 GMT",
+            "Thu, 03 Dek 2026 02:17:37 GMT",
+            "Thu, 03 Dec 2026 02-17-37 GMT",
+            "Thu, 03 Dec 2026",
+            "Thursday, 03-Dec-2026 02:17:37 GMT",
+            "Thursday, 03 Dec 26 02:17:37 GMT",
+            "Thurs, 03-Dec-26 02:17:37 GMT",
+            "Thu Dec  3 02:17:58 26",
+            "Thu Dec  3 02:17:58",
+            "Thx Dec  3 02:17:58 2026",
+            "Thu Dec  3 02:17:58 2026 GMT",
+        ];
+        for text in cases {
+            assert!(Timestamp::parse_sigv4_date(text, &probe_time()).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn rfc850_year_follows_the_fifty_year_rule() {
+        assert_eq!(rfc850_year(26, 2026), 2026);
+        assert_eq!(rfc850_year(76, 2026), 2076);
+        assert_eq!(rfc850_year(77, 2026), 1977);
+        assert_eq!(rfc850_year(99, 2026), 1999);
+        assert_eq!(rfc850_year(0, 2026), 2000);
+        assert_eq!(rfc850_year(1, 2099), 2101);
+        assert_eq!(rfc850_year(49, 2099), 2149);
+        assert_eq!(rfc850_year(50, 2099), 2050);
     }
 
     #[test]

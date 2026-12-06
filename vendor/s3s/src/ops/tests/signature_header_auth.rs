@@ -1096,11 +1096,9 @@ fn v4_authorization_with_timestamp_line(
     timestamp_line: &str,
     payload: s3s_sigv4::Payload<'_>,
 ) -> (String, String) {
-    let signed_headers = headers_for_signing
-        .iter()
-        .map(|(name, _)| *name)
-        .collect::<Vec<_>>()
-        .join(";");
+    let mut signed_headers = headers_for_signing.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+    signed_headers.dedup();
+    let signed_headers = signed_headers.join(";");
     let canonical_request =
         s3s_sigv4::create_canonical_request("GET", "/test.txt", &[] as &[(&str, &str)], headers_for_signing, payload);
     let string_to_sign = format!(
@@ -1117,12 +1115,8 @@ fn v4_authorization_with_timestamp_line(
     (authorization, signature)
 }
 
-fn fmt_http_date(time: time::OffsetDateTime) -> String {
-    let mut buf = Vec::new();
-    crate::dto::Timestamp::from(time)
-        .format(crate::dto::TimestampFormat::HttpDate, &mut buf)
-        .unwrap();
-    String::from_utf8(buf).unwrap()
+fn fmt_jiff_rfc1123(dt: jiff::Timestamp) -> String {
+    dt.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 async fn v4_check_get_test_txt(
@@ -1172,122 +1166,98 @@ async fn v4_check_get_test_txt(
     Ok(cx.transformed_body.take())
 }
 
-/// S3 accepts a request timed by a signed `Date` header without `x-amz-date`,
-/// with the `Date` value verbatim on the timestamp line (s3s-project/s3s#1037).
-#[tokio::test]
-async fn v4_header_auth_accepts_signed_date_header_without_x_amz_date() {
-    let secret_key: SecretKey = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into();
-    let zones = [
-        DATE_HEADER.to_owned(),
-        DATE_HEADER.replace("GMT", "-0000"),
-        DATE_HEADER.replace("GMT", "+0000"),
-    ];
-    for date in &zones {
-        let headers_for_signing = [
-            ("date", date.as_str()),
-            ("host", "s3.amazonaws.com"),
-            ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
-        ];
-        let (authorization, _) = v4_authorization_with_timestamp_line(
-            &secret_key,
-            &headers_for_signing,
-            DATE_HEADER_SCOPE,
-            date,
-            s3s_sigv4::Payload::Unsigned,
-        );
-        let mut headers = vec![("authorization", authorization.as_str())];
-        headers.extend_from_slice(&headers_for_signing);
+const OTHER_DATE_HEADER: &str = "Thu, 03 Dec 2026 02:00:00 GMT";
+const NO_TIME: &str = "AWS authentication requires a valid Date or x-amz-date header";
+const MISMATCH: Option<S3ErrorCode> = Some(S3ErrorCode::SignatureDoesNotMatch);
+const DENIED: Option<S3ErrorCode> = Some(S3ErrorCode::AccessDenied);
 
-        v4_check_get_test_txt(&secret_key, u32::MAX, &headers, Body::empty(), None)
+/// Signs `GET /test.txt` over `signed` with `timestamp_line`, sends it with `signed`
+/// and `unsigned` headers, and checks it.
+async fn v4_check_signed(
+    secret_key: &SecretKey,
+    signed: &[(&str, &str)],
+    unsigned: &[(&str, &str)],
+    scope_date: &str,
+    timestamp_line: &str,
+) -> crate::error::S3Result<Option<Body>> {
+    let (authorization, _) =
+        v4_authorization_with_timestamp_line(secret_key, signed, scope_date, timestamp_line, s3s_sigv4::Payload::Unsigned);
+    let mut headers = vec![("authorization", authorization.as_str())];
+    headers.extend_from_slice(unsigned);
+    headers.extend_from_slice(signed);
+    v4_check_get_test_txt(secret_key, u32::MAX, &headers, Body::empty(), None).await
+}
+
+/// S3 probes of 2026-12-03: which header times the request, and which timestamp line
+/// it must be signed with.
+#[tokio::test]
+async fn v4_header_auth_follows_s3_date_precedence() {
+    let secret_key: SecretKey = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into();
+    let host = ("host", "s3.amazonaws.com");
+    let sha = ("x-amz-content-sha256", "UNSIGNED-PAYLOAD");
+    let amz = |v: &'static str| ("x-amz-date", v);
+    let date = |v: &'static str| ("date", v);
+    let iso = "20261203T012545Z";
+
+    // (signed headers, unsigned headers, timestamp line, expected error)
+    let cases = [
+        // Date only: its value, not the ISO 8601 form, is the timestamp line.
+        (vec![date(DATE_HEADER), host, sha], vec![], DATE_HEADER, None),
+        (vec![date(DATE_HEADER), host, sha], vec![], iso, MISMATCH),
+        // Date outside SignedHeaders still times the request.
+        (vec![host, sha], vec![date(DATE_HEADER)], DATE_HEADER, None),
+        (vec![host, sha], vec![date(DATE_HEADER)], iso, MISMATCH),
+        (vec![host, sha], vec![], DATE_HEADER, DENIED),
+        // Any x-amz-date times the request; an invalid one does not fall back to Date.
+        (
+            vec![date(DATE_HEADER), host, sha, amz("20261203T020000Z")],
+            vec![],
+            "20261203T020000Z",
+            None,
+        ),
+        (vec![date(DATE_HEADER), host, sha, amz("20261203T020000Z")], vec![], DATE_HEADER, MISMATCH),
+        (vec![date(DATE_HEADER), host, sha, amz("garbage")], vec![], DATE_HEADER, DENIED),
+        (vec![date(DATE_HEADER), host, sha, amz("garbage")], vec![], "garbage", DENIED),
+        // A repeated header counts by its first value.
+        (
+            vec![date(DATE_HEADER), host, sha, amz("20261203T020000Z"), amz("20261203T020000Z")],
+            vec![],
+            "20261203T020000Z",
+            None,
+        ),
+        (
+            vec![date(DATE_HEADER), host, sha, amz("20261203T020000Z"), amz("20261203T020000Z")],
+            vec![],
+            DATE_HEADER,
+            MISMATCH,
+        ),
+        (vec![date(DATE_HEADER), date(DATE_HEADER), host, sha], vec![], DATE_HEADER, None),
+        (vec![date(DATE_HEADER), date(OTHER_DATE_HEADER), host, sha], vec![], DATE_HEADER, None),
+        (
+            vec![date(DATE_HEADER), date(OTHER_DATE_HEADER), host, sha],
+            vec![],
+            OTHER_DATE_HEADER,
+            MISMATCH,
+        ),
+        (
+            vec![date(DATE_HEADER), date(OTHER_DATE_HEADER), host, sha],
+            vec![],
+            "Thu, 03 Dec 2026 01:25:45 GMT,Thu, 03 Dec 2026 02:00:00 GMT",
+            MISMATCH,
+        ),
+        (vec![host, sha, amz(iso), amz("20261203T020000Z")], vec![], iso, None),
+        (vec![host, sha, amz(iso), amz("20261203T020000Z")], vec![], "20261203T020000Z", MISMATCH),
+    ];
+    for (signed, unsigned, timestamp_line, expected) in cases {
+        let err = v4_check_signed(&secret_key, &signed, &unsigned, DATE_HEADER_SCOPE, timestamp_line)
             .await
-            .unwrap_or_else(|e| panic!("a signed Date header must time the request ({date}): {e:?}"));
+            .err();
+        let case = format!("{signed:?} {unsigned:?} {timestamp_line:?}");
+        assert_eq!(err.as_ref().map(crate::error::S3Error::code), expected.as_ref(), "{case}");
+        if expected == DENIED {
+            assert_eq!(err.as_ref().and_then(|e| e.message()), Some(NO_TIME), "{case}");
+        }
     }
-}
-
-/// S3 rejects the ISO 8601 form of the `Date` time on the timestamp line.
-#[tokio::test]
-async fn v4_header_auth_rejects_iso8601_timestamp_line_for_date_header() {
-    let secret_key: SecretKey = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into();
-    let headers_for_signing = [
-        ("date", DATE_HEADER),
-        ("host", "s3.amazonaws.com"),
-        ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
-    ];
-    let (authorization, _) = v4_authorization_with_timestamp_line(
-        &secret_key,
-        &headers_for_signing,
-        DATE_HEADER_SCOPE,
-        "20261203T012545Z",
-        s3s_sigv4::Payload::Unsigned,
-    );
-    let mut headers = vec![("authorization", authorization.as_str())];
-    headers.extend_from_slice(&headers_for_signing);
-
-    let err = v4_check_get_test_txt(&secret_key, u32::MAX, &headers, Body::empty(), None)
-        .await
-        .expect_err("the Date value must be signed verbatim, not in ISO 8601 form");
-    assert_eq!(err.code(), &S3ErrorCode::SignatureDoesNotMatch);
-}
-
-/// When both headers are present, `x-amz-date` times the request.
-#[tokio::test]
-async fn v4_header_auth_prefers_x_amz_date_over_date_header() {
-    let secret_key: SecretKey = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into();
-    let headers_for_signing = [
-        ("date", DATE_HEADER),
-        ("host", "s3.amazonaws.com"),
-        ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
-        ("x-amz-date", "20130524T000000Z"),
-    ];
-
-    let (authorization, _) = v4_authorization_with_timestamp_line(
-        &secret_key,
-        &headers_for_signing,
-        "20130524",
-        "20130524T000000Z",
-        s3s_sigv4::Payload::Unsigned,
-    );
-    let mut headers = vec![("authorization", authorization.as_str())];
-    headers.extend_from_slice(&headers_for_signing);
-    v4_check_get_test_txt(&secret_key, u32::MAX, &headers, Body::empty(), None)
-        .await
-        .expect("x-amz-date must take precedence over Date");
-
-    let (authorization, _) = v4_authorization_with_timestamp_line(
-        &secret_key,
-        &headers_for_signing,
-        DATE_HEADER_SCOPE,
-        DATE_HEADER,
-        s3s_sigv4::Payload::Unsigned,
-    );
-    let mut headers = vec![("authorization", authorization.as_str())];
-    headers.extend_from_slice(&headers_for_signing);
-    let err = v4_check_get_test_txt(&secret_key, u32::MAX, &headers, Body::empty(), None)
-        .await
-        .expect_err("the Date header must not time a request that carries x-amz-date");
-    assert_eq!(err.code(), &S3ErrorCode::SignatureDoesNotMatch);
-}
-
-/// A `Date` header that is not listed in `SignedHeaders` cannot time the request.
-#[tokio::test]
-async fn v4_header_auth_rejects_unsigned_date_header() {
-    let secret_key: SecretKey = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into();
-    let headers_for_signing = [("host", "s3.amazonaws.com"), ("x-amz-content-sha256", "UNSIGNED-PAYLOAD")];
-    let (authorization, _) = v4_authorization_with_timestamp_line(
-        &secret_key,
-        &headers_for_signing,
-        DATE_HEADER_SCOPE,
-        DATE_HEADER,
-        s3s_sigv4::Payload::Unsigned,
-    );
-    let mut headers = vec![("authorization", authorization.as_str()), ("date", DATE_HEADER)];
-    headers.extend_from_slice(&headers_for_signing);
-
-    let err = v4_check_get_test_txt(&secret_key, u32::MAX, &headers, Body::empty(), None)
-        .await
-        .expect_err("an unsigned Date header must not time the request");
-    assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-    assert_eq!(err.message(), Some("missing header: x-amz-date"));
 }
 
 /// The clock-skew and credential-scope checks apply to the `Date` time.
@@ -1323,17 +1293,17 @@ async fn v4_header_auth_checks_date_header_time() {
         }
     };
 
-    let now = time::OffsetDateTime::now_utc();
-    let date = fmt_http_date(now);
-    let scope_date = fmt_current_amz_date(now)[..8].to_owned();
-    check(sign(&date, &scope_date), date.clone())
+    let now = jiff::Timestamp::now();
+    let today = now.strftime("%Y%m%d").to_string();
+    let date = fmt_jiff_rfc1123(now);
+    check(sign(&date, &today), date.clone())
         .await
         .expect("a fresh signed Date header must pass the clock-skew check");
 
-    let stale = now - time::Duration::seconds(i64::from(max_skew_secs)) - time::Duration::minutes(1);
-    let date = fmt_http_date(stale);
-    let scope_date = fmt_current_amz_date(stale)[..8].to_owned();
-    let err = check(sign(&date, &scope_date), date)
+    let stale = now - jiff::SignedDuration::from_secs(i64::from(max_skew_secs)) - jiff::SignedDuration::from_mins(1);
+    let date = fmt_jiff_rfc1123(stale);
+    let stale_scope = stale.strftime("%Y%m%d").to_string();
+    let err = check(sign(&date, &stale_scope), date)
         .await
         .expect_err("a stale signed Date header must be rejected");
     assert_eq!(err.code(), &S3ErrorCode::RequestTimeTooSkewed);
@@ -1341,6 +1311,80 @@ async fn v4_header_auth_checks_date_header_time() {
     let err = check(sign(DATE_HEADER, "20261204"), DATE_HEADER.to_owned())
         .await
         .expect_err("the credential scope date must match the Date header");
+    assert_eq!(err.code(), &S3ErrorCode::SignatureDoesNotMatch);
+
+    // Offsets and zone names move the instant that the checks see.
+    let hour = jiff::SignedDuration::from_hours(1);
+    let date = format!("{} +0100", (now + hour).strftime("%a, %d %b %Y %H:%M:%S"));
+    check(sign(&date, &today), date.clone())
+        .await
+        .expect("a +0100 wall clock shifted by the offset is fresh");
+
+    let date = format!("{} EST", (now - hour * 5).strftime("%a, %d %b %Y %H:%M:%S"));
+    check(sign(&date, &today), date.clone())
+        .await
+        .expect("an EST wall clock shifted by the zone is fresh");
+
+    let date = format!("{} +0100", now.strftime("%a, %d %b %Y %H:%M:%S"));
+    let hour_ago_scope = (now - hour).strftime("%Y%m%d").to_string();
+    let err = check(sign(&date, &hour_ago_scope), date)
+        .await
+        .expect_err("a UTC wall clock labelled +0100 is an hour old");
+    assert_eq!(err.code(), &S3ErrorCode::RequestTimeTooSkewed);
+}
+
+/// Representative `Date` forms from the S3 probes; the parser tests cover the rest.
+#[tokio::test]
+async fn v4_header_auth_reads_the_date_forms_s3_reads() {
+    let secret_key: SecretKey = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into();
+    let now = jiff::Timestamp::now();
+    // Built from the current time, so the two-digit year resolves to this century.
+    let rfc850 = now.strftime("%A, %d-%b-%y %H:%M:%S GMT").to_string();
+    let today = now.strftime("%Y%m%d").to_string();
+
+    for (date, scope_date, expected) in [
+        (DATE_HEADER, DATE_HEADER_SCOPE, None),
+        ("Thu, 03 Dec 2026 02:17:37 EST", DATE_HEADER_SCOPE, None),
+        (rfc850.as_str(), today.as_str(), None),
+        ("Thx, 03 Dec 2026 02:17:37 GMT", DATE_HEADER_SCOPE, DENIED),
+        ("03 Dec 2026 02:17:37 GMT", DATE_HEADER_SCOPE, DENIED),
+        ("Thu, 03 Dec 26 02:17:49 GMT", DATE_HEADER_SCOPE, DENIED),
+    ] {
+        let signed = [
+            ("date", date),
+            ("host", "s3.amazonaws.com"),
+            ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+        ];
+        let err = v4_check_signed(&secret_key, &signed, &[], scope_date, date).await.err();
+        assert_eq!(err.as_ref().map(crate::error::S3Error::code), expected.as_ref(), "{date:?}");
+        if expected.is_some() {
+            assert_eq!(err.as_ref().and_then(|e| e.message()), Some(NO_TIME), "{date:?}");
+        }
+    }
+}
+
+/// An asctime `Date` keeps its double space on the timestamp line, while its
+/// canonical header value is collapsed like any other header value.
+#[tokio::test]
+async fn v4_header_auth_asctime_date_is_verbatim_on_the_timestamp_line_only() {
+    let secret_key: SecretKey = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into();
+    let date = "Thu Dec  3 02:17:58 2026";
+    let signed = [
+        ("date", date),
+        ("host", "s3.amazonaws.com"),
+        ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+    ];
+    let canonical_request =
+        s3s_sigv4::create_canonical_request("GET", "/test.txt", &[] as &[(&str, &str)], signed, s3s_sigv4::Payload::Unsigned);
+    assert!(canonical_request.contains("\ndate:Thu Dec 3 02:17:58 2026\n"), "{canonical_request}");
+
+    v4_check_signed(&secret_key, &signed, &[], DATE_HEADER_SCOPE, date)
+        .await
+        .expect("the verbatim asctime value must be on the timestamp line");
+
+    let err = v4_check_signed(&secret_key, &signed, &[], DATE_HEADER_SCOPE, "Thu Dec 3 02:17:58 2026")
+        .await
+        .expect_err("a collapsed timestamp line is not the signed Date value");
     assert_eq!(err.code(), &S3ErrorCode::SignatureDoesNotMatch);
 }
 
@@ -1401,4 +1445,89 @@ async fn v4_header_auth_date_header_signs_aws_chunked_body() {
         .await
         .expect("chunk signatures must use the Date timestamp line");
     assert_eq!(decoded, &chunk_data[..]);
+}
+
+/// Trailer signatures chain from the last chunk signature with the same timestamp
+/// line as the seed. Only the chunk form was probed on S3; the trailer form follows
+/// it for consistency.
+#[tokio::test]
+async fn v4_header_auth_date_header_signs_aws_chunked_trailer() {
+    use bytes::Bytes;
+
+    let secret_key: SecretKey = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into();
+    let chunk_data = b"hello";
+    let headers_for_signing = [
+        ("date", DATE_HEADER),
+        ("host", "s3.amazonaws.com"),
+        ("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"),
+        ("x-amz-decoded-content-length", "5"),
+        ("x-amz-trailer", "x-amz-meta-foo"),
+    ];
+    let (authorization, seed_signature) = v4_authorization_with_timestamp_line(
+        &secret_key,
+        &headers_for_signing,
+        DATE_HEADER_SCOPE,
+        DATE_HEADER,
+        s3s_sigv4::Payload::MultipleChunksWithTrailer,
+    );
+
+    let key_date = AmzDate::parse(&format!("{DATE_HEADER_SCOPE}T000000Z")).unwrap();
+    let signing_key = s3s_sigv4::derive_signing_key(secret_key.expose(), &key_date, "us-east-1", "s3");
+    let sign = |string_to_sign: String| {
+        crate::utils::crypto::hex_bytes32(&s3s_sigv4::calculate_signature_with_key(&string_to_sign, &signing_key), str::to_owned)
+    };
+    let scope = format!("{DATE_HEADER_SCOPE}/us-east-1/s3/aws4_request");
+    let chunk_signature = |prev_signature: &str, data: &[u8]| {
+        sign(format!(
+            "AWS4-HMAC-SHA256-PAYLOAD\n{DATE_HEADER}\n{scope}\n{prev_signature}\n{}\n{}",
+            s3s_sigv4::EMPTY_STRING_SHA256_HASH,
+            crate::utils::crypto::hex_sha256(data, str::to_owned),
+        ))
+    };
+    let first = chunk_signature(&seed_signature, chunk_data);
+    let last = chunk_signature(&first, b"");
+    let trailer_signature = sign(format!(
+        "AWS4-HMAC-SHA256-TRAILER\n{DATE_HEADER}\n{scope}\n{last}\n{}",
+        crate::utils::crypto::hex_sha256(b"x-amz-meta-foo:bar\n", str::to_owned),
+    ));
+
+    let mut streaming_body = Vec::new();
+    streaming_body.extend_from_slice(format!("{:x};chunk-signature={first}\r\n", chunk_data.len()).as_bytes());
+    streaming_body.extend_from_slice(chunk_data);
+    streaming_body.extend_from_slice(format!("\r\n0;chunk-signature={last}\r\n").as_bytes());
+    streaming_body
+        .extend_from_slice(format!("x-amz-meta-foo:bar\r\nx-amz-trailer-signature:{trailer_signature}\r\n\r\n").as_bytes());
+
+    let mut headers = vec![("authorization", authorization.as_str())];
+    headers.extend_from_slice(&headers_for_signing);
+    let mut transformed = v4_check_get_test_txt(
+        &secret_key,
+        u32::MAX,
+        &headers,
+        Body::from(Bytes::from(streaming_body)),
+        Some(chunk_data.len()),
+    )
+    .await
+    .expect("the seed signature must verify")
+    .expect("the streaming body must be transformed");
+    let decoded = transformed
+        .store_all_limited(chunk_data.len())
+        .await
+        .expect("chunk and trailer signatures must use the Date timestamp line");
+    assert_eq!(decoded, &chunk_data[..]);
+}
+
+/// The RFC 850 `Date` S3 accepted, with its two-digit year resolved against an
+/// injected current time, so the test does not depend on the real clock.
+#[test]
+fn v4_header_auth_date_reads_the_probed_rfc850_form_at_an_injected_time() {
+    let headers = headers_from_slice(&[("date", "Thursday, 03-Dec-26 02:17:37 GMT")]);
+    for (now, year) in [(1_796_264_257, "2026"), (3_376_684_800, "2126")] {
+        let now = jiff::Timestamp::from_second(now).unwrap();
+        let amz_date = extract_sig_v4_header_auth_date(&headers, now).unwrap();
+        assert_eq!(amz_date.fmt_date().as_str(), format!("{year}1203"));
+        let mut line = String::new();
+        amz_date.write_timestamp_line(&mut line).unwrap();
+        assert_eq!(line, "Thursday, 03-Dec-26 02:17:37 GMT");
+    }
 }

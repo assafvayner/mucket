@@ -304,8 +304,7 @@ pub fn create_canonical_request_with_raw_uri_path<'a>(
 
 /// create string to sign
 ///
-/// The timestamp line is the ISO 8601 form of `amz_date`, or the `Date` header value
-/// for an [`AmzDate::from_timestamp_line`] time.
+/// The timestamp line is written by [`AmzDate::write_timestamp_line`].
 #[must_use]
 pub fn create_string_to_sign(canonical_request: &str, amz_date: &AmzDate, region: &str, service: &str) -> String {
     let mut ans = String::with_capacity(256);
@@ -341,8 +340,7 @@ pub fn create_string_to_sign(canonical_request: &str, amz_date: &AmzDate, region
 
 /// create `string_to_sign` of a chunk
 ///
-/// The timestamp line is the ISO 8601 form of `amz_date`, or the `Date` header value
-/// for an [`AmzDate::from_timestamp_line`] time.
+/// The timestamp line is written by [`AmzDate::write_timestamp_line`].
 #[must_use]
 pub fn create_chunk_string_to_sign(
     amz_date: &AmzDate,
@@ -389,8 +387,7 @@ pub fn create_chunk_string_to_sign(
 
 /// create `string_to_sign` of the final trailer block (0-chunk with trailing headers)
 ///
-/// The timestamp line is the ISO 8601 form of `amz_date`, or the `Date` header value
-/// for an [`AmzDate::from_timestamp_line`] time.
+/// The timestamp line is written by [`AmzDate::write_timestamp_line`].
 #[must_use]
 pub fn create_trailer_string_to_sign(
     amz_date: &AmzDate,

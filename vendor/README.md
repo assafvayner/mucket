@@ -8,41 +8,35 @@
 
 ## Why
 
-S3 accepts a SigV4 header-authenticated request that has no `x-amz-date` and lists `date` in
-`SignedHeaders`: the `Date` header is the signing time, and its value goes verbatim on the timestamp
-line of the string to sign (observed on AWS 2026-12-03: signed that way 200; signed with the ISO 8601
-form of the same time 403 `SignatureDoesNotMatch`). s3s 0.17.0 refuses every such request with
-`400 InvalidRequest` "missing header: x-amz-date", and the string to sign cannot be changed from
-outside s3s.
+S3 accepts a SigV4 header-authenticated request without `x-amz-date`: the `Date` header is then the
+signing time, whether or not it is in `SignedHeaders`, and its value goes verbatim on the timestamp
+line of the string to sign (observed on AWS 2026-12-03; the ISO 8601 form of the same time gets 403
+`SignatureDoesNotMatch`). s3s 0.17.0 refuses every such request with `400 InvalidRequest` "missing
+header: x-amz-date", and the string to sign cannot be changed from outside s3s.
 
-Upstream issue: <https://github.com/s3s-project/s3s/issues/1037>. The fix is a draft (commit
-`77035a1`, branch `fix/sigv4-date-header`, on upstream main `81dccd0`); the pull request is not
-published yet. The change here is that commit backported to 0.17.0.
+Upstream issue: <https://github.com/s3s-project/s3s/issues/1037>. The fix is commit `de5c451` (branch
+`fix/sigv4-date-header`, on upstream main `81dccd0`), under review at
+<https://github.com/assafvayner/s3s/pull/1>; not yet upstream. The change here is that commit
+backported to 0.17.0.
 
 ## Diff from the published 0.17.0
 
-- `s3s-sigv4/src/amz_date.rs`: `AmzDate` gains a private `timestamp_line: Option<Box<str>>`,
-  `AmzDate::from_timestamp_line(line, jiff::Timestamp)` (the verbatim header value plus its parsed
-  time, used for the scope date and `to_time`), and `write_timestamp_line`, which writes that value
-  or the ISO 8601 form. Unit tests.
-- `s3s-sigv4/src/methods.rs`: `create_string_to_sign`, `create_chunk_string_to_sign` and
-  `create_trailer_string_to_sign` write the timestamp line through `write_timestamp_line`, so
-  aws-chunked bodies chain from a `Date`-timed seed with the same line. Unit test.
-- `s3s/src/dto/timestamp.rs`: `Timestamp::parse_sigv4_date`, the IMF-fixdate grammar of
-  `TimestampFormat::HttpDate` with the zone `GMT`, `-0000` or `+0000`, and a new
-  `ParseTimestampError::InvalidFormat` for any other zone. 0.17.0 has no `s3s-time` crate: its HTTP
-  date grammar is the `time` format description in this file, so the port reuses that description
-  without its zone. `TimestampFormat::HttpDate` parsing is unchanged. Unit tests (upstream's
-  `s3s-time/tests/strict_grammar.rs` cases).
+- `s3s-sigv4/src/amz_date.rs`: `AmzDate::from_timestamp_line(line, jiff::Timestamp)` (verbatim `Date`
+  value plus its parsed time; rejects empty lines and control characters other than HTAB) and
+  `write_timestamp_line` (that value, or the ISO 8601 form).
+- `s3s-sigv4/src/methods.rs`: the seed, chunk and trailer strings to sign write the timestamp line
+  through `write_timestamp_line`.
+- `s3s/src/dto/timestamp.rs`: `Timestamp::parse_sigv4_date(s, now)`, S3's lenient `Date` reader
+  (RFC 1123 / RFC 2822 with any zone name or offset, case-insensitive names, 1-2 digit day, 4-digit
+  year; RFC 850 with a `now`-relative 2-digit year; asctime), on jiff's `fmt::rfc2822` as upstream.
+  0.17.0 has no `s3s-time` crate, so it lives here; `TimestampFormat::HttpDate` is unchanged. New
+  `ParseTimestampError::{InvalidFormat, OutOfRange}`.
 - `s3s/src/ops/signature.rs`: `extract_sig_v4_header_auth_date` replaces the `x-amz-date`-only lookup
-  in `v4_check_header_auth`: `x-amz-date` takes precedence; otherwise a `Date` listed in
-  `SignedHeaders` times the request (`400 InvalidRequest` "invalid header: date" when it does not
-  parse); otherwise "missing header: x-amz-date" as before. The credential-scope date and clock-skew
-  checks use the parsed time.
-- `s3s/src/ops/tests/signature_header_auth.rs`: upstream's tests, adapted to 0.17.0 (no
-  `path_encoding` field on `SignatureContext`; dates formatted with `time` instead of `jiff`).
-- `s3s/src/ops/tests/budget.rs`: the `prepare` future-size cap goes from 1700 to 1800 (1704 with the
-  larger `AmzDate`, rounded up as that file's policy says).
+  of header auth: any `x-amz-date` (first value) times the request, else the first `Date` value;
+  no usable time is 403 `AccessDenied` "AWS authentication requires a valid Date or x-amz-date
+  header". Scope-date and clock-skew checks use the parsed instant and one `now`.
+- Tests: upstream's, adapted to 0.17.0 (no `path_encoding`; parser tests in `timestamp.rs`).
+  `ops/tests/budget.rs`: `prepare` cap 1700 -> 1800 (measures 1704).
 
 Presigned URLs, POST policies and SigV2 are unchanged.
 
