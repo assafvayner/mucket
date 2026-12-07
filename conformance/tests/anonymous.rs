@@ -614,25 +614,74 @@ async fn anonymous_streaming_upload_wrong_trailer_checksum() {
     assert!(sizes.is_empty(), "the refused UploadPart stored a part");
 }
 
-// unverified: Mucket refuses an anonymous upload whose aws-chunked body has chunk signatures it cannot check; S3's answer (AWS-PROBE lines)
+// source: observed on AWS 2026-12-07 (run 11): an anonymous PutObject and UploadPart with x-amz-content-sha256 STREAMING-AWS4-HMAC-SHA256-PAYLOAD are each 400 InvalidRequest "Anonymous requests don't support this x-amz-content-sha256 value. Please use UNSIGNED-PAYLOAD or STREAMING-UNSIGNED-PAYLOAD-TRAILER." and store nothing
 #[tokio::test]
-async fn anonymous_signed_chunk_upload_current_behavior() {
-    let t = case("anonymous_signed_chunk_upload_current_behavior").await;
-    let (put, stored, part, sizes) =
-        streaming_upload(&t, Chunked::SignedChunks, Some("zero chunk signatures")).await;
-    if t.is_aws {
-        return;
-    }
+async fn anonymous_signed_chunk_upload_is_invalid() {
+    let t = case("anonymous_signed_chunk_upload_is_invalid").await;
+    let (put, stored, part, sizes) = streaming_upload(&t, Chunked::SignedChunks, None).await;
     for (name, resp) in [("PutObject", &put), ("UploadPart", &part)] {
-        assert_status(resp, StatusCode::NOT_IMPLEMENTED, name);
+        assert_status(resp, StatusCode::BAD_REQUEST, name);
         assert_eq!(
             resp.error_code().as_deref(),
-            Some("NotImplemented"),
+            Some("InvalidRequest"),
+            "{name}"
+        );
+        assert_eq!(
+            resp.error_field("Message").as_deref(),
+            Some(
+                "Anonymous requests don't support this x-amz-content-sha256 value. Please use UNSIGNED-PAYLOAD or STREAMING-UNSIGNED-PAYLOAD-TRAILER."
+            ),
             "{name}"
         );
     }
     assert_eq!(stored, None, "the refused PutObject stored an object");
     assert!(sizes.is_empty(), "the refused UploadPart stored a part");
+}
+
+// unverified: Mucket refuses an anonymous PutObject that repeats x-amz-content-sha256 with an aws-chunked value, because s3s decodes only a single one; S3's answer is not known
+#[tokio::test]
+async fn anonymous_repeated_streaming_sha256_current_behavior() {
+    let t = case("anonymous_repeated_streaming_sha256_current_behavior").await;
+    if t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement(
+            "Allow",
+            r#""s3:PutObject""#,
+            &format!("arn:aws:s3:::{bucket}/*"),
+            "",
+        )]),
+    )
+    .await;
+    let put = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/k"))
+        .header("content-encoding", "aws-chunked")
+        .header("x-amz-decoded-content-length", "5")
+        .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+        .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+        .header("x-amz-trailer", "x-amz-checksum-crc32")
+        .body(CHUNKED_BODY)
+        .unsigned()
+        .send()
+        .await;
+    let stored = t
+        .client
+        .head_object()
+        .bucket(&bucket)
+        .key("k")
+        .send()
+        .await
+        .is_ok();
+    t.destroy_bucket(&bucket).await;
+
+    assert_status(&put, StatusCode::NOT_IMPLEMENTED, "PutObject");
+    assert!(!stored, "the refused PutObject stored an object");
 }
 
 // unverified: an unsigned plain body that claims Content-Encoding aws-chunked is an ordinary PutObject: its bytes and that Content-Encoding are stored as sent (observed for a signed one in run 9)

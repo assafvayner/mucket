@@ -20,9 +20,10 @@ fn reject(present: bool, header: &str) -> S3Result<()> {
 }
 
 /// s3s decodes an unsigned request's aws-chunked body only in the unsigned form
-/// (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`) and only when the header is not repeated; a
-/// signed-chunk form cannot be verified without credentials. `Content-Encoding: aws-chunked`
-/// alone does not make a body aws-chunked.
+/// (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`) and only when the header is not repeated. S3 refuses an
+/// unsigned request naming a signed-chunk form (observed for STREAMING-AWS4-HMAC-SHA256-PAYLOAD on
+/// PutObject and UploadPart). `Content-Encoding: aws-chunked` alone does not make a body
+/// aws-chunked.
 pub fn check_unsigned_streaming(headers: &HeaderMap) -> S3Result<()> {
     let values = headers.get_all("x-amz-content-sha256");
     let streaming = |v: &&HeaderValue| v.as_bytes().starts_with(b"STREAMING-");
@@ -30,13 +31,17 @@ pub fn check_unsigned_streaming(headers: &HeaderMap) -> S3Result<()> {
         values.iter().nth(1).is_some() && values.iter().any(|v| streaming(&v)),
         "a repeated x-amz-content-sha256 naming an aws-chunked body",
     )?;
-    reject(
-        values
-            .iter()
-            .filter(streaming)
-            .any(|v| v.as_bytes() != b"STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
-        "a signed aws-chunked body on an unsigned request",
-    )
+    if values
+        .iter()
+        .filter(streaming)
+        .any(|v| v.as_bytes() != b"STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+    {
+        return Err(s3_error!(
+            InvalidRequest,
+            "Anonymous requests don't support this x-amz-content-sha256 value. Please use UNSIGNED-PAYLOAD or STREAMING-UNSIGNED-PAYLOAD-TRAILER."
+        ));
+    }
+    Ok(())
 }
 
 /// Headers PutObject and CreateMultipartUpload share that Mucket does not implement.

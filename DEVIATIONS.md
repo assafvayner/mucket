@@ -4,17 +4,17 @@
 
 ## Verification status
 
-- Conformance cases: 505
+- Conformance cases: 506
 - Verified against AWS S3: 445
-- Not yet verified: 60
-- Expectation from a cited source (`# source:`): 277
+- Not yet verified: 61
+- Expectation from a cited source (`# source:`): 278
 - Not yet verified, expectation chosen while planning (`# unverified:`): 23
 - No annotation: 112
 
 ## Behaviour that differs from AWS S3
 
 - `anonymous-list-buckets-redirect`: Mucket answers an unsigned ListBuckets (GET /) with 403 AccessDenied and does not redirect; AWS answers it with 307 Temporary Redirect (Location not captured) (1 case)
-- `anonymous-streaming-upload-unsupported`: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart whose x-amz-content-sha256 names an aws-chunked form with chunk signatures (STREAMING-AWS4-HMAC-SHA256-PAYLOAD, its -TRAILER variant or an ECDSA form), which cannot be checked without credentials, or that repeats x-amz-content-sha256 with an aws-chunked value, and stores nothing; S3 behavior unverified (1 case)
+- `anonymous-streaming-upload-unsupported`: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart that repeats x-amz-content-sha256 with an aws-chunked value, and stores nothing (s3s decodes only a single value); S3 behavior unverified. Kept: no client sends the header twice (1 case)
 - `assume-role-refusal-hides-existence`: Mucket refuses AssumeRole by a caller the role does not trust with the same AccessDenied message whether or not the role exists; AWS appends to an existing role's refusal a console link and a GetRequestAuthorizationDetails authorization id, which tells the caller that the role exists (Mucket has no console and no GetRequestAuthorizationDetails, and keeps the answer from being an oracle) (1 case)
 - `bucket-encryption-sse-s3-only`: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256, an EncryptionType other than SSE-C, or a BlockedEncryptionTypes without an EncryptionType; AWS applies them (2 cases)
 - `bucket-policy-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-confirm-remove-self-bucket-access on PutBucketPolicy; AWS applies it (1 case)

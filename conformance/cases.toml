@@ -2004,11 +2004,16 @@ verified = true
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
 verified = true
 
-# unverified: Mucket refuses an anonymous upload whose aws-chunked body has chunk signatures it cannot check; S3's answer (AWS-PROBE lines)
-[anonymous_signed_chunk_upload_current_behavior]
+# source: observed on AWS 2026-12-07 (run 11): an anonymous PutObject and UploadPart with x-amz-content-sha256 STREAMING-AWS4-HMAC-SHA256-PAYLOAD are each 400 InvalidRequest "Anonymous requests don't support this x-amz-content-sha256 value. Please use UNSIGNED-PAYLOAD or STREAMING-UNSIGNED-PAYLOAD-TRAILER." and store nothing
+[anonymous_signed_chunk_upload_is_invalid]
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
 verified = false
-deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart whose x-amz-content-sha256 names an aws-chunked form with chunk signatures (STREAMING-AWS4-HMAC-SHA256-PAYLOAD, its -TRAILER variant or an ECDSA form), which cannot be checked without credentials, or that repeats x-amz-content-sha256 with an aws-chunked value, and stores nothing; S3 behavior unverified"
+
+# unverified: Mucket refuses an anonymous PutObject that repeats x-amz-content-sha256 with an aws-chunked value, because s3s decodes only a single one; S3's answer is not known
+[anonymous_repeated_streaming_sha256_current_behavior]
+ops = ["PutObject", "PutBucketPolicy", "HeadObject"]
+verified = false
+deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart that repeats x-amz-content-sha256 with an aws-chunked value, and stores nothing (s3s decodes only a single value); S3 behavior unverified. Kept: no client sends the header twice"
 
 # unverified: an unsigned plain body that claims Content-Encoding aws-chunked is an ordinary PutObject: its bytes and that Content-Encoding are stored as sent (observed for a signed one in run 9)
 # verified: aws 2026-12-07 run11

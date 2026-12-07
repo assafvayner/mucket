@@ -1731,7 +1731,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsigned_signed_chunk_body_is_501() {
+    async fn unsigned_signed_chunk_body_is_invalid() {
         let f = fixture().await;
         f.set_policy(&policy(&[allow(
             r#""*""#,
@@ -1763,7 +1763,7 @@ mod tests {
         ] {
             assert_eq!(
                 code(put("x-amz-content-sha256", value, None).await),
-                Some(S3ErrorCode::NotImplemented),
+                Some(S3ErrorCode::InvalidRequest),
                 "{value}"
             );
             put("x-amz-content-sha256", value, Some(root()))

@@ -59,7 +59,8 @@ const RENAMED_TESTS: [(&str, &str); 2] = [
 
 /// Mucket-only `*_current_behavior` tests removed since a recorded run, once Mucket did what AWS
 /// does.
-const RETIRED_TESTS: [&str; 9] = [
+const RETIRED_TESTS: [&str; 10] = [
+    "anonymous_signed_chunk_upload_current_behavior",
     "anonymous_streaming_upload_current_behavior",
     "complete_if_none_match_after_delete_current_behavior",
     "cors_error_has_bucket_name_current_behavior",
