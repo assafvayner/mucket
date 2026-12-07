@@ -28,7 +28,7 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
         StoreError::PreconditionFailed => s3_error!(PreconditionFailed),
         StoreError::ConditionalRequestConflict => s3_error!(
             ConditionalRequestConflict,
-            "A conflicting operation occurred. If using PutObject you can retry the request. If using multipart upload you should initiate another CreateMultipartUpload request and re-upload each part."
+            "The conditional request cannot succeed due to a conflicting operation against this resource."
         ),
         StoreError::InvalidPart => s3_error!(InvalidPart),
         StoreError::InvalidPartOrder => s3_error!(InvalidPartOrder),

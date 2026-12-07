@@ -963,7 +963,7 @@ ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListPa
 verified = false
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
-# unverified: the message (AWS's error-code table); Mucket keeps the upload, so a retry with If-None-Match: * conflicts again and one without it completes; a successful delete of the key counts even when no object existed (AWS-PROBE lines from run 11: the answers, ListParts after the 409, the two retries, the delete of a key with no object)
+# source: observed on AWS 2026-12-07 (run 11): the 409 message is "The conditional request cannot succeed due to a conflicting operation against this resource."; the upload survives it (ListParts 200), a retry with If-None-Match: * conflicts again and one without a condition completes (200); a DeleteObject of the key while no object existed also makes Complete with If-None-Match: * conflict
 # verified: aws 2026-11-30 run2
 [complete_if_none_match_after_delete_is_conflict]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "DeleteObject"]

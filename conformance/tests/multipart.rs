@@ -1153,7 +1153,7 @@ async fn complete_conditional_etag_forms_are_501() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
-// unverified: the message (AWS's error-code table); Mucket keeps the upload, so a retry with If-None-Match: * conflicts again and one without it completes; a successful delete of the key counts even when no object existed (AWS-PROBE lines from run 11: the answers, ListParts after the 409, the two retries, the delete of a key with no object)
+// source: observed on AWS 2026-12-07 (run 11): the 409 message is "The conditional request cannot succeed due to a conflicting operation against this resource."; the upload survives it (ListParts 200), a retry with If-None-Match: * conflicts again and one without a condition completes (200); a DeleteObject of the key while no object existed also makes Complete with If-None-Match: * conflict
 #[tokio::test]
 async fn complete_if_none_match_after_delete_is_conflict() {
     let t = case("complete_if_none_match_after_delete_is_conflict").await;
@@ -1197,40 +1197,12 @@ async fn complete_if_none_match_after_delete_is_conflict() {
 
     deleted.expect("DeleteObject k");
     absent_deleted.expect("DeleteObject absent");
-    if t.is_aws {
-        for (what, result) in [
-            (
-                "Complete with If-None-Match: * after DeleteObject",
-                &conflict,
-            ),
-            ("its retry with If-None-Match: *", &retried),
-            ("then its retry without a condition", &unconditional),
-            (
-                "Complete with If-None-Match: * after DeleteObject of a key with no object",
-                &absent,
-            ),
-        ] {
-            eprintln!("AWS-PROBE: {what}: {}", sdk_probe(result));
-        }
-        eprintln!("AWS-PROBE: ListParts after the 409: {listed_after:?}");
-    }
-    assert_eq!(
-        failure(&conflict),
-        (Some(409), Some("ConditionalRequestConflict".to_owned()))
-    );
-    if t.is_aws {
-        return;
-    }
+    const CONFLICT: &str = "Some(409) Some(\"ConditionalRequestConflict\") Some(\"The conditional request cannot succeed due to a conflicting operation against this resource.\")";
+    assert_eq!(sdk_probe(&conflict), CONFLICT);
     assert_eq!(listed_after, Some(200));
-    assert_eq!(
-        failure(&retried),
-        (Some(409), Some("ConditionalRequestConflict".to_owned()))
-    );
+    assert_eq!(sdk_probe(&retried), CONFLICT);
     assert_eq!(failure(&unconditional), (Some(200), None));
-    assert_eq!(
-        failure(&absent),
-        (Some(409), Some("ConditionalRequestConflict".to_owned()))
-    );
+    assert_eq!(sdk_probe(&absent), CONFLICT);
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
