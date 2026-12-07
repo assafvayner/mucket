@@ -10,7 +10,7 @@ use mucket::bootstrap::{self, BootstrapError, Settings};
 use mucket::cli::{Cli, Command, SettingArgs};
 use mucket::{
     Config, ConfigError, LogFormat, Server, healthcheck, probe_addr, purge_aborted_uploads,
-    purge_expired_sessions, resolve_api_addr,
+    purge_expired_sessions, resolve_api_addr, server_settings,
 };
 use mucket_store::Store;
 use tokio::signal::unix::{SignalKind, signal};
@@ -86,8 +86,17 @@ fn healthcheck_main(args: &SettingArgs) -> ExitCode {
 }
 
 fn healthcheck_addr(args: &SettingArgs) -> Result<SocketAddr, ConfigError> {
+    let mut args = args.clone();
+    if args.api_addr.is_none()
+        && let Some(server) = server_settings(Path::new("/proc"), std::process::id())
+    {
+        args.api_addr = server.api_addr;
+        if args.config.is_none() {
+            args.config = server.config;
+        }
+    }
     resolve_api_addr(
-        args,
+        &args,
         |k| std::env::var(k).ok(),
         |p| std::fs::read_to_string(p),
         Path::exists,
