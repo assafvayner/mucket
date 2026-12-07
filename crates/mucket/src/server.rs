@@ -622,7 +622,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         }
         let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers());
         let post_form = is_post_form(req.method(), req.headers())
-            && !names_object_operation(req.uri(), vh_bucket.as_deref());
+            && !names_operation(req.uri(), vh_bucket.as_deref());
         if let Some(lines) = repeated_content_encoding(req.headers_mut(), post_form) {
             req.extensions_mut().insert(lines);
         }
@@ -792,8 +792,9 @@ fn mark_partial_head(method: &Method, resp: &mut HttpResponse) {
 /// this test matches a superset. Every other content type, other `multipart/*` types included,
 /// goes to s3s and is routed by its query. A form to an object URL whose query names an object
 /// POST operation is an ordinary request of that operation (S3 performs a CreateMultipartUpload
-/// whose `Content-Type` is `multipart/form-data`) and goes to s3s, which form-parses only bucket
-/// URLs; `PostService` answers any other form for an object URL or the service root `405` without
+/// whose `Content-Type` is `multipart/form-data`), and so is one to a bucket URL whose query names
+/// a bucket POST operation (`?delete`, observed); both go to s3s, which form-parses neither.
+/// `PostService` answers any other form for an object URL or the service root `405` without
 /// reading it.
 fn is_post_form(method: &Method, headers: &HeaderMap) -> bool {
     method == Method::POST
@@ -803,19 +804,22 @@ fn is_post_form(method: &Method, headers: &HeaderMap) -> bool {
             .any(|value| names_form_data(value.as_bytes()))
 }
 
-/// Whether `uri` addresses an object and its query names a POST operation on objects
-/// (CreateMultipartUpload, CompleteMultipartUpload, RestoreObject, SelectObjectContent), decoded
-/// the way s3s decodes it.
-fn names_object_operation(uri: &Uri, vh_bucket: Option<&str>) -> bool {
-    request_target(vh_bucket, uri.path()).is_some_and(|t| t.key.is_some())
-        && uri
-            .query()
-            .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())
-            .is_some_and(|pairs| {
-                pairs.iter().any(|(k, _)| {
-                    matches!(k.as_str(), "uploads" | "uploadId" | "restore" | "select")
-                })
-            })
+/// Whether `uri`'s query, decoded the way s3s decodes it, names a POST operation on what it
+/// addresses: on an object CreateMultipartUpload, CompleteMultipartUpload, RestoreObject or
+/// SelectObjectContent; on a bucket DeleteObjects or a metadata configuration operation (S3 answers
+/// a form POST to `?delete` as DeleteObjects).
+fn names_operation(uri: &Uri, vh_bucket: Option<&str>) -> bool {
+    let Some(target) = request_target(vh_bucket, uri.path()) else {
+        return false;
+    };
+    let names: &[&str] = if target.key.is_some() {
+        &["uploads", "uploadId", "restore", "select"]
+    } else {
+        &["delete", "metadataConfiguration", "metadataTable"]
+    };
+    uri.query()
+        .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())
+        .is_some_and(|pairs| pairs.iter().any(|(k, _)| names.contains(&k.as_str())))
 }
 
 fn names_form_data(value: &[u8]) -> bool {
@@ -1625,17 +1629,22 @@ mod tests {
     }
 
     #[test]
-    fn object_operations_are_not_forms() {
+    fn operations_are_not_forms() {
         let uri = |s: &str| s.parse::<Uri>().unwrap();
-        assert!(names_object_operation(&uri("/b/k?uploads"), None));
-        assert!(names_object_operation(&uri("/b/k?uploadId=1"), None));
-        assert!(names_object_operation(&uri("/k?uploads="), Some("b")));
-        assert!(!names_object_operation(&uri("/b/k"), None));
-        assert!(!names_object_operation(&uri("/b/k?acl"), None));
-        assert!(!names_object_operation(&uri("/b?uploads"), None));
-        assert!(!names_object_operation(&uri("/b/?uploads"), None));
-        assert!(!names_object_operation(&uri("/?uploads"), Some("b")));
-        assert!(!names_object_operation(&uri("/?uploads"), None));
+        assert!(names_operation(&uri("/b/k?uploads"), None));
+        assert!(names_operation(&uri("/b/k?uploadId=1"), None));
+        assert!(names_operation(&uri("/k?uploads="), Some("b")));
+        assert!(names_operation(&uri("/b?delete"), None));
+        assert!(names_operation(&uri("/b/?delete="), None));
+        assert!(names_operation(&uri("/?delete"), Some("b")));
+        assert!(!names_operation(&uri("/b/k"), None));
+        assert!(!names_operation(&uri("/b/k?acl"), None));
+        assert!(!names_operation(&uri("/b/k?delete"), None));
+        assert!(!names_operation(&uri("/b?uploads"), None));
+        assert!(!names_operation(&uri("/b/?uploads"), None));
+        assert!(!names_operation(&uri("/?uploads"), Some("b")));
+        assert!(!names_operation(&uri("/?uploads"), None));
+        assert!(!names_operation(&uri("/?delete"), None));
     }
 
     #[test]

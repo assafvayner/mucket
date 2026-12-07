@@ -593,6 +593,30 @@ pub(crate) fn body_digest(extensions: &http::Extensions) -> Option<&BodyDigest> 
     extensions.get::<BodyDigestSlot>()?.get()
 }
 
+/// The refusal of a request that must carry `Content-MD5` or a checksum and carries neither
+/// (observed on DeleteObjects).
+pub(crate) fn missing_integrity_header() -> S3Error {
+    s3_error!(
+        InvalidRequest,
+        "Missing required header for this request: Content-MD5 OR x-amz-checksum-*"
+    )
+}
+
+/// Whether `headers` name any integrity check of the body: `Content-MD5`, a checksum value, an
+/// SDK checksum algorithm or a trailer.
+pub(crate) fn names_integrity_check(headers: &HeaderMap) -> bool {
+    headers.contains_key(CONTENT_MD5)
+        || headers.contains_key(SDK_CHECKSUM_ALGORITHM)
+        || headers.contains_key(TRAILER)
+        || headers.keys().any(|name| {
+            name.as_str().starts_with("x-amz-checksum-")
+                && !matches!(
+                    name.as_str(),
+                    "x-amz-checksum-type" | "x-amz-checksum-algorithm" | "x-amz-checksum-mode"
+                )
+        })
+}
+
 /// Checks `Content-MD5` and `x-amz-checksum-*` of an XML-bodied request against the body digest
 /// computed by the server, and that `x-amz-sdk-checksum-algorithm` names the checksum header sent.
 /// With `required`, `Content-MD5` or a checksum header must be present. A trailing checksum
@@ -621,10 +645,7 @@ pub(crate) fn verify_body_digest(
     check_sdk_algorithm(sdk, algo)?;
     if content_md5.is_none() && algo.is_none() {
         return if required {
-            Err(s3_error!(
-                InvalidRequest,
-                "Missing required header for this request: Content-MD5"
-            ))
+            Err(missing_integrity_header())
         } else {
             Ok(())
         };

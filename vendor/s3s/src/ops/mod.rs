@@ -287,10 +287,16 @@ fn is_form_data_post(req: &Request) -> bool {
         && extract_mime(&req.headers).is_some_and(|mime| mime.type_() == mime::MULTIPART && mime.subtype() == mime::FORM_DATA)
 }
 
-/// A browser-form POST: `multipart/form-data` to a bucket URL or the service root. To an object
-/// URL it is an ordinary request routed by its query, as on S3.
+/// A browser-form POST: `multipart/form-data` to the service root, or to a bucket URL whose query
+/// names no operation. To an object URL, or a bucket URL whose query names one (`?delete`), it is
+/// an ordinary request routed by its query, as on S3.
 fn is_multipart_post(req: &Request) -> bool {
-    is_form_data_post(req) && !matches!(req.s3ext.s3_path, Some(S3Path::Object { .. }))
+    is_form_data_post(req)
+        && match &req.s3ext.s3_path {
+            Some(S3Path::Object { .. }) => false,
+            Some(path @ S3Path::Bucket { .. }) => generated::resolve_route(req, path, req.s3ext.qs.as_ref()).is_err(),
+            _ => true,
+        }
 }
 
 fn extract_decoded_content_length(headers: &'_ HeaderMap) -> S3Result<Option<usize>> {

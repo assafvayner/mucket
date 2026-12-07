@@ -50,12 +50,14 @@ Presigned URLs, POST policies and SigV2 are unchanged.
   unverified: a syntactically valid range `Range::parse` rejects (a bound above `i64::MAX`, such
   as `bytes=9223372036854775808-`, which S3 would answer `416`) now also gets the whole object,
   and `partNumber` with an unparseable `Range` serves the part instead of `400`.
-- `multipart/form-data` POST to an object URL: S3 performs the operation its query names (a
-  CreateMultipartUpload of an object of that content type is 200, `form_data_post_to_object_url`);
-  0.17.0 form-parses every such POST and answers an object URL `405`. `is_multipart_post`
-  (`s3s/src/ops/mod.rs`) now takes only bucket URLs and the service root, `verify_signature` passes
-  the content type to the signature check only for those, and an object-URL form whose query names
-  no operation is still `405 MethodNotAllowed`.
+- `multipart/form-data` POST to an object URL, or to a bucket URL whose query names an operation:
+  S3 performs the operation its query names (a CreateMultipartUpload of an object of that content
+  type is 200, `form_data_post_to_object_url`; a signed POST to `?delete` is DeleteObjects,
+  `form_data_post_to_bucket_query_is_delete_objects`); 0.17.0 form-parses every such POST and
+  answers an object URL `405`. `is_multipart_post` (`s3s/src/ops/mod.rs`) now takes only the
+  service root and bucket URLs that `resolve_route` resolves to no operation, `verify_signature`
+  passes the content type to the signature check only for those, and an object-URL form whose
+  query names no operation is still `405 MethodNotAllowed`.
 - Anonymous `STREAMING-UNSIGNED-PAYLOAD-TRAILER` bodies (what `aws --no-sign-request s3 cp`
   sends): S3 stores the decoded payload (`anonymous_streaming_upload`); 0.17.0 decodes aws-chunked
   only after verifying a signature, so an anonymous body kept its framing. `SignatureContext::check`

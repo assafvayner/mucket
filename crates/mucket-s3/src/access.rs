@@ -22,6 +22,7 @@ use crate::actions::{
     ActionRule, Query, Repeats, Scope, bucket_arn, check_versions_max_keys, condition_extras,
     has_tagging, has_version_id, object_arn, refuse_repeats, request_actions, rule,
 };
+use crate::checksum::{missing_integrity_header, names_integrity_check};
 use crate::error::to_s3_error;
 use crate::http_error::with_elements;
 use crate::list_ops::check_version_id_marker;
@@ -370,6 +371,11 @@ impl Access {
             if matches!(op, "PutObject" | "UploadPart") && declared_length(headers).is_none() {
                 return Err(s3_error!(MissingContentLength));
             }
+        }
+        // Before s3s reads the body, so a request without a body gets this answer too (observed:
+        // a multipart/form-data POST to ?delete).
+        if op == "DeleteObjects" && !names_integrity_check(headers) {
+            return Err(missing_integrity_header());
         }
         extensions.insert(authz);
         Ok(())
@@ -977,6 +983,14 @@ mod tests {
             self.at(op, &path("b", Some(key)), credentials, &format!("/b/{key}"))
                 .await
         }
+    }
+
+    fn with_md5(mut headers: HeaderMap) -> HeaderMap {
+        headers.insert(
+            "content-md5",
+            HeaderValue::from_static("1B2M2Y8AsgTpgAmY7PhCfg=="),
+        );
+        headers
     }
 
     fn empty_body() -> HeaderMap {
@@ -1947,7 +1961,7 @@ mod tests {
                     bucket,
                     credentials.as_ref(),
                     "/b?delete",
-                    &empty_body(),
+                    &with_md5(empty_body()),
                     &mut ext,
                 )
                 .await
@@ -1955,6 +1969,18 @@ mod tests {
             }
         };
         assert_eq!(delete(Some(root())).await.unwrap(), Caller::Root);
+        let mut ext = peer([10, 0, 0, 9], false);
+        let missing = f
+            .run(
+                "DeleteObjects",
+                &bucket,
+                Some(&root()),
+                "/b?delete",
+                &empty_body(),
+                &mut ext,
+            )
+            .await;
+        assert_eq!(code(missing), Some(S3ErrorCode::InvalidRequest));
         assert!(matches!(
             delete(Some(f.alice.clone())).await.unwrap(),
             Caller::User { .. }
@@ -2841,7 +2867,7 @@ mod tests {
         let delete = |length: &'static str| {
             let (f, bucket) = (&f, &bucket);
             async move {
-                let mut headers = HeaderMap::new();
+                let mut headers = with_md5(HeaderMap::new());
                 headers.insert(CONTENT_LENGTH, HeaderValue::from_static(length));
                 let mut ext = peer([10, 0, 0, 9], false);
                 ext.insert(BodyDeadline::new(Duration::from_secs(10)));
@@ -2866,7 +2892,7 @@ mod tests {
         assert!(deadline.is_none());
         let mut ext = peer([10, 0, 0, 9], false);
         ext.insert(BodyDeadline::new(Duration::from_secs(10)));
-        let mut headers = HeaderMap::new();
+        let mut headers = with_md5(HeaderMap::new());
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2048000"));
         f.run(
             "DeleteObjects",
@@ -2891,7 +2917,7 @@ mod tests {
         let delete = |credentials: Option<Credentials>| {
             let (f, bucket) = (&f, &bucket);
             async move {
-                let mut headers = HeaderMap::new();
+                let mut headers = with_md5(HeaderMap::new());
                 headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2048000"));
                 let mut ext = peer([10, 0, 0, 9], false);
                 ext.insert(BodyDeadline::new(Duration::from_secs(10)));

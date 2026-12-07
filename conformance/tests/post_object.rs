@@ -1220,10 +1220,10 @@ async fn form_data_post_to_object_url() {
     assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
 }
 
-// unverified: a multipart/form-data POST to a bucket URL with a query (?delete) takes the form path, so a signed one is 400 InvalidRequest (only one auth mechanism)
+// source: observed on AWS 2026-12-07 (run 11): a signed multipart/form-data POST /<bucket>?delete is DeleteObjects, 400 InvalidRequest "Missing required header for this request: Content-MD5 OR x-amz-checksum-*"
 #[tokio::test]
-async fn form_data_post_to_bucket_query_is_a_form() {
-    let t = case("form_data_post_to_bucket_query_is_a_form").await;
+async fn form_data_post_to_bucket_query_is_delete_objects() {
+    let t = case("form_data_post_to_bucket_query_is_delete_objects").await;
     let bucket = t.fresh_bucket().await;
     let bucket_query = t
         .raw()
@@ -1233,17 +1233,10 @@ async fn form_data_post_to_bucket_query_is_a_form() {
         .await;
     t.destroy_bucket(&bucket).await;
 
-    if t.is_aws {
-        eprintln!(
-            "AWS-PROBE: signed multipart/form-data POST /<bucket>?delete: {}",
-            bucket_query.probe()
-        );
-    }
     assert_eq!(status_and_code(&bucket_query), bad("InvalidRequest"));
-    assert!(
-        message(&bucket_query).starts_with("Only one auth mechanism allowed"),
-        "{}",
-        message(&bucket_query)
+    assert_eq!(
+        message(&bucket_query),
+        "Missing required header for this request: Content-MD5 OR x-amz-checksum-*"
     );
 }
 
