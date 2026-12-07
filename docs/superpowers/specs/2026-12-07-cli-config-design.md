@@ -2,6 +2,10 @@
 
 ## Intent
 
+Mucket is a development tool for local development and testing. Configuration values,
+the root keys included, are treated as open: no redaction or secret handling is needed
+for them.
+
 Every Mucket setting can be given as a command-line flag. The case it serves: a platform
 where overriding the container's entrypoint or command is the only or best way to
 configure it (`docker run mucket:tag --api-addr 0.0.0.0:9100 ...`, a CI service container,
@@ -28,7 +32,6 @@ configuration code, structs and names may be rewritten freely.
 
 - Two parallel config paths (for example clap's `env` feature beside figment's env
   provider) that can disagree.
-- A secret value in any log line or error message.
 - Settings baked into the image's `CMD`: a flag outranks env, so a baked flag would
   silently defeat `docker run -e`. Image defaults stay in `/etc/mucket/mucket.toml`.
 
@@ -93,12 +96,11 @@ names means scripts, tests, the README table and Kamino's manifests keep working
 
 ### Output
 
-- `--help` lists every flag with its env variable, file key and default, and warns that a
-  secret given as a flag is visible to other processes (`ps`) and in pod specs.
+- `--help` lists every flag with its env variable, file key and default.
 - `--version` prints the crate version.
-- The startup `configuration loaded` line records, per setting, `flag`, `env`, `file` or
-  `default`, never the credential values. When a flag overrides a different env value it
-  also logs a warning naming the setting (value shown only for non-secrets).
+- The startup `configuration loaded` line records, per setting, its value and whether it
+  came from `flag`, `env`, `file` or `default`. When a flag overrides a different env
+  value it also logs a warning naming the setting and both values.
 
 ### Healthcheck
 
@@ -132,7 +134,7 @@ names means scripts, tests, the README table and Kamino's manifests keep working
   `docker/mucket.toml` header describe the four layers.
 - Tests: a precedence matrix (each layer beats the ones below it, per value type),
   error attribution per layer, empty env and empty flag as unset, repeated flag, boolean
-  forms, secrets absent from logs and errors, `healthcheck` with flags and with the
+  forms, `healthcheck` with flags and with the
   address taken from a running server's arguments, and an image test where `CMD` sets
   `--api-addr` to a non-default port and both root keys as flags (no env), run with
   `--read-only`, and the container still turns healthy.
