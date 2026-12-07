@@ -4,22 +4,16 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::{HeaderMap, HeaderName, StatusCode};
 use mucket_store::ChecksumKind;
-use s3s::crypto::{Checksum as _, Crc32, Crc32c, Crc64Nvme, Md5, Sha1, Sha256};
+use s3s::crypto::{
+    Checksum as _, Crc32, Crc32c, Crc64Nvme, Md5, Sha1, Sha256, Sha512, XxHash3, XxHash64,
+    XxHash128,
+};
 use s3s::dto::{PutObjectInput, UploadPartInput};
 use s3s::{S3Error, S3ErrorCode, S3Result, s3_error};
 
 const SDK_CHECKSUM_ALGORITHM: HeaderName = HeaderName::from_static("x-amz-sdk-checksum-algorithm");
 const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 const TRAILER: HeaderName = HeaderName::from_static("x-amz-trailer");
-
-/// Algorithms S3 defines that mucket does not implement: (header name, S3 name).
-const UNSUPPORTED: [(&str, &str); 5] = [
-    ("x-amz-checksum-md5", "MD5"),
-    ("x-amz-checksum-sha512", "SHA512"),
-    ("x-amz-checksum-xxhash64", "XXHASH64"),
-    ("x-amz-checksum-xxhash3", "XXHASH3"),
-    ("x-amz-checksum-xxhash128", "XXHASH128"),
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algo {
@@ -28,9 +22,15 @@ pub enum Algo {
     Crc64Nvme,
     Sha1,
     Sha256,
+    Md5,
+    Sha512,
+    XxHash64,
+    XxHash3,
+    XxHash128,
 }
 
 impl Algo {
+    /// The algorithms every operation that takes a checksum accepts.
     pub(crate) const ALL: [Algo; 5] = [
         Algo::Crc32,
         Algo::Crc32c,
@@ -39,6 +39,33 @@ impl Algo {
         Algo::Sha256,
     ];
 
+    /// The algorithms Mucket accepts on PutObject only (S3 takes them there, observed in run 11)
+    /// and answers 501 elsewhere.
+    pub(crate) const PUT_OBJECT_ONLY: [Algo; 5] = [
+        Algo::Md5,
+        Algo::Sha512,
+        Algo::XxHash64,
+        Algo::XxHash3,
+        Algo::XxHash128,
+    ];
+
+    fn every() -> impl Iterator<Item = Algo> {
+        Self::ALL.into_iter().chain(Self::PUT_OBJECT_ONLY)
+    }
+
+    /// Algorithms a request may name: every one on PutObject (`put_object`), else [`Algo::ALL`].
+    fn accepted(self, put_object: bool) -> S3Result<Self> {
+        if put_object || Self::ALL.contains(&self) {
+            Ok(self)
+        } else {
+            Err(s3_error!(
+                NotImplemented,
+                "{} is not supported",
+                self.header_name()
+            ))
+        }
+    }
+
     pub fn header_name(self) -> &'static str {
         match self {
             Algo::Crc32 => "x-amz-checksum-crc32",
@@ -46,6 +73,11 @@ impl Algo {
             Algo::Crc64Nvme => "x-amz-checksum-crc64nvme",
             Algo::Sha1 => "x-amz-checksum-sha1",
             Algo::Sha256 => "x-amz-checksum-sha256",
+            Algo::Md5 => "x-amz-checksum-md5",
+            Algo::Sha512 => "x-amz-checksum-sha512",
+            Algo::XxHash64 => "x-amz-checksum-xxhash64",
+            Algo::XxHash3 => "x-amz-checksum-xxhash3",
+            Algo::XxHash128 => "x-amz-checksum-xxhash128",
         }
     }
 
@@ -56,36 +88,34 @@ impl Algo {
             Algo::Crc64Nvme => "CRC64NVME",
             Algo::Sha1 => "SHA1",
             Algo::Sha256 => "SHA256",
+            Algo::Md5 => "MD5",
+            Algo::Sha512 => "SHA512",
+            Algo::XxHash64 => "XXHASH64",
+            Algo::XxHash3 => "XXHASH3",
+            Algo::XxHash128 => "XXHASH128",
         }
     }
 
     pub fn from_s3_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.s3_name() == name)
+        Self::every().find(|a| a.s3_name() == name)
     }
 
     fn digest_len(self) -> usize {
         match self {
             Algo::Crc32 | Algo::Crc32c => 4,
-            Algo::Crc64Nvme => 8,
+            Algo::Crc64Nvme | Algo::XxHash64 | Algo::XxHash3 => 8,
+            Algo::Md5 | Algo::XxHash128 => 16,
             Algo::Sha1 => 20,
             Algo::Sha256 => 32,
+            Algo::Sha512 => 64,
         }
     }
 
-    fn from_header_name(name: &str) -> S3Result<Option<Self>> {
-        if let Some(algo) = Self::ALL
-            .into_iter()
+    fn from_header_name(name: &str, put_object: bool) -> S3Result<Option<Self>> {
+        Self::every()
             .find(|a| a.header_name().eq_ignore_ascii_case(name))
-        {
-            return Ok(Some(algo));
-        }
-        if let Some((header, _)) = UNSUPPORTED
-            .iter()
-            .find(|(h, _)| h.eq_ignore_ascii_case(name))
-        {
-            return Err(s3_error!(NotImplemented, "{header} is not supported"));
-        }
-        Ok(None)
+            .map(|algo| algo.accepted(put_object))
+            .transpose()
     }
 }
 
@@ -95,6 +125,11 @@ enum Digest {
     Crc64Nvme(Crc64Nvme),
     Sha1(Sha1),
     Sha256(Sha256),
+    Md5(Md5),
+    Sha512(Sha512),
+    XxHash64(XxHash64),
+    XxHash3(XxHash3),
+    XxHash128(XxHash128),
 }
 
 /// One running digest.
@@ -108,6 +143,11 @@ impl Hasher {
             Algo::Crc64Nvme => Digest::Crc64Nvme(Crc64Nvme::new()),
             Algo::Sha1 => Digest::Sha1(Sha1::new()),
             Algo::Sha256 => Digest::Sha256(Sha256::new()),
+            Algo::Md5 => Digest::Md5(Md5::new()),
+            Algo::Sha512 => Digest::Sha512(Sha512::new()),
+            Algo::XxHash64 => Digest::XxHash64(XxHash64::new()),
+            Algo::XxHash3 => Digest::XxHash3(XxHash3::new()),
+            Algo::XxHash128 => Digest::XxHash128(XxHash128::new()),
         })
     }
 
@@ -118,6 +158,11 @@ impl Hasher {
             Digest::Crc64Nvme(d) => d.update(chunk),
             Digest::Sha1(d) => d.update(chunk),
             Digest::Sha256(d) => d.update(chunk),
+            Digest::Md5(d) => d.update(chunk),
+            Digest::Sha512(d) => d.update(chunk),
+            Digest::XxHash64(d) => d.update(chunk),
+            Digest::XxHash3(d) => d.update(chunk),
+            Digest::XxHash128(d) => d.update(chunk),
         }
     }
 
@@ -128,6 +173,11 @@ impl Hasher {
             Digest::Crc64Nvme(d) => BASE64.encode(d.finalize()),
             Digest::Sha1(d) => BASE64.encode(d.finalize()),
             Digest::Sha256(d) => BASE64.encode(d.finalize()),
+            Digest::Md5(d) => BASE64.encode(d.finalize()),
+            Digest::Sha512(d) => BASE64.encode(d.finalize()),
+            Digest::XxHash64(d) => BASE64.encode(d.finalize()),
+            Digest::XxHash3(d) => BASE64.encode(d.finalize()),
+            Digest::XxHash128(d) => BASE64.encode(d.finalize()),
         }
     }
 }
@@ -142,6 +192,11 @@ macro_rules! set_output_checksum {
             $crate::checksum::Algo::Crc64Nvme => $out.checksum_crc64nvme = value,
             $crate::checksum::Algo::Sha1 => $out.checksum_sha1 = value,
             $crate::checksum::Algo::Sha256 => $out.checksum_sha256 = value,
+            $crate::checksum::Algo::Md5 => $out.checksum_md5 = value,
+            $crate::checksum::Algo::Sha512 => $out.checksum_sha512 = value,
+            $crate::checksum::Algo::XxHash64 => $out.checksum_xxhash64 = value,
+            $crate::checksum::Algo::XxHash3 => $out.checksum_xxhash3 = value,
+            $crate::checksum::Algo::XxHash128 => $out.checksum_xxhash128 = value,
         }
     }};
     ($out:expr, $algo:expr, $value:expr, $kind:expr) => {{
@@ -158,7 +213,7 @@ pub fn combine(algo: Algo, parts: &[(&str, u64)]) -> S3Result<String> {
         Algo::Crc32 => crc_fast::CrcAlgorithm::Crc32IsoHdlc,
         Algo::Crc32c => crc_fast::CrcAlgorithm::Crc32Iscsi,
         Algo::Crc64Nvme => crc_fast::CrcAlgorithm::Crc64Nvme,
-        Algo::Sha1 | Algo::Sha256 => {
+        _ => {
             return Err(s3s::S3Error::internal_error(std::io::Error::other(
                 format!("{} checksums cannot be combined", algo.s3_name()),
             )));
@@ -229,7 +284,7 @@ pub(crate) fn canonical_value(algo: Algo, value: &str) -> S3Result<String> {
         })
 }
 
-fn sdk_algorithm(headers: &HeaderMap) -> S3Result<Option<Algo>> {
+fn sdk_algorithm(headers: &HeaderMap, put_object: bool) -> S3Result<Option<Algo>> {
     let mut values = headers.get_all(SDK_CHECKSUM_ALGORITHM).iter();
     let Some(value) = values.next() else {
         return Ok(None);
@@ -244,37 +299,42 @@ fn sdk_algorithm(headers: &HeaderMap) -> S3Result<Option<Algo>> {
         return Err(invalid());
     }
     let name = value.to_str().map_err(|_| invalid())?;
-    parse_algorithm(name, invalid).map(Some)
+    parse_algorithm(name, invalid, put_object).map(Some)
 }
 
-/// An S3 algorithm name: `NotImplemented` for one Mucket lacks, `invalid()` for an unknown one.
-fn parse_algorithm(name: &str, invalid: impl FnOnce() -> s3s::S3Error) -> S3Result<Algo> {
-    if let Some(algo) = Algo::ALL
-        .into_iter()
+/// An S3 algorithm name: `NotImplemented` for one Mucket does not take here, `invalid()` for an
+/// unknown one.
+fn parse_algorithm(
+    name: &str,
+    invalid: impl FnOnce() -> s3s::S3Error,
+    put_object: bool,
+) -> S3Result<Algo> {
+    let algo = Algo::every()
         .find(|a| a.s3_name().eq_ignore_ascii_case(name))
-    {
-        return Ok(algo);
-    }
-    if let Some((_, s3_name)) = UNSUPPORTED
-        .iter()
-        .find(|(_, n)| n.eq_ignore_ascii_case(name))
-    {
-        return Err(s3_error!(
+        .ok_or_else(invalid)?;
+    if put_object || Algo::ALL.contains(&algo) {
+        Ok(algo)
+    } else {
+        Err(s3_error!(
             NotImplemented,
-            "{s3_name} checksums are not supported"
-        ));
+            "{} checksums are not supported",
+            algo.s3_name()
+        ))
     }
-    Err(invalid())
 }
 
 /// The algorithm named by `x-amz-checksum-algorithm`.
 pub(crate) fn requested_algorithm(name: &str) -> S3Result<Algo> {
-    parse_algorithm(name, || {
-        s3_error!(
-            InvalidRequest,
-            "Value for x-amz-checksum-algorithm header is invalid."
-        )
-    })
+    parse_algorithm(
+        name,
+        || {
+            s3_error!(
+                InvalidRequest,
+                "Value for x-amz-checksum-algorithm header is invalid."
+            )
+        },
+        false,
+    )
 }
 
 /// The checksum algorithm and type of a new multipart upload, from `x-amz-checksum-algorithm`
@@ -299,7 +359,7 @@ pub fn multipart_checksum(
         Some(kind) => parse_kind(kind)?,
     };
     let supported = match kind {
-        ChecksumKind::FullObject => !matches!(algo, Algo::Sha1 | Algo::Sha256),
+        ChecksumKind::FullObject => matches!(algo, Algo::Crc32 | Algo::Crc32c | Algo::Crc64Nvme),
         ChecksumKind::Composite => algo != Algo::Crc64Nvme,
     };
     if !supported {
@@ -333,14 +393,14 @@ pub fn type_mismatch(expected: Option<Algo>, actual: Algo) -> s3s::S3Error {
     )
 }
 
-fn declared_trailer(headers: &HeaderMap) -> S3Result<Option<Algo>> {
+fn declared_trailer(headers: &HeaderMap, put_object: bool) -> S3Result<Option<Algo>> {
     let mut declared = None;
     for value in headers.get_all(TRAILER) {
         let value = value
             .to_str()
             .map_err(|_| s3_error!(InvalidRequest, "Value for x-amz-trailer header is invalid."))?;
         for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-            let algo = Algo::from_header_name(name)?.ok_or_else(|| {
+            let algo = Algo::from_header_name(name, put_object)?.ok_or_else(|| {
                 s3_error!(
                     InvalidRequest,
                     "Unsupported trailer {name} in x-amz-trailer."
@@ -362,14 +422,20 @@ pub(crate) fn multiple_checksums() -> s3s::S3Error {
 }
 
 /// The `x-amz-checksum-*` request headers s3s parsed into an operation's input.
+#[derive(Default)]
 pub struct HeaderChecksums<'a> {
     pub crc32: Option<&'a str>,
     pub crc32c: Option<&'a str>,
     pub crc64nvme: Option<&'a str>,
     pub sha1: Option<&'a str>,
     pub sha256: Option<&'a str>,
-    /// Presence of md5, sha512, xxhash64, xxhash3, xxhash128, in `UNSUPPORTED` order.
-    pub unsupported: [bool; 5],
+    pub md5: Option<&'a str>,
+    pub sha512: Option<&'a str>,
+    pub xxhash64: Option<&'a str>,
+    pub xxhash3: Option<&'a str>,
+    pub xxhash128: Option<&'a str>,
+    /// Whether the operation is PutObject, which takes every algorithm.
+    pub put_object: bool,
 }
 
 macro_rules! header_checksums {
@@ -381,20 +447,22 @@ macro_rules! header_checksums {
             crc64nvme: input.checksum_crc64nvme.as_deref(),
             sha1: input.checksum_sha1.as_deref(),
             sha256: input.checksum_sha256.as_deref(),
-            unsupported: [
-                input.checksum_md5.is_some(),
-                input.checksum_sha512.is_some(),
-                input.checksum_xxhash64.is_some(),
-                input.checksum_xxhash3.is_some(),
-                input.checksum_xxhash128.is_some(),
-            ],
+            md5: input.checksum_md5.as_deref(),
+            sha512: input.checksum_sha512.as_deref(),
+            xxhash64: input.checksum_xxhash64.as_deref(),
+            xxhash3: input.checksum_xxhash3.as_deref(),
+            xxhash128: input.checksum_xxhash128.as_deref(),
+            put_object: false,
         }
     }};
 }
 
 impl<'a> From<&'a PutObjectInput> for HeaderChecksums<'a> {
     fn from(input: &'a PutObjectInput) -> Self {
-        header_checksums!(input)
+        HeaderChecksums {
+            put_object: true,
+            ..header_checksums!(input)
+        }
     }
 }
 
@@ -410,23 +478,29 @@ pub fn requested(
     claims: &HeaderChecksums<'_>,
     headers: &HeaderMap,
 ) -> S3Result<Option<(Algo, Option<String>)>> {
-    for (present, (header, _)) in claims.unsupported.into_iter().zip(UNSUPPORTED) {
-        if present {
-            return Err(s3_error!(NotImplemented, "{header} is not supported"));
-        }
-    }
-    let sdk = sdk_algorithm(headers)?;
-    let trailer = declared_trailer(headers)?;
-
-    let mut supplied = [
+    let values = [
         (Algo::Crc32, claims.crc32),
         (Algo::Crc32c, claims.crc32c),
         (Algo::Crc64Nvme, claims.crc64nvme),
         (Algo::Sha1, claims.sha1),
         (Algo::Sha256, claims.sha256),
-    ]
-    .into_iter()
-    .filter_map(|(algo, value)| value.map(|v| (algo, v)));
+        (Algo::Md5, claims.md5),
+        (Algo::Sha512, claims.sha512),
+        (Algo::XxHash64, claims.xxhash64),
+        (Algo::XxHash3, claims.xxhash3),
+        (Algo::XxHash128, claims.xxhash128),
+    ];
+    for (algo, value) in values {
+        if value.is_some() {
+            algo.accepted(claims.put_object)?;
+        }
+    }
+    let sdk = sdk_algorithm(headers, claims.put_object)?;
+    let trailer = declared_trailer(headers, claims.put_object)?;
+
+    let mut supplied = values
+        .into_iter()
+        .filter_map(|(algo, value)| value.map(|v| (algo, v)));
     let header = supplied.next();
     if supplied.next().is_some() || (header.is_some() && trailer.is_some()) {
         return Err(multiple_checksums());
@@ -626,8 +700,11 @@ pub(crate) fn verify_body_digest(
     digest: Option<&BodyDigest>,
     required: bool,
 ) -> S3Result<()> {
-    if let Some((header, _)) = UNSUPPORTED.iter().find(|(h, _)| headers.contains_key(*h)) {
-        return Err(s3_error!(NotImplemented, "{header} is not supported"));
+    if let Some(algo) = Algo::PUT_OBJECT_ONLY
+        .into_iter()
+        .find(|a| headers.contains_key(a.header_name()))
+    {
+        algo.accepted(false)?;
     }
     if headers.contains_key(TRAILER) {
         return Err(s3_error!(
@@ -635,7 +712,7 @@ pub(crate) fn verify_body_digest(
             "x-amz-trailer is not supported on this operation"
         ));
     }
-    let sdk = sdk_algorithm(headers)?;
+    let sdk = sdk_algorithm(headers, false)?;
     let content_md5 = headers.get(CONTENT_MD5);
     let mut algos = named_algorithms(headers);
     let algo = algos.next();
@@ -856,7 +933,14 @@ mod tests {
                 format!("x-amz-checksum-{}", algo.s3_name().to_ascii_lowercase())
             );
         }
-        assert_eq!(Algo::from_s3_name("MD5"), None);
+        for algo in Algo::PUT_OBJECT_ONLY {
+            assert_eq!(Algo::from_s3_name(algo.s3_name()), Some(algo));
+            assert_eq!(
+                algo.header_name(),
+                format!("x-amz-checksum-{}", algo.s3_name().to_ascii_lowercase())
+            );
+        }
+        assert_eq!(Algo::from_s3_name("md5"), None);
     }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
@@ -995,30 +1079,79 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_algorithms_are_not_implemented() {
-        let input = PutObjectInput {
-            checksum_sha512: Some("x".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(
-            code(requested(&HeaderChecksums::from(&input), &HeaderMap::new())),
-            "NotImplemented"
-        );
-        let empty = PutObjectInput::default();
-        for pairs in [
-            [("x-amz-sdk-checksum-algorithm", "XXHASH64")],
-            [("x-amz-trailer", "x-amz-checksum-md5")],
-        ] {
+    fn extra_algorithms_are_put_object_only() {
+        let body = b"hello";
+        for algo in Algo::PUT_OBJECT_ONLY {
+            let mut hasher = Hasher::new(algo);
+            hasher.update(body);
+            let value = hasher.finish_base64();
+            assert_eq!(BASE64.decode(&value).unwrap().len(), algo.digest_len());
+            let pairs = [(algo.header_name(), value.as_str())];
+            let put = HeaderChecksums {
+                put_object: true,
+                ..HeaderChecksums::default()
+            };
             assert_eq!(
-                code(requested(&HeaderChecksums::from(&empty), &headers(&pairs))),
+                requested(&from_headers(&pairs, put.put_object), &HeaderMap::new()).unwrap(),
+                Some((algo, Some(value.clone())))
+            );
+            let sdk = [("x-amz-sdk-checksum-algorithm", algo.s3_name())];
+            assert_eq!(code(requested(&put, &headers(&sdk))), "InvalidRequest");
+            let trailer = [("x-amz-trailer", algo.header_name())];
+            assert_eq!(
+                requested(&put, &headers(&trailer)).unwrap(),
+                Some((algo, None))
+            );
+            let part = HeaderChecksums::default();
+            assert_eq!(
+                code(requested(&from_headers(&pairs, false), &HeaderMap::new())),
                 "NotImplemented"
             );
+            assert_eq!(code(requested(&part, &headers(&sdk))), "NotImplemented");
+            assert_eq!(code(requested(&part, &headers(&trailer))), "NotImplemented");
+            assert_eq!(code(requested_algorithm(algo.s3_name())), "NotImplemented");
         }
+        let short = PutObjectInput {
+            checksum_sha512: Some("AAAA".to_owned()),
+            ..Default::default()
+        };
+        let err = requested(&HeaderChecksums::from(&short), &HeaderMap::new()).unwrap_err();
+        assert_eq!(err.code().as_str(), "InvalidRequest");
+        assert_eq!(
+            err.message(),
+            Some("Value for x-amz-checksum-sha512 header is invalid.")
+        );
+        assert_eq!(
+            verify(Algo::XxHash64, Some("AAAAAAAAAAA="), "AQAAAAAAAAA=")
+                .unwrap_err()
+                .message(),
+            Some("The XXHASH64 you specified did not match the calculated checksum.")
+        );
         let unknown = headers(&[("x-amz-sdk-checksum-algorithm", "CRC16")]);
         assert_eq!(
-            code(requested(&HeaderChecksums::from(&empty), &unknown)),
+            code(requested(&HeaderChecksums::default(), &unknown)),
             "InvalidRequest"
         );
+    }
+
+    fn from_headers<'a>(pairs: &[(&str, &'a str)], put_object: bool) -> HeaderChecksums<'a> {
+        let [(name, value)] = pairs else {
+            panic!("one header")
+        };
+        let mut claims = HeaderChecksums {
+            put_object,
+            ..HeaderChecksums::default()
+        };
+        let slot = match *name {
+            "x-amz-checksum-md5" => &mut claims.md5,
+            "x-amz-checksum-sha512" => &mut claims.sha512,
+            "x-amz-checksum-xxhash64" => &mut claims.xxhash64,
+            "x-amz-checksum-xxhash3" => &mut claims.xxhash3,
+            "x-amz-checksum-xxhash128" => &mut claims.xxhash128,
+            other => panic!("{other}"),
+        };
+        *slot = Some(value);
+        claims
     }
 
     #[test]

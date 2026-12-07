@@ -431,33 +431,80 @@ async fn undeclared_trailer_is_rejected() {
     assert_eq!(head, StatusCode::NOT_FOUND);
 }
 
+/// Request headers, the PutObject answer (as [`RawResponse::probe`] writes it) and the checksum
+/// headers HEAD then returns, `None` when nothing was stored.
+type ExtraChecksumRow<'a> = (Vec<(&'a str, &'a str)>, &'a str, Option<Vec<String>>);
+
 #[tokio::test]
-async fn unsupported_checksum_algorithms_are_501() {
-    let t = case("unsupported_checksum_algorithms_are_501").await;
+async fn extra_checksum_algorithms_on_put_object() {
+    let t = case("extra_checksum_algorithms_on_put_object").await;
     let bucket = t.fresh_bucket().await;
     let sha512 = BASE64.encode(Sha512::digest(BODY));
     let md5 = "XrY7u+Ae7tCTyyK7j1rNww==";
-    let mut rows: Vec<Vec<(&str, &str)>> = vec![
-        vec![("x-amz-checksum-sha512", SHA256)],
-        vec![("x-amz-checksum-sha512", &sha512)],
-        vec![
-            ("x-amz-sdk-checksum-algorithm", "SHA512"),
-            ("x-amz-checksum-sha512", &sha512),
-        ],
-        vec![("x-amz-checksum-md5", md5)],
-        vec![
-            ("x-amz-sdk-checksum-algorithm", "MD5"),
-            ("x-amz-checksum-md5", md5),
-        ],
-        vec![("x-amz-checksum-xxhash64", "AAAAAAAAAAA=")],
-        vec![("x-amz-sdk-checksum-algorithm", "XXHASH3")],
+    let no_value = r#"400 InvalidRequest "x-amz-sdk-checksum-algorithm specified, but no corresponding x-amz-checksum-* or x-amz-trailer headers were found.""#;
+    let stored = |name: &'static str, value: &str| {
+        Some(vec![
+            format!("{name}: {value}"),
+            "x-amz-checksum-type: FULL_OBJECT".to_owned(),
+        ])
+    };
+    let mut rows: Vec<ExtraChecksumRow> = vec![
+        (
+            vec![("x-amz-checksum-sha512", SHA256)],
+            r#"400 InvalidRequest "Value for x-amz-checksum-sha512 header is invalid.""#,
+            None,
+        ),
+        (
+            vec![("x-amz-checksum-sha512", &sha512)],
+            r#"200 body """#,
+            stored("x-amz-checksum-sha512", &sha512),
+        ),
+        (
+            vec![
+                ("x-amz-sdk-checksum-algorithm", "SHA512"),
+                ("x-amz-checksum-sha512", &sha512),
+            ],
+            r#"200 body """#,
+            stored("x-amz-checksum-sha512", &sha512),
+        ),
+        (
+            vec![("x-amz-checksum-md5", md5)],
+            r#"200 body """#,
+            stored("x-amz-checksum-md5", md5),
+        ),
+        (
+            vec![
+                ("x-amz-sdk-checksum-algorithm", "MD5"),
+                ("x-amz-checksum-md5", md5),
+            ],
+            r#"200 body """#,
+            stored("x-amz-checksum-md5", md5),
+        ),
+        (
+            vec![("x-amz-checksum-xxhash64", "AAAAAAAAAAA=")],
+            r#"400 BadDigest "The XXHASH64 you specified did not match the calculated checksum.""#,
+            None,
+        ),
+        (
+            vec![("x-amz-sdk-checksum-algorithm", "XXHASH3")],
+            no_value,
+            None,
+        ),
     ];
     for algorithm in ["MD5", "SHA512", "XXHASH64"] {
-        rows.push(vec![("x-amz-sdk-checksum-algorithm", algorithm)]);
-        rows.push(vec![("x-amz-checksum-algorithm", algorithm)]);
+        rows.push((
+            vec![("x-amz-sdk-checksum-algorithm", algorithm)],
+            no_value,
+            None,
+        ));
+        rows.push((
+            vec![("x-amz-checksum-algorithm", algorithm)],
+            r#"200 body """#,
+            stored("x-amz-checksum-crc64nvme", "jSnVw/bqjr4="),
+        ));
     }
     let mut results = Vec::new();
-    for (i, headers) in rows.iter().enumerate() {
+    for (i, (headers, _, _)) in rows.iter().enumerate() {
         let key = format!("k{i}");
         let mut req = raw_put(&t, &bucket, &key);
         for (name, value) in headers {
@@ -470,45 +517,22 @@ async fn unsupported_checksum_algorithms_are_501() {
             .header("x-amz-checksum-mode", "ENABLED")
             .send()
             .await;
-        // x-amz-checksum-algorithm is a CreateMultipartUpload header; Mucket's PutObject ignores it.
-        let ignored = headers
-            .iter()
-            .all(|(name, _)| *name == "x-amz-checksum-algorithm");
-        results.push((format!("{headers:?}"), put, head, ignored));
+        results.push((put, head));
     }
     t.destroy_bucket(&bucket).await;
 
-    if t.is_aws {
-        for (what, put, head, _) in &results {
-            let stored: Vec<String> = checksum_headers(head)
-                .into_iter()
-                .map(|name| format!("{name}: {}", head.header(&name).unwrap_or_default()))
-                .collect();
-            eprintln!(
-                "AWS-PROBE: PutObject with {what}: {}; HEAD (x-amz-checksum-mode ENABLED) {} {stored:?}",
-                put.probe(),
-                head.status.as_u16()
-            );
-        }
-        return;
-    }
-    for (what, put, head, ignored) in results {
-        if ignored {
-            assert_eq!(put.status, StatusCode::OK, "{what}");
-            assert_eq!(head.status, StatusCode::OK, "{what}");
-            assert_eq!(
-                checksum_headers(&head),
-                ["x-amz-checksum-crc64nvme", "x-amz-checksum-type"],
-                "{what}"
-            );
+    for ((headers, put_answer, checksums), (put, head)) in rows.iter().zip(results) {
+        assert_eq!(put.probe(), *put_answer, "{headers:?}");
+        let Some(checksums) = checksums else {
+            assert_eq!(head.status, StatusCode::NOT_FOUND, "{headers:?}");
             continue;
-        }
-        assert_eq!(put.status, StatusCode::NOT_IMPLEMENTED, "{what}");
-        assert_eq!(
-            put.error_code().as_deref(),
-            Some("NotImplemented"),
-            "{what}"
-        );
-        assert_eq!(head.status, StatusCode::NOT_FOUND, "{what}");
+        };
+        assert_eq!(head.status, StatusCode::OK, "{headers:?}");
+        let mut got: Vec<String> = checksum_headers(&head)
+            .into_iter()
+            .map(|name| format!("{name}: {}", head.header(&name).unwrap_or_default()))
+            .collect();
+        got.sort();
+        assert_eq!(&got, checksums, "{headers:?}");
     }
 }
