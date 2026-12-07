@@ -446,7 +446,12 @@ async fn date_header_times_aws_chunked_put() {
         .send()
         .await
     {
-        Ok(out) => Some(out.body.collect().await.unwrap().into_bytes().to_vec()),
+        Ok(out) => out
+            .body
+            .collect()
+            .await
+            .ok()
+            .map(|b| b.into_bytes().to_vec()),
         Err(_) => None,
     };
     let iso_stored = t

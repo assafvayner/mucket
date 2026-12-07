@@ -507,45 +507,50 @@ async fn streaming_upload(
     .await;
     let put = unsigned_chunked_put(t, &format!("/{bucket}/k"), signed_chunks).await;
     let stored = match t.client.get_object().bucket(&bucket).key("k").send().await {
-        Ok(out) => Some(out.body.collect().await.unwrap().to_vec()),
+        Ok(out) => out.body.collect().await.ok().map(|b| b.to_vec()),
         Err(_) => None,
     };
-    let upload = t
-        .client
-        .create_multipart_upload()
-        .bucket(&bucket)
-        .key("mp")
-        .send()
-        .await
-        .unwrap()
-        .upload_id()
-        .unwrap()
-        .to_owned();
-    let part = unsigned_chunked_put(
-        t,
-        &format!("/{bucket}/mp?partNumber=1&uploadId={upload}"),
-        signed_chunks,
-    )
+    let multipart = async {
+        let created = t
+            .client
+            .create_multipart_upload()
+            .bucket(&bucket)
+            .key("mp")
+            .send()
+            .await
+            .map_err(|e| format!("CreateMultipartUpload: {e:?}"))?;
+        let upload = created
+            .upload_id()
+            .ok_or("CreateMultipartUpload: no upload id")?;
+        let part = unsigned_chunked_put(
+            t,
+            &format!("/{bucket}/mp?partNumber=1&uploadId={upload}"),
+            signed_chunks,
+        )
+        .await;
+        let parts = t
+            .client
+            .list_parts()
+            .bucket(&bucket)
+            .key("mp")
+            .upload_id(upload)
+            .send()
+            .await
+            .map_err(|e| format!("ListParts: {e:?}"))?;
+        t.client
+            .abort_multipart_upload()
+            .bucket(&bucket)
+            .key("mp")
+            .upload_id(upload)
+            .send()
+            .await
+            .map_err(|e| format!("AbortMultipartUpload: {e:?}"))?;
+        let sizes = parts.parts().iter().filter_map(|p| p.size()).collect();
+        Ok::<_, String>((part, sizes))
+    }
     .await;
-    let parts = t
-        .client
-        .list_parts()
-        .bucket(&bucket)
-        .key("mp")
-        .upload_id(&upload)
-        .send()
-        .await
-        .unwrap();
-    let sizes = parts.parts().iter().filter_map(|p| p.size()).collect();
-    t.client
-        .abort_multipart_upload()
-        .bucket(&bucket)
-        .key("mp")
-        .upload_id(&upload)
-        .send()
-        .await
-        .unwrap();
     t.destroy_bucket(&bucket).await;
+    let (part, sizes) = multipart.unwrap();
     (put, stored, part, sizes)
 }
 
@@ -605,13 +610,24 @@ async fn anonymous_aws_chunked_claim_on_plain_body() {
         .unsigned()
         .send()
         .await;
-    let stored = t.client.get_object().bucket(&bucket).key("k").send().await;
+    let stored = match t.client.get_object().bucket(&bucket).key("k").send().await {
+        Ok(out) => {
+            let encoding = out.content_encoding().map(str::to_owned);
+            out.body
+                .collect()
+                .await
+                .ok()
+                .map(|b| (encoding, b.to_vec()))
+        }
+        Err(_) => None,
+    };
     t.destroy_bucket(&bucket).await;
 
     assert_status(&resp, StatusCode::OK, "PutObject");
-    let stored = stored.expect("the stored object");
-    assert_eq!(stored.content_encoding(), Some("aws-chunked"));
-    assert_eq!(&stored.body.collect().await.unwrap().to_vec()[..], b"hello");
+    assert_eq!(
+        stored,
+        Some((Some("aws-chunked".to_owned()), b"hello".to_vec()))
+    );
 }
 
 const TAGGING: &str = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";

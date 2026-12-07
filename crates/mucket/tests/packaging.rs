@@ -93,6 +93,7 @@ fn ci_installs_the_pinned_toolchain() {
             "fmt",
             "clippy",
             "test",
+            "vendored-s3s",
             "build-isolated",
             "docker",
             "s3-tests"
@@ -109,9 +110,12 @@ fn ci_installs_the_pinned_toolchain() {
             "job {name} does not install the toolchain of rust-toolchain.toml"
         );
     }
-    let isolated = &parsed[3].1;
+    let job = |name: &str| &parsed.iter().find(|(n, _)| n == name).expect(name).1;
+    let isolated = job("build-isolated");
     assert!(isolated.contains("cargo check -p mucket-iam --locked"));
     assert!(isolated.contains("scripts/check-test-hooks.sh"));
+    let vendored = job("vendored-s3s");
+    assert!(vendored.contains("cargo \"+$toolchain\" test --lib --config"));
 }
 
 #[test]

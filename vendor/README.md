@@ -69,9 +69,10 @@ unverified: the same header-auth path serves Mucket's IAM and STS query endpoint
 SigV4 timed by `Date`, and answer a request with no usable date 403 `AccessDenied` (in the query
 error envelope; before the patch, 400 `InvalidRequest`). STS and IAM were not probed on AWS.
 
-Running the vendored tests: copy `vendor/` elsewhere (the packaged `Cargo.lock` is rewritten) and
-run `cargo test --lib --config 'patch.crates-io.s3s-sigv4.path="../s3s-sigv4"'` in `s3s/`, and
-`cargo test` in `s3s-sigv4/`. The packaged integration test `s3s/tests/timestamp.rs` needs a data
+Running the vendored tests (CI job `vendored-s3s` does this): copy `vendor/` elsewhere (the
+packaged `Cargo.lock` is rewritten) and run
+`cargo test --lib --config 'patch.crates-io.s3s-sigv4.path="../s3s-sigv4"'` in `s3s/`, and
+`cargo test` in `s3s-sigv4/`, with the toolchain of `rust-toolchain.toml`. The packaged integration test `s3s/tests/timestamp.rs` needs a data
 file that is not in the crate package and does not build.
 
 `parse_sigv4_date` uses jiff 0.2's `fmt::rfc2822` (upstream uses jiff 1.x): bumping jiff can change
