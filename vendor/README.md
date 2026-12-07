@@ -47,6 +47,9 @@ Presigned URLs, POST policies and SigV2 are unchanged.
   refuses it with `400 InvalidArgument`. The header is signed, so Mucket cannot drop it before s3s.
   `http::parse_opt_header_or_ignore` (`s3s/src/http/de.rs`) reads it as absent; the generated
   `get_object.rs` and `head_object.rs` call it for `RANGE`. A repeated `Range` is still refused.
+  unverified: a syntactically valid range `Range::parse` rejects (a bound above `i64::MAX`, such
+  as `bytes=9223372036854775808-`, which S3 would answer `416`) now also gets the whole object,
+  and `partNumber` with an unparseable `Range` serves the part instead of `400`.
 - `multipart/form-data` POST to an object URL: S3 performs the operation its query names (a
   CreateMultipartUpload of an object of that content type is 200, `form_data_post_to_object_url`);
   0.17.0 form-parses every such POST and answers an object URL `405`. `is_multipart_post`
