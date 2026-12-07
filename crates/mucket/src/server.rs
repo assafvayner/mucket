@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http::header::{
-    CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, ORIGIN, TRANSFER_ENCODING,
+    CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, ORIGIN,
+    TRANSFER_ENCODING,
 };
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body::Body as _;
@@ -29,8 +30,8 @@ use mucket_s3::cors::{grant_for, preflight, preflight_response, probe};
 use mucket_s3::http_error::error_response;
 use mucket_s3::{
     ANONYMOUS_BODY_BUDGET, ANONYMOUS_BODY_TIMEOUT, Access, BodyDeadline, BodyDigestSlot,
-    BodyHasher, FoldedExpectedOwner, MucketS3, PostService, S3Settings, StatusOverride,
-    WebsiteService,
+    BodyHasher, FoldedExpectedOwner, MucketS3, PostService, RepeatedContentEncoding, S3Settings,
+    StatusOverride, WebsiteService,
 };
 use mucket_store::{Store, StoreError, StoreOptions};
 use percent_encoding::percent_decode_str;
@@ -619,7 +620,17 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         if fold_repeated(req.headers_mut(), EXPECTED_BUCKET_OWNER) {
             req.extensions_mut().insert(FoldedExpectedOwner);
         }
-        fold_repeated(req.headers_mut(), "content-encoding");
+        let encodings: Vec<String> = req
+            .headers()
+            .get_all(CONTENT_ENCODING)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(|v| v.trim().to_owned())
+            .collect();
+        if fold_repeated(req.headers_mut(), "content-encoding") {
+            req.extensions_mut()
+                .insert(RepeatedContentEncoding(encodings));
+        }
         let rewrite = negative_presigned_expiry(req.uri()).then_some(NEGATIVE_EXPIRES);
         let is_preflight = req.method() == Method::OPTIONS;
         let query = (!is_preflight && !is_post_form(req.method(), req.headers()))

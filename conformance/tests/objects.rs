@@ -154,7 +154,8 @@ async fn system_and_user_metadata_round_trip() {
     assert_eq!(metadata.get("color").map(String::as_str), Some("blue"));
 }
 
-// unverified: a plain-body PUT with two Content-Encoding headers (deflate, then gzip) is 200 and stored as "deflate,gzip"; CreateMultipartUpload and CopyObject with MetadataDirective REPLACE (no aws-chunked body) store "gzip, aws-chunked" as sent
+// source: observed on AWS 2026-12-07 (run 10): a plain-body PUT with two Content-Encoding headers (deflate, then gzip) is 200 and HeadObject answers Content-Encoding "deflate", the first value only
+// unverified: CreateMultipartUpload and CopyObject with MetadataDirective REPLACE (no aws-chunked body) store "gzip, aws-chunked" as sent
 #[tokio::test]
 async fn content_encoding_list_is_returned_as_sent() {
     let t = case("content_encoding_list_is_returned_as_sent").await;
@@ -252,7 +253,7 @@ async fn content_encoding_list_is_returned_as_sent() {
         Some("gzip, aws-chunked")
     );
     assert_eq!(twice.status, StatusCode::OK, "{:?}", twice.body);
-    assert_eq!(twice_head.header("content-encoding"), Some("deflate,gzip"));
+    assert_eq!(twice_head.header("content-encoding"), Some("deflate"));
     completed.unwrap();
     copied.unwrap();
     for (what, resp) in [("multipart", &multipart_head), ("copy", &copy_head)] {
@@ -264,7 +265,7 @@ async fn content_encoding_list_is_returned_as_sent() {
     }
 }
 
-// unverified: on a PUT whose body really is aws-chunked (a raw unsigned-trailer body sent with Content-Encoding "gzip, aws-chunked", and an SDK upload of a file with Content-Encoding gzip and its default CRC32 trailer, which sends Content-Encoding twice: gzip, then aws-chunked; Mucket joins repeated Content-Encoding headers with "," before s3s, which refuses a repeated header), the aws-chunked coding is removed and HeadObject answers Content-Encoding gzip
+// unverified: on a PUT whose body really is aws-chunked (a raw unsigned-trailer body sent with Content-Encoding "gzip, aws-chunked", and an SDK upload of a file with Content-Encoding gzip and its default CRC32 trailer, which sends Content-Encoding twice: gzip, then aws-chunked; Mucket joins repeated Content-Encoding headers with "," before s3s, which refuses a repeated header), the aws-chunked coding is removed and HeadObject answers Content-Encoding gzip; sent twice in the other order (aws-chunked, then gzip) on such a body, Content-Encoding is also stored as gzip (Mucket skips lines that are only aws-chunked and keeps the first other line)
 #[tokio::test]
 async fn aws_chunked_coding_is_removed_from_a_chunked_body() {
     let t = case("aws_chunked_coding_is_removed_from_a_chunked_body").await;

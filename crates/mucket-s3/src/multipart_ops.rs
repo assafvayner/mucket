@@ -23,7 +23,8 @@ use crate::checksum::{self, Algo, HeaderChecksums, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::list_ops::{bucket_owner, parse_encoding, url_encode};
 use crate::object_headers::{
-    ObjectHeaders, check_renderable, known_algo, website_redirect, whole_seconds, write_condition,
+    ObjectHeaders, check_renderable, known_algo, sent_content_encoding, website_redirect,
+    whole_seconds, write_condition,
 };
 use crate::object_ops::{
     Ingested, MAX_KEY_LEN, check_content_md5_not_empty, header_tags, ingest_body, object_meta,
@@ -74,6 +75,8 @@ pub(crate) async fn create_multipart_upload(
     if input.key.len() > MAX_KEY_LEN {
         return Err(s3_error!(KeyTooLongError));
     }
+    input.content_encoding =
+        sent_content_encoding(&req.extensions, input.content_encoding.take(), false);
     let meta = object_meta!(input, storage_class, tags, false);
     check_renderable(&meta)?;
     let upload = s3

@@ -35,7 +35,8 @@ use crate::error::to_s3_error;
 use crate::multipart_ops::valid_part_number;
 use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, ResponseOverrides, check_renderable, header_list,
-    last_modified, not_modified, resolve_range, website_redirect, write_condition,
+    last_modified, not_modified, resolve_range, sent_content_encoding, website_redirect,
+    write_condition,
 };
 use crate::storage_class::stored_storage_class;
 use crate::tagging::{TagSource, parse_tagging_header, tag_set, validate_tags};
@@ -263,7 +264,10 @@ pub(crate) async fn put_object(
         return Err(s3_error!(KeyTooLongError));
     }
     let requested = checksum::requested(&HeaderChecksums::from(&input), &req.headers)?;
-    let mut meta = object_meta!(input, storage_class, tags, req.trailing_headers.is_some());
+    let chunked_body = req.trailing_headers.is_some();
+    input.content_encoding =
+        sent_content_encoding(&req.extensions, input.content_encoding.take(), chunked_body);
+    let mut meta = object_meta!(input, storage_class, tags, chunked_body);
     check_renderable(&meta)?;
     let Ingested {
         blob,

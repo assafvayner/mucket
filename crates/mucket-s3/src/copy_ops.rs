@@ -23,7 +23,7 @@ use crate::error::to_s3_error;
 use crate::multipart_ops::{upload_algorithm, valid_part_number};
 use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, WEBSITE_REDIRECT_LOCATION, check_renderable,
-    known_algo, last_modified, website_redirect, whole_seconds,
+    known_algo, last_modified, sent_content_encoding, website_redirect, whole_seconds,
 };
 use crate::object_ops::{
     Ingested, MAX_KEY_LEN, READ_CHUNK, header_tags, ingest_stream, may_read_tags, object_meta,
@@ -494,6 +494,8 @@ pub(crate) async fn copy_object(
     let tags = replaced_tags.unwrap_or_else(|| source.version.meta.tags.clone());
     let mut meta = match metadata {
         Directive::Replace => {
+            input.content_encoding =
+                sent_content_encoding(&req.extensions, input.content_encoding.take(), false);
             let meta = object_meta!(input, storage_class, tags, false);
             check_renderable(&meta)?;
             meta

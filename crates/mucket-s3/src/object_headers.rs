@@ -27,6 +27,29 @@ const MAX_USER_METADATA_SIZE: usize = 2048;
 const AWS_CHUNKED: &str = "aws-chunked";
 const VERSION_ID: &str = "x-amz-version-id";
 
+/// Set by the server on a request whose repeated `Content-Encoding` it folded into one value for
+/// s3s: each header line, in order.
+#[derive(Clone, Debug)]
+pub struct RepeatedContentEncoding(pub Vec<String>);
+
+/// The `Content-Encoding` the request sent: of repeated headers, the first line, which is the only
+/// one S3 stores (observed, run 10), skipping lines that are only `aws-chunked` when s3s decoded
+/// an aws-chunked body (`chunked_body`); else `parsed`.
+pub(crate) fn sent_content_encoding(
+    extensions: &http::Extensions,
+    parsed: Option<String>,
+    chunked_body: bool,
+) -> Option<String> {
+    let Some(RepeatedContentEncoding(lines)) = extensions.get() else {
+        return parsed;
+    };
+    lines
+        .iter()
+        .find(|line| !(chunked_body && line.eq_ignore_ascii_case(AWS_CHUNKED)))
+        .or(lines.first())
+        .cloned()
+}
+
 /// `Content-Encoding` as S3 stores it: verbatim, except that the `aws-chunked` coding is removed
 /// when s3s decoded an aws-chunked body (`chunked_body`); AWS stores `gzip, aws-chunked` as sent on
 /// a plain body (observed, run 9).
@@ -802,6 +825,39 @@ mod tests {
             is_delete_marker: false,
         };
         assert_eq!(last_modified(&version), ts(1));
+    }
+
+    #[test]
+    fn repeated_content_encoding_keeps_the_first_line() {
+        let stored = |lines: &[&str], chunked_body| {
+            let mut extensions = http::Extensions::new();
+            extensions.insert(RepeatedContentEncoding(
+                lines.iter().map(|l| (*l).to_owned()).collect(),
+            ));
+            sent_content_encoding(&extensions, Some(lines.join(",")), chunked_body)
+                .and_then(|e| stored_content_encoding(&e, chunked_body))
+        };
+        assert_eq!(
+            stored(&["deflate", "gzip"], false),
+            Some("deflate".to_owned())
+        );
+        assert_eq!(
+            stored(&["gzip", "aws-chunked"], true),
+            Some("gzip".to_owned())
+        );
+        assert_eq!(
+            stored(&["aws-chunked", "gzip"], true),
+            Some("gzip".to_owned())
+        );
+        assert_eq!(stored(&["AWS-Chunked", "aws-chunked"], true), None);
+        assert_eq!(
+            stored(&["aws-chunked", "gzip"], false),
+            Some("aws-chunked".to_owned())
+        );
+        assert_eq!(
+            sent_content_encoding(&http::Extensions::new(), Some("a,b".to_owned()), true),
+            Some("a,b".to_owned())
+        );
     }
 
     #[test]

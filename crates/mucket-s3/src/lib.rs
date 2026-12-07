@@ -77,6 +77,7 @@ pub use access::{
 };
 pub use checksum::{BodyDigest, BodyDigestSlot, BodyHasher, digest_body};
 pub use error::to_s3_error;
+pub use object_headers::RepeatedContentEncoding;
 pub use op_table::{OP_TABLE, Support, support};
 pub use post_ops::{POST_FORM_TIMEOUT, PostService};
 pub use website_serve::{WebsiteRequest, WebsiteService};
