@@ -38,6 +38,22 @@ verified = true
 ops = ["PutObject", "HeadObject"]
 verified = false
 
+# source: observed on AWS 2026-12-03 (controller probe, ListBuckets, Date signed and verbatim on the timestamp line, no x-amz-date): 200 for IMF-fixdate GMT and -0000, EST and +0100 (the zone moves the instant), RFC 850, asctime (the timestamp line keeps the double space, the canonical header collapses it), a lowercase weekday or month, a wrong weekday; 403 AccessDenied "AWS authentication requires a valid Date or x-amz-date header" for a misspelled weekday, no weekday, a 2-digit year in the RFC 1123 form
+[date_header_forms]
+ops = ["ListBuckets"]
+verified = false
+
+# source: observed on AWS 2026-12-03 (controller probe, ListBuckets): with no x-amz-date, a Date outside SignedHeaders times the request (its value on the timestamp line 200, the ISO 8601 form 403 SignatureDoesNotMatch); neither Date nor x-amz-date is 403 AccessDenied "AWS authentication requires a valid Date or x-amz-date header", and so is an invalid x-amz-date with a valid Date; a Date repeated with two values times the request by the first (first on the timestamp line 200, second 403 SignatureDoesNotMatch)
+[date_header_precedence]
+ops = ["ListBuckets"]
+verified = false
+
+# source: observed on AWS 2026-12-03 (controller probe): a STREAMING-AWS4-HMAC-SHA256-PAYLOAD PutObject timed by Date (no x-amz-date) is 200 with the Date value verbatim on the timestamp line of the chunk strings to sign, 403 SignatureDoesNotMatch with the ISO 8601 form there
+# unverified: the request sends Content-Encoding aws-chunked (the probe headers were not recorded); the object holds the decoded body; nothing is stored for the ISO 8601 chunks
+[date_header_times_aws_chunked_put]
+ops = ["PutObject", "GetObject", "HeadObject"]
+verified = false
+
 # verified: aws 2026-11-30 run2
 [wrong_region_in_signature]
 ops = ["ListBuckets"]

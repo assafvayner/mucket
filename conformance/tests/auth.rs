@@ -206,6 +206,273 @@ async fn date_header_is_the_signing_time() {
     }
 }
 
+const NO_REQUEST_TIME: &str = "AWS authentication requires a valid Date or x-amz-date header";
+
+fn assert_no_request_time(resp: &RawResponse, what: &str) {
+    assert_eq!(resp.status, StatusCode::FORBIDDEN, "{what}");
+    assert_eq!(resp.error_code().as_deref(), Some("AccessDenied"), "{what}");
+    assert_eq!(
+        resp.error_field("Message").as_deref(),
+        Some(NO_REQUEST_TIME),
+        "{what}"
+    );
+}
+
+/// `(what, Date value)` pairs.
+type DateForms = Vec<(&'static str, String)>;
+
+/// The `Date` forms of the S3 probes for the instant `now`: the ones S3 accepted, then the ones
+/// it refused.
+fn date_forms(now: SystemTime) -> (DateForms, DateForms) {
+    const WEEKDAYS: [(&str, &str); 7] = [
+        ("Mon", "Monday"),
+        ("Tue", "Tuesday"),
+        ("Wed", "Wednesday"),
+        ("Thu", "Thursday"),
+        ("Fri", "Friday"),
+        ("Sat", "Saturday"),
+        ("Sun", "Sunday"),
+    ];
+    let hour = Duration::from_secs(60 * 60);
+    let (gmt, _) = signing_dates(now);
+    let fields: Vec<&str> = gmt.split(' ').collect();
+    let [weekday, day, month, year, clock, _] = fields[..] else {
+        panic!("{gmt}")
+    };
+    let weekday = weekday.trim_end_matches(',');
+    let index = WEEKDAYS
+        .iter()
+        .position(|(short, _)| *short == weekday)
+        .unwrap();
+    let zoned =
+        |wall_clock: SystemTime, zone: &str| signing_dates(wall_clock).0.replace("GMT", zone);
+    let accepted = vec![
+        ("IMF-fixdate", gmt.clone()),
+        ("-0000", gmt.replace("GMT", "-0000")),
+        ("EST", zoned(now - hour * 5, "EST")),
+        ("+0100", zoned(now + hour, "+0100")),
+        (
+            "RFC 850",
+            format!(
+                "{}, {day}-{month}-{} {clock} GMT",
+                WEEKDAYS[index].1,
+                &year[2..]
+            ),
+        ),
+        (
+            "asctime",
+            format!(
+                "{weekday} {month} {:>2} {clock} {year}",
+                day.trim_start_matches('0')
+            ),
+        ),
+        (
+            "lowercase weekday",
+            gmt.replacen(weekday, &weekday.to_lowercase(), 1),
+        ),
+        (
+            "lowercase month",
+            gmt.replacen(month, &month.to_lowercase(), 1),
+        ),
+        (
+            "wrong weekday",
+            gmt.replacen(weekday, WEEKDAYS[(index + 1) % 7].0, 1),
+        ),
+    ];
+    let refused = vec![
+        (
+            "misspelled weekday",
+            gmt.replacen(weekday, &format!("{}x", &weekday[..2]), 1),
+        ),
+        ("no weekday", gmt[5..].to_owned()),
+        (
+            "2-digit year",
+            gmt.replacen(&format!(" {year} "), &format!(" {} ", &year[2..]), 1),
+        ),
+    ];
+    (accepted, refused)
+}
+
+// source: observed on AWS 2026-12-03 (controller probe, ListBuckets, Date signed and verbatim on the timestamp line, no x-amz-date): 200 for IMF-fixdate GMT and -0000, EST and +0100 (the zone moves the instant), RFC 850, asctime (the timestamp line keeps the double space, the canonical header collapses it), a lowercase weekday or month, a wrong weekday; 403 AccessDenied "AWS authentication requires a valid Date or x-amz-date header" for a misspelled weekday, no weekday, a 2-digit year in the RFC 1123 form
+#[tokio::test]
+async fn date_header_forms() {
+    let t = case("date_header_forms").await;
+    let now = SystemTime::now();
+    let (accepted, refused) = date_forms(now);
+    let list = |date: &str| {
+        t.raw()
+            .request(Method::GET, "/")
+            .sign_at(now)
+            .sign_with_date_header(date)
+            .send()
+    };
+    for (what, date) in &accepted {
+        let resp = list(date).await;
+        assert_eq!(
+            resp.status,
+            StatusCode::OK,
+            "{what} {date:?}: {:?}",
+            resp.error_code()
+        );
+    }
+    for (what, date) in &refused {
+        assert_no_request_time(&list(date).await, &format!("{what} {date:?}"));
+    }
+}
+
+// source: observed on AWS 2026-12-03 (controller probe, ListBuckets): with no x-amz-date, a Date outside SignedHeaders times the request (its value on the timestamp line 200, the ISO 8601 form 403 SignatureDoesNotMatch); neither Date nor x-amz-date is 403 AccessDenied "AWS authentication requires a valid Date or x-amz-date header", and so is an invalid x-amz-date with a valid Date; a Date repeated with two values times the request by the first (first on the timestamp line 200, second 403 SignatureDoesNotMatch)
+#[tokio::test]
+async fn date_header_precedence() {
+    let t = case("date_header_precedence").await;
+    let now = SystemTime::now();
+    let (date, amz_date) = signing_dates(now);
+    let (earlier, _) = signing_dates(now - Duration::from_secs(2));
+    let list = || t.raw().request(Method::GET, "/").sign_at(now);
+    let unsigned = list()
+        .hand_signed()
+        .timestamp_line(&date)
+        .unsigned_header("date", &date)
+        .send()
+        .await;
+    let unsigned_iso = list()
+        .hand_signed()
+        .timestamp_line(&amz_date)
+        .unsigned_header("date", &date)
+        .expect_signature_mismatch()
+        .send()
+        .await;
+    let neither = list().hand_signed().timestamp_line(&amz_date).send().await;
+    let invalid_amz_date = list()
+        .sign_with_date_header(&date)
+        .header("x-amz-date", "garbage")
+        .send()
+        .await;
+    let repeated = || list().sign_with_date_header(&date).header("date", &earlier);
+    let first = repeated().send().await;
+    let second = repeated()
+        .timestamp_line(&earlier)
+        .expect_signature_mismatch()
+        .send()
+        .await;
+
+    for (what, resp) in [("unsigned Date", &unsigned), ("first Date", &first)] {
+        assert_eq!(
+            resp.status,
+            StatusCode::OK,
+            "{what}: {:?}",
+            resp.error_code()
+        );
+    }
+    for (what, resp) in [
+        ("unsigned Date, ISO 8601", &unsigned_iso),
+        ("second Date", &second),
+    ] {
+        assert_eq!(resp.status, StatusCode::FORBIDDEN, "{what}");
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("SignatureDoesNotMatch"),
+            "{what}"
+        );
+    }
+    assert_no_request_time(&neither, "neither header");
+    assert_no_request_time(&invalid_amz_date, "invalid x-amz-date");
+}
+
+// source: observed on AWS 2026-12-03 (controller probe): a STREAMING-AWS4-HMAC-SHA256-PAYLOAD PutObject timed by Date (no x-amz-date) is 200 with the Date value verbatim on the timestamp line of the chunk strings to sign, 403 SignatureDoesNotMatch with the ISO 8601 form there
+// unverified: the request sends Content-Encoding aws-chunked (the probe headers were not recorded); the object holds the decoded body; nothing is stored for the ISO 8601 chunks
+#[tokio::test]
+async fn date_header_times_aws_chunked_put() {
+    let t = case("date_header_times_aws_chunked_put").await;
+    let bucket = t.fresh_bucket().await;
+    let now = SystemTime::now();
+    let (date, amz_date) = signing_dates(now);
+    let data = b"hello";
+    let scope = format!("{}/{}/s3/aws4_request", &amz_date[..8], t.region);
+    let hex_sha256 = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let chunked = |key: &str, chunk_timestamp_line: &str| {
+        let req = t
+            .raw()
+            .request(Method::PUT, &format!("/{bucket}/{key}"))
+            .header("content-encoding", "aws-chunked")
+            .header("x-amz-decoded-content-length", &data.len().to_string())
+            .payload_hash("STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+            .sign_at(now)
+            .sign_with_date_header(&date)
+            .into_http();
+        let authorization = req.headers()["authorization"].to_str().unwrap();
+        let seed = authorization
+            .rsplit_once("Signature=")
+            .unwrap()
+            .1
+            .to_owned();
+        let signing_key = v4::generate_signing_key(&t.secret_key, now, &t.region, "s3");
+        let sign = |prev: &str, chunk: &[u8]| {
+            let string_to_sign = format!(
+                "AWS4-HMAC-SHA256-PAYLOAD\n{chunk_timestamp_line}\n{scope}\n{prev}\n{}\n{}",
+                hex_sha256(b""),
+                hex_sha256(chunk)
+            );
+            v4::calculate_signature(&signing_key, string_to_sign.as_bytes())
+        };
+        let first = sign(&seed, data);
+        let last = sign(&first, b"");
+        let body = format!(
+            "{:x};chunk-signature={first}\r\nhello\r\n0;chunk-signature={last}\r\n\r\n",
+            data.len()
+        );
+        let (parts, _) = req.into_parts();
+        reqwest::Request::try_from(http::Request::from_parts(parts, body)).unwrap()
+    };
+    let http = reqwest::Client::new();
+    let mut answers = Vec::new();
+    for (key, line) in [("date", &date), ("iso", &amz_date)] {
+        let resp = http.execute(chunked(key, line)).await.unwrap();
+        answers.push(RawResponse {
+            status: resp.status(),
+            headers: resp.headers().clone(),
+            body: resp.bytes().await.unwrap(),
+        });
+    }
+    let stored = match t
+        .client
+        .get_object()
+        .bucket(&bucket)
+        .key("date")
+        .send()
+        .await
+    {
+        Ok(out) => Some(out.body.collect().await.unwrap().into_bytes().to_vec()),
+        Err(_) => None,
+    };
+    let iso_stored = t
+        .client
+        .head_object()
+        .bucket(&bucket)
+        .key("iso")
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    let [verbatim, iso] = &answers[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        verbatim.status,
+        StatusCode::OK,
+        "{:?}",
+        verbatim.error_code()
+    );
+    assert_eq!(stored.as_deref(), Some(&data[..]));
+    assert_eq!(iso.status, StatusCode::FORBIDDEN);
+    assert_eq!(iso.error_code().as_deref(), Some("SignatureDoesNotMatch"));
+    assert!(iso_stored.is_err());
+}
+
 #[tokio::test]
 async fn wrong_region_in_signature() {
     let t = case("wrong_region_in_signature").await;

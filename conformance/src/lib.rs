@@ -1588,7 +1588,7 @@ pub struct RawRequest {
     payload_hash: Option<String>,
     region: Option<String>,
     presigned: bool,
-    /// Signed by hand with the signing time in a `Date` header (`sign_with_date_header`).
+    /// Signed by hand (`sign_with_date_header`, `hand_signed`).
     date_signed: bool,
     /// The timestamp line of a `sign_with_date_header` string to sign, instead of the request's own.
     timestamp_line: Option<String>,
@@ -1695,6 +1695,13 @@ impl RawRequest {
     pub fn sign_with_date_header(mut self, date: &str) -> Self {
         self.date_signed = true;
         self.header("date", date)
+    }
+
+    /// Signs by hand like `sign_with_date_header` without adding a `Date` header; with neither
+    /// `Date` nor `x-amz-date` in the request, `timestamp_line` must give the timestamp line.
+    pub fn hand_signed(mut self) -> Self {
+        self.date_signed = true;
+        self
     }
 
     /// Puts `line` on the timestamp line of the `sign_with_date_header` string to sign.
@@ -1909,7 +1916,7 @@ impl RawRequest {
                 .headers()
                 .get("x-amz-date")
                 .or_else(|| req.headers().get("date"))
-                .expect("a Date header");
+                .expect("a Date header or a timestamp_line");
             header.to_str().expect("ASCII date").to_owned()
         });
         let payload = self
@@ -1928,10 +1935,17 @@ impl RawRequest {
         let canonical_headers: String = names
             .iter()
             .map(|name| {
-                let values: Vec<&str> = headers
+                let values: Vec<String> = headers
                     .get_all(*name)
                     .iter()
-                    .map(|v| v.to_str().expect("ASCII header value").trim())
+                    .map(|v| {
+                        let value = v.to_str().expect("ASCII header value");
+                        value
+                            .split(' ')
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
                     .collect();
                 format!("{name}:{}\n", values.join(","))
             })
