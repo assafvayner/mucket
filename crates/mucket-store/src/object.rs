@@ -528,6 +528,21 @@ fn delete_version(
     }
 }
 
+/// Records on the key's in-progress uploads that the key was deleted after they were created: a
+/// completion with `If-None-Match: *` then conflicts.
+fn mark_uploads_key_deleted(
+    tx: &Transaction<'_>,
+    bucket_id: i64,
+    key: &[u8],
+) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "UPDATE uploads SET key_deleted = 1 \
+         WHERE bucket_id = ?1 AND key = ?2 AND key_deleted = 0",
+    )?
+    .execute(params![bucket_id, key])?;
+    Ok(())
+}
+
 fn version_exists(
     conn: &Connection,
     bucket_id: i64,
@@ -905,8 +920,12 @@ impl Store {
                 let state = bucket_state(&tx, bucket_id, &uuid)?;
                 let results = targets
                     .iter()
-                    .map(|(key, sel)| delete_version(&tx, &ids, bucket_id, state, key, sel))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|(key, sel)| {
+                        let result = delete_version(&tx, &ids, bucket_id, state, key, sel)?;
+                        mark_uploads_key_deleted(&tx, bucket_id, key.as_bytes())?;
+                        Ok(result)
+                    })
+                    .collect::<Result<Vec<_>, StoreError>>()?;
                 tx.commit()?;
                 Ok(results)
             })

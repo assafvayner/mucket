@@ -41,6 +41,8 @@ pub enum StoreError {
     EntityTooSmall,
     #[error("precondition failed")]
     PreconditionFailed,
+    #[error("the key was deleted after the upload was created")]
+    ConditionalRequestConflict,
     #[error("blob file {blob_id} of the addressed version is missing")]
     MissingBlob { blob_id: String },
     #[error("invalid continuation token")]

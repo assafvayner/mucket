@@ -1132,12 +1132,10 @@ async fn complete_if_none_match_after_delete(
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+// unverified: the message (AWS's error-code table); Mucket keeps the upload, so a retry with If-None-Match: * conflicts again and one without it completes; a successful delete of the key counts even when no object existed (run 11 probes it)
 #[tokio::test]
 async fn complete_if_none_match_after_delete_is_conflict() {
     let t = case("complete_if_none_match_after_delete_is_conflict").await;
-    if !t.is_aws {
-        return;
-    }
     let bucket = t.fresh_bucket().await;
     let result = complete_if_none_match_after_delete(&t, &bucket).await;
     t.destroy_bucket(&bucket).await;
@@ -1146,22 +1144,6 @@ async fn complete_if_none_match_after_delete_is_conflict() {
         result,
         (Some(409), Some("ConditionalRequestConflict".to_owned()))
     );
-}
-
-// source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
-#[tokio::test]
-async fn complete_if_none_match_after_delete_current_behavior() {
-    let t = case("complete_if_none_match_after_delete_current_behavior").await;
-    if t.is_aws {
-        return;
-    }
-    let bucket = t.fresh_bucket().await;
-    let result = complete_if_none_match_after_delete(&t, &bucket).await;
-    let body = get_body(&t, &bucket, "k").await;
-    t.destroy_bucket(&bucket).await;
-
-    assert_eq!(result, (Some(200), None));
-    assert_eq!(body, b"uploaded");
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html

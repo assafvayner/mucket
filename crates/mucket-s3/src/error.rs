@@ -26,6 +26,10 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
             s3_error!(NoSuchVersion, "The specified version does not exist.")
         }
         StoreError::PreconditionFailed => s3_error!(PreconditionFailed),
+        StoreError::ConditionalRequestConflict => s3_error!(
+            ConditionalRequestConflict,
+            "A conflicting operation occurred. If using PutObject you can retry the request. If using multipart upload you should initiate another CreateMultipartUpload request and re-upload each part."
+        ),
         StoreError::InvalidPart => s3_error!(InvalidPart),
         StoreError::InvalidPartOrder => s3_error!(InvalidPartOrder),
         StoreError::EntityTooSmall => s3_error!(EntityTooSmall),

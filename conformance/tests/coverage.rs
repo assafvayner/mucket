@@ -53,7 +53,8 @@ const RENAMED_TESTS: [(&str, &str); 1] = [(
 
 /// Mucket-only `*_current_behavior` tests removed since a recorded run, once Mucket did what AWS
 /// does.
-const RETIRED_TESTS: [&str; 2] = [
+const RETIRED_TESTS: [&str; 3] = [
+    "complete_if_none_match_after_delete_current_behavior",
     "form_data_post_to_object_url_current_behavior",
     "unusable_ranges_current_behavior",
 ];

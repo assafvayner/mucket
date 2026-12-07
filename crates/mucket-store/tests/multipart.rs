@@ -1268,3 +1268,112 @@ async fn retried_completion_finds_noncurrent_version() {
     );
     assert_eq!(s.version_invariant_violations().await.unwrap(), 0);
 }
+
+async fn put_object(s: &Store, b: &Bucket, key: &str, bytes: &[u8]) {
+    let mut w = s.begin_blob().await.unwrap();
+    w.write(bytes).await.unwrap();
+    let blob = w.finish().await.unwrap();
+    s.put_object(b, key, blob, ObjectMeta::default())
+        .await
+        .unwrap();
+}
+
+fn if_absent(listed: &[(u32, &str)]) -> Completion {
+    Completion {
+        cond: WriteCondition::IfAbsent,
+        ..completion(listed, 0)
+    }
+}
+
+#[tokio::test]
+async fn if_absent_completion_conflicts_after_a_delete_of_the_key() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    put_object(&s, &b, "k", b"old").await;
+    let before = create(&s, &b, "k").await;
+    let p = upload(&s, &b, "k", &before.upload_id, 1, b"new").await;
+    s.delete_object(&b, "k", &VersionSelector::Latest)
+        .await
+        .unwrap();
+    let after = create(&s, &b, "k").await;
+    let q = upload(&s, &b, "k", &after.upload_id, 1, b"newer").await;
+    let absent = create(&s, &b, "never-written").await;
+    let r = upload(&s, &b, "never-written", &absent.upload_id, 1, b"x").await;
+    s.delete_object(&b, "never-written", &VersionSelector::Latest)
+        .await
+        .unwrap();
+    let recreated = create(&s, &b, "back").await;
+    let t = upload(&s, &b, "back", &recreated.upload_id, 1, b"x").await;
+    s.delete_object(&b, "back", &VersionSelector::Latest)
+        .await
+        .unwrap();
+    put_object(&s, &b, "back", b"again").await;
+
+    drop(s);
+    let s = open(d.path());
+    assert!(matches!(
+        s.complete_upload(&b, "k", &before.upload_id, if_absent(&[(1, &p.etag)]))
+            .await,
+        Err(StoreError::ConditionalRequestConflict)
+    ));
+    assert_eq!(numbers(&parts(&s, &b, "k", &before.upload_id).await), [1]);
+    s.complete_upload(&b, "k", &after.upload_id, if_absent(&[(1, &q.etag)]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.complete_upload(
+            &b,
+            "never-written",
+            &absent.upload_id,
+            if_absent(&[(1, &r.etag)]),
+        )
+        .await,
+        Err(StoreError::ConditionalRequestConflict)
+    ));
+    assert!(matches!(
+        s.complete_upload(&b, "back", &recreated.upload_id, if_absent(&[(1, &t.etag)]))
+            .await,
+        Err(StoreError::PreconditionFailed)
+    ));
+    s.complete_upload(&b, "k", &before.upload_id, completion(&[(1, &p.etag)], 0))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn delete_marker_and_version_deletes_conflict_too() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let b = s.create_bucket("a").await.unwrap();
+    s.set_bucket_versioning(&b, true).await.unwrap();
+    let marked = create(&s, &b, "m").await;
+    let p = upload(&s, &b, "m", &marked.upload_id, 1, b"m").await;
+    s.delete_objects(&b, vec![("m".to_owned(), VersionSelector::Latest)])
+        .await
+        .unwrap();
+    put_object(&s, &b, "v", b"one").await;
+    let version = s
+        .head_object(&b, "v", &VersionSelector::Latest)
+        .await
+        .unwrap()
+        .version_id;
+    let removed = create(&s, &b, "v").await;
+    let q = upload(&s, &b, "v", &removed.upload_id, 1, b"v").await;
+    let sel = s.version_selector(Some(&version)).unwrap();
+    s.delete_object(&b, "v", &sel).await.unwrap();
+
+    for (key, id, etag) in [
+        ("m", &marked.upload_id, &p.etag),
+        ("v", &removed.upload_id, &q.etag),
+    ] {
+        assert!(
+            matches!(
+                s.complete_upload(&b, key, id, if_absent(&[(1, etag)]))
+                    .await,
+                Err(StoreError::ConditionalRequestConflict)
+            ),
+            "{key}"
+        );
+    }
+}

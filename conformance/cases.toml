@@ -951,17 +951,11 @@ verified = false
 deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+# unverified: the message (AWS's error-code table); Mucket keeps the upload, so a retry with If-None-Match: * conflicts again and one without it completes; a successful delete of the key counts even when no object existed (run 11 probes it)
 # verified: aws 2026-11-30 run2
 [complete_if_none_match_after_delete_is_conflict]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "DeleteObject"]
 verified = true
-deviation = "complete-if-none-match-after-delete: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted"
-
-# source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
-[complete_if_none_match_after_delete_current_behavior]
-ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "DeleteObject"]
-verified = false
-deviation = "complete-if-none-match-after-delete: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html
 # verified: aws 2026-11-30 run2

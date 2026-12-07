@@ -4,10 +4,10 @@
 
 ## Verification status
 
-- Conformance cases: 503
+- Conformance cases: 502
 - Verified against AWS S3: 441
-- Not yet verified: 62
-- Expectation from a cited source (`# source:`): 270
+- Not yet verified: 61
+- Expectation from a cited source (`# source:`): 269
 - Not yet verified, expectation chosen while planning (`# unverified:`): 22
 - No annotation: 120
 
@@ -19,7 +19,6 @@
 - `bucket-encryption-sse-s3-only`: Mucket answers 501 NotImplemented for PutBucketEncryption with an SSEAlgorithm other than AES256, an EncryptionType other than SSE-C, or a BlockedEncryptionTypes without an EncryptionType; AWS applies them (2 cases)
 - `bucket-policy-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-confirm-remove-self-bucket-access on PutBucketPolicy; AWS applies it (1 case)
 - `checksum-extra-algorithms`: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified (5 cases)
-- `complete-if-none-match-after-delete`: Mucket completes a multipart upload with If-None-Match: * when the key was deleted while the upload was in progress; S3 answers 409 ConditionalRequestConflict and the upload must be restarted (2 cases)
 - `composite-checksum-nonconsecutive-parts`: Mucket completes a composite-checksum multipart upload whose part numbers are not consecutive from 1; S3 fails it with HTTP 500 (2 cases)
 - `conditional-date-invalid`: Mucket answers 400 InvalidArgument for an If-Modified-Since or If-Unmodified-Since value that is not an HTTP date; S3 is believed to ignore the header and serve the object (S3 behavior unverified) (1 case)
 - `conditional-put-etag-unsupported`: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified (3 cases)

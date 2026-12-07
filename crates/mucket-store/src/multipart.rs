@@ -300,6 +300,12 @@ fn was_aborted(
         .query_row(params![upload_id, bucket_id, key.as_bytes()], |r| r.get(0))?)
 }
 
+fn key_deleted(conn: &Connection, upload_id: &str) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT key_deleted FROM uploads WHERE upload_id = ?1")?
+        .query_row([upload_id], |r| r.get(0))?)
+}
+
 impl Store {
     pub async fn create_upload(
         &self,
@@ -826,6 +832,9 @@ impl Store {
                 check_listed_parts(listed, &stored, completion.min_part_size)?;
                 let key_bytes = key_owned.as_bytes();
                 check_condition(&tx, bucket_id, key_bytes, &completion.cond)?;
+                if completion.cond == WriteCondition::IfAbsent && key_deleted(&tx, &id)? {
+                    return Err(StoreError::ConditionalRequestConflict);
+                }
 
                 let seq = next_seq(&tx)?;
                 let mut offset = 0u64;

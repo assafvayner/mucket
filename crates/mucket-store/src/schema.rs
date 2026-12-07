@@ -72,7 +72,8 @@ CREATE TABLE uploads (
   storage_class TEXT,
   checksum_algo TEXT,
   checksum_type TEXT,
-  initiator TEXT NOT NULL
+  initiator TEXT NOT NULL,
+  key_deleted INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX uploads_by_key ON uploads (bucket_id, key, upload_id);
 CREATE TABLE parts (
