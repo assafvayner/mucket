@@ -254,11 +254,13 @@ fn any_grant(full_control: bool, read: bool, read_acp: bool, write: bool, write_
     full_control || read || read_acp || write || write_acp
 }
 
+/// Content-MD5 is not required: the ownership refusal comes first (observed, run 10); a digest
+/// sent is still checked.
 pub(crate) async fn put_bucket_acl(
     s3: &MucketS3,
     req: S3Request<PutBucketAclInput>,
 ) -> S3Result<S3Response<PutBucketAclOutput>> {
-    verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
+    verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
     let input = &req.input;
     if let Some(acl) = &input.acl {
         known_canned(&OBJECT_CANNED_ACLS, acl.as_str())?;

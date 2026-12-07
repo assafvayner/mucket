@@ -616,7 +616,7 @@ async fn create_bucket_refuses_acls() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: neither x-amz-acl private nor an owner-only AccessControlPolicy changes the ACL; whether AWS's 400 MissingSecurityHeader body carries elements besides Code and Message (Mucket: none; recorded as an AWS-PROBE line); a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL 400 InvalidArgument, a request without Content-MD5 (the nothing request too: the digest check comes first) 400 InvalidRequest; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
+// unverified: neither x-amz-acl private nor an owner-only AccessControlPolicy changes the ACL; whether AWS's 400 MissingSecurityHeader body carries elements besides Code and Message (Mucket: none; recorded as an AWS-PROBE line); a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL 400 InvalidArgument, a request without Content-MD5 that has a form error (a body with a canned ACL, a body without Owner, an unknown canned ACL) or no ACL at all gets that error, and an unknown grantee (400 InvalidArgument) or a public ACL under BlockPublicAcls (403 AccessDenied) without Content-MD5 likewise; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)
@@ -626,6 +626,7 @@ async fn create_bucket_refuses_acls() {
 // source: observed on AWS 2026-12-02 run 8 (400 AccessControlListNotSupported: x-amz-acl aws-exec-read; 400 MissingSecurityHeader "Your request was missing a required header": PutBucketAcl with no canned ACL, no grant header and no body)
 // source: observed on AWS 2026-12-03 run 9 (400 AccessControlListNotSupported: x-amz-acl bucket-owner-read)
 // source: observed on AWS 2026-12-03 (controller probe): 400 AccessControlListNotSupported "The bucket does not allow ACLs" for x-amz-acl bucket-owner-read, bucket-owner-full-control and private on a new bucket
+// source: observed on AWS 2026-12-07 (run 10): 400 AccessControlListNotSupported: x-amz-acl private without Content-MD5
 #[tokio::test]
 async fn put_bucket_acl_refuses_every_acl() {
     let t = case("put_bucket_acl_refuses_every_acl").await;
@@ -661,7 +662,7 @@ async fn put_bucket_acl_refuses_every_acl() {
         put_acl(&raw, &path, &[], Some(&owner_read_xml(&owner))).await,
     ));
     let nothing = put_acl(&raw, &path, &[], None).await;
-    let other = form_errors(&raw, &path, &owner, "InvalidRequest").await;
+    let other = form_errors(&raw, &path, &owner).await;
     let after = bucket_acl(&t, &bucket).await;
     let unblocked = public_read_unblocked(&t, &raw, &bucket, &path).await;
     t.destroy_bucket(&bucket).await;
@@ -709,13 +710,12 @@ async fn put_bucket_acl_refuses_every_acl() {
     assert_eq!(after, owner_full_control(&owner));
 }
 
-/// The requests refused for their form: `(expected code, what, response)`. `no_md5` is the code
-/// of a canned-ACL request without Content-MD5.
+/// The requests refused for their form, and a canned-ACL request without Content-MD5, refused
+/// for ownership: `(expected code, what, response)`.
 async fn form_errors(
     raw: &RawClient,
     path: &str,
     owner: &str,
-    no_md5: &'static str,
 ) -> Vec<(&'static str, &'static str, RawResponse)> {
     let xml = owner_only_xml(owner);
     vec![
@@ -735,7 +735,7 @@ async fn form_errors(
             put_acl(raw, path, &[("x-amz-acl", "bogus")], None).await,
         ),
         (
-            no_md5,
+            "AccessControlListNotSupported",
             "no Content-MD5",
             raw.request(Method::PUT, path)
                 .header("x-amz-acl", "private")
@@ -827,7 +827,7 @@ async fn put_object_acl_refuses_every_acl() {
         None,
     )
     .await;
-    let other = form_errors(&raw, &path, &owner, "AccessControlListNotSupported").await;
+    let other = form_errors(&raw, &path, &owner).await;
     let after = object_acl(&t, &bucket, "k").await;
     let body = conformance::get_body(&t, &bucket, "k").await;
     let unblocked = public_read_unblocked(&t, &raw, &bucket, &path).await;
