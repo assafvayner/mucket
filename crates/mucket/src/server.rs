@@ -620,7 +620,9 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         if fold_repeated(req.headers_mut(), EXPECTED_BUCKET_OWNER) {
             req.extensions_mut().insert(FoldedExpectedOwner);
         }
-        let post_form = is_post_form(req.method(), req.headers());
+        let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers());
+        let post_form = is_post_form(req.method(), req.headers())
+            && !names_object_operation(req.uri(), vh_bucket.as_deref());
         if let Some(lines) = repeated_content_encoding(req.headers_mut(), post_form) {
             req.extensions_mut().insert(lines);
         }
@@ -643,7 +645,6 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         let s3 = self.s3.clone();
         let post = self.post.clone();
         let store = self.store.clone();
-        let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers());
         let cors_probe = (!is_preflight && query.is_none() && req.headers().contains_key(ORIGIN))
             .then(|| {
                 let target = request_target(vh_bucket.as_deref(), req.uri().path());
@@ -657,7 +658,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
                     Ok::<_, HttpError>(if is_preflight {
                         let target = request_target(vh_bucket.as_deref(), req.uri().path());
                         answer_preflight(&store, target, req).await
-                    } else if is_post_form(req.method(), req.headers()) {
+                    } else if post_form {
                         let (mut parts, body) = req.into_parts();
                         if let Some(target) = request_target(vh_bucket.as_deref(), parts.uri.path())
                         {
@@ -789,14 +790,32 @@ fn mark_partial_head(method: &Method, resp: &mut HttpResponse) {
 /// single, UTF-8 `Content-Type` the `mime` parser reads as `multipart/form-data` (a `+suffix` and
 /// parameters allowed); `mime` needs that literal `type/subtype` at the start of the value, so
 /// this test matches a superset. Every other content type, other `multipart/*` types included,
-/// goes to s3s and is routed by its query. `PostService` answers a form for an object URL or the
-/// service root `405` without reading it.
+/// goes to s3s and is routed by its query. A form to an object URL whose query names an object
+/// POST operation is an ordinary request of that operation (S3 performs a CreateMultipartUpload
+/// whose `Content-Type` is `multipart/form-data`) and goes to s3s, which form-parses only bucket
+/// URLs; `PostService` answers any other form for an object URL or the service root `405` without
+/// reading it.
 fn is_post_form(method: &Method, headers: &HeaderMap) -> bool {
     method == Method::POST
         && headers
             .get_all(CONTENT_TYPE)
             .iter()
             .any(|value| names_form_data(value.as_bytes()))
+}
+
+/// Whether `uri` addresses an object and its query names a POST operation on objects
+/// (CreateMultipartUpload, CompleteMultipartUpload, RestoreObject, SelectObjectContent), decoded
+/// the way s3s decodes it.
+fn names_object_operation(uri: &Uri, vh_bucket: Option<&str>) -> bool {
+    request_target(vh_bucket, uri.path()).is_some_and(|t| t.key.is_some())
+        && uri
+            .query()
+            .and_then(|q| serde_urlencoded::from_str::<Vec<(String, String)>>(q).ok())
+            .is_some_and(|pairs| {
+                pairs.iter().any(|(k, _)| {
+                    matches!(k.as_str(), "uploads" | "uploadId" | "restore" | "select")
+                })
+            })
 }
 
 fn names_form_data(value: &[u8]) -> bool {
@@ -1603,6 +1622,20 @@ mod tests {
         );
         assert!(!is_post_form(&Method::PUT, &headers));
         assert!(!post_with(&[b"application/xml"]));
+    }
+
+    #[test]
+    fn object_operations_are_not_forms() {
+        let uri = |s: &str| s.parse::<Uri>().unwrap();
+        assert!(names_object_operation(&uri("/b/k?uploads"), None));
+        assert!(names_object_operation(&uri("/b/k?uploadId=1"), None));
+        assert!(names_object_operation(&uri("/k?uploads="), Some("b")));
+        assert!(!names_object_operation(&uri("/b/k"), None));
+        assert!(!names_object_operation(&uri("/b/k?acl"), None));
+        assert!(!names_object_operation(&uri("/b?uploads"), None));
+        assert!(!names_object_operation(&uri("/b/?uploads"), None));
+        assert!(!names_object_operation(&uri("/?uploads"), Some("b")));
+        assert!(!names_object_operation(&uri("/?uploads"), None));
     }
 
     #[test]

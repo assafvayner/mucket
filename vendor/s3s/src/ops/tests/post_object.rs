@@ -175,6 +175,37 @@ async fn post_multipart_object_path_rejected_as_method_not_allowed() {
 }
 
 #[tokio::test]
+async fn post_multipart_object_path_with_operation_is_routed() {
+    use crate::auth::SecretKey;
+    use std::sync::Arc;
+
+    let s3: Arc<dyn crate::s3_trait::S3> = Arc::new(post_policy_test_helpers::TestS3NoOp);
+    let config = post_policy_test_helpers::create_test_config(1024 * 1024);
+    let auth = post_policy_test_helpers::create_test_auth();
+    let ccx = post_policy_test_helpers::create_test_context(&s3, &config, &auth);
+
+    let secret_key: SecretKey = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into();
+    let policy_json = &format!(
+        r#"{{"expiration":"2030-01-01T00:00:00.000Z","conditions":[{}]}}"#,
+        post_policy_test_helpers::BASE_CONDITIONS,
+    );
+    let mut req = post_policy_test_helpers::build_post_object_request(policy_json, "hello", &secret_key, false);
+    req.uri = req
+        .uri
+        .to_string()
+        .replace("/test-bucket", "/test-bucket/test-key?uploads")
+        .parse()
+        .expect("valid test URI");
+
+    let Err(err) = super::prepare(&mut req, &ccx).await else {
+        panic!("an unsigned CreateMultipartUpload must be refused by the access check");
+    };
+    assert_eq!(err.code(), &crate::error::S3ErrorCode::AccessDenied);
+    assert_eq!(err.message(), Some("Signature is required"));
+    assert!(req.s3ext.multipart.is_none());
+}
+
+#[tokio::test]
 async fn post_object_rejects_wrong_region() {
     use crate::auth::SecretKey;
     use crate::config::{S3Config, S3ConfigProvider, StaticConfigProvider};

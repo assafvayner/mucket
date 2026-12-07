@@ -2650,13 +2650,11 @@ verified = true
 [form_data_post_to_object_url]
 ops = ["CreateMultipartUpload"]
 verified = true
-deviation = "form-data-post-to-object: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 performs the CreateMultipartUpload (200)"
 
-# unverified: Mucket refuses a multipart/form-data POST to an object URL unread; one to a bucket URL with a query (?delete) takes the form path, so a signed one is 400 InvalidRequest (only one auth mechanism)
-[form_data_post_to_object_url_current_behavior]
-ops = ["CreateMultipartUpload", "ListMultipartUploads"]
+# unverified: a multipart/form-data POST to a bucket URL with a query (?delete) takes the form path, so a signed one is 400 InvalidRequest (only one auth mechanism)
+[form_data_post_to_bucket_query_is_a_form]
+ops = ["PostObject"]
 verified = false
-deviation = "form-data-post-to-object: Mucket answers 405 MethodNotAllowed, without reading the body, for a POST whose Content-Type is multipart/form-data sent to an object URL (for example CreateMultipartUpload of an object of that type); S3 performs the CreateMultipartUpload (200)"
 
 # source: observed on AWS 2026-11-30 run 2 (204: POST with x-amz-expected-bucket-owner of another account)
 # verified: aws 2026-11-30 run3

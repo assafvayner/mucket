@@ -1212,9 +1212,6 @@ async fn form_data_create_upload(t: &Target, bucket: &str) -> RawResponse {
 #[tokio::test]
 async fn form_data_post_to_object_url() {
     let t = case("form_data_post_to_object_url").await;
-    if !t.is_aws {
-        return;
-    }
     let bucket = t.fresh_bucket().await;
     let resp = form_data_create_upload(&t, &bucket).await;
     t.destroy_bucket(&bucket).await;
@@ -1222,21 +1219,11 @@ async fn form_data_post_to_object_url() {
     assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
 }
 
+// unverified: a multipart/form-data POST to a bucket URL with a query (?delete) takes the form path, so a signed one is 400 InvalidRequest (only one auth mechanism)
 #[tokio::test]
-async fn form_data_post_to_object_url_current_behavior() {
-    let t = case("form_data_post_to_object_url_current_behavior").await;
-    if t.is_aws {
-        return;
-    }
+async fn form_data_post_to_bucket_query_is_a_form() {
+    let t = case("form_data_post_to_bucket_query_is_a_form").await;
     let bucket = t.fresh_bucket().await;
-    let resp = form_data_create_upload(&t, &bucket).await;
-    let uploads = t
-        .client
-        .list_multipart_uploads()
-        .bucket(&bucket)
-        .send()
-        .await
-        .unwrap();
     let bucket_query = t
         .raw()
         .request(Method::POST, &format!("/{bucket}?delete"))
@@ -1245,14 +1232,6 @@ async fn form_data_post_to_object_url_current_behavior() {
         .await;
     t.destroy_bucket(&bucket).await;
 
-    assert_eq!(
-        status_and_code(&resp),
-        (
-            StatusCode::METHOD_NOT_ALLOWED,
-            Some("MethodNotAllowed".to_owned())
-        )
-    );
-    assert!(uploads.uploads().is_empty());
     assert_eq!(status_and_code(&bucket_query), bad("InvalidRequest"));
     assert!(
         message(&bucket_query).starts_with("Only one auth mechanism allowed"),

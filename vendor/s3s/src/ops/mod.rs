@@ -282,9 +282,15 @@ fn signature_content_length(req: &Request, content_length: Option<u64>, request_
     }
 }
 
-fn is_multipart_post(req: &Request) -> bool {
+fn is_form_data_post(req: &Request) -> bool {
     req.method == Method::POST
         && extract_mime(&req.headers).is_some_and(|mime| mime.type_() == mime::MULTIPART && mime.subtype() == mime::FORM_DATA)
+}
+
+/// A browser-form POST: `multipart/form-data` to a bucket URL or the service root. To an object
+/// URL it is an ordinary request routed by its query, as on S3.
+fn is_multipart_post(req: &Request) -> bool {
+    is_form_data_post(req) && !matches!(req.s3ext.s3_path, Some(S3Path::Object { .. }))
 }
 
 fn extract_decoded_content_length(headers: &'_ HeaderMap) -> S3Result<Option<usize>> {
@@ -695,7 +701,7 @@ async fn verify_signature(
 ) -> S3Result<Option<u64>> {
     let decoded_uri_path = urlencoding::decode(req.uri.path()).map_err(|_| S3ErrorCode::InvalidURI)?;
 
-    let mime = extract_mime(&req.headers);
+    let mime = if is_multipart_post(req) { extract_mime(&req.headers) } else { None };
     let decoded_content_length = extract_decoded_content_length(&req.headers)?;
 
     let mut scx = SignatureContext {
@@ -969,15 +975,19 @@ async fn prepare(req: &mut Request, ccx: &CallContext<'_>) -> S3Result<Prepare> 
                         req.s3ext.post_policy = policy;
                         break 'resolve &PostObject as &'static dyn Operation;
                     }
-                    // A multipart POST whose path names an object is not a modeled S3
-                    // operation: `PostObject` binds to `/{Bucket}` only — the key is
-                    // carried by the `key` form field, never the URL path. AWS and
-                    // MinIO reject such requests with `MethodNotAllowed`; keep that
-                    // behavior.
                     S3Path::Object { .. } => return Err(s3_error!(MethodNotAllowed)),
                 }
             }
-            resolve_operation(req, s3_path, host_header.as_deref(), ccx)?
+            match resolve_operation(req, s3_path, host_header.as_deref(), ccx) {
+                // A multipart POST to an object path whose query names no operation is not a
+                // modeled S3 operation: `PostObject` binds to `/{Bucket}` only — the key is
+                // carried by the `key` form field, never the URL path. AWS and MinIO reject
+                // such requests with `MethodNotAllowed`; keep that behavior.
+                Err(_) if matches!(s3_path, S3Path::Object { .. }) && is_form_data_post(req) => {
+                    return Err(s3_error!(MethodNotAllowed));
+                }
+                resolved => resolved?,
+            }
         }
     };
 

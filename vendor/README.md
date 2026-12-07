@@ -47,6 +47,12 @@ Presigned URLs, POST policies and SigV2 are unchanged.
   refuses it with `400 InvalidArgument`. The header is signed, so Mucket cannot drop it before s3s.
   `http::parse_opt_header_or_ignore` (`s3s/src/http/de.rs`) reads it as absent; the generated
   `get_object.rs` and `head_object.rs` call it for `RANGE`. A repeated `Range` is still refused.
+- `multipart/form-data` POST to an object URL: S3 performs the operation its query names (a
+  CreateMultipartUpload of an object of that content type is 200, `form_data_post_to_object_url`);
+  0.17.0 form-parses every such POST and answers an object URL `405`. `is_multipart_post`
+  (`s3s/src/ops/mod.rs`) now takes only bucket URLs and the service root, `verify_signature` passes
+  the content type to the signature check only for those, and an object-URL form whose query names
+  no operation is still `405 MethodNotAllowed`.
 
 unverified: the same header-auth path serves Mucket's IAM and STS query endpoints, so they now accept
 SigV4 timed by `Date`, and answer a request with no usable date 403 `AccessDenied` (in the query

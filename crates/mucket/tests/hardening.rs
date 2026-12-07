@@ -313,22 +313,36 @@ async fn form_post_with_authorization_is_refused_without_reading_the_body() {
     assert_s3_error(&resp, "HTTP/1.1 400 Bad Request", "InvalidRequest");
 }
 
-/// A form POST to an object URL or the service root is refused unread, whatever the operation its
-/// query names (deviation `form-data-post-to-object`).
+/// A form POST to the service root, or to an object URL whose query names no object operation, is
+/// refused unread; one whose query names an object operation is that operation.
 #[tokio::test(flavor = "multi_thread")]
 async fn multipart_post_to_an_object_url_is_405_without_reading_the_body() {
     let (addr, _data_dir) = start().await;
-    for (path, content_type) in [
-        (
-            "/nosuchbucketxyz/k?uploads",
-            &b"multipart/form-data; boundary=b"[..],
-        ),
-        ("/nosuchbucketxyz/k", b"multipart/form-data; boundary=b"),
-        ("/", b"multipart/form-data; boundary=b"),
-    ] {
-        let resp = post_head_only(addr, path, &[content_type]).await;
+    let form: &[u8] = b"multipart/form-data; boundary=b";
+    for path in ["/nosuchbucketxyz/k", "/nosuchbucketxyz/k?acl", "/"] {
+        let resp = post_head_only(addr, path, &[form]).await;
         assert_s3_error(&resp, "HTTP/1.1 405 Method Not Allowed", "MethodNotAllowed");
     }
+    for path in [
+        "/nosuchbucketxyz/k?uploads",
+        "/nosuchbucketxyz/k?uploadId=u",
+    ] {
+        let resp = post_head_only(addr, path, &[form]).await;
+        assert_eq!(resp.status_line, "HTTP/1.1 404 Not Found", "{path}");
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("<Code>NoSuchBucket</Code>"), "{path}: {body}");
+    }
+    let presigned = "/nosuchbucketxyz/k?uploads&X-Amz-Algorithm=AWS4-HMAC-SHA256\
+        &X-Amz-Credential=AKIDEXAMPLE%2F20200101%2Fus-east-1%2Fs3%2Faws4_request\
+        &X-Amz-Date=20200101T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host\
+        &X-Amz-Signature=0000000000000000000000000000000000000000000000000000000000000000";
+    let resp = post_head_only(addr, presigned, &[form]).await;
+    assert_eq!(resp.status_line, "HTTP/1.1 403 Forbidden");
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(
+        body.contains("<Message>Request has expired</Message>"),
+        "{body}"
+    );
 }
 
 fn form_body(boundary: &str, fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
