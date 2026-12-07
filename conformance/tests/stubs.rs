@@ -328,9 +328,6 @@ async fn missing_configs(t: &Target) -> Vec<(String, RawResponse)> {
 #[tokio::test]
 async fn stub_config_errors_name_the_bucket() {
     let t = case("stub_config_errors_name_the_bucket").await;
-    if !t.is_aws {
-        return;
-    }
     for (bucket, resp) in missing_configs(&t).await {
         assert_eq!(
             resp.error_field("BucketName").as_deref(),
@@ -338,18 +335,6 @@ async fn stub_config_errors_name_the_bucket() {
             "{:?}",
             resp.body
         );
-    }
-}
-
-#[tokio::test]
-async fn stub_config_errors_current_behavior() {
-    let t = case("stub_config_errors_current_behavior").await;
-    if t.is_aws {
-        return;
-    }
-    for ((_, code, _), (_, resp)) in MISSING_CONFIGS.iter().zip(missing_configs(&t).await) {
-        assert_eq!(resp.error_code().as_deref(), Some(*code));
-        assert_eq!(resp.error_field("BucketName"), None, "{code}");
     }
 }
 

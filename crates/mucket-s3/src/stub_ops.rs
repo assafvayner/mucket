@@ -13,6 +13,7 @@ use s3s::{S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
 use crate::access::authz;
+use crate::http_error::with_elements;
 use crate::object_ops::lookup_for_head;
 use crate::unsupported::{check_get_bucket_accelerate_configuration, check_get_object_acl};
 
@@ -84,31 +85,31 @@ pub(crate) async fn get_bucket_ownership_controls(
 
 pub(crate) async fn get_bucket_lifecycle_configuration(
     _s3: &MucketS3,
-    _req: S3Request<GetBucketLifecycleConfigurationInput>,
+    req: S3Request<GetBucketLifecycleConfigurationInput>,
 ) -> S3Result<S3Response<GetBucketLifecycleConfigurationOutput>> {
-    Err(s3_error!(
-        NoSuchLifecycleConfiguration,
-        "The lifecycle configuration does not exist"
+    Err(with_elements(
+        s3_error!(NoSuchLifecycleConfiguration, "The lifecycle configuration does not exist"),
+        &[("BucketName", &req.input.bucket)],
     ))
 }
 
 pub(crate) async fn get_bucket_replication(
     _s3: &MucketS3,
-    _req: S3Request<GetBucketReplicationInput>,
+    req: S3Request<GetBucketReplicationInput>,
 ) -> S3Result<S3Response<GetBucketReplicationOutput>> {
-    Err(s3_error!(
-        ReplicationConfigurationNotFoundError,
-        "The replication configuration was not found"
+    Err(with_elements(
+        s3_error!(ReplicationConfigurationNotFoundError, "The replication configuration was not found"),
+        &[("BucketName", &req.input.bucket)],
     ))
 }
 
 pub(crate) async fn get_object_lock_configuration(
     _s3: &MucketS3,
-    _req: S3Request<GetObjectLockConfigurationInput>,
+    req: S3Request<GetObjectLockConfigurationInput>,
 ) -> S3Result<S3Response<GetObjectLockConfigurationOutput>> {
-    Err(s3_error!(
-        ObjectLockConfigurationNotFoundError,
-        "Object Lock configuration does not exist for this bucket"
+    Err(with_elements(
+        s3_error!(ObjectLockConfigurationNotFoundError, "Object Lock configuration does not exist for this bucket"),
+        &[("BucketName", &req.input.bucket)],
     ))
 }
 

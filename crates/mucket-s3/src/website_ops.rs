@@ -7,6 +7,7 @@ use s3s::{S3Request, S3Response, S3Result, s3_error};
 use crate::MucketS3;
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
+use crate::http_error::with_elements;
 use crate::website::WebsiteConfig;
 
 pub(crate) async fn put_bucket_website(
@@ -42,9 +43,12 @@ pub(crate) async fn get_bucket_website(
         .await
         .map_err(to_s3_error)?
         .ok_or_else(|| {
-            s3_error!(
-                NoSuchWebsiteConfiguration,
-                "The specified bucket does not have a website configuration"
+            with_elements(
+                s3_error!(
+                    NoSuchWebsiteConfiguration,
+                    "The specified bucket does not have a website configuration"
+                ),
+                &[("BucketName", &req.input.bucket)],
             )
         })?;
     let config = WebsiteConfig::from_json(&text).map_err(|error| {

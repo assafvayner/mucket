@@ -4,12 +4,12 @@
 
 ## Verification status
 
-- Conformance cases: 502
+- Conformance cases: 500
 - Verified against AWS S3: 441
-- Not yet verified: 61
+- Not yet verified: 59
 - Expectation from a cited source (`# source:`): 269
 - Not yet verified, expectation chosen while planning (`# unverified:`): 22
-- No annotation: 120
+- No annotation: 118
 
 ## Behaviour that differs from AWS S3
 
@@ -22,7 +22,6 @@
 - `composite-checksum-nonconsecutive-parts`: Mucket completes a composite-checksum multipart upload whose part numbers are not consecutive from 1; S3 fails it with HTTP 500 (2 cases)
 - `conditional-date-invalid`: Mucket answers 400 InvalidArgument for an If-Modified-Since or If-Unmodified-Since value that is not an HTTP date; S3 is believed to ignore the header and serve the object (S3 behavior unverified) (1 case)
 - `conditional-put-etag-unsupported`: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified (3 cases)
-- `config-error-bucket-name`: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name (4 cases)
 - `copy-and-delete-entry-version-condition`: AWS leaves s3:VersionId out of the request context of a copy source and of a DeleteObjects entry (observed: an Allow conditioned on StringEquals s3:VersionId = v1 refused the copy of v1, run 3, and both entries k@v1 and k@v2, run 4; a Deny conditioned on s3:VersionId = w1, in a bucket policy naming the user or in the identity policy, refused neither the copy from w1 nor the entry k@w1 while it refused a direct GET ?versionId=w1, run 5). Mucket keeps the key, so it decides a copy source or entry like the direct request for that version: it never grants beyond direct per-version access and never lets a version-conditioned Deny be bypassed. Under a conditioned Allow it allows what AWS refuses (no more than the direct request allows); under a conditioned Deny it refuses what AWS allows (1 case)
 - `copy-source-bucket-policy-grant`: Mucket lets a user whose s3:GetObject on a CopyObject source comes only from a bucket-policy statement naming its user ARN copy that source (200), as it lets that user GET it; AWS answered that GET 200 and that CopyObject 403 AccessDenied ("…because no identity-based policy allows the s3:GetObject action", runs 9 and 10), so a copy under such a grant succeeds on Mucket and fails on AWS (1 case)
 - `copy-unsupported-inputs`: Mucket answers 501 NotImplemented on CopyObject and UploadPartCopy for an access point or Outposts ARN in x-amz-copy-source, SSE-C, copy-source SSE-C and x-amz-request-payer, and on CopyObject also for SSE other than AES256 (aws:kms, aws:kms:dsse, KMS key, context and bucket-key headers), object-lock, If-Match and If-None-Match, an x-amz-checksum-algorithm of MD5, SHA512, XXHASH64, XXHASH3 or XXHASH128, and an x-amz-object-annotation-directive other than COPY or EXCLUDE; AWS applies them (2 cases)

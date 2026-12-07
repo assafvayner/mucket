@@ -8,6 +8,7 @@ use crate::MucketS3;
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::cors::CorsConfig;
 use crate::error::to_s3_error;
+use crate::http_error::with_elements;
 
 pub(crate) async fn put_bucket_cors(
     s3: &MucketS3,
@@ -37,9 +38,12 @@ pub(crate) async fn get_bucket_cors(
         .await
         .map_err(to_s3_error)?
         .ok_or_else(|| {
-            s3_error!(
-                NoSuchCORSConfiguration,
-                "The CORS configuration does not exist"
+            with_elements(
+                s3_error!(
+                    NoSuchCORSConfiguration,
+                    "The CORS configuration does not exist"
+                ),
+                &[("BucketName", &req.input.bucket)],
             )
         })?;
     let config = CorsConfig::from_json(&text).map_err(|error| {

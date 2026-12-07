@@ -29,6 +29,6 @@ sentence = "the image creates buckets without Block Public Access, so a public b
 12 = ["xml-body-caps"]
 13 = ["secrets-unencrypted"]
 14 = ["post-unsupported-fields"]
-15 = ["website-bare-endpoint", "config-error-bucket-name"]
+15 = ["website-bare-endpoint"]
 16 = ["bucket-encryption-sse-s3-only"]
 17 = ["connection-budget"]

@@ -317,7 +317,7 @@ Known deviations at design time:
 12. XML and JSON request bodies are capped per operation (PutBucketPolicy 20,480 bytes once it parses, 40,960 unread; PutBucketVersioning 1,024; PutPublicAccessBlock, PutBucketAcl, PutObjectAcl, CreateBucket 4,096; PutObjectTagging 16,384; PutBucketCors and PutBucketEncryption 65,536; PutBucketWebsite 131,072; PutBucketTagging 163,840; DeleteObjects 2,048,000 for every caller; others 20 MiB; PutBucketVersioning, PutBucketTagging and DeleteObjects as on AWS) and the capped operations need `Content-Length`.
 13. Access-key secrets and the secrets of temporary credentials are stored unencrypted in the data dir (SigV4 needs them); protect it like a credentials file.
 14. POST forms: a field for a documented feature Mucket does not implement answers `501` (`post-unsupported-fields`).
-15. The bare website domain is `NoSuchBucket`, not a redirect (`website-bare-endpoint`); `NoSuchCORSConfiguration`, `NoSuchWebsiteConfiguration`, `NoSuchLifecycleConfiguration`, `ReplicationConfigurationNotFoundError` and `ObjectLockConfigurationNotFoundError` bodies lack `BucketName` (`config-error-bucket-name`).
+15. The bare website domain is `NoSuchBucket`, not a redirect (`website-bare-endpoint`).
 16. PutBucketEncryption accepts only SSE-S3.
 17. Connections beyond a memory-derived budget wait.
 

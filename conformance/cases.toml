@@ -2404,12 +2404,6 @@ verified = true
 [cors_error_has_bucket_name]
 ops = ["GetBucketCors", "GetBucketWebsite"]
 verified = true
-deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
-
-[cors_error_has_bucket_name_current_behavior]
-ops = ["GetBucketCors", "GetBucketWebsite"]
-verified = false
-deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
 
 # source: https://raw.githubusercontent.com/localstack/localstack/master/tests/aws/services/s3/test_s3_cors.snapshot.json
 # verified: aws 2026-11-30 run2
@@ -3014,12 +3008,6 @@ verified = true
 [stub_config_errors_name_the_bucket]
 ops = ["GetBucketLifecycleConfiguration", "GetBucketReplication", "GetObjectLockConfiguration"]
 verified = true
-deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
-
-[stub_config_errors_current_behavior]
-ops = ["GetBucketLifecycleConfiguration", "GetBucketReplication", "GetObjectLockConfiguration"]
-verified = false
-deviation = "config-error-bucket-name: Mucket's NoSuchCORSConfiguration, NoSuchWebsiteConfiguration, NoSuchLifecycleConfiguration, ReplicationConfigurationNotFoundError and ObjectLockConfigurationNotFoundError error bodies carry no BucketName element; AWS includes the bucket name"
 
 # unverified: each stub read needs the IAM action the service authorization reference names
 # verified: aws 2026-11-30 run2

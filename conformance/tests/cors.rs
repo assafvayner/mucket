@@ -442,9 +442,6 @@ fn assert_no_website(resp: &RawResponse) {
 #[tokio::test]
 async fn cors_error_has_bucket_name() {
     let t = case("cors_error_has_bucket_name").await;
-    if !t.is_aws {
-        return;
-    }
     let bucket = t.fresh_bucket().await;
     let resp = get_raw(&t.raw(), &bucket).await;
     let website = get_website_raw(&t.raw(), &bucket).await;
@@ -460,23 +457,6 @@ async fn cors_error_has_bucket_name() {
         website.error_field("BucketName").as_deref(),
         Some(bucket.as_str())
     );
-}
-
-#[tokio::test]
-async fn cors_error_has_bucket_name_current_behavior() {
-    let t = case("cors_error_has_bucket_name_current_behavior").await;
-    if t.is_aws {
-        return;
-    }
-    let bucket = t.fresh_bucket().await;
-    let resp = get_raw(&t.raw(), &bucket).await;
-    let website = get_website_raw(&t.raw(), &bucket).await;
-    t.destroy_bucket(&bucket).await;
-
-    assert_no_config(&resp, "fresh bucket");
-    assert_eq!(resp.error_field("BucketName"), None);
-    assert_no_website(&website);
-    assert_eq!(website.error_field("BucketName"), None);
 }
 
 const NOT_ALLOWED_PREFIX: &str = "CORSResponse: This CORS request is not allowed.";
