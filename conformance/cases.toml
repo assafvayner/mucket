@@ -59,9 +59,10 @@ ops = ["PutObject", "GetObject", "HeadObject"]
 verified = true
 
 # unverified: a STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER PutObject timed by Date (no x-amz-date), the Date value verbatim on the timestamp line of the seed, chunk and trailer strings to sign, with a signed x-amz-checksum-crc32 trailer, is 200 and stores the decoded body (the 2026-12-03 controller probe covered the chunk form only)
+# verified: aws 2026-12-07 run11
 [date_header_times_aws_chunked_trailer_put]
 ops = ["PutObject", "GetObject"]
-verified = false
+verified = true
 
 # verified: aws 2026-11-30 run2
 [wrong_region_in_signature]
@@ -2005,9 +2006,10 @@ ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "L
 verified = true
 
 # unverified: AWS refuses an anonymous unsigned-trailer upload whose trailing checksum does not match the payload with 400 BadDigest, as it does a signed one (trailer_checksum_mismatch), and stores nothing
+# verified: aws 2026-12-07 run11
 [anonymous_streaming_upload_wrong_trailer_checksum]
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
-verified = false
+verified = true
 
 # unverified: Mucket refuses an anonymous upload whose aws-chunked body has chunk signatures it cannot check; S3's answer (AWS-PROBE lines)
 [anonymous_signed_chunk_upload_current_behavior]
@@ -2016,9 +2018,10 @@ verified = false
 deviation = "anonymous-streaming-upload-unsupported: Mucket answers 501 NotImplemented for an unsigned PutObject or UploadPart whose x-amz-content-sha256 names an aws-chunked form with chunk signatures (STREAMING-AWS4-HMAC-SHA256-PAYLOAD, its -TRAILER variant or an ECDSA form), which cannot be checked without credentials, or that repeats x-amz-content-sha256 with an aws-chunked value, and stores nothing; S3 behavior unverified"
 
 # unverified: an unsigned plain body that claims Content-Encoding aws-chunked is an ordinary PutObject: its bytes and that Content-Encoding are stored as sent (observed for a signed one in run 9)
+# verified: aws 2026-12-07 run11
 [anonymous_aws_chunked_claim_on_plain_body]
 ops = ["PutObject", "PutBucketPolicy", "GetObject"]
-verified = false
+verified = true
 
 # unverified: an S3 request presigned with a credential scope for another service is refused with 403 AccessDenied, also when an Authorization header naming s3 rides along
 [presigned_scope_must_name_s3]
@@ -3096,9 +3099,10 @@ verified = true
 # source: observed on AWS 2026-12-03 (controller probe): 400 AccessControlListNotSupported "The bucket does not allow ACLs" for x-amz-acl bucket-owner-read, bucket-owner-full-control and private on a new bucket
 # source: observed on AWS 2026-12-07 (run 10): 400 AccessControlListNotSupported: x-amz-acl private without Content-MD5
 # source: observed on AWS 2026-12-03 (run 9) and 2026-12-07 (run 10) (400 MissingSecurityHeader: PutBucketAcl with no canned ACL, no grant header and no body; the body carries <MissingHeaderName>x-amz-acl</MissingHeaderName> after Message)
+# verified: aws 2026-12-07 run11
 [put_bucket_acl_refuses_every_acl]
 ops = ["PutBucketAcl", "GetBucketAcl"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
 # unverified: PutObjectAcl changes nothing; a Content-MD5 sent is checked against the body before anything else (Mucket answers a wrong one as PutBucketAcl does); x-amz-sdk-checksum-algorithm without its checksum header answers 400 InvalidRequest before the ownership refusal; a request without Content-MD5 that has a form error (a body with a canned ACL, a body without Owner, an unknown canned ACL) gets that error; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
