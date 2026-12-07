@@ -1233,6 +1233,12 @@ async fn form_data_post_to_bucket_query_is_a_form() {
         .await;
     t.destroy_bucket(&bucket).await;
 
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: signed multipart/form-data POST /<bucket>?delete: {}",
+            bucket_query.probe()
+        );
+    }
     assert_eq!(status_and_code(&bucket_query), bad("InvalidRequest"));
     assert!(
         message(&bucket_query).starts_with("Only one auth mechanism allowed"),

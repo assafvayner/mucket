@@ -1361,3 +1361,86 @@ async fn presigned_sts_request_current_behavior() {
     assert_eq!(as_s3.error_code().as_deref(), Some("AccessDenied"));
     assert!(as_s3.query_error().is_none(), "{:?}", as_s3.body);
 }
+
+// unverified: AWS's answer to an STS GetCallerIdentity and an IAM GetUser signed over a Date header with no x-amz-date (the Date value verbatim on the timestamp line, as S3 accepts it), and to each with neither header (AWS-PROBE lines; Mucket's answers asserted on Mucket only)
+#[tokio::test]
+async fn date_header_times_sts_and_iam_requests() {
+    let t = case("date_header_times_sts_and_iam_requests").await;
+    let now = SystemTime::now();
+    let at = DateTime::from_secs(now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64);
+    let date = at.fmt(DateTimeFormat::HttpDate).unwrap();
+    let amz_date = at
+        .fmt(DateTimeFormat::DateTime)
+        .unwrap()
+        .replace(['-', ':'], "");
+    let sts_form = [("Action", "GetCallerIdentity"), ("Version", STS_VERSION)];
+    let iam_form = [("Action", "GetUser"), ("Version", "2010-05-08")];
+    let sts = || {
+        t.raw_sts()
+            .request(Method::POST, "/")
+            .form(&sts_form)
+            .sign_at(now)
+    };
+    let iam = || {
+        t.raw_iam()
+            .request(Method::POST, "/")
+            .form(&iam_form)
+            .sign_at(now)
+    };
+    let answers = [
+        (
+            "STS GetCallerIdentity signed over Date",
+            sts().sign_with_date_header(&date).send().await,
+        ),
+        (
+            "STS GetCallerIdentity with neither Date nor x-amz-date",
+            sts().hand_signed().timestamp_line(&amz_date).send().await,
+        ),
+        (
+            "IAM GetUser signed over Date",
+            iam().sign_with_date_header(&date).send().await,
+        ),
+        (
+            "IAM GetUser with neither Date nor x-amz-date",
+            iam().hand_signed().timestamp_line(&amz_date).send().await,
+        ),
+        (
+            "IAM ListUsers MaxItems 1 signed over Date",
+            t.raw_iam()
+                .request(Method::POST, "/")
+                .form(&[
+                    ("Action", "ListUsers"),
+                    ("MaxItems", "1"),
+                    ("Version", "2010-05-08"),
+                ])
+                .sign_at(now)
+                .sign_with_date_header(&date)
+                .send()
+                .await,
+        ),
+    ];
+
+    if t.is_aws {
+        for (what, resp) in &answers {
+            eprintln!("AWS-PROBE: {what}: {}", resp.probe());
+        }
+        return;
+    }
+    // GetUser without UserName is outside Mucket's IAM subset, which answers it after
+    // authentication.
+    let expected = [
+        (StatusCode::OK, None),
+        (StatusCode::FORBIDDEN, Some("AccessDenied")),
+        (StatusCode::BAD_REQUEST, Some("ValidationError")),
+        (StatusCode::FORBIDDEN, Some("AccessDenied")),
+        (StatusCode::OK, None),
+    ];
+    for ((what, resp), (status, code)) in answers.iter().zip(expected) {
+        assert_eq!(resp.status, status, "{what}: {}", resp.probe());
+        let got = resp
+            .query_error()
+            .map(|(code, _)| code)
+            .or_else(|| resp.error_code());
+        assert_eq!(got.as_deref(), code, "{what}");
+    }
+}

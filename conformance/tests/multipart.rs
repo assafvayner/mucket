@@ -49,6 +49,19 @@ fn failure<T, E: ProvideErrorMetadata>(
     }
 }
 
+/// An SDK answer as an `AWS-PROBE:` line records it: `200`, or status, code and message.
+fn sdk_probe<T, E: ProvideErrorMetadata>(result: &Result<T, SdkError<E>>) -> String {
+    match result {
+        Ok(_) => "200".to_owned(),
+        Err(e) => format!(
+            "{:?} {:?} {:?}",
+            e.raw_response().map(|r| r.status().as_u16()),
+            e.code(),
+            e.message()
+        ),
+    }
+}
+
 fn assert_error(resp: &RawResponse, status: StatusCode, code: &str, what: &str) {
     assert_eq!(resp.status, status, "{what}");
     assert_eq!(resp.error_code().as_deref(), Some(code), "{what}");
@@ -1061,87 +1074,176 @@ async fn complete_conditional_writes() {
 #[tokio::test]
 async fn complete_conditional_etag_forms_are_501() {
     let t = case("complete_conditional_etag_forms_are_501").await;
-    if t.is_aws {
-        return;
-    }
     let bucket = t.fresh_bucket().await;
-    let id = create(&t, &bucket, "k").await;
-    let etag = upload_part(&t, &bucket, "k", &id, 1, b"x".to_vec()).await;
-    let parts = [(1, etag.as_str())];
-    let etag_form = complete_request(&t, &bucket, "k", &id, &parts)
-        .if_none_match("\"abc\"")
-        .send()
-        .await;
-    let both = complete_request(&t, &bucket, "k", &id, &parts)
-        .if_match("\"abc\"")
-        .if_none_match("*")
-        .send()
-        .await;
-    let listed = list_parts_status(&t, &bucket, "k", &id).await;
-    let head = t
-        .raw()
-        .request(Method::HEAD, &format!("/{bucket}/k"))
-        .send()
-        .await;
-    t.destroy_bucket(&bucket).await;
-
-    let not_implemented = (Some(501), Some("NotImplemented".to_owned()));
-    assert_eq!(
-        failure(&etag_form),
-        not_implemented,
-        "If-None-Match: <etag>"
-    );
-    assert_eq!(
-        failure(&both),
-        not_implemented,
-        "If-Match with If-None-Match"
-    );
-    assert_eq!(listed, Some(200));
-    assert_eq!(head.status, StatusCode::NOT_FOUND);
-}
-
-async fn complete_if_none_match_after_delete(
-    t: &Target,
-    bucket: &str,
-) -> (Option<u16>, Option<String>) {
-    put(t, bucket, "k", b"old").await;
-    let id = create(t, bucket, "k").await;
-    let etag = upload_part(t, bucket, "k", &id, 1, b"uploaded".to_vec()).await;
-    t.client
-        .delete_object()
-        .bucket(bucket)
-        .key("k")
-        .send()
-        .await
-        .unwrap();
-    let r = complete_request(t, bucket, "k", &id, &[(1, &etag)])
-        .if_none_match("*")
-        .send()
-        .await;
-    if r.is_err() {
-        let _ = t
+    let mut present = Vec::new();
+    for key in ["present", "both"] {
+        let put = t
             .client
-            .abort_multipart_upload()
-            .bucket(bucket)
-            .key("k")
-            .upload_id(&id)
+            .put_object()
+            .bucket(&bucket)
+            .key(key)
+            .body(ByteStream::from_static(b"old"))
             .send()
             .await;
+        present.push(put.map(|out| out.e_tag().unwrap_or_default().to_owned()));
     }
-    failure(&r)
+    let present_etag = present[0].as_deref().unwrap_or("\"abc\"").to_owned();
+    let mut rows = Vec::new();
+    for (what, key, if_match, if_none_match) in [
+        ("If-None-Match: \"abc\", key absent", "k", None, "\"abc\""),
+        (
+            "If-None-Match: <the object's ETag>, key present",
+            "present",
+            None,
+            present_etag.as_str(),
+        ),
+        (
+            "If-Match: <the object's ETag> with If-None-Match: *",
+            "both",
+            Some(present_etag.as_str()),
+            "*",
+        ),
+        (
+            "If-Match: \"abc\" with If-None-Match: *, key absent",
+            "k2",
+            Some("\"abc\""),
+            "*",
+        ),
+    ] {
+        let id = create(&t, &bucket, key).await;
+        let etag = upload_part(&t, &bucket, key, &id, 1, b"x".to_vec()).await;
+        let completed = complete_request(&t, &bucket, key, &id, &[(1, &etag)])
+            .set_if_match(if_match.map(str::to_owned))
+            .if_none_match(if_none_match)
+            .send()
+            .await;
+        let listed = list_parts_status(&t, &bucket, key, &id).await;
+        rows.push((what, completed, listed));
+    }
+    let head = |key: &'static str| {
+        t.raw()
+            .request(Method::HEAD, &format!("/{bucket}/{key}"))
+            .send()
+    };
+    let heads = [
+        head("k").await,
+        head("present").await,
+        head("both").await,
+        head("k2").await,
+    ];
+    t.destroy_bucket(&bucket).await;
+
+    for put in present {
+        put.expect("PutObject");
+    }
+    if t.is_aws {
+        for (what, completed, listed) in &rows {
+            eprintln!(
+                "AWS-PROBE: CompleteMultipartUpload with {what}: {}; ListParts after {listed:?}",
+                sdk_probe(completed)
+            );
+        }
+        for (key, head) in ["k", "present", "both", "k2"].iter().zip(&heads) {
+            eprintln!(
+                "AWS-PROBE: HEAD {key} after the conditional completes: {} ETag {:?} (before: {present_etag})",
+                head.status.as_u16(),
+                head.header("etag")
+            );
+        }
+        return;
+    }
+    for (what, completed, listed) in &rows {
+        assert_eq!(
+            failure(completed),
+            (Some(501), Some("NotImplemented".to_owned())),
+            "{what}"
+        );
+        assert_eq!(*listed, Some(200), "{what}");
+    }
+    let [absent, present, both, absent2] = &heads;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+    assert_eq!(absent2.status, StatusCode::NOT_FOUND);
+    assert_eq!(present.header("etag"), Some(present_etag.as_str()));
+    assert_eq!(both.header("etag"), Some(present_etag.as_str()));
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
-// unverified: the message (AWS's error-code table); Mucket keeps the upload, so a retry with If-None-Match: * conflicts again and one without it completes; a successful delete of the key counts even when no object existed (run 11 probes it)
+// unverified: the message (AWS's error-code table); Mucket keeps the upload, so a retry with If-None-Match: * conflicts again and one without it completes; a successful delete of the key counts even when no object existed (AWS-PROBE lines from run 11: the answers, ListParts after the 409, the two retries, the delete of a key with no object)
 #[tokio::test]
 async fn complete_if_none_match_after_delete_is_conflict() {
     let t = case("complete_if_none_match_after_delete_is_conflict").await;
     let bucket = t.fresh_bucket().await;
-    let result = complete_if_none_match_after_delete(&t, &bucket).await;
+    put(&t, &bucket, "k", b"old").await;
+    let id = create(&t, &bucket, "k").await;
+    let etag = upload_part(&t, &bucket, "k", &id, 1, b"uploaded".to_vec()).await;
+    let deleted = t
+        .client
+        .delete_object()
+        .bucket(&bucket)
+        .key("k")
+        .send()
+        .await;
+    let parts = [(1, etag.as_str())];
+    let conflict = complete_request(&t, &bucket, "k", &id, &parts)
+        .if_none_match("*")
+        .send()
+        .await;
+    let listed_after = list_parts_status(&t, &bucket, "k", &id).await;
+    let retried = complete_request(&t, &bucket, "k", &id, &parts)
+        .if_none_match("*")
+        .send()
+        .await;
+    let unconditional = complete_request(&t, &bucket, "k", &id, &parts).send().await;
+    // A delete of a key that has no object, while an upload of it is in progress.
+    let absent_id = create(&t, &bucket, "absent").await;
+    let absent_etag = upload_part(&t, &bucket, "absent", &absent_id, 1, b"x".to_vec()).await;
+    let absent_deleted = t
+        .client
+        .delete_object()
+        .bucket(&bucket)
+        .key("absent")
+        .send()
+        .await;
+    let absent = complete_request(&t, &bucket, "absent", &absent_id, &[(1, &absent_etag)])
+        .if_none_match("*")
+        .send()
+        .await;
     t.destroy_bucket(&bucket).await;
 
+    deleted.expect("DeleteObject k");
+    absent_deleted.expect("DeleteObject absent");
+    if t.is_aws {
+        for (what, result) in [
+            (
+                "Complete with If-None-Match: * after DeleteObject",
+                &conflict,
+            ),
+            ("its retry with If-None-Match: *", &retried),
+            ("then its retry without a condition", &unconditional),
+            (
+                "Complete with If-None-Match: * after DeleteObject of a key with no object",
+                &absent,
+            ),
+        ] {
+            eprintln!("AWS-PROBE: {what}: {}", sdk_probe(result));
+        }
+        eprintln!("AWS-PROBE: ListParts after the 409: {listed_after:?}");
+    }
     assert_eq!(
-        result,
+        failure(&conflict),
+        (Some(409), Some("ConditionalRequestConflict".to_owned()))
+    );
+    if t.is_aws {
+        return;
+    }
+    assert_eq!(listed_after, Some(200));
+    assert_eq!(
+        failure(&retried),
+        (Some(409), Some("ConditionalRequestConflict".to_owned()))
+    );
+    assert_eq!(failure(&unconditional), (Some(200), None));
+    assert_eq!(
+        failure(&absent),
         (Some(409), Some("ConditionalRequestConflict".to_owned()))
     );
 }

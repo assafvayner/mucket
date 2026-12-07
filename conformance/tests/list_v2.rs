@@ -1,7 +1,15 @@
+use std::time::Duration;
+
 use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumType, EncodingType, ObjectStorageClass};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{RawResponse, Target, case, put};
 use http::{Method, StatusCode};
+use md5::{Digest as _, Md5};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 const FIXTURE: [&str; 8] = ["a", "a/b", "a/c/d", "b", "c/x", "c/y", "é", "~"];
 
@@ -326,7 +334,7 @@ async fn bad_continuation_token() {
 
 // source: observed on AWS 2026-12-03 run 9 (400 InvalidArgument "The continuation token provided is incorrect", ArgumentName continuation-token: ListObjectsV2 with continuation-token= (empty))
 // source: s3-tests test_bucket_listv2_continuationtoken_empty expects 200 (tagged rgw-specific)
-// unverified: AWS's ArgumentValue (not recorded; Mucket sends none); the same ArgumentName for a non-empty token that does not decode
+// unverified: AWS's ArgumentValue (not recorded; Mucket sends none); the same ArgumentName for a non-empty token that does not decode (AWS-PROBE lines for both tokens)
 #[tokio::test]
 async fn empty_continuation_token_is_invalid() {
     let t = case("empty_continuation_token_is_invalid").await;
@@ -339,7 +347,26 @@ async fn empty_continuation_token_is_invalid() {
         )
         .send()
         .await;
+    let undecodable = t
+        .raw()
+        .request(
+            Method::GET,
+            &format!("/{bucket}?list-type=2&continuation-token=garbage"),
+        )
+        .send()
+        .await;
     t.destroy_bucket(&bucket).await;
+
+    if t.is_aws {
+        for (token, r) in [("", &resp), ("garbage", &undecodable)] {
+            eprintln!(
+                "AWS-PROBE: ListObjectsV2 continuation-token={token:?}: {} ArgumentName {:?} ArgumentValue {:?}",
+                r.probe(),
+                r.error_field("ArgumentName"),
+                r.error_field("ArgumentValue")
+            );
+        }
+    }
 
     assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{:?}", resp.body);
     assert_eq!(resp.error_code().as_deref(), Some("InvalidArgument"));
@@ -457,6 +484,7 @@ async fn encoding_type_url_keeps_continuation_token_verbatim() {
 
 // source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x" while building the fixture)
 // Deviation dot-segment-keys-accepted: "../x" is listed on Mucket only; AWS answered its PutObject 400.
+// unverified: S3's answers (AWS-PROBE lines) to PutObject with the paths /<bucket>/../x, ./x, a/../b, a/./b, .., ., %2E%2E/x and a/%2E%2E/b sent verbatim (the %2E forms signed as sent and with .. in their place) and to SDK PutObjects of a/../b and ./x, and the keys listed after each; Mucket stores every key as sent and signs over the decoded key re-encoded, so a %2E path signed as sent is 403 SignatureDoesNotMatch
 #[tokio::test]
 async fn list_awkward_keys() {
     let t = case("list_awkward_keys").await;
@@ -487,6 +515,7 @@ async fn list_awkward_keys() {
         listed.push(page);
     }
     t.destroy_bucket(&bucket).await;
+    dot_segment_puts(&t).await;
 
     let found: Vec<String> = listed
         .into_iter()
@@ -494,6 +523,166 @@ async fn list_awkward_keys() {
         .map(|o| o.key().expect("key").to_owned())
         .collect();
     assert_eq!(found, sorted(&keys));
+}
+
+/// A signed PutObject of "x" written to a plain TCP connection, so that the request line holds
+/// `sent` verbatim (reqwest removes dot segments); the signature covers the path `signed`.
+/// The status and the rest of the response.
+async fn verbatim_put(t: &Target, sent: &str, signed: &str) -> (u16, String) {
+    let req = t.raw().request(Method::PUT, signed).body("x").into_http();
+    let host = req.uri().host().expect("endpoint has a host").to_owned();
+    let port = if t.is_aws {
+        80
+    } else {
+        req.uri().port_u16().unwrap_or(80)
+    };
+    let mut head = format!("PUT {sent} HTTP/1.1\r\n");
+    for (name, value) in req.headers() {
+        head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
+    }
+    head.push_str("content-length: 1\r\nconnection: close\r\n\r\nx");
+    let mut response = Vec::new();
+    let exchange = async {
+        let mut socket = TcpStream::connect((host.as_str(), port)).await?;
+        socket.write_all(head.as_bytes()).await?;
+        socket.read_to_end(&mut response).await
+    };
+    if let Err(e) = tokio::time::timeout(Duration::from_secs(10), exchange).await {
+        return (0, format!("no answer: {e}"));
+    }
+    let response = String::from_utf8_lossy(&response).into_owned();
+    let status = response
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let rest = response
+        .split_once("\r\n\r\n")
+        .map_or(String::new(), |(_, body)| body.to_owned());
+    (status, rest)
+}
+
+/// Deviation dot-segment-keys-accepted: PutObject of keys with dot segments, sent verbatim and
+/// through the SDK, then the keys listed. On AWS the answers are `AWS-PROBE:` lines.
+async fn dot_segment_puts(t: &Target) {
+    let bucket = t.fresh_bucket().await;
+    let mut raw = Vec::new();
+    for (key, signed_key) in [
+        ("../x", "../x"),
+        ("./x", "./x"),
+        ("a/../b", "a/../b"),
+        ("a/./b", "a/./b"),
+        ("..", ".."),
+        (".", "."),
+        ("%2E%2E/x", "%2E%2E/x"),
+        ("%2E%2E/x", "../x"),
+        ("a/%2E%2E/b", "a/%2E%2E/b"),
+        ("a/%2E%2E/b", "a/../b"),
+    ] {
+        let (sent, signed) = (
+            format!("/{bucket}/{key}"),
+            format!("/{bucket}/{signed_key}"),
+        );
+        raw.push((key, signed_key, verbatim_put(t, &sent, &signed).await));
+    }
+    let raw_listed = listed_keys(t, &bucket).await;
+    let mut sdk = Vec::new();
+    for key in ["a/../b", "./x"] {
+        let put = t
+            .client
+            .put_object()
+            .bucket(&bucket)
+            .key(key)
+            .body(ByteStream::from_static(b"x"))
+            .send()
+            .await;
+        sdk.push((
+            key,
+            put.map(|_| ()).map_err(|e| {
+                (
+                    e.raw_response().map(|r| r.status().as_u16()),
+                    e.code().map(str::to_owned),
+                    e.raw_response()
+                        .and_then(|r| r.body().bytes())
+                        .map(|b| String::from_utf8_lossy(b).into_owned()),
+                )
+            }),
+        ));
+    }
+    let sdk_listed = listed_keys(t, &bucket).await;
+    // destroy_bucket deletes each key through the SDK, which cannot send a dot segment verbatim.
+    let cleared = match &sdk_listed {
+        Ok(keys) if !keys.is_empty() => Some(delete_keys(t, &bucket, keys).await),
+        _ => None,
+    };
+    t.destroy_bucket(&bucket).await;
+
+    if let Some(cleared) = cleared {
+        assert_eq!(cleared.status, StatusCode::OK, "{:?}", cleared.body);
+    }
+    if t.is_aws {
+        for (key, signed_key, (status, rest)) in &raw {
+            eprintln!(
+                "AWS-PROBE: PutObject with the path /<bucket>/{key} verbatim (signed over /<bucket>/{signed_key}): {status} {rest:?}"
+            );
+        }
+        eprintln!("AWS-PROBE: keys listed after the verbatim PutObjects: {raw_listed:?}");
+        for (key, put) in &sdk {
+            eprintln!("AWS-PROBE: SDK PutObject of {key:?}: {put:?}");
+        }
+        eprintln!("AWS-PROBE: keys listed after the SDK PutObjects: {sdk_listed:?}");
+        return;
+    }
+    // Mucket signs over the decoded key re-encoded, in which %2E is "."; it removes no dot segment.
+    for (key, signed_key, (status, rest)) in &raw {
+        if key.contains("%2E") && key == signed_key {
+            assert_eq!(*status, 403, "{key} signed as {signed_key}: {rest}");
+            assert!(
+                rest.contains("<Code>SignatureDoesNotMatch</Code>"),
+                "{key}: {rest}"
+            );
+        } else {
+            assert_eq!(*status, 200, "{key} signed as {signed_key}: {rest}");
+        }
+    }
+    for (key, put) in &sdk {
+        assert_eq!(*put, Ok(()), "{key}");
+    }
+    let keys: Vec<String> = [".", "..", "../x", "./x", "a/../b", "a/./b"]
+        .map(str::to_owned)
+        .to_vec();
+    assert_eq!(raw_listed.as_ref(), Ok(&keys));
+    assert_eq!(sdk_listed, Ok(keys));
+}
+
+/// DeleteObjects of `keys`, which carries each key in its XML body.
+async fn delete_keys(t: &Target, bucket: &str, keys: &[String]) -> RawResponse {
+    let objects: String = keys
+        .iter()
+        .map(|key| format!("<Object><Key>{key}</Key></Object>"))
+        .collect();
+    let body = format!("<Delete><Quiet>true</Quiet>{objects}</Delete>");
+    t.raw()
+        .request(Method::POST, &format!("/{bucket}?delete"))
+        .header("content-md5", &BASE64.encode(Md5::digest(body.as_bytes())))
+        .body(body)
+        .send()
+        .await
+}
+
+async fn listed_keys(t: &Target, bucket: &str) -> Result<Vec<String>, String> {
+    t.client
+        .list_objects_v2()
+        .bucket(bucket)
+        .send()
+        .await
+        .map(|out| {
+            out.contents()
+                .iter()
+                .filter_map(|o| o.key().map(str::to_owned))
+                .collect()
+        })
+        .map_err(|e| format!("{e:?}"))
 }
 
 #[tokio::test]

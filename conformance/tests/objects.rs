@@ -16,6 +16,14 @@ fn status<E: ProvideErrorMetadata>(err: &aws_sdk_s3::error::SdkError<E>) -> Opti
     err.raw_response().map(|r| r.status().as_u16())
 }
 
+/// An SDK answer as an `AWS-PROBE:` line records it: `200`, or status, code and message.
+fn sdk_probe<T, E: ProvideErrorMetadata>(r: &Result<T, aws_sdk_s3::error::SdkError<E>>) -> String {
+    match r {
+        Ok(_) => "200".to_owned(),
+        Err(e) => format!("{:?} {:?} {:?}", status(e), e.code(), e.message()),
+    }
+}
+
 #[tokio::test]
 async fn put_get_head_delete() {
     let t = case("put_get_head_delete").await;
@@ -155,7 +163,7 @@ async fn system_and_user_metadata_round_trip() {
 }
 
 // source: observed on AWS 2026-12-07 (run 10): a plain-body PUT with two Content-Encoding headers (deflate, then gzip) is 200 and HeadObject answers Content-Encoding "deflate", the first value only
-// unverified: CreateMultipartUpload and CopyObject with MetadataDirective REPLACE (no aws-chunked body) store "gzip, aws-chunked" as sent
+// unverified: CreateMultipartUpload and CopyObject with MetadataDirective REPLACE (no aws-chunked body) store "gzip, aws-chunked" as sent (also AWS-PROBE lines, printed before any assertion); S3's answer to a signed plain-body PUT with two Content-Encoding headers, aws-chunked then gzip, and the Content-Encoding HEAD returns (AWS-PROBE line; Mucket: 200, "aws-chunked")
 #[tokio::test]
 async fn content_encoding_list_is_returned_as_sent() {
     let t = case("content_encoding_list_is_returned_as_sent").await;
@@ -174,6 +182,14 @@ async fn content_encoding_list_is_returned_as_sent() {
         .raw()
         .request(Method::PUT, &format!("/{bucket}/twice"))
         .header("content-encoding", "deflate")
+        .header("content-encoding", "gzip")
+        .body("x")
+        .send()
+        .await;
+    let chunked_first = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/chunked-first"))
+        .header("content-encoding", "aws-chunked")
         .header("content-encoding", "gzip")
         .body("x")
         .send()
@@ -236,9 +252,33 @@ async fn content_encoding_list_is_returned_as_sent() {
     let tight_head = head("tight").await;
     let chunked_head = head("chunked").await;
     let twice_head = head("twice").await;
+    let chunked_first_head = head("chunked-first").await;
     let multipart_head = head("multipart").await;
     let copy_head = head("copy").await;
     t.destroy_bucket(&bucket).await;
+
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: PutObject of a plain body with Content-Encoding aws-chunked, then gzip: {}; HEAD {} Content-Encoding {:?}",
+            chunked_first.probe(),
+            chunked_first_head.status.as_u16(),
+            chunked_first_head.header("content-encoding")
+        );
+        for (what, result, head) in [
+            (
+                "CreateMultipartUpload",
+                sdk_probe(&completed),
+                &multipart_head,
+            ),
+            ("CopyObject REPLACE", sdk_probe(&copied), &copy_head),
+        ] {
+            eprintln!(
+                "AWS-PROBE: {what} with Content-Encoding \"gzip, aws-chunked\": {result}; HEAD {} Content-Encoding {:?}",
+                head.status.as_u16(),
+                head.header("content-encoding")
+            );
+        }
+    }
 
     for put in [&spaced, &tight, &chunked] {
         assert_eq!(put.status, StatusCode::OK);
@@ -254,6 +294,18 @@ async fn content_encoding_list_is_returned_as_sent() {
     );
     assert_eq!(twice.status, StatusCode::OK, "{:?}", twice.body);
     assert_eq!(twice_head.header("content-encoding"), Some("deflate"));
+    if !t.is_aws {
+        assert_eq!(
+            chunked_first.status,
+            StatusCode::OK,
+            "{:?}",
+            chunked_first.body
+        );
+        assert_eq!(
+            chunked_first_head.header("content-encoding"),
+            Some("aws-chunked")
+        );
+    }
     completed.unwrap();
     copied.unwrap();
     for (what, resp) in [("multipart", &multipart_head), ("copy", &copy_head)] {
@@ -775,15 +827,12 @@ async fn presigned_get_and_put() {
 #[tokio::test]
 async fn repeated_meta_header_current_behavior() {
     let t = case("repeated_meta_header_current_behavior").await;
-    if t.is_aws {
-        return;
-    }
     let bucket = t.fresh_bucket().await;
     let put = t
         .raw()
         .request(Method::PUT, &format!("/{bucket}/k"))
-        .header("x-amz-meta-a", "1")
-        .header("x-amz-meta-a", "2")
+        .header("x-amz-meta-m", "a")
+        .header("x-amz-meta-m", "b")
         .body("x")
         .send()
         .await;
@@ -794,6 +843,18 @@ async fn repeated_meta_header_current_behavior() {
         .await;
     t.destroy_bucket(&bucket).await;
 
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: PutObject with x-amz-meta-m: a and x-amz-meta-m: b: {}; HEAD {} x-amz-meta-m {:?}",
+            put.probe(),
+            head.status.as_u16(),
+            head.headers
+                .get_all("x-amz-meta-m")
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        return;
+    }
     assert_eq!(put.status, StatusCode::BAD_REQUEST);
     assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
     assert_eq!(head.status, StatusCode::NOT_FOUND);

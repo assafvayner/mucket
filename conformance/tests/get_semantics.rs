@@ -113,61 +113,134 @@ async fn unusable_ranges_are_ignored() {
     }
 }
 
-async fn mucket_get_statuses(
-    case_name: &str,
-    requests: &[(&str, &str)],
-) -> Option<Vec<(String, RawResponse)>> {
-    let t = case(case_name).await;
+/// Mucket's answer to each row is `expected`; on AWS the answers are `AWS-PROBE:` lines.
+fn assert_rows(
+    t: &Target,
+    rows: &[(String, RawResponse)],
+    expected: &[(StatusCode, Option<&str>)],
+) {
     if t.is_aws {
-        return None;
+        for (what, r) in rows {
+            eprintln!(
+                "AWS-PROBE: {what}: {} ETag {:?} Last-Modified {:?}",
+                r.probe(),
+                r.header("etag"),
+                r.header("last-modified")
+            );
+        }
+        return;
     }
-    let (bucket, _) = bucket_with(&t, "k", BODY).await;
-    let path = format!("/{bucket}/k");
-    let mut out = Vec::new();
-    for (name, value) in requests {
-        out.push((
-            format!("{name}: {value}"),
-            request(&t, Method::GET, &path, &[(name, value)]).await,
-        ));
-    }
-    t.destroy_bucket(&bucket).await;
-    Some(out)
-}
-
-fn assert_all_invalid_argument(results: Vec<(String, RawResponse)>) {
-    for (what, r) in results {
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
-        assert_eq!(r.error_code().as_deref(), Some("InvalidArgument"), "{what}");
+    assert_eq!(rows.len(), expected.len());
+    for ((what, r), (status, code)) in rows.iter().zip(expected) {
+        assert_eq!(r.status, *status, "{what}: {:?}", r.body);
+        assert_eq!(r.error_code().as_deref(), *code, "{what}");
     }
 }
 
 #[tokio::test]
 async fn invalid_conditional_date_current_behavior() {
-    let Some(results) = mucket_get_statuses(
-        "invalid_conditional_date_current_behavior",
-        &[
-            ("if-modified-since", "not a date"),
-            ("if-unmodified-since", "not a date"),
-        ],
-    )
-    .await
-    else {
-        return;
+    let t = case("invalid_conditional_date_current_behavior").await;
+    let (bucket, _) = bucket_with(&t, "k", BODY).await;
+    let path = format!("/{bucket}/k");
+    let head = request(&t, Method::HEAD, &path, &[]).await;
+    let modified = head
+        .header("last-modified")
+        .and_then(|v| DateTime::from_str(v, DateTimeFormat::HttpDate).ok())
+        .expect("Last-Modified");
+    let iso = |secs: i64| {
+        DateTime::from_secs(modified.secs() + secs)
+            .fmt(DateTimeFormat::DateTime)
+            .unwrap()
     };
-    assert_all_invalid_argument(results);
+    // Read as dates, the ISO 8601 values answer 304 and 412; ignored, 200.
+    let (at_modified, hour_before) = (iso(0), iso(-3600));
+    let mut rows = Vec::new();
+    for method in [Method::GET, Method::HEAD] {
+        for (name, value) in [
+            ("if-modified-since", "garbage"),
+            ("if-unmodified-since", "garbage"),
+            ("if-modified-since", at_modified.as_str()),
+            ("if-unmodified-since", hour_before.as_str()),
+        ] {
+            rows.push((
+                format!("{method} {name}: {value}"),
+                request(&t, method.clone(), &path, &[(name, value)]).await,
+            ));
+        }
+    }
+    t.destroy_bucket(&bucket).await;
+
+    let invalid = (StatusCode::BAD_REQUEST, Some("InvalidArgument"));
+    let head_invalid = (StatusCode::BAD_REQUEST, None);
+    assert_rows(
+        &t,
+        &rows,
+        &[
+            invalid,
+            invalid,
+            invalid,
+            invalid,
+            head_invalid,
+            head_invalid,
+            head_invalid,
+            head_invalid,
+        ],
+    );
 }
 
 #[tokio::test]
 async fn unquoted_if_match_list_current_behavior() {
-    let Some(results) = mucket_get_statuses(
-        "unquoted_if_match_list_current_behavior",
-        &[("if-match", "5eb63bbbe01eeed093cb22bb8f5acdc3, abc")],
-    )
-    .await
-    else {
-        return;
-    };
-    assert_all_invalid_argument(results);
+    let t = case("unquoted_if_match_list_current_behavior").await;
+    let (bucket, etag) = bucket_with(&t, "k", BODY).await;
+    let path = format!("/{bucket}/k");
+    let bare = etag.trim_matches('"').to_owned();
+    let mut rows = Vec::new();
+    for (name, value) in [
+        ("if-match", format!("{bare}, abc")),
+        ("if-match", bare.clone()),
+        ("if-match", format!("x, {bare}")),
+        ("if-match", "0123456789abcdef0123456789abcdef".to_owned()),
+        ("if-none-match", bare.clone()),
+    ] {
+        rows.push((
+            format!("GET {name}: {value}"),
+            request(&t, Method::GET, &path, &[(name, &value)]).await,
+        ));
+    }
+    rows.push((
+        format!("PutObject if-match: {bare}"),
+        t.raw()
+            .request(Method::PUT, &path)
+            .header("if-match", &bare)
+            .body("new")
+            .send()
+            .await,
+    ));
+    let after = request(&t, Method::GET, &path, &[]).await;
+    t.destroy_bucket(&bucket).await;
+
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: GET after the unquoted If-Match PutObject: {} {:?}",
+            after.status.as_u16(),
+            String::from_utf8_lossy(&after.body)
+        );
+    } else {
+        assert_eq!(&after.body[..], b"new");
+    }
+    let invalid = (StatusCode::BAD_REQUEST, Some("InvalidArgument"));
+    assert_rows(
+        &t,
+        &rows,
+        &[
+            invalid,
+            (StatusCode::OK, None),
+            invalid,
+            (StatusCode::PRECONDITION_FAILED, Some("PreconditionFailed")),
+            (StatusCode::NOT_MODIFIED, None),
+            (StatusCode::OK, None),
+        ],
+    );
 }
 
 #[tokio::test]

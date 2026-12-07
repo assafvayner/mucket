@@ -1,7 +1,10 @@
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{RawRequest, RawResponse, Target, case, get_body, put};
 use http::{Method, StatusCode};
+use sha2::{Digest as _, Sha512};
 
 const BODY: &[u8] = b"hello world";
 const CRC32: &str = "DUoRhQ==";
@@ -431,30 +434,81 @@ async fn undeclared_trailer_is_rejected() {
 #[tokio::test]
 async fn unsupported_checksum_algorithms_are_501() {
     let t = case("unsupported_checksum_algorithms_are_501").await;
-    if t.is_aws {
-        return;
-    }
     let bucket = t.fresh_bucket().await;
-    let mut results = Vec::new();
-    for (name, value) in [
-        ("x-amz-checksum-sha512", SHA256),
-        ("x-amz-checksum-md5", "XrY7u+Ae7tCTyyK7j1rNww=="),
-        ("x-amz-checksum-xxhash64", "AAAAAAAAAAA="),
-        ("x-amz-sdk-checksum-algorithm", "XXHASH3"),
-    ] {
-        let put = raw_put(&t, &bucket, "k").header(name, value).send().await;
-        results.push((name, put));
+    let sha512 = BASE64.encode(Sha512::digest(BODY));
+    let md5 = "XrY7u+Ae7tCTyyK7j1rNww==";
+    let mut rows: Vec<Vec<(&str, &str)>> = vec![
+        vec![("x-amz-checksum-sha512", SHA256)],
+        vec![("x-amz-checksum-sha512", &sha512)],
+        vec![
+            ("x-amz-sdk-checksum-algorithm", "SHA512"),
+            ("x-amz-checksum-sha512", &sha512),
+        ],
+        vec![("x-amz-checksum-md5", md5)],
+        vec![
+            ("x-amz-sdk-checksum-algorithm", "MD5"),
+            ("x-amz-checksum-md5", md5),
+        ],
+        vec![("x-amz-checksum-xxhash64", "AAAAAAAAAAA=")],
+        vec![("x-amz-sdk-checksum-algorithm", "XXHASH3")],
+    ];
+    for algorithm in ["MD5", "SHA512", "XXHASH64"] {
+        rows.push(vec![("x-amz-sdk-checksum-algorithm", algorithm)]);
+        rows.push(vec![("x-amz-checksum-algorithm", algorithm)]);
     }
-    let head = head_status(&t, &bucket, "k").await;
+    let mut results = Vec::new();
+    for (i, headers) in rows.iter().enumerate() {
+        let key = format!("k{i}");
+        let mut req = raw_put(&t, &bucket, &key);
+        for (name, value) in headers {
+            req = req.header(name, value);
+        }
+        let put = req.send().await;
+        let head = t
+            .raw()
+            .request(Method::HEAD, &format!("/{bucket}/{key}"))
+            .header("x-amz-checksum-mode", "ENABLED")
+            .send()
+            .await;
+        // x-amz-checksum-algorithm is a CreateMultipartUpload header; Mucket's PutObject ignores it.
+        let ignored = headers
+            .iter()
+            .all(|(name, _)| *name == "x-amz-checksum-algorithm");
+        results.push((format!("{headers:?}"), put, head, ignored));
+    }
     t.destroy_bucket(&bucket).await;
 
-    for (name, put) in results {
-        assert_eq!(put.status, StatusCode::NOT_IMPLEMENTED, "{name}");
+    if t.is_aws {
+        for (what, put, head, _) in &results {
+            let stored: Vec<String> = checksum_headers(head)
+                .into_iter()
+                .map(|name| format!("{name}: {}", head.header(&name).unwrap_or_default()))
+                .collect();
+            eprintln!(
+                "AWS-PROBE: PutObject with {what}: {}; HEAD (x-amz-checksum-mode ENABLED) {} {stored:?}",
+                put.probe(),
+                head.status.as_u16()
+            );
+        }
+        return;
+    }
+    for (what, put, head, ignored) in results {
+        if ignored {
+            assert_eq!(put.status, StatusCode::OK, "{what}");
+            assert_eq!(head.status, StatusCode::OK, "{what}");
+            assert_eq!(
+                checksum_headers(&head),
+                ["x-amz-checksum-crc64nvme", "x-amz-checksum-type"],
+                "{what}"
+            );
+            continue;
+        }
+        assert_eq!(put.status, StatusCode::NOT_IMPLEMENTED, "{what}");
         assert_eq!(
             put.error_code().as_deref(),
             Some("NotImplemented"),
-            "{name}"
+            "{what}"
         );
+        assert_eq!(head.status, StatusCode::NOT_FOUND, "{what}");
     }
-    assert_eq!(head, StatusCode::NOT_FOUND);
 }

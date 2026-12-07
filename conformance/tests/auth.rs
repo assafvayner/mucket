@@ -478,6 +478,89 @@ async fn date_header_times_aws_chunked_put() {
     assert!(iso_stored.is_err());
 }
 
+// unverified: a STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER PutObject timed by Date (no x-amz-date), the Date value verbatim on the timestamp line of the seed, chunk and trailer strings to sign, with a signed x-amz-checksum-crc32 trailer, is 200 and stores the decoded body (the 2026-12-03 controller probe covered the chunk form only)
+#[tokio::test]
+async fn date_header_times_aws_chunked_trailer_put() {
+    let t = case("date_header_times_aws_chunked_trailer_put").await;
+    let bucket = t.fresh_bucket().await;
+    let now = SystemTime::now();
+    let (date, amz_date) = signing_dates(now);
+    let data = b"hello";
+    let trailer = "x-amz-checksum-crc32:NhCmhg==";
+    let scope = format!("{}/{}/s3/aws4_request", &amz_date[..8], t.region);
+    let hex_sha256 = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let req = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/k"))
+        .header("content-encoding", "aws-chunked")
+        .header("x-amz-decoded-content-length", &data.len().to_string())
+        .header("x-amz-trailer", "x-amz-checksum-crc32")
+        .payload_hash("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER")
+        .sign_at(now)
+        .sign_with_date_header(&date)
+        .into_http();
+    let authorization = req.headers()["authorization"].to_str().unwrap();
+    let seed = authorization
+        .rsplit_once("Signature=")
+        .unwrap()
+        .1
+        .to_owned();
+    let signing_key = v4::generate_signing_key(&t.secret_key, now, &t.region, "s3");
+    let sign = |kind: &str, prev: &str, hashed: String| {
+        let string_to_sign = format!("{kind}\n{date}\n{scope}\n{prev}\n{hashed}");
+        v4::calculate_signature(&signing_key, string_to_sign.as_bytes())
+    };
+    let chunk = |prev: &str, bytes: &[u8]| {
+        sign(
+            "AWS4-HMAC-SHA256-PAYLOAD",
+            prev,
+            format!("{}\n{}", hex_sha256(b""), hex_sha256(bytes)),
+        )
+    };
+    let first = chunk(&seed, data);
+    let last = chunk(&first, b"");
+    let trailer_signature = sign(
+        "AWS4-HMAC-SHA256-TRAILER",
+        &last,
+        hex_sha256(format!("{trailer}\n").as_bytes()),
+    );
+    let body = format!(
+        "{:x};chunk-signature={first}\r\nhello\r\n0;chunk-signature={last}\r\n{trailer}\r\nx-amz-trailer-signature:{trailer_signature}\r\n\r\n",
+        data.len()
+    );
+    let (parts, _) = req.into_parts();
+    let sent = reqwest::Client::new()
+        .execute(reqwest::Request::try_from(http::Request::from_parts(parts, body)).unwrap())
+        .await;
+    let resp = match sent {
+        Ok(resp) => Ok(RawResponse {
+            status: resp.status(),
+            headers: resp.headers().clone(),
+            body: resp.bytes().await.unwrap_or_default(),
+        }),
+        Err(e) => Err(e),
+    };
+    let stored = match t.client.get_object().bucket(&bucket).key("k").send().await {
+        Ok(out) => out
+            .body
+            .collect()
+            .await
+            .ok()
+            .map(|b| b.into_bytes().to_vec()),
+        Err(_) => None,
+    };
+    t.destroy_bucket(&bucket).await;
+
+    let resp = resp.expect("sending the PutObject");
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.probe());
+    assert_eq!(stored.as_deref(), Some(&data[..]));
+}
+
 #[tokio::test]
 async fn wrong_region_in_signature() {
     let t = case("wrong_region_in_signature").await;

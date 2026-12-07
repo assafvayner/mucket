@@ -571,6 +571,28 @@ async fn streaming_upload(
     (put, stored, part, sizes)
 }
 
+/// On AWS, `AWS-PROBE:` lines of a `streaming_upload`'s answers, before any assertion.
+fn probe_streaming_upload(
+    t: &Target,
+    what: &str,
+    put: &RawResponse,
+    stored: &Option<Vec<u8>>,
+    part: &RawResponse,
+    sizes: &[i64],
+) {
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: anonymous aws-chunked PutObject, {what}: {}; stored {:?}",
+            put.probe(),
+            stored.as_deref().map(String::from_utf8_lossy)
+        );
+        eprintln!(
+            "AWS-PROBE: anonymous aws-chunked UploadPart, {what}: {}; part sizes {sizes:?}",
+            part.probe()
+        );
+    }
+}
+
 #[tokio::test]
 async fn anonymous_streaming_upload() {
     let t = case("anonymous_streaming_upload").await;
@@ -586,6 +608,7 @@ async fn anonymous_streaming_upload() {
 async fn anonymous_streaming_upload_wrong_trailer_checksum() {
     let t = case("anonymous_streaming_upload_wrong_trailer_checksum").await;
     let (put, stored, part, sizes) = streaming_upload(&t, Chunked::WrongTrailer).await;
+    probe_streaming_upload(&t, "wrong trailing CRC32", &put, &stored, &part, &sizes);
     for (name, resp) in [("PutObject", &put), ("UploadPart", &part)] {
         assert_status(resp, StatusCode::BAD_REQUEST, name);
         assert_eq!(resp.error_code().as_deref(), Some("BadDigest"), "{name}");
@@ -594,14 +617,15 @@ async fn anonymous_streaming_upload_wrong_trailer_checksum() {
     assert!(sizes.is_empty(), "the refused UploadPart stored a part");
 }
 
-// unverified: Mucket refuses an anonymous upload whose aws-chunked body has chunk signatures it cannot check
+// unverified: Mucket refuses an anonymous upload whose aws-chunked body has chunk signatures it cannot check; S3's answer (AWS-PROBE lines)
 #[tokio::test]
 async fn anonymous_signed_chunk_upload_current_behavior() {
     let t = case("anonymous_signed_chunk_upload_current_behavior").await;
+    let (put, stored, part, sizes) = streaming_upload(&t, Chunked::SignedChunks).await;
+    probe_streaming_upload(&t, "zero chunk signatures", &put, &stored, &part, &sizes);
     if t.is_aws {
         return;
     }
-    let (put, stored, part, sizes) = streaming_upload(&t, Chunked::SignedChunks).await;
     for (name, resp) in [("PutObject", &put), ("UploadPart", &part)] {
         assert_status(resp, StatusCode::NOT_IMPLEMENTED, name);
         assert_eq!(
@@ -653,6 +677,12 @@ async fn anonymous_aws_chunked_claim_on_plain_body() {
     };
     t.destroy_bucket(&bucket).await;
 
+    if t.is_aws {
+        eprintln!(
+            "AWS-PROBE: anonymous PutObject of a plain body with Content-Encoding aws-chunked: {}; stored (Content-Encoding, body) {stored:?}",
+            resp.probe()
+        );
+    }
     assert_status(&resp, StatusCode::OK, "PutObject");
     assert_eq!(
         stored,

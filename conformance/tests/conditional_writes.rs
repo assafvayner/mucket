@@ -1,5 +1,7 @@
 use aws_sdk_s3::primitives::ByteStream;
-use conformance::{Listed, Target, all_versions, case, get_body, put_version, versioned_bucket};
+use conformance::{
+    Listed, RawResponse, Target, all_versions, case, get_body, put_version, versioned_bucket,
+};
 use http::{Method, StatusCode};
 use md5::{Digest as _, Md5};
 
@@ -9,7 +11,7 @@ async fn put_raw(
     key: &str,
     headers: &[(&str, &str)],
     body: &str,
-) -> conformance::RawResponse {
+) -> RawResponse {
     let mut req = t.raw().request(Method::PUT, &format!("/{bucket}/{key}"));
     for (name, value) in headers {
         req = req.header(name, value);
@@ -58,51 +60,137 @@ async fn put_if_match() {
     assert_eq!(after_failures, b"second");
 }
 
-#[tokio::test]
-async fn put_if_none_match_etag_is_501() {
-    let t = case("put_if_none_match_etag_is_501").await;
-    if t.is_aws {
-        return;
-    }
+struct ConditionalPuts {
+    answers: Vec<(String, RawResponse)>,
+    /// HEAD k after the PUTs.
+    head: RawResponse,
+    /// GET present after the PUTs.
+    present: RawResponse,
+    /// present's ETag before the PUTs.
+    etag: String,
+}
+
+/// `(what, key, headers)` of a conditional PUT.
+type ConditionalPut<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+/// The answers to conditional PUTs of `k` (absent) and `present` (holding "old"), `<etag>` in a
+/// header value standing for present's ETag.
+async fn conditional_puts(t: &Target, rows: &[ConditionalPut<'_>]) -> ConditionalPuts {
     let bucket = t.fresh_bucket().await;
-    let put = put_raw(&t, &bucket, "k", &[("if-none-match", "\"abc\"")], "x").await;
+    let first = put_raw(t, &bucket, "present", &[], "old").await;
+    let etag = first.header("etag").unwrap_or("\"abc\"").to_owned();
+    let mut answers = Vec::new();
+    for (what, key, headers) in rows {
+        let headers: Vec<(&str, String)> = headers
+            .iter()
+            .map(|(name, value)| (*name, value.replace("<etag>", &etag)))
+            .collect();
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        answers.push((
+            (*what).to_owned(),
+            put_raw(t, &bucket, key, &headers, "new").await,
+        ));
+    }
     let head = t
         .raw()
         .request(Method::HEAD, &format!("/{bucket}/k"))
         .send()
         .await;
+    let present = t
+        .raw()
+        .request(Method::GET, &format!("/{bucket}/present"))
+        .send()
+        .await;
     t.destroy_bucket(&bucket).await;
+    assert_eq!(first.status, StatusCode::OK, "PutObject present");
+    ConditionalPuts {
+        answers,
+        head,
+        present,
+        etag,
+    }
+}
 
-    assert_eq!(put.status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(put.error_code().as_deref(), Some("NotImplemented"));
+/// Mucket answers 501 to every row and changes nothing; on AWS the answers are `AWS-PROBE:` lines.
+fn assert_all_501(t: &Target, puts: ConditionalPuts) {
+    let ConditionalPuts {
+        answers,
+        head,
+        present,
+        etag,
+    } = puts;
+    if t.is_aws {
+        for (what, resp) in &answers {
+            eprintln!("AWS-PROBE: PutObject with {what}: {}", resp.probe());
+        }
+        eprintln!(
+            "AWS-PROBE: after the conditional PUTs: HEAD k {}; GET present {} {:?} ETag {:?} (before: {etag})",
+            head.status.as_u16(),
+            present.status.as_u16(),
+            String::from_utf8_lossy(&present.body),
+            present.header("etag")
+        );
+        return;
+    }
+    for (what, resp) in &answers {
+        assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED, "{what}");
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("NotImplemented"),
+            "{what}"
+        );
+    }
     assert_eq!(head.status, StatusCode::NOT_FOUND);
+    assert_eq!(&present.body[..], b"old");
+}
+
+#[tokio::test]
+async fn put_if_none_match_etag_is_501() {
+    let t = case("put_if_none_match_etag_is_501").await;
+    let answers = conditional_puts(
+        &t,
+        &[
+            (
+                "If-None-Match: \"abc\", key absent",
+                "k",
+                &[("if-none-match", "\"abc\"")],
+            ),
+            (
+                "If-None-Match: <the object's ETag>, key present",
+                "present",
+                &[("if-none-match", "<etag>")],
+            ),
+            (
+                "If-None-Match: \"abc\", key present",
+                "present",
+                &[("if-none-match", "\"abc\"")],
+            ),
+        ],
+    )
+    .await;
+    assert_all_501(&t, answers);
 }
 
 #[tokio::test]
 async fn put_if_match_with_if_none_match_is_501() {
     let t = case("put_if_match_with_if_none_match_is_501").await;
-    if t.is_aws {
-        return;
-    }
-    let bucket = t.fresh_bucket().await;
-    let put = put_raw(
+    let answers = conditional_puts(
         &t,
-        &bucket,
-        "k",
-        &[("if-match", "\"abc\""), ("if-none-match", "*")],
-        "x",
+        &[
+            (
+                "If-Match: \"abc\" with If-None-Match: *, key absent",
+                "k",
+                &[("if-match", "\"abc\""), ("if-none-match", "*")],
+            ),
+            (
+                "If-Match: <the object's ETag> with If-None-Match: *, key present",
+                "present",
+                &[("if-match", "<etag>"), ("if-none-match", "*")],
+            ),
+        ],
     )
     .await;
-    let head = t
-        .raw()
-        .request(Method::HEAD, &format!("/{bucket}/k"))
-        .send()
-        .await;
-    t.destroy_bucket(&bucket).await;
-
-    assert_eq!(put.status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(put.error_code().as_deref(), Some("NotImplemented"));
-    assert_eq!(head.status, StatusCode::NOT_FOUND);
+    assert_all_501(&t, answers);
 }
 
 #[tokio::test]

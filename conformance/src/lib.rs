@@ -2461,6 +2461,25 @@ impl RawResponse {
         self.error_field("Code")
     }
 
+    /// The answer as an `AWS-PROBE:` line records it: `<status> <Code> <Message>` of an S3 or
+    /// query-protocol error, else `<status>` and the first 300 bytes of the body.
+    pub fn probe(&self) -> String {
+        let status = self.status.as_u16();
+        let error = self.query_error().or_else(|| {
+            Some((
+                self.error_code()?,
+                self.error_field("Message").unwrap_or_default(),
+            ))
+        });
+        match error {
+            Some((code, message)) => format!("{status} {code} {message:?}"),
+            None => format!(
+                "{status} body {:?}",
+                String::from_utf8_lossy(&self.body[..self.body.len().min(300)])
+            ),
+        }
+    }
+
     /// `Code` and `Message` of a query-protocol `ErrorResponse`.
     pub fn query_error(&self) -> Option<(String, String)> {
         let text = std::str::from_utf8(&self.body).ok()?;

@@ -1906,7 +1906,7 @@ async fn copy(
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 // source: observed on AWS 2026-12-02 run 6 (200: CopyObject by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its ARN, once a direct GET by that user succeeded; runs 3-5 refused it within 60 s of PutBucketPolicy: propagation)
 // source: observed on AWS 2026-12-03 (run 9) and 2026-12-07 (run 10) (200: direct GET, and 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action": CopyObject, both by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its user ARN; Mucket answers both 200)
-// unverified: a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its user ARN can GET and copy it (Mucket: 200, asserted on Mucket only; on AWS the direct GET and the copy under that grant are AWS-PROBE lines, single-shot): runs 6 to 8 answered inconsistently (run 6 200 once a direct GET succeeded, run 7 403 AccessDenied on the direct GET after 60 s of settling, run 8 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action" on the direct GET after 300 s, 3 successes in a row never came), the same user having been refused a copy of that source earlier in the test; runs 9 and 10 contradict the copy expectation (see the run 9 and 10 source line and deviation copy-source-bucket-policy-grant); the Deny rows also pass on AWS when the grant never took effect (the user has no Allow at all), so they show Deny precedence only in a run whose grant probe (direct GET) answered 200, and a flip of this case needs that
+// unverified: a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its user ARN can GET and copy it (Mucket: 200, asserted on Mucket only; on AWS the direct GET and the copy under that grant are AWS-PROBE lines, single-shot): runs 6 to 8 answered inconsistently (run 6 200 once a direct GET succeeded, run 7 403 AccessDenied on the direct GET after 60 s of settling, run 8 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action" on the direct GET after 300 s, 3 successes in a row never came), the same user having been refused a copy of that source earlier in the test; runs 9 and 10 contradict the copy expectation (see the run 9 and 10 source line and deviation copy-source-bucket-policy-grant); the Deny rows also pass on AWS when the grant never took effect (the user has no Allow at all), so they show Deny precedence only in a run whose grant probe (direct GET) answered 200, and a flip of this case needs that; AWS's answers to a direct GET and a CopyObject by that user under a bucket policy whose Principal is the account root ARN (Mucket: 403 AccessDenied both) or * with StringEquals aws:PrincipalArn the user (Mucket: 200 both), and by a user with an identity-policy grant only (AWS-PROBE lines, single-shot, each the first policy of a bucket of its own)
 #[tokio::test]
 async fn copy_requires_read_on_source() {
     let t = case("copy_requires_read_on_source").await;
@@ -1931,6 +1931,31 @@ async fn copy_requires_read_on_source() {
             .join(","),
         ))
         .await;
+    // Grant variants, each the first policy of a bucket of its own, put early so that they have
+    // propagated by the time they are probed: the account root ARN as Principal, and Principal *
+    // narrowed to the user by aws:PrincipalArn.
+    let user_principal = user_arn(&t, &user.name);
+    let mut variants = Vec::new();
+    for (what, principal, condition) in [
+        (
+            "Principal the account root ARN",
+            format!(r#"{{"AWS":"arn:aws:iam::{}:root"}}"#, t.account_id),
+            String::new(),
+        ),
+        (
+            "Principal * with StringEquals aws:PrincipalArn the user",
+            r#""*""#.to_owned(),
+            format!(r#","Condition":{{"StringEquals":{{"aws:PrincipalArn":"{user_principal}"}}}}"#),
+        ),
+    ] {
+        let bucket = t.fresh_bucket().await;
+        put(&t, &bucket, "k", b"variant").await;
+        let policy = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{principal},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{bucket}/*"{condition}}}]}}"#
+        );
+        let put_policy = put_bucket_policy(&t, &bucket, &policy).await;
+        variants.push((what, bucket, put_policy));
+    }
     let s3 = t.s3_as(&user.creds);
     let source = format!("{src}/k");
     let unreadable = settled(&t, || copy(&s3, &source, &dst, "k", None), sdk_denied).await;
@@ -1971,6 +1996,17 @@ async fn copy_requires_read_on_source() {
     // Single-shot: on AWS both are AWS-PROBE lines (runs 6-8 disagree; runs 9-10 GET 200, copy 403).
     let direct_read = direct_get().await;
     let through_policy = copy(&s3, &source, &dst, "p", None).await;
+    let mut variant_answers = Vec::new();
+    for (i, (what, bucket, put_policy)) in variants.iter().enumerate() {
+        let get = done(s3_outcome(
+            s3.get_object().bucket(bucket).key("k").send().await,
+        ));
+        let copied = copy(&s3, &format!("{bucket}/k"), &dst, &format!("v{i}"), None).await;
+        variant_answers.push((*what, put_policy.status, get, copied));
+    }
+    let identity_get = done(s3_outcome(
+        reader_s3.get_object().bucket(&src).key("k").send().await,
+    ));
     let deny = format!(
         r#"{{"Effect":"Deny","Principal":{principal},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{src}/k"}}"#
     );
@@ -1988,12 +2024,24 @@ async fn copy_requires_read_on_source() {
     delete_bucket_policy(&t, &src).await;
     t.destroy_bucket(&src).await;
     t.destroy_bucket(&dst).await;
+    for (_, bucket, _) in &variants {
+        delete_bucket_policy(&t, bucket).await;
+        t.destroy_bucket(bucket).await;
+    }
     for name in [&user.name, &reader.name, &version_reader.name] {
         t.destroy_user(name).await;
     }
     if t.is_aws {
         eprintln!("AWS-PROBE: direct GET under the bucket-policy grant: {direct_read:?}");
         eprintln!("AWS-PROBE: CopyObject under the bucket-policy grant: {through_policy:?}");
+        for (what, put_policy, get, copied) in &variant_answers {
+            eprintln!(
+                "AWS-PROBE: bucket-policy grant variant, {what} (PutBucketPolicy {put_policy}): direct GET {get:?}; CopyObject {copied:?}"
+            );
+        }
+        eprintln!(
+            "AWS-PROBE: identity policy only: direct GET {identity_get:?}; CopyObject (settled) {readable:?}"
+        );
     }
 
     assert!(sdk_denied(&unreadable), "without read: {unreadable:?}");
@@ -2017,6 +2065,22 @@ async fn copy_requires_read_on_source() {
             "direct GET under the bucket-policy grant"
         );
         assert_eq!(through_policy, Ok(()));
+        assert_eq!(identity_get, Ok(()));
+        // The root ARN delegates to the account's identity policies; aws:PrincipalArn names the
+        // user, as the user-ARN grant does.
+        let [
+            (root, root_put, root_get, root_copy),
+            (arn, arn_put, arn_get, arn_copy),
+        ] = &variant_answers[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(*root_put, StatusCode::NO_CONTENT, "{root}");
+        assert!(sdk_denied(root_get), "{root}: {root_get:?}");
+        assert!(sdk_denied(root_copy), "{root}: {root_copy:?}");
+        assert_eq!(*arn_put, StatusCode::NO_CONTENT, "{arn}");
+        assert_eq!(*arn_get, Ok(()), "{arn}");
+        assert_eq!(*arn_copy, Ok(()), "{arn}");
     }
     assert_eq!(with_deny.status, StatusCode::NO_CONTENT);
     assert!(
