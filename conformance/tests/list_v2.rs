@@ -334,7 +334,7 @@ async fn bad_continuation_token() {
 
 // source: observed on AWS 2026-12-03 run 9 (400 InvalidArgument "The continuation token provided is incorrect", ArgumentName continuation-token: ListObjectsV2 with continuation-token= (empty))
 // source: s3-tests test_bucket_listv2_continuationtoken_empty expects 200 (tagged rgw-specific)
-// unverified: AWS's ArgumentValue (not recorded; Mucket sends none); the same ArgumentName for a non-empty token that does not decode (AWS-PROBE lines for both tokens)
+// source: observed on AWS 2026-12-07 (run 11): continuation-token= and continuation-token=garbage are each 400 InvalidArgument "The continuation token provided is incorrect" with ArgumentName continuation-token and no ArgumentValue
 #[tokio::test]
 async fn empty_continuation_token_is_invalid() {
     let t = case("empty_continuation_token_is_invalid").await;
@@ -357,27 +357,25 @@ async fn empty_continuation_token_is_invalid() {
         .await;
     t.destroy_bucket(&bucket).await;
 
-    if t.is_aws {
-        for (token, r) in [("", &resp), ("garbage", &undecodable)] {
-            eprintln!(
-                "AWS-PROBE: ListObjectsV2 continuation-token={token:?}: {} ArgumentName {:?} ArgumentValue {:?}",
-                r.probe(),
-                r.error_field("ArgumentName"),
-                r.error_field("ArgumentValue")
-            );
-        }
+    for (token, r) in [("", &resp), ("garbage", &undecodable)] {
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{token:?}: {:?}", r.body);
+        assert_eq!(
+            r.error_code().as_deref(),
+            Some("InvalidArgument"),
+            "{token:?}"
+        );
+        assert_eq!(
+            r.error_field("Message").as_deref(),
+            Some("The continuation token provided is incorrect"),
+            "{token:?}"
+        );
+        assert_eq!(
+            r.error_field("ArgumentName").as_deref(),
+            Some("continuation-token"),
+            "{token:?}"
+        );
+        assert_eq!(r.error_field("ArgumentValue"), None, "{token:?}");
     }
-
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{:?}", resp.body);
-    assert_eq!(resp.error_code().as_deref(), Some("InvalidArgument"));
-    assert_eq!(
-        resp.error_field("Message").as_deref(),
-        Some("The continuation token provided is incorrect")
-    );
-    assert_eq!(
-        resp.error_field("ArgumentName").as_deref(),
-        Some("continuation-token")
-    );
 }
 
 // source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
@@ -560,10 +558,10 @@ async fn verbatim_put(t: &Target, sent: &str, signed: &str) -> (u16, String) {
     (status, rest)
 }
 
-// unverified: S3's answers (AWS-PROBE lines) to PutObject with the paths /<bucket>/../x, ./x, a/../b, a/./b, .., ., %2E%2E/x and a/%2E%2E/b sent verbatim (the %2E forms signed as sent and with .. in their place) and to SDK PutObjects of a/../b and ./x, and the keys listed after each; Mucket stores every key as sent and signs over the decoded key re-encoded, so a %2E path signed as sent is 403 SignatureDoesNotMatch
+// source: observed on AWS 2026-12-07 (run 11): PutObject with the paths /<bucket>/../x, ./x, a/../b, a/./b, .. and . sent verbatim over HTTP is 200 and stores each key as sent; %2E%2E/x and a/%2E%2E/b are 403 SignatureDoesNotMatch signed as sent and 200 signed with .. in place of %2E%2E (stored as ../x and a/../b); SDK PutObjects of a/../b and ./x are 200; ListObjectsV2 lists ., .., ../x, ./x, a/../b, a/./b
 #[tokio::test]
-async fn dot_segment_keys_probe() {
-    let t = case("dot_segment_keys_probe").await;
+async fn dot_segment_keys_are_stored_as_sent() {
+    let t = case("dot_segment_keys_are_stored_as_sent").await;
     let bucket = t.fresh_bucket().await;
     let mut raw = Vec::new();
     for (key, signed_key) in [
@@ -609,18 +607,6 @@ async fn dot_segment_keys_probe() {
         ));
     }
     let sdk_listed = listed_keys(&t, &bucket).await;
-    if t.is_aws {
-        for (key, signed_key, (status, rest)) in &raw {
-            eprintln!(
-                "AWS-PROBE: PutObject with the path /<bucket>/{key} verbatim (signed over /<bucket>/{signed_key}): {status} {rest:?}"
-            );
-        }
-        eprintln!("AWS-PROBE: keys listed after the verbatim PutObjects: {raw_listed:?}");
-        for (key, put) in &sdk {
-            eprintln!("AWS-PROBE: SDK PutObject of {key:?}: {put:?}");
-        }
-        eprintln!("AWS-PROBE: keys listed after the SDK PutObjects: {sdk_listed:?}");
-    }
     // The keys listed, or when the listing failed every key the PUTs could have made, deleted
     // through DeleteObjects (keys in the XML body), then the bucket listed again.
     let mut candidates: Vec<String> =
@@ -640,10 +626,7 @@ async fn dot_segment_keys_probe() {
     let cleared_body = String::from_utf8_lossy(&cleared.body);
     assert!(!cleared_body.contains("<Error>"), "{cleared_body}");
     assert_eq!(after, Ok(Vec::new()), "keys left after DeleteObjects");
-    if t.is_aws {
-        return;
-    }
-    // Mucket signs over the decoded key re-encoded, in which %2E is "."; it removes no dot segment.
+    // The signature covers the decoded key re-encoded, in which %2E is "."; no dot segment is removed.
     for (key, signed_key, (status, rest)) in &raw {
         if key.contains("%2E") && key == signed_key {
             assert_eq!(*status, 403, "{key} signed as {signed_key}: {rest}");

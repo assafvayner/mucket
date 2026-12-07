@@ -7,8 +7,8 @@
 - Conformance cases: 505
 - Verified against AWS S3: 445
 - Not yet verified: 60
-- Expectation from a cited source (`# source:`): 276
-- Not yet verified, expectation chosen while planning (`# unverified:`): 24
+- Expectation from a cited source (`# source:`): 277
+- Not yet verified, expectation chosen while planning (`# unverified:`): 23
 - No annotation: 112
 
 ## Behaviour that differs from AWS S3
@@ -26,7 +26,7 @@
 - `create-bucket-unsupported-inputs`: Mucket answers 501 NotImplemented for CreateBucket with x-amz-bucket-object-lock-enabled: true, an x-amz-object-ownership other than BucketOwnerEnforced, x-amz-bucket-namespace, or a CreateBucketConfiguration with Bucket, Location or Tags; AWS applies them (1 case)
 - `cross-region-create-bucket`: Mucket refuses a CreateBucket whose LocationConstraint names a region other than its own with 400 IllegalLocationConstraintException, also on a us-east-1 endpoint; AWS's us-east-1 endpoint creates the bucket in the named region (200) (1 case)
 - `delete-objects-unsupported-inputs`: Mucket answers 501 NotImplemented for DeleteObjects entries with ETag, LastModifiedTime or Size and for x-amz-mfa, x-amz-bypass-governance-retention and x-amz-request-payer; AWS applies them (1 case)
-- `dot-segment-keys-accepted`: AWS answered an SDK PutObject of the key "../x" with 400 and an empty body (no error code; observed three times, last in run 3); Mucket stores, returns and lists that key (3 cases)
+- `dot-segment-keys-accepted`: AWS answered an SDK PutObject of the key "../x" (path-style, HTTPS) with 400 and an empty body (no error code; observed in runs 1 to 3 and 11), while it stored ../x, ./x, a/../b, a/./b, .. and . sent verbatim over HTTP and SDK PutObjects of ./x and a/../b (run 11); Mucket stores, returns and lists "../x" from the SDK too. Kept: the cause of AWS's 400 is not identified, so there is no rule to emulate, and accepting the key loses nothing a client relies on (2 cases)
 - `expired-session-retention`: Mucket forgets a temporary credential 7 days after it expired and then answers 403 InvalidAccessKeyId; AWS keeps answering 400 ExpiredToken (1 case)
 - `health-endpoint`: Mucket answers GET and HEAD /-/health without authentication; AWS has no such endpoint (1 case)
 - `iam-sts-subset`: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header (4 cases)

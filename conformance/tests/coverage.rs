@@ -46,10 +46,16 @@ struct AwsRun {
 }
 
 /// Test functions renamed since a recorded run; each maps to its current name.
-const RENAMED_TESTS: [(&str, &str); 1] = [(
-    "no_case_is_marked_verified_yet",
-    "every_verified_case_passed_a_recorded_aws_run",
-)];
+const RENAMED_TESTS: [(&str, &str); 2] = [
+    (
+        "dot_segment_keys_probe",
+        "dot_segment_keys_are_stored_as_sent",
+    ),
+    (
+        "no_case_is_marked_verified_yet",
+        "every_verified_case_passed_a_recorded_aws_run",
+    ),
+];
 
 /// Mucket-only `*_current_behavior` tests removed since a recorded run, once Mucket did what AWS
 /// does.
