@@ -438,7 +438,8 @@ async fn undeclared_trailer_is_rejected() {
 type ExtraChecksumRow<'a> = (Vec<(&'a str, &'a str)>, &'a str, Option<Vec<String>>);
 
 // source: observed on AWS 2026-12-07 (run 11): PutObject takes x-amz-checksum-sha512 and x-amz-checksum-md5 (with or without a matching x-amz-sdk-checksum-algorithm) and HEAD with x-amz-checksum-mode ENABLED returns them as x-amz-checksum-type FULL_OBJECT; a SHA512 value of the wrong length is 400 InvalidRequest "Value for x-amz-checksum-sha512 header is invalid."; a wrong x-amz-checksum-xxhash64 is 400 BadDigest; x-amz-sdk-checksum-algorithm MD5, SHA512, XXHASH64 or XXHASH3 alone is 400 InvalidRequest; x-amz-checksum-algorithm (a CreateMultipartUpload header) is ignored and CRC64NVME stored
-// unverified: correct XXHASH64, XXHASH3 and XXHASH128 values (Mucket: XXH64 with seed 0, XXH3-64 and XXH3-128, big-endian, as xxhash-rust computes them; the rows assert this on both targets); the extra algorithms named in x-amz-trailer on PutObject (Mucket accepts them)
+// source: observed on AWS 2026-12-07 (run 12): PutObject with the correct x-amz-checksum-xxhash64 (XXH64, seed 0), x-amz-checksum-xxhash3 (XXH3-64) and x-amz-checksum-xxhash128 (XXH3-128), each big-endian and base64, is 200 and HEAD with x-amz-checksum-mode ENABLED returns it with x-amz-checksum-type FULL_OBJECT
+// unverified: the extra algorithms named in x-amz-trailer on PutObject (Mucket accepts them)
 #[tokio::test]
 async fn extra_checksum_algorithms_on_put_object() {
     let t = case("extra_checksum_algorithms_on_put_object").await;

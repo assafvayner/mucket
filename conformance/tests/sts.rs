@@ -1366,7 +1366,8 @@ async fn presigned_sts_request_current_behavior() {
 }
 
 // source: observed on AWS 2026-12-07 (run 11): STS GetCallerIdentity, IAM GetUser and IAM ListUsers signed over a Date header (HTTP date, verbatim on the timestamp line) and no x-amz-date are each 400 IncompleteSignature "Date must be in ISO-8601 'basic format'. Got '<Date>'. See http://en.wikipedia.org/wiki/ISO_8601"; GetCallerIdentity and GetUser with neither header are 400 IncompleteSignature "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header. (Hashed with SHA-256 and encoded with Base64) Authorization=<44 characters>"; the x-amz-date controls (GetCallerIdentity, ListUsers MaxItems 1) are 200
-// unverified: what AWS hashes for the "Authorization=" suffix (Mucket: base64 SHA-256 of the whole Authorization header value; on AWS the guess is printed as an AWS-PROBE line next to the answer); a Date in ISO 8601 basic format without x-amz-date is passed on to the signature check (unobserved)
+// source: observed on AWS 2026-12-07 (run 12): the "Authorization=" suffix of the neither-header message is the base64 SHA-256 of the whole Authorization header value sent (STS GetCallerIdentity and IAM GetUser)
+// unverified: a Date in ISO 8601 basic format without x-amz-date is passed on to the signature check (unobserved)
 #[tokio::test]
 async fn date_header_is_an_incomplete_signature_on_sts_and_iam() {
     let t = case("date_header_is_an_incomplete_signature_on_sts_and_iam").await;
@@ -1487,10 +1488,7 @@ async fn date_header_is_an_incomplete_signature_on_sts_and_iam() {
             let hash = text
                 .strip_prefix(neither)
                 .unwrap_or_else(|| panic!("{what}: {text}"));
-            assert_eq!(hash.len(), 44, "{what}: {text}");
-            if !t.is_aws {
-                assert_eq!(Some(hash), authorization.as_deref(), "{what}");
-            }
+            assert_eq!(Some(hash), authorization.as_deref(), "{what}");
         } else {
             assert_eq!(text, message, "{what}");
         }

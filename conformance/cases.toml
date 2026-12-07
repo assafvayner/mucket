@@ -213,9 +213,10 @@ verified = true
 # source: s3-tests test_object_content_encoding_aws_chunked expects "gzip" for such a PUT (tagged rgw-specific)
 # source: observed on AWS 2026-12-07 (run 10): a plain-body PUT with two Content-Encoding headers (deflate, then gzip) is 200 and HeadObject answers Content-Encoding "deflate", the first value only
 # source: observed on AWS 2026-12-07 (run 11): CreateMultipartUpload and CopyObject with MetadataDirective REPLACE (no aws-chunked body) store "gzip, aws-chunked" as sent; a signed plain-body PUT with two Content-Encoding headers, aws-chunked then gzip, is 200 and HeadObject answers Content-Encoding "aws-chunked"
+# verified: aws 2026-12-07 run12
 [content_encoding_list_is_returned_as_sent]
 ops = ["PutObject", "HeadObject", "CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "CopyObject"]
-verified = false
+verified = true
 
 # unverified: on a PUT whose body really is aws-chunked (a raw unsigned-trailer body sent with Content-Encoding "gzip, aws-chunked", and an SDK upload of a file with Content-Encoding gzip and its default CRC32 trailer, which sends Content-Encoding twice: gzip, then aws-chunked; Mucket joins repeated Content-Encoding headers with "," before s3s, which refuses a repeated header), the aws-chunked coding is removed and HeadObject answers Content-Encoding gzip
 # verified: aws 2026-12-07 run10
@@ -292,20 +293,23 @@ ops = ["GetObject"]
 verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): GET and HEAD with If-Modified-Since or If-Unmodified-Since "garbage", If-Modified-Since the Last-Modified in ISO 8601 and If-Unmodified-Since an hour before it in ISO 8601 are each 200: S3 ignores a value that is not an HTTP date
+# verified: aws 2026-12-07 run12
 [invalid_conditional_dates_are_ignored]
 ops = ["GetObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): an unquoted ETag is read as the quoted one, also in a list: GET with If-Match "<etag>, abc", "<etag>" and "x, <etag>" is 200, If-Match a wrong unquoted ETag 412 PreconditionFailed, If-None-Match "<etag>" 304; PutObject with If-Match "<etag>" is 200 and writes
+# verified: aws 2026-12-07 run12
 [unquoted_etags_are_read_as_quoted]
 ops = ["GetObject", "PutObject"]
-verified = false
+verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): PutObject with x-amz-meta-m sent twice (a, then b) is 200 and HeadObject answers x-amz-meta-m "a,b"
 # unverified: repeated x-amz-meta-* headers are joined on every operation that takes them (CopyObject with REPLACE, CreateMultipartUpload); only PutObject was observed
+# verified: aws 2026-12-07 run12
 [repeated_meta_header_is_joined]
 ops = ["PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # verified: aws 2026-11-30 run2
 [range_on_empty_object_is_416]
@@ -386,10 +390,12 @@ ops = ["PutObject"]
 verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): PutObject takes x-amz-checksum-sha512 and x-amz-checksum-md5 (with or without a matching x-amz-sdk-checksum-algorithm) and HEAD with x-amz-checksum-mode ENABLED returns them as x-amz-checksum-type FULL_OBJECT; a SHA512 value of the wrong length is 400 InvalidRequest "Value for x-amz-checksum-sha512 header is invalid."; a wrong x-amz-checksum-xxhash64 is 400 BadDigest; x-amz-sdk-checksum-algorithm MD5, SHA512, XXHASH64 or XXHASH3 alone is 400 InvalidRequest; x-amz-checksum-algorithm (a CreateMultipartUpload header) is ignored and CRC64NVME stored
-# unverified: correct XXHASH64, XXHASH3 and XXHASH128 values (Mucket: XXH64 with seed 0, XXH3-64 and XXH3-128, big-endian, as xxhash-rust computes them; the rows assert this on both targets); the extra algorithms named in x-amz-trailer on PutObject (Mucket accepts them)
+# source: observed on AWS 2026-12-07 (run 12): PutObject with the correct x-amz-checksum-xxhash64 (XXH64, seed 0), x-amz-checksum-xxhash3 (XXH3-64) and x-amz-checksum-xxhash128 (XXH3-128), each big-endian and base64, is 200 and HEAD with x-amz-checksum-mode ENABLED returns it with x-amz-checksum-type FULL_OBJECT
+# unverified: the extra algorithms named in x-amz-trailer on PutObject (Mucket accepts them)
+# verified: aws 2026-12-07 run12
 [extra_checksum_algorithms_on_put_object]
 ops = ["PutObject"]
-verified = false
+verified = true
 
 # verified: aws 2026-11-30 run2
 [response_shape]
@@ -460,9 +466,10 @@ verified = true
 deviation = "dot-segment-keys-accepted: AWS answered an SDK PutObject of the key \"../x\" (path-style, HTTPS) with 400 and an empty body (no error code; observed in runs 1 to 3 and 11), while it stored ../x, ./x, a/../b, a/./b, .. and . sent verbatim over HTTP and SDK PutObjects of ./x and a/../b (run 11); Mucket stores, returns and lists \"../x\" from the SDK too. Kept: the cause of AWS's 400 is not identified, so there is no rule to emulate, and accepting the key loses nothing a client relies on"
 
 # source: observed on AWS 2026-12-07 (run 11): PutObject with the paths /<bucket>/../x, ./x, a/../b, a/./b, .. and . sent verbatim over HTTP is 200 and stores each key as sent; %2E%2E/x and a/%2E%2E/b are 403 SignatureDoesNotMatch signed as sent and 200 signed with .. in place of %2E%2E (stored as ../x and a/../b); SDK PutObjects of a/../b and ./x are 200; ListObjectsV2 lists ., .., ../x, ./x, a/../b, a/./b
+# verified: aws 2026-12-07 run12
 [dot_segment_keys_are_stored_as_sent]
 ops = ["PutObject", "ListObjectsV2", "DeleteObjects"]
-verified = false
+verified = true
 
 # verified: aws 2026-11-30 run2
 [list_missing_bucket]
@@ -581,14 +588,16 @@ ops = ["PutObject", "GetObject"]
 verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): PutObject with If-None-Match "abc" (key absent), If-None-Match the present object's ETag and "abc" (key present) is each 501 NotImplemented "A header you provided implies functionality that is not implemented"; nothing is written
+# verified: aws 2026-12-07 run12
 [put_if_none_match_etag_is_501]
 ops = ["PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): PutObject with If-Match ("abc", key absent; the present object's ETag) together with If-None-Match: * is each 501 NotImplemented "A header you provided implies functionality that is not implemented"; nothing is written
+# verified: aws 2026-12-07 run12
 [put_if_match_with_if_none_match_is_501]
 ops = ["PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
 # verified: aws 2026-11-30 run2
@@ -958,9 +967,10 @@ ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListPa
 verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): CompleteMultipartUpload with If-None-Match an ETag ("abc", key absent; the object's, key present) and with If-Match together with If-None-Match: * (the object's ETag, key present; "abc", key absent) is each 501 NotImplemented "A header you provided implies functionality that is not implemented"; the upload survives (ListParts 200) and no object changes
+# verified: aws 2026-12-07 run12
 [complete_conditional_etag_forms_are_501]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts"]
-verified = false
+verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
 # source: observed on AWS 2026-12-07 (run 11): the 409 message is "The conditional request cannot succeed due to a conflicting operation against this resource."; the upload survives it (ListParts 200), a retry with If-None-Match: * conflicts again and one without a condition completes (200); a DeleteObject of the key while no object existed also makes Complete with If-None-Match: * conflict
@@ -1488,9 +1498,10 @@ deviation = "checksum-extra-algorithms: Mucket takes MD5, SHA512, XXHASH64, XXHA
 
 # source: observed on AWS 2026-12-07 (run 11): a signed PutObjectTagging and DeleteObjects (no Content-MD5) whose aws-chunked body (STREAMING-UNSIGNED-PAYLOAD-TRAILER) carries the XML and a trailing x-amz-checksum-crc32 are each 400 InvalidRequest "The value of x-amz-content-sha256 header is invalid." and apply nothing
 # unverified: Mucket gives this 400 for every STREAMING-* x-amz-content-sha256 value on every operation other than PutObject and UploadPart, before the anonymous budget and before reading the body; only STREAMING-UNSIGNED-PAYLOAD-TRAILER on PutObjectTagging and DeleteObjects was observed
+# verified: aws 2026-12-07 run12
 [xml_body_aws_chunked_is_invalid]
 ops = ["PutObjectTagging", "DeleteObjects", "GetObjectTagging", "PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: Mucket answers 501 to an x-amz-trailer header on a plain (not aws-chunked) body of PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption and applies nothing; S3's answer is not known
 [xml_body_trailer_is_501]
@@ -2013,9 +2024,10 @@ verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): an anonymous PutObject and UploadPart with x-amz-content-sha256 STREAMING-AWS4-HMAC-SHA256-PAYLOAD are each 400 InvalidRequest "Anonymous requests don't support this x-amz-content-sha256 value. Please use UNSIGNED-PAYLOAD or STREAMING-UNSIGNED-PAYLOAD-TRAILER." and store nothing
 # unverified: the same 400 for the other signed-chunk values (STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER, STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD, STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER); only STREAMING-AWS4-HMAC-SHA256-PAYLOAD was observed
+# verified: aws 2026-12-07 run12
 [anonymous_signed_chunk_upload_is_invalid]
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
-verified = false
+verified = true
 
 # unverified: Mucket refuses an anonymous PutObject that repeats x-amz-content-sha256 with an aws-chunked value, because s3s decodes only a single one; S3's answer is not known
 [anonymous_repeated_streaming_sha256_current_behavior]
@@ -2198,9 +2210,10 @@ verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 # source: observed on AWS 2026-12-02 run 6 (200: CopyObject by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its ARN, once a direct GET by that user succeeded; runs 3-5 refused it within 60 s of PutBucketPolicy: propagation)
-# source: observed on AWS 2026-12-03 (run 9), 2026-12-07 (run 10) and 2026-12-07 (run 11) (200: direct GET, and 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action": CopyObject, both by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its user ARN; Mucket answers both 200)
+# source: observed on AWS 2026-12-03 (run 9), 2026-12-07 (run 10), 2026-12-07 (run 11) and 2026-12-07 (run 12) (200: direct GET, and 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action": CopyObject, both by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its user ARN; Mucket answers both 200)
 # source: observed on AWS 2026-12-07 (run 11) (direct GET and CopyObject by that user: 403 AccessDenied both under a bucket policy whose Principal is the account root ARN, 200 both under Principal * with StringEquals aws:PrincipalArn the user; direct GET 200 with an identity-policy grant only)
-# unverified: the grant variants and the identity-only GET (asserted on both targets; allowed rows settled, refusals single-shot; each variant the first policy of a bucket of its own; every row printed as an AWS-PROBE line first); the direct GET under the user-ARN grant (settled, asserted on Mucket only, an AWS-PROBE line on AWS): runs 6 to 8 answered the user-ARN grant inconsistently (run 6 200 once a direct GET succeeded, run 7 403 AccessDenied on the direct GET after 60 s of settling, run 8 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action" on the direct GET after 300 s), the same user having been refused a copy of that source earlier in the test; the copy under that grant stays an AWS-PROBE line (Mucket: 200, asserted on Mucket only, deviation copy-source-bucket-policy-grant); the Deny rows also pass on AWS when the grant never took effect, so they show Deny precedence only in a run whose direct GET under the grant answered 200
+# source: observed on AWS 2026-12-07 (run 12) (the grant variants and the identity-only GET, asserted on both targets, allowed rows settled, refusals single-shot, each variant the first policy of a bucket of its own: direct GET and CopyObject 403 AccessDenied both under the account root ARN Principal, 200 both under Principal * with StringEquals aws:PrincipalArn the user, 200 both with an identity-policy grant only)
+# unverified: the direct GET under the user-ARN grant (settled, asserted on Mucket only, an AWS-PROBE line on AWS): runs 6 to 8 answered the user-ARN grant inconsistently (run 6 200 once a direct GET succeeded, run 7 403 AccessDenied on the direct GET after 60 s of settling, run 8 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action" on the direct GET after 300 s), the same user having been refused a copy of that source earlier in the test; the copy under that grant stays an AWS-PROBE line (Mucket: 200, asserted on Mucket only, deviation copy-source-bucket-policy-grant); the Deny rows also pass on AWS when the grant never took effect, so they show Deny precedence only in a run whose direct GET under the grant answered 200 (runs 9 to 12 did)
 [copy_requires_read_on_source]
 ops = ["CopyObject", "PutBucketPolicy", "DeleteBucketPolicy", "GetObject", "HeadObject"]
 verified = false
@@ -2363,7 +2376,8 @@ verified = false
 deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header"
 
 # source: observed on AWS 2026-12-07 (run 11): STS GetCallerIdentity, IAM GetUser and IAM ListUsers signed over a Date header (HTTP date, verbatim on the timestamp line) and no x-amz-date are each 400 IncompleteSignature "Date must be in ISO-8601 'basic format'. Got '<Date>'. See http://en.wikipedia.org/wiki/ISO_8601"; GetCallerIdentity and GetUser with neither header are 400 IncompleteSignature "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header. (Hashed with SHA-256 and encoded with Base64) Authorization=<44 characters>"; the x-amz-date controls (GetCallerIdentity, ListUsers MaxItems 1) are 200
-# unverified: what AWS hashes for the "Authorization=" suffix (Mucket: base64 SHA-256 of the whole Authorization header value; on AWS the guess is printed as an AWS-PROBE line next to the answer); a Date in ISO 8601 basic format without x-amz-date is passed on to the signature check (unobserved)
+# source: observed on AWS 2026-12-07 (run 12): the "Authorization=" suffix of the neither-header message is the base64 SHA-256 of the whole Authorization header value sent (STS GetCallerIdentity and IAM GetUser)
+# unverified: a Date in ISO 8601 basic format without x-amz-date is passed on to the signature check (unobserved)
 [date_header_is_an_incomplete_signature_on_sts_and_iam]
 ops = []
 verified = false
@@ -2682,9 +2696,10 @@ verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): a signed multipart/form-data POST /<bucket>?delete is DeleteObjects, 400 InvalidRequest "Missing required header for this request: Content-MD5 OR x-amz-checksum-*"
 # unverified: a form POST to a bucket with ?metadataConfiguration or ?metadataTable is routed as that operation too (only ?delete observed); the integrity-header check runs for every caller, anonymous included, after authorization and before the anonymous budget, NoSuchBucket and the body; its message is also what PutBucketTagging, PutBucketCors and the other operations that require Content-MD5 answer without one (only DeleteObjects observed)
+# verified: aws 2026-12-07 run12
 [form_data_post_to_bucket_query_is_delete_objects]
 ops = ["DeleteObjects"]
-verified = false
+verified = true
 
 # source: observed on AWS 2026-11-30 run 2 (204: POST with x-amz-expected-bucket-owner of another account)
 # verified: aws 2026-11-30 run3
