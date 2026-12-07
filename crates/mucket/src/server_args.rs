@@ -7,8 +7,9 @@ use clap::Parser as _;
 
 use crate::cli::{Cli, Command, SettingArgs};
 
-/// Settings from the command line of the one other running process of this binary, if exactly
-/// one is found. Best effort: unreadable entries are skipped.
+/// Settings from the command line of the one other running process of this binary that is not a
+/// `healthcheck`, if there is exactly one and its settings can be resolved. Best effort: any
+/// ambiguity or unreadable entry yields `None`.
 pub fn server_settings(proc_root: &Path, self_pid: u32) -> Option<SettingArgs> {
     let own_exe = fs::read_link(proc_root.join("self/exe")).ok()?;
     let mut servers = fs::read_dir(proc_root)
@@ -23,26 +24,33 @@ pub fn server_settings(proc_root: &Path, self_pid: u32) -> Option<SettingArgs> {
         })
         .map(|entry| entry.path())
         .filter(|dir| fs::read_link(dir.join("exe")).is_ok_and(|exe| exe == own_exe))
-        .filter_map(|dir| parse_server(&dir));
-    let server = servers.next()?;
-    servers.next().is_none().then_some(server)
+        .filter_map(|dir| {
+            parse_cli(&dir)
+                .is_none_or(|cli| !is_healthcheck(&cli))
+                .then_some(dir)
+        });
+    let dir = servers.next()?;
+    if servers.next().is_some() {
+        return None;
+    }
+    let mut settings = parse_cli(&dir)?.settings;
+    if let Some(config) = &settings.config {
+        settings.config = Some(fs::read_link(dir.join("cwd")).ok()?.join(config));
+    }
+    Some(settings)
 }
 
-fn parse_server(dir: &Path) -> Option<SettingArgs> {
+fn is_healthcheck(cli: &Cli) -> bool {
+    matches!(cli.command, Some(Command::Healthcheck))
+}
+
+fn parse_cli(dir: &Path) -> Option<Cli> {
     let cmdline = fs::read(dir.join("cmdline")).ok()?;
     let args = cmdline
         .split(|&b| b == 0)
         .filter(|arg| !arg.is_empty())
         .map(|arg| OsString::from_vec(arg.to_vec()));
-    let cli = Cli::try_parse_from(args).ok()?;
-    if matches!(cli.command, Some(Command::Healthcheck)) {
-        return None;
-    }
-    let mut settings = cli.settings;
-    if let Some(config) = &settings.config {
-        settings.config = Some(fs::read_link(dir.join("cwd")).ok()?.join(config));
-    }
-    Some(settings)
+    Cli::try_parse_from(args).ok()
 }
 
 #[cfg(test)]
@@ -54,7 +62,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::cli::SettingArgs;
 
     struct FakeProc {
         dir: TempDir,
@@ -182,6 +189,45 @@ mod tests {
         );
         let found = proc.find(99).unwrap();
         assert_eq!(found.config, Some(PathBuf::from("/etc/m.toml")));
+    }
+
+    #[test]
+    fn relative_config_equals_form_resolves_against_the_server_cwd() {
+        let proc = FakeProc::new();
+        proc.process(
+            7,
+            "/opt/mucket",
+            "/srv",
+            &["mucket", "--config=conf/m.toml"],
+        );
+        let found = proc.find(99).unwrap();
+        assert_eq!(found.config, Some(PathBuf::from("/srv/conf/m.toml")));
+    }
+
+    #[test]
+    fn relative_config_with_unreadable_cwd_is_none() {
+        let proc = FakeProc::new();
+        proc.process(
+            7,
+            "/opt/mucket",
+            "/srv",
+            &["mucket", "--config", "conf/m.toml"],
+        );
+        fs::remove_file(proc.dir.path().join("7/cwd")).unwrap();
+        assert!(proc.find(99).is_none());
+    }
+
+    #[test]
+    fn one_server_and_one_unparsable_process_is_none() {
+        let proc = FakeProc::new();
+        proc.process(
+            7,
+            "/opt/mucket",
+            "/",
+            &["mucket", "--api-addr", "0.0.0.0:9100"],
+        );
+        proc.process(8, "/opt/mucket", "/", &["mucket", "--no-such-flag"]);
+        assert!(proc.find(99).is_none());
     }
 
     #[test]

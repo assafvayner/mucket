@@ -116,7 +116,7 @@ names means scripts, tests, the README table and Kamino's manifests keep working
   When no such process is found, or several are, it falls back to the layers below.
 - `healthcheck` order for the address: its own `--api-addr` flag, then the server's
   `--api-addr` flag found as above, then env, file, default. The config file for that
-  lookup is the server's `--config` when found, else its own. Unspecified-address handling
+  lookup is healthcheck's own `--config` when given, else the server's when found. Unspecified-address handling
   (probe loopback for `0.0.0.0` / `::`) is unchanged. *(Builder's call recorded here; it
   replaces an earlier draft that had the server write `/run/mucket/api_addr`, which fails
   on a read-only root filesystem.)*
