@@ -47,8 +47,9 @@ fn is_healthcheck(cli: &Cli) -> bool {
 fn parse_cli(dir: &Path) -> Option<Cli> {
     let cmdline = fs::read(dir.join("cmdline")).ok()?;
     let args = cmdline
+        .strip_suffix(&[0])
+        .unwrap_or(&cmdline)
         .split(|&b| b == 0)
-        .filter(|arg| !arg.is_empty())
         .map(|arg| OsString::from_vec(arg.to_vec()));
     Cli::try_parse_from(args).ok()
 }
@@ -98,6 +99,19 @@ mod tests {
             "/opt/mucket",
             "/",
             &["mucket", "--api-addr", "0.0.0.0:9100"],
+        );
+        let found = proc.find(99).unwrap();
+        assert_eq!(found.api_addr.as_deref(), Some("0.0.0.0:9100"));
+    }
+
+    #[test]
+    fn keeps_empty_arguments() {
+        let proc = FakeProc::new();
+        proc.process(
+            7,
+            "/opt/mucket",
+            "/",
+            &["mucket", "--domain", "", "--api-addr", "0.0.0.0:9100"],
         );
         let found = proc.find(99).unwrap();
         assert_eq!(found.api_addr.as_deref(), Some("0.0.0.0:9100"));

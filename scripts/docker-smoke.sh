@@ -211,7 +211,7 @@ docker run --detach --name "${name}" --read-only --stop-timeout 35 \
 echo "started ${name}"
 for _ in $(seq 1 60); do
     (($(date +%s) < DEADLINE_S)) || fail "time box of ${MAX_MINUTES} minutes reached waiting for ${name}"
-    status="$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "${name}")"
+    status="$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "${name}")" || status=missing
     case "${status}" in
         "running healthy") break ;;
         exited* | dead*) docker logs "${name}" >&2 || true; fail "${name} stopped: ${status}" ;;

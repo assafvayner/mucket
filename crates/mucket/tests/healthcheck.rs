@@ -9,11 +9,11 @@ fn healthcheck(args: &[&str], api_addr: &str) -> Output {
     let tmp = tempfile::tempdir().unwrap();
     Command::new(env!("CARGO_BIN_EXE_mucket"))
         .args(args)
+        .args(["--api-addr", api_addr])
         .env_clear()
         .env("MUCKET_CONFIG", common::empty_config(tmp.path()))
         .env("MUCKET_ROOT_ACCESS_KEY", "healthkey")
         .env("MUCKET_ROOT_SECRET_KEY", "healthsecret")
-        .env("MUCKET_API_ADDR", api_addr)
         .output()
         .unwrap()
 }
@@ -72,6 +72,15 @@ fn healthcheck_against_a_closed_port_exits_1() {
 }
 
 #[test]
+fn healthcheck_with_an_invalid_api_address_exits_2() {
+    let out = healthcheck(&["healthcheck"], "bogus");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("mucket healthcheck:"), "{stderr}");
+    assert!(stderr.contains("--api-addr"), "{stderr}");
+}
+
+#[test]
 fn unknown_arguments_exit_2_with_clap_usage() {
     for args in [
         &["serve"][..],
@@ -116,10 +125,9 @@ async fn healthcheck_needs_no_root_keys() {
     let mut server = start(&tmp);
     server.wait_healthy().await;
     let out = Command::new(env!("CARGO_BIN_EXE_mucket"))
-        .arg("healthcheck")
+        .args(["healthcheck", "--api-addr", &server.addr.to_string()])
         .env_clear()
         .env("MUCKET_CONFIG", common::empty_config(tmp.path()))
-        .env("MUCKET_API_ADDR", server.addr.to_string())
         .output()
         .unwrap();
     assert_eq!(

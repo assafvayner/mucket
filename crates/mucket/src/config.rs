@@ -131,6 +131,16 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// `key` spelled as the layer it came from does: flag, environment variable or file key.
+    pub fn spelling(&self, key: &str) -> String {
+        let source = self
+            .sources
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(Source::Default, |(_, source)| *source);
+        spell(key, source, self.file.as_deref())
+    }
+
     pub fn log(&self) {
         let c = &self.config;
         let shown = |key: &str, value: &dyn fmt::Display| {
@@ -286,6 +296,15 @@ pub fn resolve_api_addr(
     Layers::read(args, &env, &read_file, &default_path_exists)?.require(&API_ADDR)
 }
 
+fn spell(key: &str, source: Source, file: Option<&Path>) -> String {
+    match (source, file) {
+        (Source::Flag, _) => flag_name(key),
+        (Source::Env, _) => env_name(key),
+        (Source::File, Some(path)) => format!("{key} in {}", path.display()),
+        (Source::File | Source::Default, _) => key.to_owned(),
+    }
+}
+
 fn flag_name(key: &str) -> String {
     format!("--{}", key.replace('_', "-"))
 }
@@ -413,12 +432,7 @@ impl Layers {
     }
 
     fn spelling(&self, key: &str, source: Source) -> String {
-        match (source, &self.path) {
-            (Source::Flag, _) => flag_name(key),
-            (Source::Env, _) => env_name(key),
-            (Source::File, Some(path)) => format!("{key} in {}", path.display()),
-            (Source::File | Source::Default, _) => key.to_owned(),
-        }
+        spell(key, source, self.path.as_deref())
     }
 
     fn source(&self, key: &str) -> Source {
@@ -448,8 +462,8 @@ impl Layers {
 }
 
 fn flag_values(args: &SettingArgs) -> Dict {
-    let Ok(Value::Dict(_, values)) = Value::serialize(args) else {
-        return Dict::new();
+    let Value::Dict(_, values) = Value::serialize(args).expect("SettingArgs serializes") else {
+        unreachable!("SettingArgs serializes to a dict");
     };
     values
         .into_iter()
@@ -944,6 +958,11 @@ mod tests {
             assert!(longs.contains(&flag(key).as_str()), "{key}: {longs:?}");
         }
         assert!(longs.contains(&"config"), "{longs:?}");
+        for long in longs {
+            if !["config", "help", "version"].contains(&long) {
+                assert!(KEYS.iter().any(|key| flag(key) == long), "{long}");
+            }
+        }
     }
 
     #[test]

@@ -49,7 +49,8 @@ fn serve_main(args: &SettingArgs) -> ExitCode {
     init_tracing(loaded.config.log_format, loaded.config.log_s3s_debug);
     loaded.log();
 
-    match run(loaded.config) {
+    let bootstrap_setting = loaded.spelling("bootstrap");
+    match run(loaded.config, bootstrap_setting) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = format!("{error:#}"), "mucket failed");
@@ -86,7 +87,7 @@ fn healthcheck_main(args: &SettingArgs) -> ExitCode {
 }
 
 fn healthcheck_addr(args: &SettingArgs) -> Result<SocketAddr, ConfigError> {
-    let mut args = args.clone();
+    let mut args = unset_when_empty(args.clone());
     if args.api_addr.is_none()
         && let Some(server) = server_settings(Path::new("/proc"), std::process::id())
     {
@@ -101,6 +102,12 @@ fn healthcheck_addr(args: &SettingArgs) -> Result<SocketAddr, ConfigError> {
         |p| std::fs::read_to_string(p),
         Path::exists,
     )
+}
+
+fn unset_when_empty(mut args: SettingArgs) -> SettingArgs {
+    args.api_addr = args.api_addr.filter(|v| !v.is_empty());
+    args.config = args.config.filter(|v| !v.as_os_str().is_empty());
+    args
 }
 
 fn check_health(addr: SocketAddr) -> anyhow::Result<()> {
@@ -145,15 +152,15 @@ where
     }))
 }
 
-fn run(config: Config) -> anyhow::Result<()> {
+fn run(config: Config, bootstrap_setting: String) -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("building tokio runtime")?
-        .block_on(serve(config))
+        .block_on(serve(config, bootstrap_setting))
 }
 
-async fn serve(config: Config) -> anyhow::Result<()> {
+async fn serve(config: Config, bootstrap_setting: String) -> anyhow::Result<()> {
     let region = config.region.clone();
     let website_domain = config.website_domain.clone();
     let data_dir = config.data_dir.clone();
@@ -171,7 +178,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         };
         bootstrap::run(&server.store(), path, &settings)
             .await
-            .context("MUCKET_BOOTSTRAP (bootstrap)")?;
+            .with_context(|| format!("{bootstrap_setting} (bootstrap)"))?;
     }
     tracing::info!(
         addr = %server.local_addr(),
@@ -278,6 +285,15 @@ mod tests {
         assert_eq!(codes, [2, 2, 2, 2, 1, 1]);
         let server = mucket::ServerError::Store(mucket_store::StoreError::Locked);
         assert_eq!(exit_code(&anyhow::Error::new(server)), 1);
+    }
+
+    #[test]
+    fn empty_own_healthcheck_flags_count_as_unset() {
+        let cli =
+            Cli::try_parse_from(["mucket", "healthcheck", "--api-addr=", "--config="]).unwrap();
+        let args = unset_when_empty(cli.settings);
+        assert!(args.api_addr.is_none());
+        assert!(args.config.is_none());
     }
 
     #[test]
