@@ -620,20 +620,13 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         if fold_repeated(req.headers_mut(), EXPECTED_BUCKET_OWNER) {
             req.extensions_mut().insert(FoldedExpectedOwner);
         }
-        let encodings: Vec<String> = req
-            .headers()
-            .get_all(CONTENT_ENCODING)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .map(|v| v.trim().to_owned())
-            .collect();
-        if fold_repeated(req.headers_mut(), "content-encoding") {
-            req.extensions_mut()
-                .insert(RepeatedContentEncoding(encodings));
+        let post_form = is_post_form(req.method(), req.headers());
+        if let Some(lines) = repeated_content_encoding(req.headers_mut(), post_form) {
+            req.extensions_mut().insert(lines);
         }
         let rewrite = negative_presigned_expiry(req.uri()).then_some(NEGATIVE_EXPIRES);
         let is_preflight = req.method() == Method::OPTIONS;
-        let query = (!is_preflight && !is_post_form(req.method(), req.headers()))
+        let query = (!is_preflight && !post_form)
             .then(|| query_service(req.headers()))
             .flatten();
         if query.is_some() {
@@ -1002,6 +995,22 @@ fn fold_repeated(headers: &mut HeaderMap, name: &'static str) -> bool {
     }
 }
 
+/// Folds a repeated `Content-Encoding` and returns its lines for the object write. A form POST
+/// stores the form's `content-encoding` field, so it gets none.
+fn repeated_content_encoding(
+    headers: &mut HeaderMap,
+    post_form: bool,
+) -> Option<RepeatedContentEncoding> {
+    let lines: Vec<String> = headers
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|v| v.trim().to_owned())
+        .collect();
+    (fold_repeated(headers, "content-encoding") && !post_form)
+        .then_some(RepeatedContentEncoding(lines))
+}
+
 /// HTTP/1.1 framing without a body: no `Transfer-Encoding` and no or a zero `Content-Length`.
 fn declares_no_body(headers: &HeaderMap) -> bool {
     !headers.contains_key(TRANSFER_ENCODING)
@@ -1185,6 +1194,24 @@ mod tests {
         assert!(fold(&[]).is_empty());
         assert_eq!(fold(&["1"]), ["1"]);
         assert_eq!(fold(&["1", " 2 ", ""]), ["1,2,"]);
+    }
+
+    #[test]
+    fn form_posts_get_no_repeated_content_encoding() {
+        let lines = |values: &[&'static str], post_form| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(CONTENT_ENCODING, HeaderValue::from_static(value));
+            }
+            let lines = repeated_content_encoding(&mut headers, post_form).map(|r| r.0);
+            (lines, headers.get_all(CONTENT_ENCODING).iter().count())
+        };
+        assert_eq!(
+            lines(&["deflate", " gzip"], false),
+            (Some(vec!["deflate".to_owned(), "gzip".to_owned()]), 1)
+        );
+        assert_eq!(lines(&["deflate", "gzip"], true), (None, 1));
+        assert_eq!(lines(&["gzip"], false), (None, 1));
     }
 
     #[test]
