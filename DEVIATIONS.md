@@ -7,8 +7,8 @@
 - Conformance cases: 505
 - Verified against AWS S3: 445
 - Not yet verified: 60
-- Expectation from a cited source (`# source:`): 271
-- Not yet verified, expectation chosen while planning (`# unverified:`): 29
+- Expectation from a cited source (`# source:`): 273
+- Not yet verified, expectation chosen while planning (`# unverified:`): 27
 - No annotation: 112
 
 ## Behaviour that differs from AWS S3
@@ -20,7 +20,6 @@
 - `bucket-policy-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-confirm-remove-self-bucket-access on PutBucketPolicy; AWS applies it (1 case)
 - `checksum-extra-algorithms`: Mucket answers 501 NotImplemented for MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums (header, trailer, x-amz-sdk-checksum-algorithm or x-amz-checksum-algorithm); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified (5 cases)
 - `composite-checksum-nonconsecutive-parts`: Mucket completes a composite-checksum multipart upload whose part numbers are not consecutive from 1; S3 fails it with HTTP 500 (2 cases)
-- `conditional-date-invalid`: Mucket answers 400 InvalidArgument for an If-Modified-Since or If-Unmodified-Since value that is not an HTTP date; S3 is believed to ignore the header and serve the object (S3 behavior unverified) (1 case)
 - `conditional-put-etag-unsupported`: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified (3 cases)
 - `copy-and-delete-entry-version-condition`: AWS leaves s3:VersionId out of the request context of a copy source and of a DeleteObjects entry (observed: an Allow conditioned on StringEquals s3:VersionId = v1 refused the copy of v1, run 3, and both entries k@v1 and k@v2, run 4; a Deny conditioned on s3:VersionId = w1, in a bucket policy naming the user or in the identity policy, refused neither the copy from w1 nor the entry k@w1 while it refused a direct GET ?versionId=w1, run 5). Mucket keeps the key, so it decides a copy source or entry like the direct request for that version: it never grants beyond direct per-version access and never lets a version-conditioned Deny be bypassed. Under a conditioned Allow it allows what AWS refuses (no more than the direct request allows); under a conditioned Deny it refuses what AWS allows (1 case)
 - `copy-source-bucket-policy-grant`: Mucket lets a user whose s3:GetObject on a CopyObject source comes only from a bucket-policy statement naming its user ARN copy that source (200), as it lets that user GET it; AWS answered that GET 200 and that CopyObject 403 AccessDenied ("…because no identity-based policy allows the s3:GetObject action", runs 9 and 10), so a copy under such a grant succeeds on Mucket and fails on AWS (1 case)
@@ -32,7 +31,6 @@
 - `expired-session-retention`: Mucket forgets a temporary credential 7 days after it expired and then answers 403 InvalidAccessKeyId; AWS keeps answering 400 ExpiredToken (1 case)
 - `health-endpoint`: Mucket answers GET and HEAD /-/health without authentication; AWS has no such endpoint (1 case)
 - `iam-sts-subset`: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header (4 cases)
-- `if-match-unquoted`: Mucket answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified (1 case)
 - `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them (2 cases)
 - `list-versions-xml-order`: s3s serializes every DeleteMarker element before every Version element in ListObjectVersions; S3 interleaves them in key order, newest first (SDK clients parse them into separate lists and see no difference) (2 cases)
 - `multipart-unsupported-inputs`: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer; AWS applies them (1 case)

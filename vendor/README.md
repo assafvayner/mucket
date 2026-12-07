@@ -50,6 +50,14 @@ Presigned URLs, POST policies and SigV2 are unchanged.
   unverified: a syntactically valid range `Range::parse` rejects (a bound above `i64::MAX`, such
   as `bytes=9223372036854775808-`, which S3 would answer `416`) now also gets the whole object,
   and `partNumber` with an unparseable `Range` serves the part instead of `400`.
+- Conditional headers on GetObject and HeadObject: S3 ignores an `If-Modified-Since` or
+  `If-Unmodified-Since` that is not an HTTP date (`garbage`, ISO 8601) and reads unquoted ETags,
+  also in a list (`<etag>, abc`), as quoted ones (observed in run 11,
+  `invalid_conditional_dates_are_ignored`, `unquoted_etags_are_read_as_quoted`); 0.17.0 refuses
+  them with `400 InvalidArgument`. The generated `get_object.rs` and `head_object.rs` read the two
+  dates through `http::parse_opt_header_timestamp_or_ignore` (`s3s/src/http/de.rs`) and `If-Match`
+  / `If-None-Match` through `parse_opt_header_or_ignore`; Mucket evaluates the raw `If-Match` and
+  `If-None-Match` lists itself. A repeated header is still refused.
 - `multipart/form-data` POST to an object URL, or to a bucket URL whose query names an operation:
   S3 performs the operation its query names (a CreateMultipartUpload of an object of that content
   type is 200, `form_data_post_to_object_url`; a signed POST to `?delete` is DeleteObjects,

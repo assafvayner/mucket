@@ -142,6 +142,13 @@ pub fn parse_opt_header_timestamp(req: &Request, name: &HeaderName, fmt: Timesta
     }
 }
 
+/// Like [`parse_opt_header_timestamp`], except that a value that does not parse is ignored: S3
+/// serves the object for an `If-Modified-Since` or `If-Unmodified-Since` that is not an HTTP date.
+pub fn parse_opt_header_timestamp_or_ignore(req: &Request, name: &HeaderName, fmt: TimestampFormat) -> S3Result<Option<Timestamp>> {
+    let Some(val) = get_optional_header(req, name)? else { return Ok(None) };
+    Ok(val.to_str().ok().and_then(|s| Timestamp::parse(fmt, s).ok()))
+}
+
 pub fn parse_list_header<T>(req: &Request, name: &HeaderName) -> S3Result<List<T>>
 where
     T: TryFromHeaderValue,
@@ -639,6 +646,22 @@ mod tests {
         assert_eq!(range(&["garbage"]).unwrap(), None);
         assert_eq!(range(&[]).unwrap(), None);
         assert!(range(&["bytes=0-1", "bytes=2-3"]).is_err());
+    }
+
+    #[test]
+    fn parse_opt_header_timestamp_or_ignore_dates() {
+        let date = |values: &[&'static str]| {
+            let mut req = make_request();
+            for value in values {
+                req.headers.append("if-modified-since", value.parse().unwrap());
+            }
+            parse_opt_header_timestamp_or_ignore(&req, &HeaderName::from_static("if-modified-since"), TimestampFormat::HttpDate)
+        };
+        assert!(date(&["Mon, 07 Dec 2026 05:42:35 GMT"]).unwrap().is_some());
+        assert_eq!(date(&["garbage"]).unwrap(), None);
+        assert_eq!(date(&["2026-12-07T05:42:35Z"]).unwrap(), None);
+        assert_eq!(date(&[]).unwrap(), None);
+        assert!(date(&["garbage", "garbage"]).is_err());
     }
 
     fn parse_checksum_algorithm(headers: &[(&'static str, &'static str)]) -> S3Result<Option<crate::dto::ChecksumAlgorithm>> {

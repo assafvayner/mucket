@@ -113,23 +113,7 @@ async fn unusable_ranges_are_ignored() {
     }
 }
 
-/// Mucket's answer to each row is `expected`; on AWS the answers are `AWS-PROBE:` lines.
-fn assert_rows(
-    t: &Target,
-    rows: &[(String, RawResponse)],
-    expected: &[(StatusCode, Option<&str>)],
-) {
-    if t.is_aws {
-        for (what, r) in rows {
-            eprintln!(
-                "AWS-PROBE: {what}: {} ETag {:?} Last-Modified {:?}",
-                r.probe(),
-                r.header("etag"),
-                r.header("last-modified")
-            );
-        }
-        return;
-    }
+fn assert_rows(rows: &[(String, RawResponse)], expected: &[(StatusCode, Option<&str>)]) {
     assert_eq!(rows.len(), expected.len());
     for ((what, r), (status, code)) in rows.iter().zip(expected) {
         assert_eq!(r.status, *status, "{what}: {:?}", r.body);
@@ -137,9 +121,10 @@ fn assert_rows(
     }
 }
 
+// source: observed on AWS 2026-12-07 (run 11): GET and HEAD with If-Modified-Since or If-Unmodified-Since "garbage", If-Modified-Since the Last-Modified in ISO 8601 and If-Unmodified-Since an hour before it in ISO 8601 are each 200: S3 ignores a value that is not an HTTP date
 #[tokio::test]
-async fn invalid_conditional_date_current_behavior() {
-    let t = case("invalid_conditional_date_current_behavior").await;
+async fn invalid_conditional_dates_are_ignored() {
+    let t = case("invalid_conditional_dates_are_ignored").await;
     let (bucket, _) = bucket_with(&t, "k", BODY).await;
     let path = format!("/{bucket}/k");
     let head = request(&t, Method::HEAD, &path, &[]).await;
@@ -170,27 +155,13 @@ async fn invalid_conditional_date_current_behavior() {
     }
     t.destroy_bucket(&bucket).await;
 
-    let invalid = (StatusCode::BAD_REQUEST, Some("InvalidArgument"));
-    let head_invalid = (StatusCode::BAD_REQUEST, None);
-    assert_rows(
-        &t,
-        &rows,
-        &[
-            invalid,
-            invalid,
-            invalid,
-            invalid,
-            head_invalid,
-            head_invalid,
-            head_invalid,
-            head_invalid,
-        ],
-    );
+    assert_rows(&rows, &[(StatusCode::OK, None); 8]);
 }
 
+// source: observed on AWS 2026-12-07 (run 11): an unquoted ETag is read as the quoted one, also in a list: GET with If-Match "<etag>, abc", "<etag>" and "x, <etag>" is 200, If-Match a wrong unquoted ETag 412 PreconditionFailed, If-None-Match "<etag>" 304; PutObject with If-Match "<etag>" is 200 and writes
 #[tokio::test]
-async fn unquoted_if_match_list_current_behavior() {
-    let t = case("unquoted_if_match_list_current_behavior").await;
+async fn unquoted_etags_are_read_as_quoted() {
+    let t = case("unquoted_etags_are_read_as_quoted").await;
     let (bucket, etag) = bucket_with(&t, "k", BODY).await;
     let path = format!("/{bucket}/k");
     let bare = etag.trim_matches('"').to_owned();
@@ -219,28 +190,19 @@ async fn unquoted_if_match_list_current_behavior() {
     let after = request(&t, Method::GET, &path, &[]).await;
     t.destroy_bucket(&bucket).await;
 
-    if t.is_aws {
-        eprintln!(
-            "AWS-PROBE: GET after the unquoted If-Match PutObject: {} {:?}",
-            after.status.as_u16(),
-            String::from_utf8_lossy(&after.body)
-        );
-    } else {
-        assert_eq!(&after.body[..], b"new");
-    }
-    let invalid = (StatusCode::BAD_REQUEST, Some("InvalidArgument"));
     assert_rows(
-        &t,
         &rows,
         &[
-            invalid,
             (StatusCode::OK, None),
-            invalid,
+            (StatusCode::OK, None),
+            (StatusCode::OK, None),
             (StatusCode::PRECONDITION_FAILED, Some("PreconditionFailed")),
             (StatusCode::NOT_MODIFIED, None),
             (StatusCode::OK, None),
         ],
     );
+    assert_eq!(after.status, StatusCode::OK);
+    assert_eq!(&after.body[..], b"new");
 }
 
 #[tokio::test]

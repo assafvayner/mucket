@@ -291,17 +291,15 @@ verified = true
 ops = ["GetObject"]
 verified = true
 
-# unverified: S3's answers to GET and HEAD with If-Modified-Since or If-Unmodified-Since "garbage" or in ISO 8601 (AWS-PROBE lines; read as dates, the ISO 8601 values answer 304 and 412, ignored 200); Mucket answers each 400 InvalidArgument (HEAD: 400 without a body)
-[invalid_conditional_date_current_behavior]
-ops = ["GetObject"]
+# source: observed on AWS 2026-12-07 (run 11): GET and HEAD with If-Modified-Since or If-Unmodified-Since "garbage", If-Modified-Since the Last-Modified in ISO 8601 and If-Unmodified-Since an hour before it in ISO 8601 are each 200: S3 ignores a value that is not an HTTP date
+[invalid_conditional_dates_are_ignored]
+ops = ["GetObject", "HeadObject"]
 verified = false
-deviation = "conditional-date-invalid: Mucket answers 400 InvalidArgument for an If-Modified-Since or If-Unmodified-Since value that is not an HTTP date; S3 is believed to ignore the header and serve the object (S3 behavior unverified)"
 
-# unverified: S3's answers to unquoted ETags (AWS-PROBE lines): GET with If-Match a list holding one, a single one (matching or not) and If-None-Match a matching one, PutObject with If-Match a matching one; Mucket answers a list 400 InvalidArgument and reads a single unquoted ETag as the quoted one (200, 412, 304; the PutObject writes)
-[unquoted_if_match_list_current_behavior]
-ops = ["GetObject"]
+# source: observed on AWS 2026-12-07 (run 11): an unquoted ETag is read as the quoted one, also in a list: GET with If-Match "<etag>, abc", "<etag>" and "x, <etag>" is 200, If-Match a wrong unquoted ETag 412 PreconditionFailed, If-None-Match "<etag>" 304; PutObject with If-Match "<etag>" is 200 and writes
+[unquoted_etags_are_read_as_quoted]
+ops = ["GetObject", "PutObject"]
 verified = false
-deviation = "if-match-unquoted: Mucket answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified"
 
 # source: observed on AWS 2026-12-07 (run 11): PutObject with x-amz-meta-m sent twice (a, then b) is 200 and HeadObject answers x-amz-meta-m "a,b"
 [repeated_meta_header_is_joined]
