@@ -7,8 +7,8 @@
 - Conformance cases: 505
 - Verified against AWS S3: 445
 - Not yet verified: 60
-- Expectation from a cited source (`# source:`): 270
-- Not yet verified, expectation chosen while planning (`# unverified:`): 30
+- Expectation from a cited source (`# source:`): 271
+- Not yet verified, expectation chosen while planning (`# unverified:`): 29
 - No annotation: 112
 
 ## Behaviour that differs from AWS S3
@@ -35,7 +35,6 @@
 - `if-match-unquoted`: Mucket answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified (1 case)
 - `list-unsupported-inputs`: Mucket answers 501 NotImplemented for x-amz-request-payer and x-amz-optional-object-attributes on ListObjects, ListObjectsV2 and ListObjectVersions; S3 honors them (2 cases)
 - `list-versions-xml-order`: s3s serializes every DeleteMarker element before every Version element in ListObjectVersions; S3 interleaves them in key order, newest first (SDK clients parse them into separate lists and see no difference) (2 cases)
-- `meta-repeated`: Mucket answers 400 InvalidRequest when an x-amz-meta-* header appears more than once and stores nothing; S3 is believed to join the values with a comma (S3 behavior unverified) (1 case)
 - `multipart-unsupported-inputs`: Mucket answers 501 NotImplemented on CreateMultipartUpload for SSE other than AES256 and SSE-C, object-lock and x-amz-request-payer headers, and on UploadPart, CompleteMultipartUpload and ListParts for SSE-C and x-amz-request-payer, on AbortMultipartUpload for x-amz-if-match-initiated-time and x-amz-request-payer, and on ListMultipartUploads for x-amz-request-payer; AWS applies them (1 case)
 - `object-attributes-unsupported-inputs`: Mucket answers 501 NotImplemented for SSE-C and x-amz-request-payer on GetObjectAttributes; AWS applies them (1 case)
 - `policy-canonical-form`: Mucket returns bucket, user, role and trust policies re-serialized in a canonical compact form with principals as ARNs, not the bytes that were put; AWS's exact normalization is unverified (1 case)

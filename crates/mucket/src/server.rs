@@ -56,7 +56,7 @@ use crate::website_listener::WebsiteHttpService;
 use crate::write_stall::{WRITE_STALL_TIMEOUT, WriteStallIo};
 
 const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
-const EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
+const EXPECTED_BUCKET_OWNER: HeaderName = HeaderName::from_static("x-amz-expected-bucket-owner");
 const HEALTH_PATH: &str = "/-/health";
 const REQUEST_ID_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -617,9 +617,10 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
         );
         let peer = peer_info(self.peer, req.headers(), self.trust_forwarded_proto);
         req.extensions_mut().insert(peer);
-        if fold_repeated(req.headers_mut(), EXPECTED_BUCKET_OWNER) {
+        if fold_repeated(req.headers_mut(), &EXPECTED_BUCKET_OWNER) {
             req.extensions_mut().insert(FoldedExpectedOwner);
         }
+        fold_repeated_metadata(req.headers_mut());
         let vh_bucket = virtual_host_bucket(self.host.as_deref(), req.headers());
         let post_form = is_post_form(req.method(), req.headers())
             && !names_operation(req.uri(), vh_bucket.as_deref());
@@ -999,7 +1000,7 @@ async fn read_limited(
 /// A header given more than once becomes one comma-separated value: s3s refuses a repeated header
 /// its operations parse, while SigV4 canonicalizes both forms alike. A value that cannot be joined
 /// is left repeated. Whether it folded.
-fn fold_repeated(headers: &mut HeaderMap, name: &'static str) -> bool {
+fn fold_repeated(headers: &mut HeaderMap, name: &HeaderName) -> bool {
     let values: Vec<&str> = headers
         .get_all(name)
         .iter()
@@ -1011,10 +1012,26 @@ fn fold_repeated(headers: &mut HeaderMap, name: &'static str) -> bool {
     }
     match HeaderValue::try_from(values.join(",")) {
         Ok(joined) => {
-            headers.insert(HeaderName::from_static(name), joined);
+            headers.insert(name.clone(), joined);
             true
         }
         Err(_) => false,
+    }
+}
+
+/// Folds every repeated `x-amz-meta-*` header: S3 stores the values joined with "," (observed:
+/// `a` and `b` are stored as `a,b`).
+fn fold_repeated_metadata(headers: &mut HeaderMap) {
+    let repeated: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            name.as_str().starts_with("x-amz-meta-")
+                && headers.get_all(*name).iter().nth(1).is_some()
+        })
+        .cloned()
+        .collect();
+    for name in &repeated {
+        fold_repeated(headers, name);
     }
 }
 
@@ -1031,7 +1048,7 @@ fn repeated_content_encoding(
         .filter_map(|v| v.to_str().ok())
         .map(|v| v.trim().to_owned())
         .collect();
-    (fold_repeated(headers, "content-encoding") && !post_form)
+    (fold_repeated(headers, &CONTENT_ENCODING) && !post_form)
         .then_some(RepeatedContentEncoding(lines))
 }
 
@@ -1213,10 +1230,10 @@ mod tests {
             for value in values {
                 headers.append(EXPECTED_BUCKET_OWNER, HeaderValue::from_static(value));
             }
-            let folded = fold_repeated(&mut headers, EXPECTED_BUCKET_OWNER);
+            let folded = fold_repeated(&mut headers, &EXPECTED_BUCKET_OWNER);
             assert_eq!(folded, values.len() > 1);
             headers
-                .get_all(EXPECTED_BUCKET_OWNER)
+                .get_all(&EXPECTED_BUCKET_OWNER)
                 .iter()
                 .map(|v| v.to_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
@@ -1224,6 +1241,31 @@ mod tests {
         assert!(fold(&[]).is_empty());
         assert_eq!(fold(&["1"]), ["1"]);
         assert_eq!(fold(&["1", " 2 ", ""]), ["1,2,"]);
+    }
+
+    #[test]
+    fn repeated_metadata_is_folded() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("x-amz-meta-m", "a"),
+            ("x-amz-meta-m", " b"),
+            ("x-amz-meta-n", "c"),
+            ("x-amz-tagging", "t=1"),
+            ("x-amz-tagging", "u=2"),
+        ] {
+            headers.append(name, HeaderValue::from_static(value));
+        }
+        fold_repeated_metadata(&mut headers);
+        let values = |name| {
+            headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("x-amz-meta-m"), ["a,b"]);
+        assert_eq!(values("x-amz-meta-n"), ["c"]);
+        assert_eq!(values("x-amz-tagging"), ["t=1", "u=2"]);
     }
 
     #[test]

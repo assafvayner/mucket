@@ -303,11 +303,10 @@ ops = ["GetObject"]
 verified = false
 deviation = "if-match-unquoted: Mucket answers 400 InvalidArgument for an If-Match list of unquoted ETags; S3 behavior unverified"
 
-# unverified: S3's answer to a PutObject with x-amz-meta-m sent twice (a, then b), and the x-amz-meta-m HEAD returns after it (AWS-PROBE line)
-[repeated_meta_header_current_behavior]
+# source: observed on AWS 2026-12-07 (run 11): PutObject with x-amz-meta-m sent twice (a, then b) is 200 and HeadObject answers x-amz-meta-m "a,b"
+[repeated_meta_header_is_joined]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "meta-repeated: Mucket answers 400 InvalidRequest when an x-amz-meta-* header appears more than once and stores nothing; S3 is believed to join the values with a comma (S3 behavior unverified)"
 
 # verified: aws 2026-11-30 run2
 [range_on_empty_object_is_416]

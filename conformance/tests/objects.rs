@@ -824,9 +824,10 @@ async fn presigned_get_and_put() {
     assert_eq!(expired.error_code().as_deref(), Some("AccessDenied"));
 }
 
+// source: observed on AWS 2026-12-07 (run 11): PutObject with x-amz-meta-m sent twice (a, then b) is 200 and HeadObject answers x-amz-meta-m "a,b"
 #[tokio::test]
-async fn repeated_meta_header_current_behavior() {
-    let t = case("repeated_meta_header_current_behavior").await;
+async fn repeated_meta_header_is_joined() {
+    let t = case("repeated_meta_header_is_joined").await;
     let bucket = t.fresh_bucket().await;
     let put = t
         .raw()
@@ -843,19 +844,13 @@ async fn repeated_meta_header_current_behavior() {
         .await;
     t.destroy_bucket(&bucket).await;
 
-    if t.is_aws {
-        eprintln!(
-            "AWS-PROBE: PutObject with x-amz-meta-m: a and x-amz-meta-m: b: {}; HEAD {} x-amz-meta-m {:?}",
-            put.probe(),
-            head.status.as_u16(),
-            head.headers
-                .get_all("x-amz-meta-m")
-                .iter()
-                .collect::<Vec<_>>()
-        );
-        return;
-    }
-    assert_eq!(put.status, StatusCode::BAD_REQUEST);
-    assert_eq!(put.error_code().as_deref(), Some("InvalidRequest"));
-    assert_eq!(head.status, StatusCode::NOT_FOUND);
+    assert_eq!(put.status, StatusCode::OK, "{}", put.probe());
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(
+        head.headers
+            .get_all("x-amz-meta-m")
+            .iter()
+            .collect::<Vec<_>>(),
+        ["a,b"]
+    );
 }
