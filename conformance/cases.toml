@@ -34,25 +34,29 @@ verified = true
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-auth-using-authorization-header.html ("The date can be specified using either the HTTP Date or the x-amz-date header. If both headers are present, x-amz-date takes precedence.")
 # source: observed on AWS 2026-12-03 (controller probe): with a signed Date and no x-amz-date, the timestamp line of the string to sign is the Date value verbatim; signed that way, Date in GMT, -0000 and +0000 is 200; signed with the ISO 8601 form of the same time, 403 SignatureDoesNotMatch
 # unverified: a SigV4 PutObject signed over a Date header (GMT or botocore's -0000, verbatim on the timestamp line) and no x-amz-date is 200; with both, x-amz-date is the signing time; a timestamp line other than the Date (another time, or the Date time in ISO 8601) is 403 SignatureDoesNotMatch; a Date 20 minutes old (signed at that time) is 403 RequestTimeTooSkewed; Mucket only: an x-amz-date outside SignedHeaders is 403 AccessDenied "There were headers present in the request which were not signed"
+# verified: aws 2026-12-07 run10
 [date_header_is_the_signing_time]
 ops = ["PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # source: observed on AWS 2026-12-03 (controller probe, ListBuckets, Date signed and verbatim on the timestamp line, no x-amz-date): 200 for IMF-fixdate GMT and -0000, EST and +0100 (the zone moves the instant), RFC 850, asctime (the timestamp line keeps the double space, the canonical header collapses it), a lowercase weekday or month, a wrong weekday; 403 AccessDenied "AWS authentication requires a valid Date or x-amz-date header" for a misspelled weekday, no weekday, a 2-digit year in the RFC 1123 form
+# verified: aws 2026-12-07 run10
 [date_header_forms]
 ops = ["ListBuckets"]
-verified = false
+verified = true
 
 # source: observed on AWS 2026-12-03 (controller probe, ListBuckets): with no x-amz-date, a Date outside SignedHeaders times the request (its value on the timestamp line 200, the ISO 8601 form 403 SignatureDoesNotMatch); neither Date nor x-amz-date is 403 AccessDenied "AWS authentication requires a valid Date or x-amz-date header", and so is an invalid x-amz-date with a valid Date; a Date repeated with two values times the request by the first (first on the timestamp line 200, second 403 SignatureDoesNotMatch)
+# verified: aws 2026-12-07 run10
 [date_header_precedence]
 ops = ["ListBuckets"]
-verified = false
+verified = true
 
 # source: observed on AWS 2026-12-03 (controller probe): a STREAMING-AWS4-HMAC-SHA256-PAYLOAD PutObject timed by Date (no x-amz-date) is 200 with the Date value verbatim on the timestamp line of the chunk strings to sign, 403 SignatureDoesNotMatch with the ISO 8601 form there
 # unverified: the request sends Content-Encoding aws-chunked (the probe headers were not recorded); the object holds the decoded body; nothing is stored for the ISO 8601 chunks
+# verified: aws 2026-12-07 run10
 [date_header_times_aws_chunked_put]
 ops = ["PutObject", "GetObject", "HeadObject"]
-verified = false
+verified = true
 
 # verified: aws 2026-11-30 run2
 [wrong_region_in_signature]
@@ -208,9 +212,10 @@ ops = ["PutObject", "HeadObject", "CreateMultipartUpload", "UploadPart", "Comple
 verified = false
 
 # unverified: on a PUT whose body really is aws-chunked (a raw unsigned-trailer body sent with Content-Encoding "gzip, aws-chunked", and an SDK upload of a file with Content-Encoding gzip and its default CRC32 trailer, which sends Content-Encoding twice: gzip, then aws-chunked; Mucket joins repeated Content-Encoding headers with "," before s3s, which refuses a repeated header), the aws-chunked coding is removed and HeadObject answers Content-Encoding gzip
+# verified: aws 2026-12-07 run10
 [aws_chunked_coding_is_removed_from_a_chunked_body]
 ops = ["PutObject", "HeadObject", "GetObject"]
-verified = false
+verified = true
 
 # unverified: an empty Content-MD5 on PutObject is 400 InvalidDigest and stores nothing
 # source: s3-tests test_object_create_bad_md5_empty, not marked fails_on_aws; AWS answers a malformed MD5 with InvalidDigest (content_md5_is_checked, run 2)
@@ -222,9 +227,10 @@ verified = true
 # source: observed on AWS 2026-12-03 run 9 (404: GetObject of the missing key "\u{ae}\u{8a}-", U+008A being a C1 control, sent %C2%AE%C2%8A-)
 # source: s3-tests test_object_read_unreadable expects 400 InvalidURI (tagged rgw-specific)
 # unverified: the 404 is NoSuchKey and HeadObject of the missing key is 404; PutObject of the key is 200, and GetObject and HeadObject of it then answer 200 with its body
+# verified: aws 2026-12-07 run10
 [key_with_c1_control_is_an_ordinary_key]
 ops = ["GetObject", "HeadObject", "PutObject"]
-verified = false
+verified = true
 
 # source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x"; third observation)
 # verified: aws 2026-12-01 run4
@@ -426,9 +432,10 @@ verified = true
 
 # source: observed on AWS 2026-12-03 run 9 (400 InvalidArgument "The continuation token provided is incorrect", ArgumentName continuation-token: ListObjectsV2 with continuation-token= (empty))
 # source: s3-tests test_bucket_listv2_continuationtoken_empty expects 200 (tagged rgw-specific)
+# verified: aws 2026-12-07 run10
 [empty_continuation_token_is_invalid]
 ops = ["ListObjectsV2"]
-verified = false
+verified = true
 deviation = "invalid-argument-detail: Mucket's InvalidArgument error bodies carry Code and Message only, except POST's repeated-key and credential-region answers; AWS adds ArgumentName and ArgumentValue elements"
 
 # source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
@@ -2009,9 +2016,10 @@ verified = false
 # source: s3-tests test_object_raw_put_authenticated_expired expects 403 (tagged rgw-specific)
 # source: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html (X-Amz-Expires: an integer from 1 to 604800 seconds)
 # unverified: a URL past its expiry is 403 AccessDenied "Request has expired"; X-Amz-Expires 604801 or not a number is 400 AuthorizationQueryParametersError; none of these stores anything (the same URL with X-Amz-Expires=300 is 200)
+# verified: aws 2026-12-07 run10
 [presigned_negative_expires_is_invalid]
 ops = ["PutObject", "HeadObject"]
-verified = false
+verified = true
 
 # unverified: the 403-without-s3:ListBucket rule of GetObject (research 11) applied to HEAD of a part, the three object-tagging operations and a missing version; s3:ListBucket is decided without s3:prefix, so a caller whose ListBucket grant is conditioned on a prefix gets 403 for a missing key under that prefix
 # source: observed on AWS 2026-11-30 run 2 (403 AccessDenied: anonymous GetObjectAttributes, "Request has no authentication!")
