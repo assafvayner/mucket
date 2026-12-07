@@ -40,9 +40,16 @@ backported to 0.17.0.
 
 Presigned URLs, POST policies and SigV2 are unchanged.
 
+unverified: the same header-auth path serves Mucket's IAM and STS query endpoints, so they now accept
+SigV4 timed by `Date`, and answer a request with no usable date 403 `AccessDenied` (in the query
+error envelope; before the patch, 400 `InvalidRequest`). STS and IAM were not probed on AWS.
+
 Running the vendored tests: copy `vendor/` elsewhere (the packaged `Cargo.lock` is rewritten) and
 run `cargo test --lib --config 'patch.crates-io.s3s-sigv4.path="../s3s-sigv4"'` in `s3s/`, and
 `cargo test` in `s3s-sigv4/`. The packaged integration test `s3s/tests/timestamp.rs` needs a data
 file that is not in the crate package and does not build.
+
+`parse_sigv4_date` uses jiff 0.2's `fmt::rfc2822` (upstream uses jiff 1.x): bumping jiff can change
+the accepted `Date` forms, so rerun the vendored tests (recipe above) when it moves.
 
 Drop this directory and the `[patch.crates-io]` entries when upstream ships equivalent behaviour.

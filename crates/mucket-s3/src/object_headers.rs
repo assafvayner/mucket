@@ -845,6 +845,8 @@ mod tests {
             stored(&["gzip", "aws-chunked"], true),
             Some("gzip".to_owned())
         );
+        // unverified: aws-chunked, then gzip, on an aws-chunked body stores gzip (no AWS run or
+        // conformance case sends it): lines that are only aws-chunked are skipped.
         assert_eq!(
             stored(&["aws-chunked", "gzip"], true),
             Some("gzip".to_owned())

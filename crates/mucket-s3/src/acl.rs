@@ -9,6 +9,7 @@ use crate::access::{Authz, authz};
 use crate::actions::{bucket_arn, object_arn};
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
+use crate::http_error::with_elements;
 use crate::unsupported::check_put_object_acl;
 use crate::versions::selector;
 
@@ -40,11 +41,14 @@ pub(crate) fn acl_not_supported() -> S3Error {
 }
 
 /// A PutBucketAcl with neither a canned ACL, nor a grant header, nor a body (observed: the code
-/// in run 7, the message in run 8).
+/// in run 7, the message in run 8, the MissingHeaderName element in runs 9 and 10).
 fn missing_acl() -> S3Error {
-    s3_error!(
-        MissingSecurityHeader,
-        "Your request was missing a required header"
+    with_elements(
+        s3_error!(
+            MissingSecurityHeader,
+            "Your request was missing a required header"
+        ),
+        &[("MissingHeaderName", "x-amz-acl")],
     )
 }
 
@@ -360,6 +364,7 @@ mod tests {
     use s3s::dto::{Grant, Grantee, Permission, Type};
 
     use super::*;
+    use crate::http_error::ERROR_ELEMENT;
     use crate::stub_ops::owner_grant;
 
     fn code(result: S3Result<()>) -> Option<S3ErrorCode> {
@@ -584,6 +589,12 @@ mod tests {
         assert_eq!(
             err.message(),
             Some("Your request was missing a required header")
+        );
+        assert_eq!(
+            err.headers().map(|h| &h[ERROR_ELEMENT]),
+            Some(&http::HeaderValue::from_static(
+                "MissingHeaderName=x-amz-acl"
+            ))
         );
     }
 

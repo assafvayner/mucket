@@ -265,7 +265,7 @@ async fn content_encoding_list_is_returned_as_sent() {
     }
 }
 
-// unverified: on a PUT whose body really is aws-chunked (a raw unsigned-trailer body sent with Content-Encoding "gzip, aws-chunked", and an SDK upload of a file with Content-Encoding gzip and its default CRC32 trailer, which sends Content-Encoding twice: gzip, then aws-chunked; Mucket joins repeated Content-Encoding headers with "," before s3s, which refuses a repeated header), the aws-chunked coding is removed and HeadObject answers Content-Encoding gzip; sent twice in the other order (aws-chunked, then gzip) on such a body, Content-Encoding is also stored as gzip (Mucket skips lines that are only aws-chunked and keeps the first other line)
+// unverified: on a PUT whose body really is aws-chunked (a raw unsigned-trailer body sent with Content-Encoding "gzip, aws-chunked", and an SDK upload of a file with Content-Encoding gzip and its default CRC32 trailer, which sends Content-Encoding twice: gzip, then aws-chunked; Mucket joins repeated Content-Encoding headers with "," before s3s, which refuses a repeated header), the aws-chunked coding is removed and HeadObject answers Content-Encoding gzip
 #[tokio::test]
 async fn aws_chunked_coding_is_removed_from_a_chunked_body() {
     let t = case("aws_chunked_coding_is_removed_from_a_chunked_body").await;

@@ -616,7 +616,7 @@ async fn create_bucket_refuses_acls() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-ownership-error-responses.html
-// unverified: neither x-amz-acl private nor an owner-only AccessControlPolicy changes the ACL; whether AWS's 400 MissingSecurityHeader body carries elements besides Code and Message (Mucket: none; recorded as an AWS-PROBE line); a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL 400 InvalidArgument, a request without Content-MD5 that has a form error (a body with a canned ACL, a body without Owner, an unknown canned ACL) or no ACL at all gets that error, and an unknown grantee (400 InvalidArgument) or a public ACL under BlockPublicAcls (403 AccessDenied) without Content-MD5 likewise; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
+// unverified: neither x-amz-acl private nor an owner-only AccessControlPolicy changes the ACL; a body with a canned ACL is 400 UnexpectedContent, a body without Owner 400 MalformedACLError, an unknown canned ACL 400 InvalidArgument, a request without Content-MD5 that has a form error (a body with a canned ACL, a body without Owner, an unknown canned ACL) or no ACL at all gets that error, and an unknown grantee (400 InvalidArgument) or a public ACL under BlockPublicAcls (403 AccessDenied) without Content-MD5 likewise; public-read-write and authenticated-read are blocked like public-read; without Block Public Access public-read gets 400 AccessControlListNotSupported; every grant header other than x-amz-grant-full-control naming an id of no account is 400 InvalidArgument too; the comparison of grantee ids is exact (the owner's id in uppercase is 400 InvalidArgument); a grant header with uri=…/AllUsers or …/AuthenticatedUsers, and a body granting AuthenticatedUsers, are blocked like the body granting AllUsers
 // source: observed on AWS 2026-11-30 run 2 (400 AccessControlListNotSupported: x-amz-acl private)
 // source: observed on AWS 2026-11-30 run 3 (403 AccessDenied: x-amz-acl public-read under BlockPublicAcls)
 // source: observed on AWS 2026-12-01 run 4 (400 InvalidArgument: x-amz-grant-full-control naming a well-formed id of no account)
@@ -627,6 +627,7 @@ async fn create_bucket_refuses_acls() {
 // source: observed on AWS 2026-12-03 run 9 (400 AccessControlListNotSupported: x-amz-acl bucket-owner-read)
 // source: observed on AWS 2026-12-03 (controller probe): 400 AccessControlListNotSupported "The bucket does not allow ACLs" for x-amz-acl bucket-owner-read, bucket-owner-full-control and private on a new bucket
 // source: observed on AWS 2026-12-07 (run 10): 400 AccessControlListNotSupported: x-amz-acl private without Content-MD5
+// source: observed on AWS 2026-12-03 (run 9) and 2026-12-07 (run 10) (400 MissingSecurityHeader: PutBucketAcl with no canned ACL, no grant header and no body; the body carries <MissingHeaderName>x-amz-acl</MissingHeaderName> after Message)
 #[tokio::test]
 async fn put_bucket_acl_refuses_every_acl() {
     let t = case("put_bucket_acl_refuses_every_acl").await;
@@ -667,14 +668,6 @@ async fn put_bucket_acl_refuses_every_acl() {
     let unblocked = public_read_unblocked(&t, &raw, &bucket, &path).await;
     t.destroy_bucket(&bucket).await;
 
-    if t.is_aws {
-        eprintln!(
-            "AWS-PROBE: PutBucketAcl nothing: {} {}",
-            nothing.status,
-            String::from_utf8_lossy(&nothing.body)
-        );
-    }
-
     let wrong: Vec<&str> = canned
         .iter()
         .filter(|(acl, resp)| {
@@ -704,6 +697,11 @@ async fn put_bucket_acl_refuses_every_acl() {
     assert_eq!(
         nothing.error_field("Message").as_deref(),
         Some("Your request was missing a required header"),
+        "nothing"
+    );
+    assert_eq!(
+        nothing.error_field("MissingHeaderName").as_deref(),
+        Some("x-amz-acl"),
         "nothing"
     );
     assert_form_errors(&other);

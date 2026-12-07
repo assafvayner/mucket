@@ -1905,7 +1905,8 @@ async fn copy(
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html
 // source: observed on AWS 2026-12-02 run 6 (200: CopyObject by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its ARN, once a direct GET by that user succeeded; runs 3-5 refused it within 60 s of PutBucketPolicy: propagation)
-// unverified: a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its user ARN can GET and copy it (Mucket: 200, asserted on Mucket only; on AWS the direct GET and the copy under that grant are AWS-PROBE lines, single-shot): AWS answered inconsistently, run 6 200 once a direct GET succeeded, run 7 403 AccessDenied on the direct GET after 60 s of settling, run 8 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action" on the direct GET after 300 s (3 successes in a row never came), the same user having been refused a copy of that source earlier in the test; the Deny rows also pass on AWS when the grant never took effect (the user has no Allow at all), so they show Deny precedence only in a run whose grant probe (direct GET) answered 200, and a flip of this case needs that
+// source: observed on AWS 2026-12-03 (run 9) and 2026-12-07 (run 10) (200: direct GET, and 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action": CopyObject, both by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its user ARN; Mucket answers both 200)
+// unverified: a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its user ARN can GET and copy it (Mucket: 200, asserted on Mucket only; on AWS the direct GET and the copy under that grant are AWS-PROBE lines, single-shot): runs 6 to 8 answered inconsistently (run 6 200 once a direct GET succeeded, run 7 403 AccessDenied on the direct GET after 60 s of settling, run 8 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action" on the direct GET after 300 s, 3 successes in a row never came), the same user having been refused a copy of that source earlier in the test; runs 9 and 10 contradict the copy expectation (see the run 9 and 10 source line and deviation copy-source-bucket-policy-grant); the Deny rows also pass on AWS when the grant never took effect (the user has no Allow at all), so they show Deny precedence only in a run whose grant probe (direct GET) answered 200, and a flip of this case needs that
 #[tokio::test]
 async fn copy_requires_read_on_source() {
     let t = case("copy_requires_read_on_source").await;
@@ -1967,7 +1968,7 @@ async fn copy_requires_read_on_source() {
         let req = s3.get_object().bucket(&src).key("k");
         async move { done(s3_outcome(req.send().await)) }
     };
-    // Single-shot: on AWS both are AWS-PROBE lines (runs 6-8 disagree, see `unverified:`).
+    // Single-shot: on AWS both are AWS-PROBE lines (runs 6-8 disagree; runs 9-10 GET 200, copy 403).
     let direct_read = direct_get().await;
     let through_policy = copy(&s3, &source, &dst, "p", None).await;
     let deny = format!(
