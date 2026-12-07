@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
 use mucket::bootstrap::{self, BootstrapError, Settings};
+use mucket::cli::SettingArgs;
 use mucket::{
     Config, ConfigError, Loaded, LogFormat, Server, healthcheck, probe_addr, purge_aborted_uploads,
     purge_expired_sessions,
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
 
 fn load_config() -> Result<Loaded, ConfigError> {
     Config::load(
+        &SettingArgs::default(),
         |k| std::env::var(k).ok(),
         |p| std::fs::read_to_string(p),
         Path::exists,
@@ -52,7 +54,7 @@ fn serve_main() -> ExitCode {
         }
     };
     init_tracing(loaded.config.log_format, loaded.config.log_s3s_debug);
-    loaded.sources.log();
+    loaded.log();
 
     match run(loaded.config) {
         Ok(()) => ExitCode::SUCCESS,

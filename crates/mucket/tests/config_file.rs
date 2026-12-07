@@ -95,11 +95,11 @@ async fn iam_settings_come_from_the_file_and_the_environment() {
         .wait_for_log("configuration loaded", Duration::from_secs(30))
         .await;
     for field in [
-        r#""account_id":"env""#,
-        r#""trust_forwarded_proto":"file""#,
-        r#""default_public_access_block":"file""#,
-        r#""website_addr":"file""#,
-        r#""website_domain":"file""#,
+        r#""account_id":"123456789012 (env)""#,
+        r#""trust_forwarded_proto":"true (file)""#,
+        r#""default_public_access_block":"false (file)""#,
+        r#""website_addr":"127.0.0.1:0 (file)""#,
+        r#""website_domain":"web.example.test (file)""#,
     ] {
         assert!(line.contains(field), "{field}: {line}");
     }

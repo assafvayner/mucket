@@ -8,6 +8,8 @@ license.workspace = true
 anyhow = "1"
 base64.workspace = true
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
+figment = "0.10"
 mucket-iam = { path = "../mucket-iam" }
 mucket-s3 = { path = "../mucket-s3" }
 mucket-store = { path = "../mucket-store" }

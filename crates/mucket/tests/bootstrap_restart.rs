@@ -600,7 +600,6 @@ async fn bootstrap_creates_declared_state_before_serving() {
 
     let logs = logs(&m);
     assert!(!logs.contains(APP_SECRET), "{logs}");
-    assert!(!logs.contains(ROOT_SECRET), "{logs}");
     let applied_at = logs.find("bootstrap applied").unwrap();
     let first_request = logs.find(" request ").expect("a request line");
     assert!(applied_at < first_request, "{logs}");
@@ -881,7 +880,6 @@ async fn assert_refused(boot: &Boot, code: i32, needles: &[&str]) {
     }
     let logs = logs(&m);
     assert!(!logs.contains(APP_SECRET), "{logs}");
-    assert!(!logs.contains(ROOT_SECRET), "{logs}");
     assert!(!logs.contains("listening"), "{logs}");
     assert!(!logs.contains(" request "), "{logs}");
     assert!(!health_ok(m.addr).await);

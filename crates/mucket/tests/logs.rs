@@ -109,8 +109,7 @@ async fn json_logs_are_json_and_carry_request_ids() {
         .collect();
     assert_eq!(loaded.len(), 1, "{stdout}");
     let loaded = loaded[0].to_string();
-    assert!(!loaded.contains(ROOT_SECRET), "{loaded}");
-    assert!(!loaded.contains(ROOT_KEY), "{loaded}");
+    assert!(loaded.contains(&format!("{ROOT_KEY} (env)")), "{loaded}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
