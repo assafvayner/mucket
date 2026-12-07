@@ -643,6 +643,7 @@ async fn raw_post(t: &Target, path: &str, body: String) -> RawResponse {
 
 // source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: body with no part)
 // unverified: the message for a body with no part; the answers to the rows after it; the exact code and message for one 21,000-byte field before the file (earlier runs passed a prefix check; asserted as AWS answered 250 fields of 100 bytes in run 7)
+// unverified: whether AWS adds ArgumentName and ArgumentValue to these InvalidArgument answers (not recorded; Mucket sends Code and Message only)
 #[tokio::test]
 async fn post_malformed_requests() {
     let t = case("post_malformed_requests").await;

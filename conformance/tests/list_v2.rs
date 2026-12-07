@@ -326,6 +326,7 @@ async fn bad_continuation_token() {
 
 // source: observed on AWS 2026-12-03 run 9 (400 InvalidArgument "The continuation token provided is incorrect", ArgumentName continuation-token: ListObjectsV2 with continuation-token= (empty))
 // source: s3-tests test_bucket_listv2_continuationtoken_empty expects 200 (tagged rgw-specific)
+// unverified: AWS's ArgumentValue (not recorded; Mucket sends none); the same ArgumentName for a non-empty token that does not decode
 #[tokio::test]
 async fn empty_continuation_token_is_invalid() {
     let t = case("empty_continuation_token_is_invalid").await;
@@ -346,12 +347,10 @@ async fn empty_continuation_token_is_invalid() {
         resp.error_field("Message").as_deref(),
         Some("The continuation token provided is incorrect")
     );
-    if t.is_aws {
-        assert_eq!(
-            resp.error_field("ArgumentName").as_deref(),
-            Some("continuation-token")
-        );
-    }
+    assert_eq!(
+        resp.error_field("ArgumentName").as_deref(),
+        Some("continuation-token")
+    );
 }
 
 // source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)

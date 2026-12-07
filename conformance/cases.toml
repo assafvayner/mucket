@@ -146,12 +146,11 @@ verified = true
 ops = ["ListBuckets"]
 verified = false
 
-# source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: ListBuckets with another region's bucket-region)
+# source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: ListBuckets with another region's bucket-region; <ArgumentName>bucket-region</ArgumentName> and no ArgumentValue)
 # verified: aws 2026-11-30 run3
 [list_buckets_other_region_is_refused]
 ops = ["ListBuckets"]
 verified = true
-deviation = "invalid-argument-detail: Mucket's InvalidArgument error bodies carry Code and Message only, except POST's repeated-key and credential-region answers; AWS adds ArgumentName and ArgumentValue elements"
 
 [create_bucket_unsupported_inputs_are_501]
 ops = ["CreateBucket"]
@@ -427,11 +426,11 @@ verified = true
 
 # source: observed on AWS 2026-12-03 run 9 (400 InvalidArgument "The continuation token provided is incorrect", ArgumentName continuation-token: ListObjectsV2 with continuation-token= (empty))
 # source: s3-tests test_bucket_listv2_continuationtoken_empty expects 200 (tagged rgw-specific)
+# unverified: AWS's ArgumentValue (not recorded; Mucket sends none); the same ArgumentName for a non-empty token that does not decode
 # verified: aws 2026-12-07 run10
 [empty_continuation_token_is_invalid]
 ops = ["ListObjectsV2"]
 verified = true
-deviation = "invalid-argument-detail: Mucket's InvalidArgument error bodies carry Code and Message only, except POST's repeated-key and credential-region answers; AWS adds ArgumentName and ArgumentValue elements"
 
 # source: observed on AWS 2026-11-30 run 2 (200: Prefix sp+ace/)
 # verified: aws 2026-11-30 run3
@@ -2562,11 +2561,11 @@ verified = true
 # source: https://groups.google.com/g/ruby-shrine/c/xqEBgCXKeqc
 # unverified: the message for a body with no --<boundary>; the answers to the rows after it (pre-file cap, object URL, bucket name, missing bucket); the exact code and message for one 21,000-byte field before the file (earlier runs passed a prefix check; asserted as AWS answered 250 fields of 100 bytes in run 7)
 # source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: body junk, boundary x)
+# unverified: whether AWS adds ArgumentName and ArgumentValue to these InvalidArgument answers (not recorded; Mucket sends Code and Message only)
 # verified: aws 2026-11-30 run3
 [post_malformed_requests]
 ops = ["PostObject"]
 verified = true
-deviation = "invalid-argument-detail: Mucket's InvalidArgument error bodies carry Code and Message only, except POST's repeated-key and credential-region answers; AWS adds ArgumentName and ArgumentValue elements"
 
 # unverified: the message; an Authorization header scoped to iam is refused the same way; query-string authentication is refused with 400 InvalidArgument
 # source: observed on AWS 2026-11-30 run 2 (400 InvalidRequest: form with an Authorization header)
@@ -2732,11 +2731,11 @@ verified = true
 deviation = "post-pre-file-part-headers: Mucket refuses a POST form with more than 28,672 bytes of preamble, part headers, framing and fields before the file: with 400 MalformedPOSTRequest when no delimiter came within them (a preamble) or a part before the file had a header other than Content-Disposition and Content-Type, as AWS refuses one with 30,000 bytes of part headers (observed in runs 3 to 6), otherwise with 400 MaxPostPreDataLengthExceeded, as AWS refuses 250 fields of 100 bytes (observed in run 7); AWS's own thresholds and rule are not known (it parsed a form with one 10-byte extra part header, run 6), so a form between them may be answered differently"
 
 # unverified: an unparseable x-amz-date field answers 400 InvalidArgument; a policy field that is not a base64 JSON policy answers 400 InvalidPolicyDocument
+# unverified: whether AWS adds ArgumentName and ArgumentValue to the InvalidArgument answer (not recorded; Mucket sends Code and Message only)
 # verified: aws 2026-11-30 run2
 [post_malformed_signing_values]
 ops = ["PostObject", "HeadObject"]
 verified = true
-deviation = "invalid-argument-detail: Mucket's InvalidArgument error bodies carry Code and Message only, except POST's repeated-key and credential-region answers; AWS adds ArgumentName and ArgumentValue elements"
 
 # unverified: a bucket-policy Deny conditioned on s3:x-amz-storage-class applies to the storage class of a POST form
 # verified: aws 2026-11-30 run2

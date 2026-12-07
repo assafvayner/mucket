@@ -88,7 +88,10 @@ pub(crate) async fn get_bucket_lifecycle_configuration(
     req: S3Request<GetBucketLifecycleConfigurationInput>,
 ) -> S3Result<S3Response<GetBucketLifecycleConfigurationOutput>> {
     Err(with_elements(
-        s3_error!(NoSuchLifecycleConfiguration, "The lifecycle configuration does not exist"),
+        s3_error!(
+            NoSuchLifecycleConfiguration,
+            "The lifecycle configuration does not exist"
+        ),
         &[("BucketName", &req.input.bucket)],
     ))
 }
@@ -98,7 +101,10 @@ pub(crate) async fn get_bucket_replication(
     req: S3Request<GetBucketReplicationInput>,
 ) -> S3Result<S3Response<GetBucketReplicationOutput>> {
     Err(with_elements(
-        s3_error!(ReplicationConfigurationNotFoundError, "The replication configuration was not found"),
+        s3_error!(
+            ReplicationConfigurationNotFoundError,
+            "The replication configuration was not found"
+        ),
         &[("BucketName", &req.input.bucket)],
     ))
 }
@@ -108,7 +114,10 @@ pub(crate) async fn get_object_lock_configuration(
     req: S3Request<GetObjectLockConfigurationInput>,
 ) -> S3Result<S3Response<GetObjectLockConfigurationOutput>> {
     Err(with_elements(
-        s3_error!(ObjectLockConfigurationNotFoundError, "Object Lock configuration does not exist for this bucket"),
+        s3_error!(
+            ObjectLockConfigurationNotFoundError,
+            "Object Lock configuration does not exist for this bucket"
+        ),
         &[("BucketName", &req.input.bucket)],
     ))
 }

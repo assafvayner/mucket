@@ -140,7 +140,11 @@ fn every_verified_case_passed_a_recorded_aws_run() {
             run.passed, sorted,
             "{path}: passed is not sorted and unique"
         );
-        for name in run.passed.iter().filter(|n| !RETIRED_TESTS.contains(&n.as_str())) {
+        for name in run
+            .passed
+            .iter()
+            .filter(|n| !RETIRED_TESTS.contains(&n.as_str()))
+        {
             let current = RENAMED_TESTS
                 .iter()
                 .find(|(old, _)| old == name)

@@ -15,6 +15,7 @@ use s3s::{S3Request, S3Response, S3Result, s3_error};
 use crate::acl::check_create_bucket_acl;
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
+use crate::http_error::with_elements;
 use crate::list_ops::bucket_owner;
 use crate::tagging::{TagSource, pairs, tag_set, validate_tags};
 use crate::unsupported::check_put_bucket_versioning;
@@ -175,9 +176,12 @@ pub(crate) async fn list_buckets(
         .as_deref()
         .is_some_and(|r| r != s3.region)
     {
-        return Err(s3_error!(
-            InvalidArgument,
-            "Requests with bucket-region specified must be made to the corresponding regional endpoint"
+        return Err(with_elements(
+            s3_error!(
+                InvalidArgument,
+                "Requests with bucket-region specified must be made to the corresponding regional endpoint"
+            ),
+            &[("ArgumentName", "bucket-region")],
         ));
     }
     let prefix = input.prefix.as_deref().unwrap_or("");

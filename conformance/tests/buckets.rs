@@ -246,7 +246,7 @@ async fn list_buckets_bad_continuation_token() {
     assert_eq!(resp.error_code().as_deref(), Some("InvalidArgument"));
 }
 
-// source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: ListBuckets with another region's bucket-region)
+// source: observed on AWS 2026-11-30 run 2 (400 InvalidArgument: ListBuckets with another region's bucket-region; <ArgumentName>bucket-region</ArgumentName> and no ArgumentValue)
 // unverified: a bucket-region of the endpoint's own region lists the bucket
 #[tokio::test]
 async fn list_buckets_other_region_is_refused() {
@@ -280,6 +280,16 @@ async fn list_buckets_other_region_is_refused() {
                 "Requests with bucket-region specified must be made to the corresponding regional endpoint"
             ),
         )
+    );
+    let body = refused
+        .raw_response()
+        .and_then(|r| r.body().bytes())
+        .map(String::from_utf8_lossy)
+        .unwrap_or_default();
+    assert!(
+        body.contains("<ArgumentName>bucket-region</ArgumentName>")
+            && !body.contains("<ArgumentValue>"),
+        "{body}"
     );
     let own = own.expect("ListBuckets with the endpoint's bucket-region");
     assert!(

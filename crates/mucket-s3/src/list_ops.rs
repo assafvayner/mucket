@@ -1,4 +1,4 @@
-use mucket_store::{ListQuery, ObjectVersion, Store, VersionListQuery};
+use mucket_store::{ListQuery, ObjectVersion, Store, StoreError, VersionListQuery};
 use s3s::dto::{
     ChecksumAlgorithm, ChecksumType, CommonPrefix, DeleteMarkerEntry, ETag, EncodingType,
     ListObjectVersionsInput, ListObjectVersionsOutput, ListObjectsInput, ListObjectsOutput,
@@ -8,6 +8,7 @@ use s3s::dto::{
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
 use crate::error::to_s3_error;
+use crate::http_error::with_elements;
 use crate::object_headers::last_modified;
 use crate::storage_class::listed_storage_class;
 use crate::unsupported::{check_list_object_versions, check_list_objects, check_list_objects_v2};
@@ -113,7 +114,12 @@ pub(crate) async fn list_objects_v2(
             },
         )
         .await
-        .map_err(to_s3_error)?;
+        .map_err(|e| match e {
+            StoreError::InvalidContinuationToken => {
+                with_elements(to_s3_error(e), &[("ArgumentName", "continuation-token")])
+            }
+            e => to_s3_error(e),
+        })?;
 
     let owner = input.fetch_owner.unwrap_or(false).then(|| bucket_owner(s3));
     let text = |s: String| if encode { url_encode(&s) } else { s };
