@@ -140,7 +140,7 @@ async fn healthcheck_probes_ipv6_loopback_for_unspecified_v6() {
     drop(probe);
     let tmp = tempfile::tempdir().unwrap();
     let api_addr = format!("[::]:{port}");
-    let mut server = Mucket::spawn(
+    let mut server = Mucket::spawn_with_args(
         tmp.path(),
         "server",
         vec![
@@ -150,12 +150,17 @@ async fn healthcheck_probes_ipv6_loopback_for_unspecified_v6() {
             ),
             ("MUCKET_ROOT_ACCESS_KEY", "healthkey".to_owned()),
             ("MUCKET_ROOT_SECRET_KEY", "healthsecret".to_owned()),
-            ("MUCKET_API_ADDR", api_addr.clone()),
         ],
+        &["--api-addr", &api_addr],
     );
     server.addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
     server.wait_healthy().await;
-    let out = healthcheck(&["healthcheck"], &api_addr);
+    let out = Command::new(env!("CARGO_BIN_EXE_mucket"))
+        .args(["healthcheck", "--api-addr", &api_addr])
+        .env_clear()
+        .env("MUCKET_CONFIG", common::empty_config(tmp.path()))
+        .output()
+        .unwrap();
     assert_eq!(
         out.status.code(),
         Some(0),
