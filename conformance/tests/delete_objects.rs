@@ -348,8 +348,8 @@ async fn delete_objects_awkward_keys() {
 }
 
 // source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
-// source: observed on AWS 2026-11-30 run 2 (400 KeyTooLongError "Your key is too long": one key of 1025 bytes among two others)
-// unverified: the other keys are left in place
+// source: observed on AWS 2026-11-30 run 2 (400 KeyTooLongError "Your key is too long", <Size>1025</Size><MaxSizeAllowed>1024</MaxSizeAllowed>: one key of 1025 bytes among two others)
+// unverified: the other keys are left in place; Size is that of the first key over the limit
 #[tokio::test]
 async fn delete_objects_key_too_long_fails_the_request() {
     let t = case("delete_objects_key_too_long_fails_the_request").await;
@@ -377,6 +377,15 @@ async fn delete_objects_key_too_long_fails_the_request() {
     assert_eq!(err.raw_response().map(|r| r.status().as_u16()), Some(400));
     assert_eq!(err.code(), Some("KeyTooLongError"));
     assert_eq!(err.message(), Some("Your key is too long"));
+    let body = err
+        .raw_response()
+        .and_then(|r| r.body().bytes())
+        .map(String::from_utf8_lossy)
+        .unwrap_or_default();
+    assert!(
+        body.contains("<Size>1025</Size><MaxSizeAllowed>1024</MaxSizeAllowed>"),
+        "{body}"
+    );
     assert!(a && b);
 }
 

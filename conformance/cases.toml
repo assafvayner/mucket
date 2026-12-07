@@ -706,12 +706,12 @@ ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = true
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html (sources the 1024-byte key limit)
-# source: observed on AWS 2026-11-30 run 2 (400 KeyTooLongError "Your key is too long": one key of 1025 bytes among two others)
+# source: observed on AWS 2026-11-30 run 2 (400 KeyTooLongError "Your key is too long", <Size>1025</Size><MaxSizeAllowed>1024</MaxSizeAllowed>: one key of 1025 bytes among two others)
+# unverified: Size is that of the first key over the limit
 # verified: aws 2026-11-30 run3
 [delete_objects_key_too_long_fails_the_request]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]
 verified = true
-deviation = "key-too-long-detail: Mucket's DeleteObjects KeyTooLongError body carries Code and Message only; AWS adds Size and MaxSizeAllowed elements"
 
 [delete_objects_unsupported_inputs_are_501]
 ops = ["DeleteObjects", "PutObject", "HeadObject"]

@@ -32,6 +32,7 @@ use crate::checksum::{
     self, Algo, Hasher, HeaderChecksums, body_digest, set_output_checksum, verify_body_digest,
 };
 use crate::error::to_s3_error;
+use crate::http_error::with_elements;
 use crate::multipart_ops::valid_part_number;
 use crate::object_headers::{
     Conditionals, ObjectHeaders, Precondition, ResponseOverrides, check_renderable, header_list,
@@ -603,8 +604,14 @@ pub(crate) async fn delete_objects(
     if delete.objects.is_empty() || delete.objects.len() > MAX_DELETE_KEYS {
         return Err(s3_error!(MalformedXML));
     }
-    if delete.objects.iter().any(|o| o.key.len() > MAX_KEY_LEN) {
-        return Err(s3_error!(KeyTooLongError, "Your key is too long"));
+    if let Some(long) = delete.objects.iter().find(|o| o.key.len() > MAX_KEY_LEN) {
+        return Err(with_elements(
+            s3_error!(KeyTooLongError, "Your key is too long"),
+            &[
+                ("Size", &long.key.len().to_string()),
+                ("MaxSizeAllowed", &MAX_KEY_LEN.to_string()),
+            ],
+        ));
     }
     let quiet = delete.quiet.unwrap_or(false);
     let objects = distinct_entries(delete.objects);
