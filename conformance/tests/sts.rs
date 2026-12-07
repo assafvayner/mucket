@@ -3,10 +3,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_sts::error::SdkError;
 use aws_sdk_sts::primitives::{DateTime, DateTimeFormat};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{Creds, RawResponse, Target, case, put, random_role_name};
 use http::{Method, StatusCode};
 use mucket::SESSION_RETENTION;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use sha2::{Digest as _, Sha256};
 
 const STS_VERSION: &str = "2011-06-15";
 
@@ -1363,6 +1366,7 @@ async fn presigned_sts_request_current_behavior() {
 }
 
 // source: observed on AWS 2026-12-07 (run 11): STS GetCallerIdentity, IAM GetUser and IAM ListUsers signed over a Date header (HTTP date, verbatim on the timestamp line) and no x-amz-date are each 400 IncompleteSignature "Date must be in ISO-8601 'basic format'. Got '<Date>'. See http://en.wikipedia.org/wiki/ISO_8601"; GetCallerIdentity and GetUser with neither header are 400 IncompleteSignature "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header. (Hashed with SHA-256 and encoded with Base64) Authorization=<44 characters>"; the x-amz-date controls (GetCallerIdentity, ListUsers MaxItems 1) are 200
+// unverified: what AWS hashes for the "Authorization=" suffix (Mucket: base64 SHA-256 of the whole Authorization header value; on AWS the guess is printed as an AWS-PROBE line next to the answer); a Date in ISO 8601 basic format without x-amz-date is passed on to the signature check (unobserved)
 #[tokio::test]
 async fn date_header_is_an_incomplete_signature_on_sts_and_iam() {
     let t = case("date_header_is_an_incomplete_signature_on_sts_and_iam").await;
@@ -1425,6 +1429,12 @@ async fn date_header_is_an_incomplete_signature_on_sts_and_iam() {
     ];
     let mut answers = Vec::new();
     for (what, req) in requests {
+        let authorization = req
+            .clone()
+            .into_http()
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .map(|v| BASE64.encode(Sha256::digest(v.as_bytes())));
         let first = req.clone().send().await;
         // AWS IAM answers SignatureDoesNotMatch now and then to a correct signature (AWS-FLAKE in
         // iam.rs): such an answer is sent once more, and both are kept.
@@ -1434,7 +1444,7 @@ async fn date_header_is_an_incomplete_signature_on_sts_and_iam() {
             } else {
                 None
             };
-        answers.push((what, first, again));
+        answers.push((what, first, again, authorization));
     }
 
     let date_message = format!(
@@ -1450,7 +1460,16 @@ async fn date_header_is_an_incomplete_signature_on_sts_and_iam() {
         None,
         Some(date_message.as_str()),
     ];
-    for ((what, first, again), expected) in answers.iter().zip(expected) {
+    if t.is_aws {
+        for (what, first, again, authorization) in &answers {
+            let resp = again.as_ref().unwrap_or(first);
+            eprintln!(
+                "AWS-PROBE: {what}: {}; base64 SHA-256 of the Authorization value sent {authorization:?}",
+                resp.probe()
+            );
+        }
+    }
+    for ((what, first, again, authorization), expected) in answers.iter().zip(expected) {
         let resp = again.as_ref().unwrap_or(first);
         let Some(message) = expected else {
             assert_eq!(resp.status, StatusCode::OK, "{what}: {}", resp.probe());
@@ -1469,6 +1488,9 @@ async fn date_header_is_an_incomplete_signature_on_sts_and_iam() {
                 .strip_prefix(neither)
                 .unwrap_or_else(|| panic!("{what}: {text}"));
             assert_eq!(hash.len(), 44, "{what}: {text}");
+            if !t.is_aws {
+                assert_eq!(Some(hash), authorization.as_deref(), "{what}");
+            }
         } else {
             assert_eq!(text, message, "{what}");
         }

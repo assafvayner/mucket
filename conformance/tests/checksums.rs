@@ -5,6 +5,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use conformance::{RawRequest, RawResponse, Target, case, get_body, put};
 use http::{Method, StatusCode};
 use sha2::{Digest as _, Sha512};
+use xxhash_rust::xxh3::{xxh3_64, xxh3_128};
+use xxhash_rust::xxh64::xxh64;
 
 const BODY: &[u8] = b"hello world";
 const CRC32: &str = "DUoRhQ==";
@@ -435,18 +437,25 @@ async fn undeclared_trailer_is_rejected() {
 /// headers HEAD then returns, `None` when nothing was stored.
 type ExtraChecksumRow<'a> = (Vec<(&'a str, &'a str)>, &'a str, Option<Vec<String>>);
 
+// source: observed on AWS 2026-12-07 (run 11): PutObject takes x-amz-checksum-sha512 and x-amz-checksum-md5 (with or without a matching x-amz-sdk-checksum-algorithm) and HEAD with x-amz-checksum-mode ENABLED returns them as x-amz-checksum-type FULL_OBJECT; a SHA512 value of the wrong length is 400 InvalidRequest "Value for x-amz-checksum-sha512 header is invalid."; a wrong x-amz-checksum-xxhash64 is 400 BadDigest; x-amz-sdk-checksum-algorithm MD5, SHA512, XXHASH64 or XXHASH3 alone is 400 InvalidRequest; x-amz-checksum-algorithm (a CreateMultipartUpload header) is ignored and CRC64NVME stored
+// unverified: correct XXHASH64, XXHASH3 and XXHASH128 values (Mucket: XXH64 with seed 0, XXH3-64 and XXH3-128, big-endian, as xxhash-rust computes them; the rows assert this on both targets); the extra algorithms named in x-amz-trailer on PutObject (Mucket accepts them)
 #[tokio::test]
 async fn extra_checksum_algorithms_on_put_object() {
     let t = case("extra_checksum_algorithms_on_put_object").await;
     let bucket = t.fresh_bucket().await;
     let sha512 = BASE64.encode(Sha512::digest(BODY));
     let md5 = "XrY7u+Ae7tCTyyK7j1rNww==";
+    let xxhash64 = BASE64.encode(xxh64(BODY, 0).to_be_bytes());
+    let xxhash3 = BASE64.encode(xxh3_64(BODY).to_be_bytes());
+    let xxhash128 = BASE64.encode(xxh3_128(BODY).to_be_bytes());
     let no_value = r#"400 InvalidRequest "x-amz-sdk-checksum-algorithm specified, but no corresponding x-amz-checksum-* or x-amz-trailer headers were found.""#;
     let stored = |name: &'static str, value: &str| {
-        Some(vec![
+        let mut headers = vec![
             format!("{name}: {value}"),
             "x-amz-checksum-type: FULL_OBJECT".to_owned(),
-        ])
+        ];
+        headers.sort();
+        Some(headers)
     };
     let mut rows: Vec<ExtraChecksumRow> = vec![
         (
@@ -479,6 +488,21 @@ async fn extra_checksum_algorithms_on_put_object() {
             ],
             r#"200 body """#,
             stored("x-amz-checksum-md5", md5),
+        ),
+        (
+            vec![("x-amz-checksum-xxhash64", &xxhash64)],
+            r#"200 body """#,
+            stored("x-amz-checksum-xxhash64", &xxhash64),
+        ),
+        (
+            vec![("x-amz-checksum-xxhash3", &xxhash3)],
+            r#"200 body """#,
+            stored("x-amz-checksum-xxhash3", &xxhash3),
+        ),
+        (
+            vec![("x-amz-checksum-xxhash128", &xxhash128)],
+            r#"200 body """#,
+            stored("x-amz-checksum-xxhash128", &xxhash128),
         ),
         (
             vec![("x-amz-checksum-xxhash64", "AAAAAAAAAAA=")],
@@ -521,6 +545,24 @@ async fn extra_checksum_algorithms_on_put_object() {
     }
     t.destroy_bucket(&bucket).await;
 
+    let stored_checksums = |head: &RawResponse| {
+        let mut got: Vec<String> = checksum_headers(head)
+            .into_iter()
+            .map(|name| format!("{name}: {}", head.header(&name).unwrap_or_default()))
+            .collect();
+        got.sort();
+        got
+    };
+    if t.is_aws {
+        for ((headers, _, _), (put, head)) in rows.iter().zip(&results) {
+            eprintln!(
+                "AWS-PROBE: PutObject with {headers:?}: {}; HEAD (x-amz-checksum-mode ENABLED) {} {:?}",
+                put.probe(),
+                head.status.as_u16(),
+                stored_checksums(head)
+            );
+        }
+    }
     for ((headers, put_answer, checksums), (put, head)) in rows.iter().zip(results) {
         assert_eq!(put.probe(), *put_answer, "{headers:?}");
         let Some(checksums) = checksums else {
@@ -528,11 +570,6 @@ async fn extra_checksum_algorithms_on_put_object() {
             continue;
         };
         assert_eq!(head.status, StatusCode::OK, "{headers:?}");
-        let mut got: Vec<String> = checksum_headers(&head)
-            .into_iter()
-            .map(|name| format!("{name}: {}", head.header(&name).unwrap_or_default()))
-            .collect();
-        got.sort();
-        assert_eq!(&got, checksums, "{headers:?}");
+        assert_eq!(&stored_checksums(&head), checksums, "{headers:?}");
     }
 }

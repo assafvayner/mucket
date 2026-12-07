@@ -857,6 +857,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "xxhash-rust",
 ]
 
 [[package]]

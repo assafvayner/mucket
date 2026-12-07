@@ -615,6 +615,7 @@ async fn anonymous_streaming_upload_wrong_trailer_checksum() {
 }
 
 // source: observed on AWS 2026-12-07 (run 11): an anonymous PutObject and UploadPart with x-amz-content-sha256 STREAMING-AWS4-HMAC-SHA256-PAYLOAD are each 400 InvalidRequest "Anonymous requests don't support this x-amz-content-sha256 value. Please use UNSIGNED-PAYLOAD or STREAMING-UNSIGNED-PAYLOAD-TRAILER." and store nothing
+// unverified: the same 400 for the other signed-chunk values (STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER, STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD, STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER); only STREAMING-AWS4-HMAC-SHA256-PAYLOAD was observed
 #[tokio::test]
 async fn anonymous_signed_chunk_upload_is_invalid() {
     let t = case("anonymous_signed_chunk_upload_is_invalid").await;

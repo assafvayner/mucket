@@ -396,6 +396,7 @@ async fn versioning_unsupported_checksums_are_501() {
 }
 
 // source: observed on AWS 2026-12-07 (run 11): a signed PutObjectTagging and DeleteObjects (no Content-MD5) whose aws-chunked body (STREAMING-UNSIGNED-PAYLOAD-TRAILER) carries the XML and a trailing x-amz-checksum-crc32 are each 400 InvalidRequest "The value of x-amz-content-sha256 header is invalid." and apply nothing
+// unverified: Mucket gives this 400 for every STREAMING-* x-amz-content-sha256 value on every operation other than PutObject and UploadPart, before the anonymous budget and before reading the body; only STREAMING-UNSIGNED-PAYLOAD-TRAILER on PutObjectTagging and DeleteObjects was observed
 #[tokio::test]
 async fn xml_body_aws_chunked_is_invalid() {
     let t = case("xml_body_aws_chunked_is_invalid").await;

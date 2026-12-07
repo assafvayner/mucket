@@ -792,6 +792,7 @@ async fn presigned_get_and_put() {
 }
 
 // source: observed on AWS 2026-12-07 (run 11): PutObject with x-amz-meta-m sent twice (a, then b) is 200 and HeadObject answers x-amz-meta-m "a,b"
+// unverified: repeated x-amz-meta-* headers are joined on every operation that takes them (CopyObject with REPLACE, CreateMultipartUpload); only PutObject was observed
 #[tokio::test]
 async fn repeated_meta_header_is_joined() {
     let t = case("repeated_meta_header_is_joined").await;

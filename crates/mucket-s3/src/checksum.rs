@@ -1127,6 +1127,9 @@ mod tests {
                 .message(),
             Some("The XXHASH64 you specified did not match the calculated checksum.")
         );
+        let mut xxh64 = Hasher::new(Algo::XxHash64);
+        xxh64.update(b"hello");
+        assert_eq!(xxh64.finish_base64(), "JseCfYifbaM=");
         let unknown = headers(&[("x-amz-sdk-checksum-algorithm", "CRC16")]);
         assert_eq!(
             code(requested(&HeaderChecksums::default(), &unknown)),

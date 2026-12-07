@@ -302,6 +302,7 @@ ops = ["GetObject", "PutObject"]
 verified = false
 
 # source: observed on AWS 2026-12-07 (run 11): PutObject with x-amz-meta-m sent twice (a, then b) is 200 and HeadObject answers x-amz-meta-m "a,b"
+# unverified: repeated x-amz-meta-* headers are joined on every operation that takes them (CopyObject with REPLACE, CreateMultipartUpload); only PutObject was observed
 [repeated_meta_header_is_joined]
 ops = ["PutObject", "HeadObject"]
 verified = false
@@ -385,6 +386,7 @@ ops = ["PutObject"]
 verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): PutObject takes x-amz-checksum-sha512 and x-amz-checksum-md5 (with or without a matching x-amz-sdk-checksum-algorithm) and HEAD with x-amz-checksum-mode ENABLED returns them as x-amz-checksum-type FULL_OBJECT; a SHA512 value of the wrong length is 400 InvalidRequest "Value for x-amz-checksum-sha512 header is invalid."; a wrong x-amz-checksum-xxhash64 is 400 BadDigest; x-amz-sdk-checksum-algorithm MD5, SHA512, XXHASH64 or XXHASH3 alone is 400 InvalidRequest; x-amz-checksum-algorithm (a CreateMultipartUpload header) is ignored and CRC64NVME stored
+# unverified: correct XXHASH64, XXHASH3 and XXHASH128 values (Mucket: XXH64 with seed 0, XXH3-64 and XXH3-128, big-endian, as xxhash-rust computes them; the rows assert this on both targets); the extra algorithms named in x-amz-trailer on PutObject (Mucket accepts them)
 [extra_checksum_algorithms_on_put_object]
 ops = ["PutObject"]
 verified = false
@@ -1485,6 +1487,7 @@ verified = false
 deviation = "checksum-extra-algorithms: Mucket takes MD5, SHA512, XXHASH64, XXHASH3 and XXHASH128 checksums on PutObject only (S3 takes them there, observed in run 11) and answers 501 NotImplemented for them elsewhere (UploadPart, CreateMultipartUpload and CopyObject x-amz-checksum-algorithm, CompleteMultipartUpload, POST form fields, XML-body requests); S3 answers 400 InvalidRequest for them on CompleteMultipartUpload of an upload created without a checksum algorithm, and its support for them elsewhere is unverified"
 
 # source: observed on AWS 2026-12-07 (run 11): a signed PutObjectTagging and DeleteObjects (no Content-MD5) whose aws-chunked body (STREAMING-UNSIGNED-PAYLOAD-TRAILER) carries the XML and a trailing x-amz-checksum-crc32 are each 400 InvalidRequest "The value of x-amz-content-sha256 header is invalid." and apply nothing
+# unverified: Mucket gives this 400 for every STREAMING-* x-amz-content-sha256 value on every operation other than PutObject and UploadPart, before the anonymous budget and before reading the body; only STREAMING-UNSIGNED-PAYLOAD-TRAILER on PutObjectTagging and DeleteObjects was observed
 [xml_body_aws_chunked_is_invalid]
 ops = ["PutObjectTagging", "DeleteObjects", "GetObjectTagging", "PutObject", "HeadObject"]
 verified = false
@@ -2009,6 +2012,7 @@ ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "L
 verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): an anonymous PutObject and UploadPart with x-amz-content-sha256 STREAMING-AWS4-HMAC-SHA256-PAYLOAD are each 400 InvalidRequest "Anonymous requests don't support this x-amz-content-sha256 value. Please use UNSIGNED-PAYLOAD or STREAMING-UNSIGNED-PAYLOAD-TRAILER." and store nothing
+# unverified: the same 400 for the other signed-chunk values (STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER, STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD, STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER); only STREAMING-AWS4-HMAC-SHA256-PAYLOAD was observed
 [anonymous_signed_chunk_upload_is_invalid]
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
 verified = false
@@ -2196,7 +2200,7 @@ verified = true
 # source: observed on AWS 2026-12-02 run 6 (200: CopyObject by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its ARN, once a direct GET by that user succeeded; runs 3-5 refused it within 60 s of PutBucketPolicy: propagation)
 # source: observed on AWS 2026-12-03 (run 9), 2026-12-07 (run 10) and 2026-12-07 (run 11) (200: direct GET, and 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action": CopyObject, both by a user whose s3:GetObject on the source comes only from a bucket-policy statement naming its user ARN; Mucket answers both 200)
 # source: observed on AWS 2026-12-07 (run 11) (direct GET and CopyObject by that user: 403 AccessDenied both under a bucket policy whose Principal is the account root ARN, 200 both under Principal * with StringEquals aws:PrincipalArn the user; direct GET 200 with an identity-policy grant only)
-# unverified: the direct GET under the user-ARN grant, the grant variants and the identity-only GET (asserted on both targets, single-shot, each variant the first policy of a bucket of its own); runs 6 to 8 answered the user-ARN grant inconsistently (run 6 200 once a direct GET succeeded, run 7 403 AccessDenied on the direct GET after 60 s of settling, run 8 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action" on the direct GET after 300 s), the same user having been refused a copy of that source earlier in the test; the copy under that grant stays an AWS-PROBE line (Mucket: 200, asserted on Mucket only, deviation copy-source-bucket-policy-grant); the Deny rows also pass on AWS when the grant never took effect, so they show Deny precedence only in a run whose direct GET under the grant answered 200
+# unverified: the grant variants and the identity-only GET (asserted on both targets; allowed rows settled, refusals single-shot; each variant the first policy of a bucket of its own; every row printed as an AWS-PROBE line first); the direct GET under the user-ARN grant (settled, asserted on Mucket only, an AWS-PROBE line on AWS): runs 6 to 8 answered the user-ARN grant inconsistently (run 6 200 once a direct GET succeeded, run 7 403 AccessDenied on the direct GET after 60 s of settling, run 8 403 AccessDenied "…because no identity-based policy allows the s3:GetObject action" on the direct GET after 300 s), the same user having been refused a copy of that source earlier in the test; the copy under that grant stays an AWS-PROBE line (Mucket: 200, asserted on Mucket only, deviation copy-source-bucket-policy-grant); the Deny rows also pass on AWS when the grant never took effect, so they show Deny precedence only in a run whose direct GET under the grant answered 200
 [copy_requires_read_on_source]
 ops = ["CopyObject", "PutBucketPolicy", "DeleteBucketPolicy", "GetObject", "HeadObject"]
 verified = false
@@ -2359,6 +2363,7 @@ verified = false
 deviation = "iam-sts-subset: Mucket implements only the IAM actions for users, access keys, roles and their inline policies and the STS actions GetCallerIdentity, GetSessionToken and AssumeRole, callable for IAM by the root credentials only, with UpdateAccessKey, paths other than /, tags, permission boundaries, managed policies and MFA parameters refused; every other action or parameter answers 501 NotImplemented in the query error envelope (AWS answers 400 InvalidAction for unknown actions), and an unsigned IAM or STS request is answered as an S3 request; presigned (query-authenticated) IAM and STS requests are not supported: one is answered as an S3 request, or refused with 400 ValidationError when it also carries an IAM or STS Authorization header"
 
 # source: observed on AWS 2026-12-07 (run 11): STS GetCallerIdentity, IAM GetUser and IAM ListUsers signed over a Date header (HTTP date, verbatim on the timestamp line) and no x-amz-date are each 400 IncompleteSignature "Date must be in ISO-8601 'basic format'. Got '<Date>'. See http://en.wikipedia.org/wiki/ISO_8601"; GetCallerIdentity and GetUser with neither header are 400 IncompleteSignature "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header. (Hashed with SHA-256 and encoded with Base64) Authorization=<44 characters>"; the x-amz-date controls (GetCallerIdentity, ListUsers MaxItems 1) are 200
+# unverified: what AWS hashes for the "Authorization=" suffix (Mucket: base64 SHA-256 of the whole Authorization header value; on AWS the guess is printed as an AWS-PROBE line next to the answer); a Date in ISO 8601 basic format without x-amz-date is passed on to the signature check (unobserved)
 [date_header_is_an_incomplete_signature_on_sts_and_iam]
 ops = []
 verified = false
@@ -2676,6 +2681,7 @@ ops = ["CreateMultipartUpload"]
 verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): a signed multipart/form-data POST /<bucket>?delete is DeleteObjects, 400 InvalidRequest "Missing required header for this request: Content-MD5 OR x-amz-checksum-*"
+# unverified: a form POST to a bucket with ?metadataConfiguration or ?metadataTable is routed as that operation too (only ?delete observed); the integrity-header check runs for every caller, anonymous included, after authorization and before the anonymous budget, NoSuchBucket and the body; its message is also what PutBucketTagging, PutBucketCors and the other operations that require Content-MD5 answer without one (only DeleteObjects observed)
 [form_data_post_to_bucket_query_is_delete_objects]
 ops = ["DeleteObjects"]
 verified = false
@@ -2720,12 +2726,13 @@ verified = true
 # source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
 # source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time)
 # source: observed on AWS 2026-12-02 run 6 (204 and stored with Content-Type "text/plain  x: y": a Content-Type field of "text/plain\r\nx: y"; 204 and stored: a metadata field named "x-amz-meta-a b(é)" or "x-amz-meta-", x-amz-meta-m "a\r\nb", cache-control "a\0b", content-disposition "é", content-encoding "\x01", content-language "e\x7fn", expires "zz\n", x-amz-website-redirect-location "/a\0"; 400 InvalidDigest "The Content-MD5 you specified was invalid.": content-md5 "é"; 400 InvalidRequest "Value for x-amz-checksum-crc32 header is invalid.": x-amz-checksum-crc32 "AAAA\r\n"; 400 without an error code: x-amz-storage-class "STANDARD\x01"; none of the refused ones stored)
-# unverified: what AWS stores for the 9 fields it accepts and Mucket refuses (deviation post-unrenderable-fields; every HEAD header is recorded as an AWS-PROBE line); AWS's error code for an x-amz-storage-class field holding a control byte (its 400 had no parsable code; Mucket answers 400 InvalidArgument "Invalid value for POST form field x-amz-storage-class"); whether AWS checks a policy condition on Content-Type against the field as sent or with CR and LF replaced (Mucket checks it as sent and replaces them after)
+# source: observed on AWS 2026-12-07 (run 11) (HEAD after the 9 fields AWS accepts and Mucket refuses: x-amz-meta-m "a  b", cache-control "a b", content-language "e n", expires "zz", x-amz-website-redirect-location "/a", content-encoding "", content-disposition the raw byte 0xE9, content-type "text/plain  x: y"; the two invalid metadata names absent, with x-amz-missing-meta "1")
+# unverified: AWS's error code for an x-amz-storage-class field holding a control byte (its 400 had no parsable code; Mucket answers 400 InvalidArgument "Invalid value for POST form field x-amz-storage-class"); whether AWS checks a policy condition on Content-Type against the field as sent or with CR and LF replaced (Mucket checks it as sent and replaces them after)
 # verified: aws 2026-12-02 run7
 [post_unrenderable_fields_are_refused]
 ops = ["PostObject", "HeadObject"]
 verified = true
-deviation = "post-unrenderable-fields: Mucket refuses with 400 InvalidArgument a POST whose metadata field name is not a header name or is empty, or whose metadata, Cache-Control, Content-Disposition, Content-Encoding, Content-Language, Expires or x-amz-website-redirect-location value holds a control byte or a non-ASCII character it cannot return in a header, because it never stores a value it cannot return as a header; AWS accepts these (204, observed in run 6), and what it stores has not been observed. A CR or LF in the Content-Type field is replaced by a space, as AWS does"
+deviation = "post-unrenderable-fields: Mucket refuses with 400 InvalidArgument a POST whose metadata field name is not a header name or is empty, or whose metadata, Cache-Control, Content-Disposition, Content-Encoding, Content-Language, Expires or x-amz-website-redirect-location value holds a control byte or a non-ASCII character it cannot return in a header, because it never stores a value it cannot return as a header; AWS accepts these (204, observed in run 6) and stores (run 11) each control byte as a space, trimmed at the ends (x-amz-meta-m \"a  b\", Cache-Control \"a b\", Content-Language \"e n\", Expires \"zz\", x-amz-website-redirect-location \"/a\", Content-Encoding \"\"), a non-ASCII Content-Disposition as its raw byte (0xE9), and drops a metadata field whose name is not a header name or is empty, counting it in x-amz-missing-meta: 1. Kept: no SDK or CLI sends such form fields. A CR or LF in the Content-Type field is replaced by a space, as AWS does"
 
 # unverified: S3 routes a POST with a multipart Content-Type other than multipart/form-data by its query string
 # verified: aws 2026-11-30 run2

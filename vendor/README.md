@@ -65,7 +65,11 @@ Presigned URLs, POST policies and SigV2 are unchanged.
   answers an object URL `405`. `is_multipart_post` (`s3s/src/ops/mod.rs`) now takes only the
   service root and bucket URLs that `resolve_route` resolves to no operation, `verify_signature`
   passes the content type to the signature check only for those, and an object-URL form whose
-  query names no operation is still `405 MethodNotAllowed`.
+  query names no operation is still `405 MethodNotAllowed`. Mucket's server makes the same
+  decision before s3s (`names_operation`, `crates/mucket/src/server.rs`) from a fixed list of
+  queries (`uploads`, `uploadId`, `restore`, `select` on an object; `delete`,
+  `metadataConfiguration`, `metadataTable` on a bucket), the ones `resolve_route` resolves a
+  bucket or object POST through; a new POST operation in s3s needs adding there.
 - Anonymous `STREAMING-UNSIGNED-PAYLOAD-TRAILER` bodies (what `aws --no-sign-request s3 cp`
   sends): S3 stores the decoded payload (`anonymous_streaming_upload`); 0.17.0 decodes aws-chunked
   only after verifying a signature, so an anonymous body kept its framing. `SignatureContext::check`

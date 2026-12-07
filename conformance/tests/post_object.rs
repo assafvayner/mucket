@@ -1221,6 +1221,7 @@ async fn form_data_post_to_object_url() {
 }
 
 // source: observed on AWS 2026-12-07 (run 11): a signed multipart/form-data POST /<bucket>?delete is DeleteObjects, 400 InvalidRequest "Missing required header for this request: Content-MD5 OR x-amz-checksum-*"
+// unverified: a form POST to a bucket with ?metadataConfiguration or ?metadataTable is routed as that operation too (only ?delete observed); the integrity-header check runs for every caller, anonymous included, after authorization and before the anonymous budget, NoSuchBucket and the body; its message is also what PutBucketTagging, PutBucketCors and the other operations that require Content-MD5 answer without one (only DeleteObjects observed)
 #[tokio::test]
 async fn form_data_post_to_bucket_query_is_delete_objects() {
     let t = case("form_data_post_to_bucket_query_is_delete_objects").await;
@@ -1290,7 +1291,8 @@ async fn post_content_type_from_field_only() {
 // source: observed on AWS 2026-11-30 run 3 (204: a Content-Type field of "text/plain\r\nx: y")
 // source: observed on AWS 2026-12-02 run 5 (204: a Content-Type field of "text/plain\r\nx: y", a 3rd time)
 // source: observed on AWS 2026-12-02 run 6 (204 and stored with Content-Type "text/plain  x: y": a Content-Type field of "text/plain\r\nx: y"; 204 and stored: a metadata field named "x-amz-meta-a b(é)" or "x-amz-meta-", x-amz-meta-m "a\r\nb", cache-control "a\0b", content-disposition "é", content-encoding "\x01", content-language "e\x7fn", expires "zz\n", x-amz-website-redirect-location "/a\0"; 400 InvalidDigest "The Content-MD5 you specified was invalid.": content-md5 "é"; 400 InvalidRequest "Value for x-amz-checksum-crc32 header is invalid.": x-amz-checksum-crc32 "AAAA\r\n"; 400 without an error code: x-amz-storage-class "STANDARD\x01"; none of the refused ones stored)
-// unverified: what AWS stores for the 9 fields it accepts and Mucket refuses (deviation post-unrenderable-fields; every HEAD header is recorded as an AWS-PROBE line); AWS's error code for an x-amz-storage-class field holding a control byte (its 400 had no parsable code; Mucket answers 400 InvalidArgument "Invalid value for POST form field x-amz-storage-class"); whether AWS checks a policy condition on Content-Type against the field as sent or with CR and LF replaced (Mucket checks it as sent and replaces them after)
+// source: observed on AWS 2026-12-07 (run 11) (HEAD after the 9 fields AWS accepts and Mucket refuses: x-amz-meta-m "a  b", cache-control "a b", content-language "e n", expires "zz", x-amz-website-redirect-location "/a", content-encoding "", content-disposition the raw byte 0xE9, content-type "text/plain  x: y"; the two invalid metadata names absent, with x-amz-missing-meta "1")
+// unverified: AWS's error code for an x-amz-storage-class field holding a control byte (its 400 had no parsable code; Mucket answers 400 InvalidArgument "Invalid value for POST form field x-amz-storage-class"); whether AWS checks a policy condition on Content-Type against the field as sent or with CR and LF replaced (Mucket checks it as sent and replaces them after)
 #[tokio::test]
 async fn post_unrenderable_fields_are_refused() {
     let t = case("post_unrenderable_fields_are_refused").await;
