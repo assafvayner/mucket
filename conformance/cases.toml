@@ -1986,6 +1986,11 @@ verified = true
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
 verified = true
 
+# unverified: AWS refuses an anonymous unsigned-trailer upload whose trailing checksum does not match the payload with 400 BadDigest, as it does a signed one (trailer_checksum_mismatch), and stores nothing
+[anonymous_streaming_upload_wrong_trailer_checksum]
+ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]
+verified = false
+
 # unverified: Mucket refuses an anonymous upload whose aws-chunked body has chunk signatures it cannot check
 [anonymous_signed_chunk_upload_current_behavior]
 ops = ["PutObject", "UploadPart", "PutBucketPolicy", "CreateMultipartUpload", "ListParts", "AbortMultipartUpload"]

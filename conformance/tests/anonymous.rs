@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use conformance::{RawResponse, Target, case, get_body, put, put_version, versioned_bucket};
+use conformance::{
+    RawRequest, RawResponse, Target, case, get_body, put, put_version, versioned_bucket,
+};
 use http::{HeaderMap, Method, StatusCode};
 use mucket_s3::digest_body;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -464,24 +466,39 @@ async fn head_tagging_count_needs_tag_read() {
 
 const CHUNKED_BODY: &[u8] = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
 
+const WRONG_TRAILER_BODY: &[u8] = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n";
+
 /// A `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` body whose chunk signatures nobody could have made.
 const SIGNED_CHUNK_BODY: &[u8] = b"5;chunk-signature=0000000000000000000000000000000000000000000000000000000000000000\r\nhello\r\n0;chunk-signature=0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n";
 
-/// An unsigned aws-chunked upload, as `aws --no-sign-request s3 cp` sends one, or with
-/// `SIGNED_CHUNK_BODY` when `signed_chunks`.
-async fn unsigned_chunked_put(t: &Target, path: &str, signed_chunks: bool) -> RawResponse {
+#[derive(Clone, Copy)]
+enum Chunked {
+    /// `CHUNKED_BODY`, as `aws --no-sign-request s3 cp` sends one.
+    Unsigned,
+    /// `WRONG_TRAILER_BODY`: the unsigned form with a CRC32 trailer that does not match.
+    WrongTrailer,
+    /// `SIGNED_CHUNK_BODY`.
+    SignedChunks,
+}
+
+/// An unsigned aws-chunked upload of `body`.
+async fn unsigned_chunked_put(t: &Target, path: &str, body: Chunked) -> RawResponse {
     let req = t
         .raw()
         .request(Method::PUT, path)
         .header("content-encoding", "aws-chunked")
         .header("x-amz-decoded-content-length", "5");
-    let req = if signed_chunks {
-        req.header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
-            .body(SIGNED_CHUNK_BODY)
-    } else {
+    let unsigned = |req: RawRequest, body: &'static [u8]| {
         req.header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
             .header("x-amz-trailer", "x-amz-checksum-crc32")
-            .body(CHUNKED_BODY)
+            .body(body)
+    };
+    let req = match body {
+        Chunked::Unsigned => unsigned(req, CHUNKED_BODY),
+        Chunked::WrongTrailer => unsigned(req, WRONG_TRAILER_BODY),
+        Chunked::SignedChunks => req
+            .header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+            .body(SIGNED_CHUNK_BODY),
     };
     req.unsigned().send().await
 }
@@ -490,7 +507,7 @@ async fn unsigned_chunked_put(t: &Target, path: &str, signed_chunks: bool) -> Ra
 /// and UploadPart into a bucket whose policy lets anyone write.
 async fn streaming_upload(
     t: &Target,
-    signed_chunks: bool,
+    body: Chunked,
 ) -> (RawResponse, Option<Vec<u8>>, RawResponse, Vec<i64>) {
     let bucket = t.fresh_bucket().await;
     t.allow_public_policies(&bucket).await;
@@ -505,7 +522,7 @@ async fn streaming_upload(
         )]),
     )
     .await;
-    let put = unsigned_chunked_put(t, &format!("/{bucket}/k"), signed_chunks).await;
+    let put = unsigned_chunked_put(t, &format!("/{bucket}/k"), body).await;
     let stored = match t.client.get_object().bucket(&bucket).key("k").send().await {
         Ok(out) => out.body.collect().await.ok().map(|b| b.to_vec()),
         Err(_) => None,
@@ -525,7 +542,7 @@ async fn streaming_upload(
         let part = unsigned_chunked_put(
             t,
             &format!("/{bucket}/mp?partNumber=1&uploadId={upload}"),
-            signed_chunks,
+            body,
         )
         .await;
         let parts = t
@@ -557,11 +574,24 @@ async fn streaming_upload(
 #[tokio::test]
 async fn anonymous_streaming_upload() {
     let t = case("anonymous_streaming_upload").await;
-    let (put, stored, part, sizes) = streaming_upload(&t, false).await;
+    let (put, stored, part, sizes) = streaming_upload(&t, Chunked::Unsigned).await;
     assert_status(&put, StatusCode::OK, "PutObject");
     assert_eq!(stored.as_deref(), Some(&b"hello"[..]));
     assert_status(&part, StatusCode::OK, "UploadPart");
     assert_eq!(sizes, [5]);
+}
+
+// unverified: AWS refuses an anonymous unsigned-trailer upload whose trailing checksum does not match the payload with 400 BadDigest, as it does a signed one (trailer_checksum_mismatch), and stores nothing
+#[tokio::test]
+async fn anonymous_streaming_upload_wrong_trailer_checksum() {
+    let t = case("anonymous_streaming_upload_wrong_trailer_checksum").await;
+    let (put, stored, part, sizes) = streaming_upload(&t, Chunked::WrongTrailer).await;
+    for (name, resp) in [("PutObject", &put), ("UploadPart", &part)] {
+        assert_status(resp, StatusCode::BAD_REQUEST, name);
+        assert_eq!(resp.error_code().as_deref(), Some("BadDigest"), "{name}");
+    }
+    assert_eq!(stored, None, "the refused PutObject stored an object");
+    assert!(sizes.is_empty(), "the refused UploadPart stored a part");
 }
 
 // unverified: Mucket refuses an anonymous upload whose aws-chunked body has chunk signatures it cannot check
@@ -571,7 +601,7 @@ async fn anonymous_signed_chunk_upload_current_behavior() {
     if t.is_aws {
         return;
     }
-    let (put, stored, part, sizes) = streaming_upload(&t, true).await;
+    let (put, stored, part, sizes) = streaming_upload(&t, Chunked::SignedChunks).await;
     for (name, resp) in [("PutObject", &put), ("UploadPart", &part)] {
         assert_status(resp, StatusCode::NOT_IMPLEMENTED, name);
         assert_eq!(
