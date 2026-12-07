@@ -122,6 +122,16 @@ pub fn parse_checksum_algorithm_header(req: &Request) -> S3Result<Option<crate::
     Ok(ans.map(crate::dto::ChecksumAlgorithm::from_static))
 }
 
+/// Like [`parse_opt_header`], except that a value that does not parse is ignored: S3 serves the
+/// whole object for an unparseable or multi-range `Range` header.
+pub fn parse_opt_header_or_ignore<T>(req: &Request, name: &HeaderName) -> S3Result<Option<T>>
+where
+    T: TryFromHeaderValue,
+{
+    let Some(val) = get_optional_header(req, name)? else { return Ok(None) };
+    Ok(T::try_from_header_value(val).ok())
+}
+
 pub fn parse_opt_header_timestamp(req: &Request, name: &HeaderName, fmt: TimestampFormat) -> S3Result<Option<Timestamp>> {
     let Some(val) = get_optional_header(req, name)? else { return Ok(None) };
 
@@ -610,6 +620,25 @@ mod tests {
         let name = HeaderName::from_static("x-custom");
         let result: S3Result<Option<String>> = parse_opt_header(&req, &name);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn parse_opt_header_or_ignore_ranges() {
+        let range = |values: &[&'static str]| {
+            let mut req = make_request();
+            for value in values {
+                req.headers.append("range", value.parse().unwrap());
+            }
+            parse_opt_header_or_ignore::<crate::dto::Range>(&req, &HeaderName::from_static("range"))
+        };
+        assert_eq!(
+            range(&["bytes=0-4"]).unwrap(),
+            Some(crate::dto::Range::Int { first: 0, last: Some(4) })
+        );
+        assert_eq!(range(&["bytes=0-1,3-4"]).unwrap(), None);
+        assert_eq!(range(&["garbage"]).unwrap(), None);
+        assert_eq!(range(&[]).unwrap(), None);
+        assert!(range(&["bytes=0-1", "bytes=2-3"]).is_err());
     }
 
     fn parse_checksum_algorithm(headers: &[(&'static str, &'static str)]) -> S3Result<Option<crate::dto::ChecksumAlgorithm>> {

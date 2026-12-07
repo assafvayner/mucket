@@ -40,6 +40,14 @@ backported to 0.17.0.
 
 Presigned URLs, POST policies and SigV2 are unchanged.
 
+## Mucket-only changes (not upstream)
+
+- `Range` on GetObject and HeadObject: S3 ignores a `Range` it cannot use (unparseable, or several
+  ranges) and serves the whole object (observed on AWS, `unusable_ranges_are_ignored`); 0.17.0
+  refuses it with `400 InvalidArgument`. The header is signed, so Mucket cannot drop it before s3s.
+  `http::parse_opt_header_or_ignore` (`s3s/src/http/de.rs`) reads it as absent; the generated
+  `get_object.rs` and `head_object.rs` call it for `RANGE`. A repeated `Range` is still refused.
+
 unverified: the same header-auth path serves Mucket's IAM and STS query endpoints, so they now accept
 SigV4 timed by `Date`, and answer a request with no usable date 403 `AccessDenied` (in the query
 error envelope; before the patch, 400 `InvalidRequest`). STS and IAM were not probed on AWS.

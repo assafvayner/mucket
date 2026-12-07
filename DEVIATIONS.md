@@ -4,12 +4,12 @@
 
 ## Verification status
 
-- Conformance cases: 504
+- Conformance cases: 503
 - Verified against AWS S3: 441
-- Not yet verified: 63
+- Not yet verified: 62
 - Expectation from a cited source (`# source:`): 270
 - Not yet verified, expectation chosen while planning (`# unverified:`): 22
-- No annotation: 121
+- No annotation: 120
 
 ## Behaviour that differs from AWS S3
 
@@ -49,7 +49,6 @@
 - `post-unrenderable-fields`: Mucket refuses with 400 InvalidArgument a POST whose metadata field name is not a header name or is empty, or whose metadata, Cache-Control, Content-Disposition, Content-Encoding, Content-Language, Expires or x-amz-website-redirect-location value holds a control byte or a non-ASCII character it cannot return in a header, because it never stores a value it cannot return as a header; AWS accepts these (204, observed in run 6), and what it stores has not been observed. A CR or LF in the Content-Type field is replaced by a space, as AWS does (1 case)
 - `post-unsupported-fields`: Mucket answers 501 NotImplemented for a POST form that carries an SSE-KMS or SSE-C field, an x-amz-server-side-encryption other than AES256, an x-amz-object-lock-* field, an x-amz-checksum-* field other than those of CRC32, CRC32C, CRC64NVME, SHA1 and SHA256 or an x-amz-checksum-algorithm naming another algorithm S3 supports, If-Match or If-None-Match, or the Signature Version 2 fields AWSAccessKeyId and signature; AWS applies them (1 case)
 - `post-without-policy`: Mucket answers a signed POST form that lacks its policy field with 400 InvalidArgument ("Bucket POST must contain a field named 'policy'."); AWS answers it, in runs 2 and 3, with 500 InternalError ("We encountered an internal error. Please try again."), which Mucket does not emulate (1 case)
-- `range-unparseable`: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object (2 cases)
 - `sse-s3-label`: SSE-S3 is reported but data is not encrypted at rest; S3 encrypts (1 case)
 - `storage-class-archive-readable`: Mucket stores storage classes as labels only; GLACIER and DEEP_ARCHIVE objects stay immediately readable, there is no InvalidObjectState and RestoreObject answers 501 NotImplemented; S3 requires a restore first (3 cases)
 - `sts-root-session`: Mucket answers 403 AccessDenied to GetSessionToken signed with the root credentials; AWS issues a session of up to one hour with root permissions (1 case)

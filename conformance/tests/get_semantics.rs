@@ -95,9 +95,6 @@ async fn ranges() {
 #[tokio::test]
 async fn unusable_ranges_are_ignored() {
     let t = case("unusable_ranges_are_ignored").await;
-    if !t.is_aws {
-        return;
-    }
     let (bucket, _) = bucket_with(&t, "k", BODY).await;
     let path = format!("/{bucket}/k");
     let mut gets = Vec::new();
@@ -142,19 +139,6 @@ fn assert_all_invalid_argument(results: Vec<(String, RawResponse)>) {
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
         assert_eq!(r.error_code().as_deref(), Some("InvalidArgument"), "{what}");
     }
-}
-
-#[tokio::test]
-async fn unusable_ranges_current_behavior() {
-    let Some(results) = mucket_get_statuses(
-        "unusable_ranges_current_behavior",
-        &[("range", "bytes=0-1,3-4"), ("range", "garbage")],
-    )
-    .await
-    else {
-        return;
-    };
-    assert_all_invalid_argument(results);
 }
 
 #[tokio::test]

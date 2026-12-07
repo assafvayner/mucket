@@ -51,6 +51,10 @@ const RENAMED_TESTS: [(&str, &str); 1] = [(
     "every_verified_case_passed_a_recorded_aws_run",
 )];
 
+/// Mucket-only `*_current_behavior` tests removed since a recorded run, once Mucket did what AWS
+/// does.
+const RETIRED_TESTS: [&str; 1] = ["unusable_ranges_current_behavior"];
+
 fn aws_runs() -> Vec<(String, AwsRun)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("aws-runs");
     let mut runs = Vec::new();
@@ -130,7 +134,7 @@ fn every_verified_case_passed_a_recorded_aws_run() {
             run.passed, sorted,
             "{path}: passed is not sorted and unique"
         );
-        for name in &run.passed {
+        for name in run.passed.iter().filter(|n| !RETIRED_TESTS.contains(&n.as_str())) {
             let current = RENAMED_TESTS
                 .iter()
                 .find(|(old, _)| old == name)
@@ -141,6 +145,16 @@ fn every_verified_case_passed_a_recorded_aws_run() {
             );
         }
         recorded.extend(run.passed.iter().cloned());
+    }
+    for name in RETIRED_TESTS {
+        assert!(
+            !cases.contains_key(name) && !fns.contains(name),
+            "retired test {name} is a current case or test fn"
+        );
+        assert!(
+            recorded.contains(name),
+            "retired test {name} passed no recorded AWS run"
+        );
     }
     let unrecorded: Vec<&String> = cases
         .iter()

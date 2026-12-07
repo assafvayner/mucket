@@ -285,12 +285,6 @@ verified = true
 [unusable_ranges_are_ignored]
 ops = ["GetObject"]
 verified = true
-deviation = "range-unparseable: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object"
-
-[unusable_ranges_current_behavior]
-ops = ["GetObject"]
-verified = false
-deviation = "range-unparseable: s3s rejects an unparseable or multi-range Range header with 400 InvalidArgument; S3 ignores it and returns the whole object"
 
 [invalid_conditional_date_current_behavior]
 ops = ["GetObject"]
