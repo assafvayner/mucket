@@ -1,4 +1,4 @@
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 use s3s::dto::{
     AbortMultipartUploadInput, AnnotationDirective, CompleteMultipartUploadInput, CopyObjectInput,
     CopySource, CreateMultipartUploadInput, DeleteObjectInput, DeleteObjectsInput,
@@ -19,24 +19,23 @@ fn reject(present: bool, header: &str) -> S3Result<()> {
     Ok(())
 }
 
-/// s3s decodes an aws-chunked body only while it verifies a signature, so an unsigned one would
-/// reach the store with its chunk framing.
+/// s3s decodes an unsigned request's aws-chunked body only in the unsigned form
+/// (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`) and only when the header is not repeated; a
+/// signed-chunk form cannot be verified without credentials. `Content-Encoding: aws-chunked`
+/// alone does not make a body aws-chunked.
 pub fn check_unsigned_streaming(headers: &HeaderMap) -> S3Result<()> {
-    let streaming = headers
-        .get_all("x-amz-content-sha256")
-        .iter()
-        .any(|v| v.as_bytes().starts_with(b"STREAMING-"));
-    let chunked = headers
-        .get_all(http::header::CONTENT_ENCODING)
-        .iter()
-        .any(|v| {
-            v.as_bytes()
-                .split(|&b| b == b',')
-                .any(|coding| coding.trim_ascii().eq_ignore_ascii_case(b"aws-chunked"))
-        });
+    let values = headers.get_all("x-amz-content-sha256");
+    let streaming = |v: &&HeaderValue| v.as_bytes().starts_with(b"STREAMING-");
     reject(
-        streaming || chunked,
-        "an aws-chunked body on an unsigned request",
+        values.iter().nth(1).is_some() && values.iter().any(|v| streaming(&v)),
+        "a repeated x-amz-content-sha256 naming an aws-chunked body",
+    )?;
+    reject(
+        values
+            .iter()
+            .filter(streaming)
+            .any(|v| v.as_bytes() != b"STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+        "a signed aws-chunked body on an unsigned request",
     )
 }
 

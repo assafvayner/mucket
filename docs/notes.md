@@ -87,15 +87,13 @@ The fallback below is not needed for throughput. Kernel socket buffers are not b
 
 **Revisit if:** slow-reader clients appear in practice, before raising `MUCKET_MAX_CONNECTIONS`, or before exposing the server to untrusted networks.
 
-## Anonymous aws-chunked uploads are refused
+## Anonymous aws-chunked uploads with chunk signatures are refused
 
 **Seen:** Task 9 review (Plan 4). `aws --no-sign-request s3 cp` sends PutObject (and UploadPart) with `x-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER` and an aws-chunked body. s3s 0.17 decodes aws-chunked only inside signature verification, so for an unsigned request the chunk framing and the trailer reached the store as object bytes.
 
-**Now:** `Access::decide` answers `501 NotImplemented` to an anonymous request whose `x-amz-content-sha256` starts with `STREAMING-` or whose `Content-Encoding` names `aws-chunked`, after authorization (an unauthorized caller still gets `403`). Deviation `anonymous-streaming-upload-unsupported`. `UNSIGNED-PAYLOAD` uploads work.
+**Now:** the vendored s3s decodes an anonymous `STREAMING-UNSIGNED-PAYLOAD-TRAILER` body as it decodes a signed request's (trailing checksums reach the handler and are verified), as AWS stores the payload (`anonymous_streaming_upload`, verified). `Access::decide` answers `501 NotImplemented` to an anonymous request whose `x-amz-content-sha256` names a form with chunk signatures, which cannot be checked without credentials, or that repeats the header with an aws-chunked value (s3s then decodes nothing), after authorization (an unauthorized caller still gets `403`). Deviation `anonymous-streaming-upload-unsupported`. The unsigned form is decoded in the s3s signature step, before authorization: such a request without `x-amz-trailer` gets `400 InvalidRequest` and one without `x-amz-decoded-content-length` gets `411 MissingContentLength` ahead of any `403`, and the anonymous DeleteObjects cap and budget read the client-claimed decoded length, which the decoding stream enforces. A plain body with `Content-Encoding: aws-chunked` is an ordinary upload.
 
-**Idea:** decode in the HTTP layer with `s3s::stream::aws_chunked_stream::AwsChunkedStream` in unsigned mode. It needs a signing context it does not use, and its trailing-headers handle cannot be handed to the handler (`S3Request::trailing_headers` is filled by s3s only), so trailer checksums would be unverified unless the decoder is reimplemented or s3s decodes unsigned streams itself.
-
-**Revisit if:** anonymous uploads through a public-write bucket policy matter to a user (CLI uploads to a drop bucket), or an s3s release decodes unsigned aws-chunked bodies.
+**Revisit if:** AWS's answer to an anonymous signed-chunk upload is observed.
 
 ## s3-tests list is a one-shot gate
 

@@ -1717,7 +1717,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsigned_streaming_body_is_501() {
+    async fn unsigned_signed_chunk_body_is_501() {
         let f = fixture().await;
         f.set_policy(&policy(&[allow(
             r#""*""#,
@@ -1742,23 +1742,48 @@ mod tests {
                 .await
             }
         };
-        for (name, value) in [
-            ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
-            ("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
-            ("content-encoding", "aws-chunked"),
-            ("content-encoding", "gzip, AWS-Chunked"),
+        for value in [
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+            "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD",
         ] {
             assert_eq!(
-                code(put(name, value, None).await),
+                code(put("x-amz-content-sha256", value, None).await),
                 Some(S3ErrorCode::NotImplemented),
                 "{value}"
             );
-            put(name, value, Some(root())).await.unwrap();
+            put("x-amz-content-sha256", value, Some(root()))
+                .await
+                .unwrap();
         }
-        put("x-amz-content-sha256", "UNSIGNED-PAYLOAD", None)
-            .await
-            .unwrap();
-        put("content-encoding", "gzip", None).await.unwrap();
+        for (name, value) in [
+            ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+            ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+            ("content-encoding", "aws-chunked"),
+            ("content-encoding", "gzip, AWS-Chunked"),
+            ("content-encoding", "gzip"),
+        ] {
+            put(name, value, None).await.unwrap();
+        }
+        for second in ["STREAMING-UNSIGNED-PAYLOAD-TRAILER", "UNSIGNED-PAYLOAD"] {
+            let mut headers = empty_body();
+            headers.append(
+                "x-amz-content-sha256",
+                HeaderValue::from_static("STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+            );
+            headers.append("x-amz-content-sha256", HeaderValue::from_static(second));
+            let result = f
+                .run(
+                    "PutObject",
+                    &path("b", Some("k")),
+                    None,
+                    "/b/k",
+                    &headers,
+                    &mut peer([10, 0, 0, 9], false),
+                )
+                .await;
+            assert_eq!(code(result), Some(S3ErrorCode::NotImplemented), "{second}");
+        }
         f.set_policy(&policy(&[allow(
             r#""*""#,
             r#""s3:GetObject""#,

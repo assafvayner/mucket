@@ -1531,3 +1531,37 @@ fn v4_header_auth_date_reads_the_probed_rfc850_form_at_an_injected_time() {
         assert_eq!(line, "Thursday, 03-Dec-26 02:17:37 GMT");
     }
 }
+
+async fn anonymous_put(body: &'static [u8]) -> (crate::S3Result<Option<CredentialsExt>>, Option<Body>, Option<crate::protocol::TrailingHeaders>) {
+    let config = sig_v2_test_config(false);
+    let method = Method::PUT;
+    let uri = Uri::from_static("http://localhost/b/k");
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER".parse().unwrap());
+    headers.insert("x-amz-trailer", "x-amz-checksum-crc32".parse().unwrap());
+    let mut req_body = Body::from(bytes::Bytes::from_static(body));
+    let mut cx = sig_v2_test_context(&config, None, &method, &uri, &mut req_body, None, &headers, None);
+    cx.decoded_content_length = Some(5);
+    let result = cx.check().await;
+    (result, cx.transformed_body.take(), cx.trailing_headers.take())
+}
+
+#[tokio::test]
+async fn anonymous_unsigned_trailer_body_is_decoded() {
+    let (result, body, trailers) = anonymous_put(b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n").await;
+    assert!(result.unwrap().is_none());
+    let decoded = body.expect("decoded body").store_all_limited(1024).await.unwrap();
+    assert_eq!(&decoded[..], b"hello");
+    let trailers = trailers.expect("trailers").take().expect("trailers read");
+    assert_eq!(trailers.get("x-amz-checksum-crc32").unwrap(), "NhCmhg==");
+}
+
+#[tokio::test]
+async fn anonymous_body_with_a_wrong_chunk_signature_fails() {
+    let (result, body, _) = anonymous_put(
+        b"5;chunk-signature=0000000000000000000000000000000000000000000000000000000000000000\r\nhello\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(result.unwrap().is_none());
+    assert!(body.expect("decoded body").store_all_limited(1024).await.is_err());
+}

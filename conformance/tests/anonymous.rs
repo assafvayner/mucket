@@ -464,24 +464,33 @@ async fn head_tagging_count_needs_tag_read() {
 
 const CHUNKED_BODY: &[u8] = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
 
-async fn unsigned_chunked_put(t: &Target, path: &str, trailer: bool) -> RawResponse {
-    let mut req = t
+/// A `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` body whose chunk signatures nobody could have made.
+const SIGNED_CHUNK_BODY: &[u8] = b"5;chunk-signature=0000000000000000000000000000000000000000000000000000000000000000\r\nhello\r\n0;chunk-signature=0000000000000000000000000000000000000000000000000000000000000000\r\n\r\n";
+
+/// An unsigned aws-chunked upload, as `aws --no-sign-request s3 cp` sends one, or with
+/// `SIGNED_CHUNK_BODY` when `signed_chunks`.
+async fn unsigned_chunked_put(t: &Target, path: &str, signed_chunks: bool) -> RawResponse {
+    let req = t
         .raw()
         .request(Method::PUT, path)
-        .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
         .header("content-encoding", "aws-chunked")
         .header("x-amz-decoded-content-length", "5");
-    if trailer {
-        req = req.header("x-amz-trailer", "x-amz-checksum-crc32");
-    }
-    req.body(CHUNKED_BODY).unsigned().send().await
+    let req = if signed_chunks {
+        req.header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+            .body(SIGNED_CHUNK_BODY)
+    } else {
+        req.header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+            .header("x-amz-trailer", "x-amz-checksum-crc32")
+            .body(CHUNKED_BODY)
+    };
+    req.unsigned().send().await
 }
 
 /// Object bytes (or `None` when absent) and part sizes after an anonymous aws-chunked PutObject
 /// and UploadPart into a bucket whose policy lets anyone write.
 async fn streaming_upload(
     t: &Target,
-    trailer: bool,
+    signed_chunks: bool,
 ) -> (RawResponse, Option<Vec<u8>>, RawResponse, Vec<i64>) {
     let bucket = t.fresh_bucket().await;
     t.allow_public_policies(&bucket).await;
@@ -496,7 +505,7 @@ async fn streaming_upload(
         )]),
     )
     .await;
-    let put = unsigned_chunked_put(t, &format!("/{bucket}/k"), trailer).await;
+    let put = unsigned_chunked_put(t, &format!("/{bucket}/k"), signed_chunks).await;
     let stored = match t.client.get_object().bucket(&bucket).key("k").send().await {
         Ok(out) => Some(out.body.collect().await.unwrap().to_vec()),
         Err(_) => None,
@@ -515,7 +524,7 @@ async fn streaming_upload(
     let part = unsigned_chunked_put(
         t,
         &format!("/{bucket}/mp?partNumber=1&uploadId={upload}"),
-        trailer,
+        signed_chunks,
     )
     .await;
     let parts = t
@@ -540,40 +549,69 @@ async fn streaming_upload(
     (put, stored, part, sizes)
 }
 
-// unverified: AWS stores the decoded payload of an anonymous aws-chunked upload
 #[tokio::test]
 async fn anonymous_streaming_upload() {
     let t = case("anonymous_streaming_upload").await;
-    if !t.is_aws {
-        return;
-    }
-    let (put, stored, part, sizes) = streaming_upload(&t, true).await;
+    let (put, stored, part, sizes) = streaming_upload(&t, false).await;
     assert_status(&put, StatusCode::OK, "PutObject");
     assert_eq!(stored.as_deref(), Some(&b"hello"[..]));
     assert_status(&part, StatusCode::OK, "UploadPart");
     assert_eq!(sizes, [5]);
 }
 
-// unverified: Mucket refuses an anonymous aws-chunked upload rather than store its framing
+// unverified: Mucket refuses an anonymous upload whose aws-chunked body has chunk signatures it cannot check
 #[tokio::test]
-async fn anonymous_streaming_upload_current_behavior() {
-    let t = case("anonymous_streaming_upload_current_behavior").await;
+async fn anonymous_signed_chunk_upload_current_behavior() {
+    let t = case("anonymous_signed_chunk_upload_current_behavior").await;
     if t.is_aws {
         return;
     }
-    for trailer in [true, false] {
-        let (put, stored, part, sizes) = streaming_upload(&t, trailer).await;
-        for (name, resp) in [("PutObject", &put), ("UploadPart", &part)] {
-            assert_status(resp, StatusCode::NOT_IMPLEMENTED, name);
-            assert_eq!(
-                resp.error_code().as_deref(),
-                Some("NotImplemented"),
-                "{name} {trailer}"
-            );
-        }
-        assert_eq!(stored, None, "the refused PutObject stored an object");
-        assert!(sizes.is_empty(), "the refused UploadPart stored a part");
+    let (put, stored, part, sizes) = streaming_upload(&t, true).await;
+    for (name, resp) in [("PutObject", &put), ("UploadPart", &part)] {
+        assert_status(resp, StatusCode::NOT_IMPLEMENTED, name);
+        assert_eq!(
+            resp.error_code().as_deref(),
+            Some("NotImplemented"),
+            "{name}"
+        );
     }
+    assert_eq!(stored, None, "the refused PutObject stored an object");
+    assert!(sizes.is_empty(), "the refused UploadPart stored a part");
+}
+
+// unverified: an unsigned plain body that claims Content-Encoding aws-chunked is an ordinary PutObject: its bytes and that Content-Encoding are stored as sent (observed for a signed one in run 9)
+#[tokio::test]
+async fn anonymous_aws_chunked_claim_on_plain_body() {
+    let t = case("anonymous_aws_chunked_claim_on_plain_body").await;
+    let bucket = t.fresh_bucket().await;
+    t.allow_public_policies(&bucket).await;
+    put_policy(
+        &t,
+        &bucket,
+        &policy(&[statement(
+            "Allow",
+            r#""s3:PutObject""#,
+            &format!("arn:aws:s3:::{bucket}/*"),
+            "",
+        )]),
+    )
+    .await;
+    let resp = t
+        .raw()
+        .request(Method::PUT, &format!("/{bucket}/k"))
+        .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .header("content-encoding", "aws-chunked")
+        .body(&b"hello"[..])
+        .unsigned()
+        .send()
+        .await;
+    let stored = t.client.get_object().bucket(&bucket).key("k").send().await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_status(&resp, StatusCode::OK, "PutObject");
+    let stored = stored.expect("the stored object");
+    assert_eq!(stored.content_encoding(), Some("aws-chunked"));
+    assert_eq!(&stored.body.collect().await.unwrap().to_vec()[..], b"hello");
 }
 
 const TAGGING: &str = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";

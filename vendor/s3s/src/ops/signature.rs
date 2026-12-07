@@ -448,6 +448,7 @@ impl<'a> SignatureContext<'a> {
             return Ok(Some(result?));
         }
 
+        self.decode_anonymous_aws_chunked()?;
         Ok(None)
     }
 
@@ -852,38 +853,10 @@ impl<'a> SignatureContext<'a> {
             )
         })?;
 
-        if is_stream {
-            // For streaming with trailers, AWS requires x-amz-trailer header present.
-            let has_trailer = amz_content_sha256.is_some_and(|v| v.has_trailer());
-            if has_trailer && http::get_unique_header_str(self.hs, "x-amz-trailer").is_none() {
-                return Err(invalid_request!("missing header: x-amz-trailer"));
-            }
-            let decoded_content_length = self
-                .decoded_content_length
-                .ok_or_else(|| s3_error!(MissingContentLength, "missing header: x-amz-decoded-content-length"))?;
-
-            let unsigned = matches!(amz_content_sha256, Some(AmzContentSha256::StreamingUnsignedPayloadTrailer));
+        if let Some(streaming) = amz_content_sha256.filter(|_| is_stream) {
             let seed_signature = Sha256Sum::from_hex(signature.as_str())
                 .ok_or_else(|| s3_error!(InternalError, "verified request signature is not canonical hex"))?;
-            let stream = AwsChunkedStream::new(
-                mem::take(self.req_body),
-                seed_signature,
-                amz_date,
-                region.into(),
-                service.into(),
-                secret_key.clone(),
-                decoded_content_length,
-                unsigned,
-                self.config.snapshot().aws_chunked_stream_max_chunk_size,
-            );
-
-            debug!(len=?stream.exact_remaining_length(), "aws-chunked");
-
-            // Capture a handle to trailing headers so that it can be exposed to end users
-            // via S3Request after the stream is consumed.
-            let trailers = stream.trailing_headers_handle();
-            self.transformed_body = Some(Body::from(stream.into_byte_stream()));
-            self.trailing_headers = Some(trailers);
+            self.decode_aws_chunked(streaming, seed_signature, amz_date, region, service, secret_key.clone())?;
         } else if let Some(AmzContentSha256::SingleChunk(expected_checksum)) = amz_content_sha256 {
             let length = if let Some(content_length) = self.content_length {
                 usize::try_from(content_length).map_err(|_| invalid_request!("content-length exceeds platform limits"))?
@@ -912,6 +885,69 @@ impl<'a> SignatureContext<'a> {
             region: Some(region.into()),
             service: Some(service.into()),
         })
+    }
+
+    /// Replaces the body with its aws-chunked decoding. Chunk and trailer signatures are checked
+    /// against `seed_signature`, and required unless the payload is
+    /// `STREAMING-UNSIGNED-PAYLOAD-TRAILER`.
+    fn decode_aws_chunked(
+        &mut self,
+        amz_content_sha256: AmzContentSha256,
+        seed_signature: Sha256Sum,
+        amz_date: AmzDate,
+        region: &str,
+        service: &str,
+        secret_key: SecretKey,
+    ) -> S3Result<()> {
+        // For streaming with trailers, AWS requires x-amz-trailer header present.
+        if amz_content_sha256.has_trailer() && http::get_unique_header_str(self.hs, "x-amz-trailer").is_none() {
+            return Err(invalid_request!("missing header: x-amz-trailer"));
+        }
+        let decoded_content_length = self
+            .decoded_content_length
+            .ok_or_else(|| s3_error!(MissingContentLength, "missing header: x-amz-decoded-content-length"))?;
+
+        let unsigned = matches!(amz_content_sha256, AmzContentSha256::StreamingUnsignedPayloadTrailer);
+        let stream = AwsChunkedStream::new(
+            mem::take(self.req_body),
+            seed_signature,
+            amz_date,
+            region.into(),
+            service.into(),
+            secret_key,
+            decoded_content_length,
+            unsigned,
+            self.config.snapshot().aws_chunked_stream_max_chunk_size,
+        );
+
+        debug!(len=?stream.exact_remaining_length(), "aws-chunked");
+
+        // Capture a handle to trailing headers so that it can be exposed to end users
+        // via S3Request after the stream is consumed.
+        let trailers = stream.trailing_headers_handle();
+        self.transformed_body = Some(Body::from(stream.into_byte_stream()));
+        self.trailing_headers = Some(trailers);
+        Ok(())
+    }
+
+    /// An anonymous request's `STREAMING-UNSIGNED-PAYLOAD-TRAILER` body (what
+    /// `aws --no-sign-request s3 cp` sends) is decoded as a signed request's is, so the
+    /// payload, not its framing, reaches the operation. A chunk or trailer signature in such a body
+    /// is checked against a fixed public key (empty secret, epoch date, empty region, zero seed),
+    /// so it authenticates nothing; one that does not match that key fails the body.
+    fn decode_anonymous_aws_chunked(&mut self) -> S3Result<()> {
+        if extract_amz_content_sha256(self.hs).ok().flatten() != Some(AmzContentSha256::StreamingUnsignedPayloadTrailer) {
+            return Ok(());
+        }
+        let epoch = AmzDate::parse("19700101T000000Z").map_err(|e| s3_error!(e, InternalError))?;
+        self.decode_aws_chunked(
+            AmzContentSha256::StreamingUnsignedPayloadTrailer,
+            Sha256Sum::from_bytes([0; 32]),
+            epoch,
+            "",
+            "s3",
+            SecretKey::from(""),
+        )
     }
 
     #[tracing::instrument(skip(self))]

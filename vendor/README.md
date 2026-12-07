@@ -53,6 +53,17 @@ Presigned URLs, POST policies and SigV2 are unchanged.
   (`s3s/src/ops/mod.rs`) now takes only bucket URLs and the service root, `verify_signature` passes
   the content type to the signature check only for those, and an object-URL form whose query names
   no operation is still `405 MethodNotAllowed`.
+- Anonymous `STREAMING-UNSIGNED-PAYLOAD-TRAILER` bodies (what `aws --no-sign-request s3 cp`
+  sends): S3 stores the decoded payload (`anonymous_streaming_upload`); 0.17.0 decodes aws-chunked
+  only after verifying a signature, so an anonymous body kept its framing. `SignatureContext::check`
+  (`s3s/src/ops/signature.rs`) now decodes it when no signature was found, through
+  `decode_aws_chunked`, the signed path's decoding moved into a method, with a fixed signing
+  context (empty secret, epoch date, empty region, zero seed): chunk or trailer signatures in such
+  a body are checked against a fixed public key, so they authenticate nothing, and one that does
+  not match it fails the body. Trailing checksums reach the handler as for a signed request. The
+  decoding runs in the signature step, before Mucket authorizes the request: an anonymous request
+  of this form without `x-amz-trailer` is `400 InvalidRequest` and one without
+  `x-amz-decoded-content-length` is `411 MissingContentLength`, ahead of any `403`.
 
 unverified: the same header-auth path serves Mucket's IAM and STS query endpoints, so they now accept
 SigV4 timed by `Date`, and answer a request with no usable date 403 `AccessDenied` (in the query
