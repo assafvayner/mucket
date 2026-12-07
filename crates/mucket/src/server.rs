@@ -1001,6 +1001,7 @@ fn repeated_content_encoding(
     headers: &mut HeaderMap,
     post_form: bool,
 ) -> Option<RepeatedContentEncoding> {
+    headers.get_all(CONTENT_ENCODING).iter().nth(1)?;
     let lines: Vec<String> = headers
         .get_all(CONTENT_ENCODING)
         .iter()
@@ -1069,9 +1070,13 @@ const NEGATIVE_EXPIRES: MessageRewrite = MessageRewrite {
     message: "X-Amz-Expires must be non-negative",
 };
 
-/// A SigV4 presigned URL whose single `X-Amz-Expires` is a negative number.
+/// A SigV4 presigned URL whose single `X-Amz-Expires` is a negative number. Only a query with a
+/// value starting `-` or `%2D` can have one, so other queries are not parsed.
 fn negative_presigned_expiry(uri: &Uri) -> bool {
-    let Some(query) = uri.query() else {
+    let Some(query) = uri
+        .query()
+        .filter(|q| ["=-", "=%2D", "=%2d"].iter().any(|v| q.contains(v)))
+    else {
         return false;
     };
     let pairs: Vec<(String, String)> = serde_urlencoded::from_str(query).unwrap_or_default();
@@ -1162,6 +1167,8 @@ mod tests {
         };
         assert!(negative_presigned_expiry(&url("-1000")));
         assert!(negative_presigned_expiry(&url("-1")));
+        assert!(negative_presigned_expiry(&url("%2D1")));
+        assert!(negative_presigned_expiry(&url("%2d1")));
         for expires in ["0", "-0", "1", "604801", "soon", "", "-1.5"] {
             assert!(!negative_presigned_expiry(&url(expires)), "{expires}");
         }
