@@ -3,7 +3,9 @@
 # smoke client (conformance/examples/smoke.rs), restarts it, checks the image's Block Public
 # Access default, applies a bootstrap file (a user and a public website bucket served on port
 # 9001) once and skips it on restart, reopens the volume with credentials from a mounted config
-# file, checks the no-credentials failure and the uid.
+# file, runs a read-only container configured only by command-line flags on a non-default API
+# port (its healthcheck finds that port from the running server's flags), checks the
+# no-credentials failure and the uid.
 # Every container and volume it creates is named mucket-smoke-<random> and removed on exit; it
 # creates no networks and prunes nothing.
 # Time box: the whole run ends within MAX_MINUTES (default 30); a step still running at the
@@ -195,10 +197,33 @@ chmod 0644 "${TMP}/mucket.toml"
 start b --volume "${TMP}/mucket.toml:/etc/mucket/mucket.toml:ro"
 wait_healthy b
 smoke b filekey filesecret check keep object.bin
-docker logs "${PREFIX}-b" 2>&1 | grep 'configuration loaded' | grep -q 'root_secret_key="file"' \
+docker logs "${PREFIX}-b" 2>&1 | grep 'configuration loaded' | grep -q 'root_secret_key="filesecret (file)"' \
     || fail "${PREFIX}-b did not report credentials from the file"
 echo "${PREFIX}-b took its credentials from the config file"
 stop b
+
+echo "== flags only, read-only root filesystem, port 9100"
+name="${PREFIX}-flags"
+CONTAINERS+=("${name}")
+docker run --detach --name "${name}" --read-only --stop-timeout 35 \
+    --publish 127.0.0.1::9100 --volume "${VOLUME}:/data" "${TAG}" \
+    --root-access-key k --root-secret-key s --api-addr 0.0.0.0:9100 >/dev/null
+echo "started ${name}"
+for _ in $(seq 1 60); do
+    (($(date +%s) < DEADLINE_S)) || fail "time box of ${MAX_MINUTES} minutes reached waiting for ${name}"
+    status="$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "${name}")"
+    case "${status}" in
+        "running healthy") break ;;
+        exited* | dead*) docker logs "${name}" >&2 || true; fail "${name} stopped: ${status}" ;;
+    esac
+    sleep 1
+done
+[[ "${status}" == "running healthy" ]] || { docker logs "${name}" >&2 || true; fail "${name} not healthy after 60s: ${status}"; }
+echo "${name} is healthy on 9100"
+SMOKE_ENDPOINT="http://$(docker port "${name}" 9100/tcp | head -n 1)" SMOKE_ACCESS_KEY=k \
+    SMOKE_SECRET_KEY=s SMOKE_REGION=us-east-1 boxed "${SMOKE_BIN}" roundtrip
+boxed docker rm --force --volumes "${name}" >/dev/null
+echo "removed ${name}"
 
 echo "== no credentials"
 name="${PREFIX}-nocreds"
@@ -209,6 +234,6 @@ code="$(timeout "$(step_timeout 30)" docker wait "${name}")" || fail "${name} di
 logs="$(docker logs "${name}" 2>&1)"
 echo "${name} exited ${code}: ${logs}"
 [[ "${code}" != 0 ]] || fail "${name} exited 0"
-[[ "${logs}" == *"MUCKET_ROOT_ACCESS_KEY must be set"* ]] || fail "${name} logs lack the message"
+[[ "${logs}" == *"root_access_key must be set"* ]] || fail "${name} logs lack the message"
 
 echo "PASS: smoke tests for ${TAG}"

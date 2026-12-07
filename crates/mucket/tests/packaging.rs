@@ -138,6 +138,10 @@ fn dockerfile_shape() {
             .any(|i| i.starts_with("ENV ") && i.contains("MUCKET_ROOT")),
         "credentials in ENV"
     );
+    assert!(
+        !instructions.iter().any(|i| i.starts_with("CMD ")),
+        "CMD would be replaced by flags given to docker run"
+    );
 }
 
 #[test]

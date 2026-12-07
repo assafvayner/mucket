@@ -1,22 +1,24 @@
 # Mucket configuration shipped in the image at /etc/mucket/mucket.toml.
 #
-# Precedence, highest first: environment variable, then this file, then the
-# built-in default. Every key here has an environment variable named
-# MUCKET_<KEY in upper case>, e.g. MUCKET_REGION overrides `region`.
+# Precedence, highest first: command-line flag, environment variable, this
+# file, then the built-in default. Every key here has a flag named
+# --<key with dashes> and an environment variable named MUCKET_<KEY in upper
+# case>, e.g. --region and MUCKET_REGION override `region`.
 #
 # To change settings, either:
+#   - pass flags after the image name: docker run ... mucket:dev --region eu-west-1
 #   - pass environment variables: docker run -e MUCKET_REGION=eu-west-1 ...
 #   - mount your own file over this one:
 #       docker run -v ./mucket.toml:/etc/mucket/mucket.toml:ro ...
-#   - or mount it elsewhere and point MUCKET_CONFIG at it:
+#   - or mount it elsewhere and point --config or MUCKET_CONFIG at it:
 #       docker run -v ./conf:/conf:ro -e MUCKET_CONFIG=/conf/mucket.toml ...
 #
 # A replacement file replaces this one entirely: copy the keys below into it.
 #
 # No credentials are shipped. The container refuses to start until the root
-# credentials are provided, either as MUCKET_ROOT_ACCESS_KEY and
-# MUCKET_ROOT_SECRET_KEY, or as `root_access_key` and `root_secret_key` in a
-# mounted config file.
+# credentials are provided, as --root-access-key and --root-secret-key,
+# MUCKET_ROOT_ACCESS_KEY and MUCKET_ROOT_SECRET_KEY, or `root_access_key` and
+# `root_secret_key` in a mounted config file.
 #
 # Other keys: root_access_key, root_secret_key, domain (base domain for
 # virtual-host addressing; unset means path-style only), account_id (account
