@@ -338,6 +338,19 @@ impl Access {
             ));
         }
         require_declared_length(op, headers)?;
+        // Before s3s reads the body. S3 takes an aws-chunked body only on uploads (observed:
+        // PutObjectTagging and DeleteObjects with STREAMING-UNSIGNED-PAYLOAD-TRAILER).
+        if !matches!(op, "PutObject" | "UploadPart") && names_streaming_payload(headers) {
+            return Err(s3_error!(
+                InvalidRequest,
+                "The value of x-amz-content-sha256 header is invalid."
+            ));
+        }
+        // A request without a body gets this answer too (observed: a multipart/form-data POST to
+        // ?delete).
+        if op == "DeleteObjects" && !names_integrity_check(headers) {
+            return Err(missing_integrity_header());
+        }
         if anonymous && rule.deferred {
             let length = declared_length(headers).unwrap_or(0);
             if length > ANONYMOUS_DELETE_OBJECTS_CAP {
@@ -371,19 +384,6 @@ impl Access {
             if matches!(op, "PutObject" | "UploadPart") && declared_length(headers).is_none() {
                 return Err(s3_error!(MissingContentLength));
             }
-        }
-        // Before s3s reads the body. S3 takes an aws-chunked body only on uploads (observed:
-        // PutObjectTagging and DeleteObjects with STREAMING-UNSIGNED-PAYLOAD-TRAILER).
-        if !matches!(op, "PutObject" | "UploadPart") && names_streaming_payload(headers) {
-            return Err(s3_error!(
-                InvalidRequest,
-                "The value of x-amz-content-sha256 header is invalid."
-            ));
-        }
-        // A request without a body gets this answer too (observed: a multipart/form-data POST to
-        // ?delete).
-        if op == "DeleteObjects" && !names_integrity_check(headers) {
-            return Err(missing_integrity_header());
         }
         extensions.insert(authz);
         Ok(())
@@ -731,7 +731,6 @@ fn scope_is_s3(credential: &str) -> bool {
     matches!(parts.as_slice(), [_, _, _, "s3", "aws4_request"])
 }
 
-/// CopyObject applies `x-amz-tagging` only under `x-amz-tagging-directive: REPLACE`.
 fn names_streaming_payload(headers: &HeaderMap) -> bool {
     headers
         .get_all("x-amz-content-sha256")
@@ -739,6 +738,7 @@ fn names_streaming_payload(headers: &HeaderMap) -> bool {
         .any(|v| v.as_bytes().starts_with(b"STREAMING-"))
 }
 
+/// CopyObject applies `x-amz-tagging` only under `x-amz-tagging-directive: REPLACE`.
 fn replaces_tags(headers: &HeaderMap) -> bool {
     headers
         .get("x-amz-tagging-directive")
