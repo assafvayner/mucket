@@ -1071,6 +1071,7 @@ async fn complete_conditional_writes() {
     assert_eq!(failure(&absent), (Some(404), Some("NoSuchKey".to_owned())));
 }
 
+// source: observed on AWS 2026-12-07 (run 11): CompleteMultipartUpload with If-None-Match an ETag ("abc", key absent; the object's, key present) and with If-Match together with If-None-Match: * (the object's ETag, key present; "abc", key absent) is each 501 NotImplemented "A header you provided implies functionality that is not implemented"; the upload survives (ListParts 200) and no object changes
 #[tokio::test]
 async fn complete_conditional_etag_forms_are_501() {
     let t = case("complete_conditional_etag_forms_are_501").await;
@@ -1136,26 +1137,10 @@ async fn complete_conditional_etag_forms_are_501() {
     for put in present {
         put.expect("PutObject");
     }
-    if t.is_aws {
-        for (what, completed, listed) in &rows {
-            eprintln!(
-                "AWS-PROBE: CompleteMultipartUpload with {what}: {}; ListParts after {listed:?}",
-                sdk_probe(completed)
-            );
-        }
-        for (key, head) in ["k", "present", "both", "k2"].iter().zip(&heads) {
-            eprintln!(
-                "AWS-PROBE: HEAD {key} after the conditional completes: {} ETag {:?} (before: {present_etag})",
-                head.status.as_u16(),
-                head.header("etag")
-            );
-        }
-        return;
-    }
     for (what, completed, listed) in &rows {
         assert_eq!(
-            failure(completed),
-            (Some(501), Some("NotImplemented".to_owned())),
+            sdk_probe(completed),
+            "Some(501) Some(\"NotImplemented\") Some(\"A header you provided implies functionality that is not implemented\")",
             "{what}"
         );
         assert_eq!(*listed, Some(200), "{what}");

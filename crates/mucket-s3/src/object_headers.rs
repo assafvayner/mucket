@@ -181,7 +181,8 @@ pub(crate) fn header_list(headers: &HeaderMap, name: HeaderName) -> Option<Strin
 }
 
 /// Maps the `If-Match` and `If-None-Match` headers of a write to a store condition.
-/// S3 supports only `If-None-Match: *`, and not together with `If-Match`.
+/// S3 supports only `If-None-Match: *`, and not together with `If-Match`: it answers the other
+/// forms 501 NotImplemented and writes nothing (observed on PutObject and CompleteMultipartUpload).
 pub(crate) fn write_condition(
     if_match: Option<&ETagCondition>,
     if_none_match: Option<&ETagCondition>,
@@ -189,17 +190,13 @@ pub(crate) fn write_condition(
     match (if_match, if_none_match) {
         (None, None) => Ok(WriteCondition::Always),
         (None, Some(ETagCondition::Any)) => Ok(WriteCondition::IfAbsent),
-        (None, Some(ETagCondition::ETag(_))) => Err(s3_error!(
-            NotImplemented,
-            "If-None-Match with an ETag is not implemented; only If-None-Match: * is supported"
-        )),
         (Some(ETagCondition::Any), None) => Ok(WriteCondition::IfMatch("*".to_owned())),
         (Some(ETagCondition::ETag(etag)), None) => {
             Ok(WriteCondition::IfMatch(etag.value().to_owned()))
         }
-        (Some(_), Some(_)) => Err(s3_error!(
+        (None, Some(ETagCondition::ETag(_))) | (Some(_), Some(_)) => Err(s3_error!(
             NotImplemented,
-            "If-Match together with If-None-Match is not implemented"
+            "A header you provided implies functionality that is not implemented"
         )),
     }
 }

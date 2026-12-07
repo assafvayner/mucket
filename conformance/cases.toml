@@ -580,17 +580,15 @@ verified = true
 ops = ["PutObject", "GetObject"]
 verified = true
 
-# unverified: S3's answers (AWS-PROBE lines) to PutObject with If-None-Match an ETag, of an absent key and of a present key (its ETag, another), and the object after
+# source: observed on AWS 2026-12-07 (run 11): PutObject with If-None-Match "abc" (key absent), If-None-Match the present object's ETag and "abc" (key present) is each 501 NotImplemented "A header you provided implies functionality that is not implemented"; nothing is written
 [put_if_none_match_etag_is_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
 
-# unverified: S3's answers (AWS-PROBE lines) to PutObject with If-Match and If-None-Match: *, of an absent key and of a present key (If-Match its ETag), and the object after
+# source: observed on AWS 2026-12-07 (run 11): PutObject with If-Match ("abc", key absent; the present object's ETag) together with If-None-Match: * is each 501 NotImplemented "A header you provided implies functionality that is not implemented"; nothing is written
 [put_if_match_with_if_none_match_is_501]
 ops = ["PutObject", "HeadObject"]
 verified = false
-deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
 # verified: aws 2026-11-30 run2
@@ -959,11 +957,10 @@ verified = true
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts", "PutObject"]
 verified = true
 
-# unverified: S3's answers (AWS-PROBE lines) to CompleteMultipartUpload with If-None-Match an ETag (key absent; key present, its ETag) and with If-Match together with If-None-Match: * (key present, its ETag; key absent), the upload and the object after
+# source: observed on AWS 2026-12-07 (run 11): CompleteMultipartUpload with If-None-Match an ETag ("abc", key absent; the object's, key present) and with If-Match together with If-None-Match: * (the object's ETag, key present; "abc", key absent) is each 501 NotImplemented "A header you provided implies functionality that is not implemented"; the upload survives (ListParts 200) and no object changes
 [complete_conditional_etag_forms_are_501]
 ops = ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload", "ListParts"]
 verified = false
-deviation = "conditional-put-etag-unsupported: Mucket answers 501 NotImplemented for PutObject and CompleteMultipartUpload with If-None-Match other than *, and with If-Match together with If-None-Match; S3 behavior unverified"
 
 # source: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
 # unverified: the message (AWS's error-code table); Mucket keeps the upload, so a retry with If-None-Match: * conflicts again and one without it completes; a successful delete of the key counts even when no object existed (AWS-PROBE lines from run 11: the answers, ListParts after the 409, the two retries, the delete of a key with no object)

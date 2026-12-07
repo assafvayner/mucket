@@ -111,27 +111,14 @@ async fn conditional_puts(t: &Target, rows: &[ConditionalPut<'_>]) -> Conditiona
     }
 }
 
-/// Mucket answers 501 to every row and changes nothing; on AWS the answers are `AWS-PROBE:` lines.
-fn assert_all_501(t: &Target, puts: ConditionalPuts) {
+/// S3 answers 501 to every row and changes nothing.
+fn assert_all_501(puts: ConditionalPuts) {
     let ConditionalPuts {
         answers,
         head,
         present,
         etag,
     } = puts;
-    if t.is_aws {
-        for (what, resp) in &answers {
-            eprintln!("AWS-PROBE: PutObject with {what}: {}", resp.probe());
-        }
-        eprintln!(
-            "AWS-PROBE: after the conditional PUTs: HEAD k {}; GET present {} {:?} ETag {:?} (before: {etag})",
-            head.status.as_u16(),
-            present.status.as_u16(),
-            String::from_utf8_lossy(&present.body),
-            present.header("etag")
-        );
-        return;
-    }
     for (what, resp) in &answers {
         assert_eq!(resp.status, StatusCode::NOT_IMPLEMENTED, "{what}");
         assert_eq!(
@@ -139,11 +126,18 @@ fn assert_all_501(t: &Target, puts: ConditionalPuts) {
             Some("NotImplemented"),
             "{what}"
         );
+        assert_eq!(
+            resp.error_field("Message").as_deref(),
+            Some("A header you provided implies functionality that is not implemented"),
+            "{what}"
+        );
     }
     assert_eq!(head.status, StatusCode::NOT_FOUND);
     assert_eq!(&present.body[..], b"old");
+    assert_eq!(present.header("etag"), Some(etag.as_str()));
 }
 
+// source: observed on AWS 2026-12-07 (run 11): PutObject with If-None-Match "abc" (key absent), If-None-Match the present object's ETag and "abc" (key present) is each 501 NotImplemented "A header you provided implies functionality that is not implemented"; nothing is written
 #[tokio::test]
 async fn put_if_none_match_etag_is_501() {
     let t = case("put_if_none_match_etag_is_501").await;
@@ -168,9 +162,10 @@ async fn put_if_none_match_etag_is_501() {
         ],
     )
     .await;
-    assert_all_501(&t, answers);
+    assert_all_501(answers);
 }
 
+// source: observed on AWS 2026-12-07 (run 11): PutObject with If-Match ("abc", key absent; the present object's ETag) together with If-None-Match: * is each 501 NotImplemented "A header you provided implies functionality that is not implemented"; nothing is written
 #[tokio::test]
 async fn put_if_match_with_if_none_match_is_501() {
     let t = case("put_if_match_with_if_none_match_is_501").await;
@@ -190,7 +185,7 @@ async fn put_if_match_with_if_none_match_is_501() {
         ],
     )
     .await;
-    assert_all_501(&t, answers);
+    assert_all_501(answers);
 }
 
 #[tokio::test]
