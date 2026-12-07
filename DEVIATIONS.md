@@ -4,10 +4,10 @@
 
 ## Verification status
 
-- Conformance cases: 506
+- Conformance cases: 507
 - Verified against AWS S3: 445
-- Not yet verified: 61
-- Expectation from a cited source (`# source:`): 278
+- Not yet verified: 62
+- Expectation from a cited source (`# source:`): 279
 - Not yet verified, expectation chosen while planning (`# unverified:`): 23
 - No annotation: 112
 
@@ -51,7 +51,7 @@
 - `versioning-unsupported-inputs`: Mucket answers 501 NotImplemented for an MfaDelete element or an x-amz-mfa header on PutBucketVersioning (MFA delete is not implemented); AWS applies them (1 case)
 - `website-bare-endpoint`: Mucket answers 404 NoSuchBucket for a website request whose Host is the bare website domain; AWS redirects it to its product page (2 cases)
 - `xml-body-caps`: Mucket caps XML and JSON request bodies per operation: PutBucketPolicy 20,480 bytes once the policy parses (a body over 40,960 bytes is refused unread; AWS accepted a compact 20,481-byte policy in four runs and a 20,600-byte one in run 5, and its own limit is not known); PutPublicAccessBlock 4,096 bytes (AWS accepted 4,097) and CreateBucket 4,096 bytes (AWS answers a 4,097-byte body of spaces with 400 MalformedXML, not a size refusal, so its own limit is not known); PutObjectTagging 16,384 bytes (AWS accepted 16,385); PutBucketCors and PutBucketEncryption 65,536 bytes each (AWS accepted a 4,097-byte PutBucketEncryption body); PutBucketWebsite 131,072 bytes; every other XML body 20 MiB, an outer bound that also applies to the capped operations. PutBucketVersioning's 1,024 bytes, PutBucketTagging's 163,840 bytes and DeleteObjects' 2,048,000 bytes (for an anonymous caller too, whose body must also arrive within 10 seconds) are AWS's own limits (observed), not deviations. A body over its cap is refused with 400 MaxMessageLengthExceeded before it is read (a bucket policy over 20,480 bytes only after it parses), and a capped operation without Content-Length is refused with 411 MissingContentLength; AWS documents no limit for most of these bodies (2 cases)
-- `xml-body-trailer-unsupported`: Mucket answers 501 NotImplemented for an x-amz-trailer header on PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption (trailing checksums on XML request bodies are not implemented); S3 behavior unverified (1 case)
+- `xml-body-trailer-unsupported`: Mucket answers 501 NotImplemented for an x-amz-trailer header on a plain (not aws-chunked) body of PutBucketTagging, PutBucketVersioning, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption; S3 behavior unverified (it refuses an aws-chunked body on PutObjectTagging and DeleteObjects with 400 InvalidRequest, as Mucket does on every operation but PutObject and UploadPart). Kept: SDKs send these operations' checksums as headers, never as a trailer (1 case)
 
 ## By design
 

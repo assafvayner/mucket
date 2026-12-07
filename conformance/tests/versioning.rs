@@ -395,10 +395,10 @@ async fn versioning_unsupported_checksums_are_501() {
     assert_eq!(state.status(), None);
 }
 
-// unverified: whether S3 reads a trailing checksum on PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption; Mucket answers 501; S3's answer to a signed PutObjectTagging and DeleteObjects (no Content-MD5) whose aws-chunked body (STREAMING-UNSIGNED-PAYLOAD-TRAILER) carries the XML and a trailing x-amz-checksum-crc32, and whether they apply (AWS-PROBE lines); Mucket answers those 400 IncompleteBody (s3s decodes the body, then finds it shorter than Content-Length) and applies neither
+// source: observed on AWS 2026-12-07 (run 11): a signed PutObjectTagging and DeleteObjects (no Content-MD5) whose aws-chunked body (STREAMING-UNSIGNED-PAYLOAD-TRAILER) carries the XML and a trailing x-amz-checksum-crc32 are each 400 InvalidRequest "The value of x-amz-content-sha256 header is invalid." and apply nothing
 #[tokio::test]
-async fn xml_body_trailer_is_501() {
-    let t = case("xml_body_trailer_is_501").await;
+async fn xml_body_aws_chunked_is_invalid() {
+    let t = case("xml_body_aws_chunked_is_invalid").await;
     let bucket = t.fresh_bucket().await;
     put(&t, &bucket, "k", b"data").await;
     put(&t, &bucket, "d", b"data").await;
@@ -433,25 +433,36 @@ async fn xml_body_trailer_is_501() {
     )
     .await;
     let d_after = t.client.head_object().bucket(&bucket).key("d").send().await;
+    t.destroy_bucket(&bucket).await;
+
+    for (what, resp) in [
+        ("aws-chunked PutObjectTagging", &chunked_tagging),
+        ("aws-chunked DeleteObjects", &chunked_delete),
+    ] {
+        assert_error(resp, StatusCode::BAD_REQUEST, "InvalidRequest", what);
+        assert_eq!(
+            resp.error_field("Message").as_deref(),
+            Some("The value of x-amz-content-sha256 header is invalid."),
+            "{what}"
+        );
+    }
+    assert!(
+        chunked_tags.expect("object tagging").tag_set().is_empty(),
+        "object tagged by the aws-chunked PutObjectTagging"
+    );
+    assert!(d_after.is_ok(), "d deleted: {d_after:?}");
+}
+
+// unverified: Mucket answers 501 to an x-amz-trailer header on a plain (not aws-chunked) body of PutBucketVersioning, PutBucketTagging, PutObjectTagging, DeleteObjects, PutBucketPolicy, PutPublicAccessBlock, PutBucketCors, PutBucketWebsite and PutBucketEncryption and applies nothing; S3's answer is not known
+#[tokio::test]
+async fn xml_body_trailer_is_501() {
+    let t = case("xml_body_trailer_is_501").await;
     if t.is_aws {
-        t.destroy_bucket(&bucket).await;
-        eprintln!(
-            "AWS-PROBE: PutObjectTagging with an aws-chunked body and a trailing x-amz-checksum-crc32 (STREAMING-UNSIGNED-PAYLOAD-TRAILER, signed): {}; GetObjectTagging after: {:?}",
-            chunked_tagging.probe(),
-            chunked_tags.map(|out| out
-                .tag_set()
-                .iter()
-                .map(|tag| format!("{}={}", tag.key(), tag.value()))
-                .collect::<Vec<_>>())
-        );
-        eprintln!(
-            "AWS-PROBE: DeleteObjects with an aws-chunked body and a trailing x-amz-checksum-crc32, no Content-MD5 (STREAMING-UNSIGNED-PAYLOAD-TRAILER, signed): {} body {:?}; HEAD d after: {}",
-            chunked_delete.probe(),
-            String::from_utf8_lossy(&chunked_delete.body),
-            if d_after.is_ok() { "present" } else { "absent" }
-        );
         return;
     }
+    let bucket = t.fresh_bucket().await;
+    put(&t, &bucket, "k", b"data").await;
+    let tagging = "<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>";
     let versioning = versioning_xml("<Status>Enabled</Status>");
     let delete = "<Delete><Object><Key>k</Key></Object></Delete>";
     let policy = format!(
@@ -569,19 +580,6 @@ async fn xml_body_trailer_is_501() {
     for (what, resp) in results {
         assert_error(&resp, StatusCode::NOT_IMPLEMENTED, "NotImplemented", what);
     }
-    // s3s decodes the aws-chunked body before Mucket sees x-amz-trailer, then finds the decoded
-    // length short of Content-Length.
-    for (what, resp) in [
-        ("aws-chunked PutObjectTagging", &chunked_tagging),
-        ("aws-chunked DeleteObjects", &chunked_delete),
-    ] {
-        assert_error(resp, StatusCode::BAD_REQUEST, "IncompleteBody", what);
-    }
-    assert!(
-        chunked_tags.expect("object tagging").tag_set().is_empty(),
-        "object tagged by the aws-chunked PutObjectTagging"
-    );
-    assert!(d_after.is_ok(), "d deleted: {d_after:?}");
     assert_eq!(
         stored_encryption.status,
         StatusCode::OK,

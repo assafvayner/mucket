@@ -372,8 +372,16 @@ impl Access {
                 return Err(s3_error!(MissingContentLength));
             }
         }
-        // Before s3s reads the body, so a request without a body gets this answer too (observed:
-        // a multipart/form-data POST to ?delete).
+        // Before s3s reads the body. S3 takes an aws-chunked body only on uploads (observed:
+        // PutObjectTagging and DeleteObjects with STREAMING-UNSIGNED-PAYLOAD-TRAILER).
+        if !matches!(op, "PutObject" | "UploadPart") && names_streaming_payload(headers) {
+            return Err(s3_error!(
+                InvalidRequest,
+                "The value of x-amz-content-sha256 header is invalid."
+            ));
+        }
+        // A request without a body gets this answer too (observed: a multipart/form-data POST to
+        // ?delete).
         if op == "DeleteObjects" && !names_integrity_check(headers) {
             return Err(missing_integrity_header());
         }
@@ -724,6 +732,13 @@ fn scope_is_s3(credential: &str) -> bool {
 }
 
 /// CopyObject applies `x-amz-tagging` only under `x-amz-tagging-directive: REPLACE`.
+fn names_streaming_payload(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("x-amz-content-sha256")
+        .iter()
+        .any(|v| v.as_bytes().starts_with(b"STREAMING-"))
+}
+
 fn replaces_tags(headers: &HeaderMap) -> bool {
     headers
         .get("x-amz-tagging-directive")
@@ -1728,6 +1743,44 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_payload_is_invalid_outside_uploads() {
+        let f = fixture().await;
+        let mut headers = with_md5(empty_body());
+        headers.insert(
+            "x-amz-content-sha256",
+            HeaderValue::from_static("STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+        );
+        let run = |op: &'static str, path: S3Path, uri: &'static str| {
+            let (f, headers) = (&f, &headers);
+            async move {
+                f.run(
+                    op,
+                    &path,
+                    Some(&root()),
+                    uri,
+                    headers,
+                    &mut peer([10, 0, 0, 9], false),
+                )
+                .await
+            }
+        };
+        for (op, path, uri) in [
+            ("DeleteObjects", path("b", None), "/b?delete"),
+            ("PutObjectTagging", path("b", Some("k")), "/b/k?tagging"),
+            ("PutBucketTagging", path("b", None), "/b?tagging"),
+        ] {
+            assert_eq!(
+                code(run(op, path, uri).await),
+                Some(S3ErrorCode::InvalidRequest),
+                "{op}"
+            );
+        }
+        run("PutObject", path("b", Some("k")), "/b/k")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

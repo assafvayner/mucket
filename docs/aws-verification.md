@@ -181,7 +181,7 @@ A run cut by the box says `INCOMPLETE`. A second run continues with `-- --exact 
 
 An estimate, with its arithmetic:
 
-- Requests: 506 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 15,180 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.07 USD.
+- Requests: 507 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 15,210 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.07 USD.
 - Storage: the largest case writes tens of MiB for minutes: < 0.01 USD.
 - Transfer out: < 1 GiB: < 0.10 USD.
 - IAM and STS: free.
