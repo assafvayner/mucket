@@ -1221,7 +1221,7 @@ async fn form_data_post_to_object_url() {
 }
 
 // source: observed on AWS 2026-12-07 (run 11): a signed multipart/form-data POST /<bucket>?delete is DeleteObjects, 400 InvalidRequest "Missing required header for this request: Content-MD5 OR x-amz-checksum-*"
-// unverified: a form POST to a bucket with ?metadataConfiguration or ?metadataTable is routed as that operation too (only ?delete observed); the integrity-header check runs for every caller, anonymous included, after authorization and before the anonymous budget, NoSuchBucket and the body; its message is also what PutBucketTagging, PutBucketCors and the other operations that require Content-MD5 answer without one (only DeleteObjects observed)
+// unverified: a form POST to a bucket with ?metadataConfiguration or ?metadataTable is routed as that operation too (only ?delete observed); the integrity-header check runs for every caller, anonymous included, after authorization and the bucket lookup (NoSuchBucket) and before the anonymous budget and the body; its message is also what PutBucketTagging, PutBucketCors and the other operations that require Content-MD5 answer without one (only DeleteObjects observed)
 #[tokio::test]
 async fn form_data_post_to_bucket_query_is_delete_objects() {
     let t = case("form_data_post_to_bucket_query_is_delete_objects").await;

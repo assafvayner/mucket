@@ -392,6 +392,7 @@ verified = true
 # source: observed on AWS 2026-12-07 (run 11): PutObject takes x-amz-checksum-sha512 and x-amz-checksum-md5 (with or without a matching x-amz-sdk-checksum-algorithm) and HEAD with x-amz-checksum-mode ENABLED returns them as x-amz-checksum-type FULL_OBJECT; a SHA512 value of the wrong length is 400 InvalidRequest "Value for x-amz-checksum-sha512 header is invalid."; a wrong x-amz-checksum-xxhash64 is 400 BadDigest; x-amz-sdk-checksum-algorithm MD5, SHA512, XXHASH64 or XXHASH3 alone is 400 InvalidRequest; x-amz-checksum-algorithm (a CreateMultipartUpload header) is ignored and CRC64NVME stored
 # source: observed on AWS 2026-12-07 (run 12): PutObject with the correct x-amz-checksum-xxhash64 (XXH64, seed 0), x-amz-checksum-xxhash3 (XXH3-64) and x-amz-checksum-xxhash128 (XXH3-128), each big-endian and base64, is 200 and HEAD with x-amz-checksum-mode ENABLED returns it with x-amz-checksum-type FULL_OBJECT
 # unverified: the extra algorithms named in x-amz-trailer on PutObject (Mucket accepts them)
+# unverified: CopyObject, GetObjectAttributes and listings keep and report a stored object's extra checksum algorithm (MD5, SHA512, XXHASH64, XXHASH3, XXHASH128), unobserved on AWS
 # verified: aws 2026-12-07 run12
 [extra_checksum_algorithms_on_put_object]
 ops = ["PutObject"]
@@ -2695,7 +2696,7 @@ ops = ["CreateMultipartUpload"]
 verified = true
 
 # source: observed on AWS 2026-12-07 (run 11): a signed multipart/form-data POST /<bucket>?delete is DeleteObjects, 400 InvalidRequest "Missing required header for this request: Content-MD5 OR x-amz-checksum-*"
-# unverified: a form POST to a bucket with ?metadataConfiguration or ?metadataTable is routed as that operation too (only ?delete observed); the integrity-header check runs for every caller, anonymous included, after authorization and before the anonymous budget, NoSuchBucket and the body; its message is also what PutBucketTagging, PutBucketCors and the other operations that require Content-MD5 answer without one (only DeleteObjects observed)
+# unverified: a form POST to a bucket with ?metadataConfiguration or ?metadataTable is routed as that operation too (only ?delete observed); the integrity-header check runs for every caller, anonymous included, after authorization and the bucket lookup (NoSuchBucket) and before the anonymous budget and the body; its message is also what PutBucketTagging, PutBucketCors and the other operations that require Content-MD5 answer without one (only DeleteObjects observed)
 # verified: aws 2026-12-07 run12
 [form_data_post_to_bucket_query_is_delete_objects]
 ops = ["DeleteObjects"]

@@ -122,8 +122,9 @@ pub fn parse_checksum_algorithm_header(req: &Request) -> S3Result<Option<crate::
     Ok(ans.map(crate::dto::ChecksumAlgorithm::from_static))
 }
 
-/// Like [`parse_opt_header`], except that a value that does not parse is ignored: S3 serves the
-/// whole object for an unparseable or multi-range `Range` header.
+/// Like [`parse_opt_header`], except that a header value that does not parse is treated as absent
+/// (`None`) instead of an error. Used for the conditional and `Range` headers, which S3 ignores when
+/// malformed (a multi-range `Range` gets the whole object).
 pub fn parse_opt_header_or_ignore<T>(req: &Request, name: &HeaderName) -> S3Result<Option<T>>
 where
     T: TryFromHeaderValue,

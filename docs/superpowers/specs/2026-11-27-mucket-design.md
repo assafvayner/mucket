@@ -313,7 +313,7 @@ Known deviations at design time:
 8. IAM and STS APIs are a working subset, not an exact replica; unimplemented actions answer `501` in the query error envelope; root cannot call GetSessionToken.
 9. `ListObjectVersions` returns every `DeleteMarker` element before every `Version` element (s3s serialization); S3 interleaves them. SDK clients see no difference.
 10. Policies are returned in a canonical re-serialized form, not the bytes that were put.
-11. An unsigned upload whose aws-chunked body carries chunk signatures (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and the other signed forms) is refused (`501`); the unsigned form is decoded.
+11. An unsigned upload whose aws-chunked body carries chunk signatures (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and the other signed forms) is refused (`400 InvalidRequest`, as AWS); the unsigned form is decoded.
 12. XML and JSON request bodies are capped per operation (PutBucketPolicy 20,480 bytes once it parses, 40,960 unread; PutBucketVersioning 1,024; PutPublicAccessBlock, PutBucketAcl, PutObjectAcl, CreateBucket 4,096; PutObjectTagging 16,384; PutBucketCors and PutBucketEncryption 65,536; PutBucketWebsite 131,072; PutBucketTagging 163,840; DeleteObjects 2,048,000 for every caller; others 20 MiB; PutBucketVersioning, PutBucketTagging and DeleteObjects as on AWS) and the capped operations need `Content-Length`.
 13. Access-key secrets and the secrets of temporary credentials are stored unencrypted in the data dir (SigV4 needs them); protect it like a credentials file.
 14. POST forms: a field for a documented feature Mucket does not implement answers `501` (`post-unsupported-fields`).

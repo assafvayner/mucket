@@ -89,7 +89,7 @@ format'…", and for neither header "Authorization header requires existence of 
 (`check_query_signing_date`, `crates/mucket/src/server.rs`).
 
 Running the vendored tests (CI job `vendored-s3s` does this): copy `vendor/` elsewhere (the
-packaged `Cargo.lock` is rewritten) and run
+packaged `Cargo.lock` is rewritten; copy the workspace `Cargo.lock` over each crate's, as the CI job does) and run
 `cargo test --lib --config 'patch.crates-io.s3s-sigv4.path="../s3s-sigv4"'` in `s3s/`, and
 `cargo test` in `s3s-sigv4/`, with the toolchain of `rust-toolchain.toml`. The packaged integration test `s3s/tests/timestamp.rs` needs a data
 file that is not in the crate package and does not build.

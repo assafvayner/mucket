@@ -73,6 +73,8 @@ jobs:
         run: |
           toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           cp -r vendor "$RUNNER_TEMP/vendor"
+          cp Cargo.lock "$RUNNER_TEMP/vendor/s3s-sigv4/Cargo.lock"
+          cp Cargo.lock "$RUNNER_TEMP/vendor/s3s/Cargo.lock"
           cd "$RUNNER_TEMP/vendor/s3s-sigv4"
           cargo "+$toolchain" test
           cd ../s3s
