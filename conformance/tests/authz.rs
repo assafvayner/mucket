@@ -1953,7 +1953,13 @@ async fn copy_requires_read_on_source() {
         let policy = format!(
             r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{principal},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{bucket}/*"{condition}}}]}}"#
         );
-        let put_policy = put_bucket_policy(&t, &bucket, &policy).await;
+        // One attempt: no new principal, and neither policy is public for Block Public Access.
+        let put_policy = t
+            .raw()
+            .request(Method::PUT, &format!("/{bucket}?policy"))
+            .body(policy)
+            .send()
+            .await;
         variants.push((what, bucket, put_policy));
     }
     let s3 = t.s3_as(&user.creds);

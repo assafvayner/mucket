@@ -17,7 +17,7 @@ use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::{ByteStream, DateTime, DateTimeFormat};
 use aws_sdk_s3::types::{
     BucketLocationConstraint, BucketVersioningStatus, CompletedMultipartUpload, CompletedPart,
-    CreateBucketConfiguration, VersioningConfiguration,
+    CreateBucketConfiguration, Delete, ObjectIdentifier, VersioningConfiguration,
 };
 use aws_sigv4::http_request::{
     PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation,
@@ -1048,17 +1048,48 @@ impl Target {
                 .delete_markers()
                 .iter()
                 .map(|m| (m.key(), m.version_id()));
-            for (key, version_id) in versions.chain(markers) {
-                let key = key.expect("listed entry has a key");
-                let version_id = version_id.expect("listed entry has a version id");
-                client
-                    .delete_object()
+            // DeleteObjects carries each key in its XML body: a key with a dot segment ("../x")
+            // that the SDK cannot send in a DeleteObject path is deleted too.
+            let entries: Vec<ObjectIdentifier> = versions
+                .chain(markers)
+                .map(|(key, version_id)| {
+                    ObjectIdentifier::builder()
+                        .key(key.expect("listed entry has a key"))
+                        .version_id(version_id.expect("listed entry has a version id"))
+                        .build()
+                        .expect("object identifier")
+                })
+                .collect();
+            for batch in entries.chunks(1000) {
+                let delete = Delete::builder()
+                    .set_objects(Some(batch.to_vec()))
+                    .quiet(true)
+                    .build()
+                    .expect("delete request");
+                let out = client
+                    .delete_objects()
                     .bucket(name)
-                    .key(key)
-                    .version_id(version_id)
+                    .delete(delete)
                     .send()
                     .await
-                    .unwrap_or_else(|e| panic!("deleting {name}/{key} {version_id}: {e:?}"));
+                    .unwrap_or_else(|e| panic!("deleting the objects of {name}: {e:?}"));
+                let failed: Vec<String> = out
+                    .errors()
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{:?} {:?}: {:?} {:?}",
+                            e.key(),
+                            e.version_id(),
+                            e.code(),
+                            e.message()
+                        )
+                    })
+                    .collect();
+                assert!(
+                    failed.is_empty(),
+                    "deleting the objects of {name}: {failed:?}"
+                );
             }
             if page.is_truncated() != Some(true) {
                 break;

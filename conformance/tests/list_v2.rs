@@ -484,7 +484,6 @@ async fn encoding_type_url_keeps_continuation_token_verbatim() {
 
 // source: observed on AWS 2026-11-30 run 3 (400, empty body: PutObject "../x" while building the fixture)
 // Deviation dot-segment-keys-accepted: "../x" is listed on Mucket only; AWS answered its PutObject 400.
-// unverified: S3's answers (AWS-PROBE lines) to PutObject with the paths /<bucket>/../x, ./x, a/../b, a/./b, .., ., %2E%2E/x and a/%2E%2E/b sent verbatim (the %2E forms signed as sent and with .. in their place) and to SDK PutObjects of a/../b and ./x, and the keys listed after each; Mucket stores every key as sent and signs over the decoded key re-encoded, so a %2E path signed as sent is 403 SignatureDoesNotMatch
 #[tokio::test]
 async fn list_awkward_keys() {
     let t = case("list_awkward_keys").await;
@@ -515,7 +514,6 @@ async fn list_awkward_keys() {
         listed.push(page);
     }
     t.destroy_bucket(&bucket).await;
-    dot_segment_puts(&t).await;
 
     let found: Vec<String> = listed
         .into_iter()
@@ -562,9 +560,10 @@ async fn verbatim_put(t: &Target, sent: &str, signed: &str) -> (u16, String) {
     (status, rest)
 }
 
-/// Deviation dot-segment-keys-accepted: PutObject of keys with dot segments, sent verbatim and
-/// through the SDK, then the keys listed. On AWS the answers are `AWS-PROBE:` lines.
-async fn dot_segment_puts(t: &Target) {
+// unverified: S3's answers (AWS-PROBE lines) to PutObject with the paths /<bucket>/../x, ./x, a/../b, a/./b, .., ., %2E%2E/x and a/%2E%2E/b sent verbatim (the %2E forms signed as sent and with .. in their place) and to SDK PutObjects of a/../b and ./x, and the keys listed after each; Mucket stores every key as sent and signs over the decoded key re-encoded, so a %2E path signed as sent is 403 SignatureDoesNotMatch
+#[tokio::test]
+async fn dot_segment_keys_probe() {
+    let t = case("dot_segment_keys_probe").await;
     let bucket = t.fresh_bucket().await;
     let mut raw = Vec::new();
     for (key, signed_key) in [
@@ -583,9 +582,9 @@ async fn dot_segment_puts(t: &Target) {
             format!("/{bucket}/{key}"),
             format!("/{bucket}/{signed_key}"),
         );
-        raw.push((key, signed_key, verbatim_put(t, &sent, &signed).await));
+        raw.push((key, signed_key, verbatim_put(&t, &sent, &signed).await));
     }
-    let raw_listed = listed_keys(t, &bucket).await;
+    let raw_listed = listed_keys(&t, &bucket).await;
     let mut sdk = Vec::new();
     for key in ["a/../b", "./x"] {
         let put = t
@@ -609,17 +608,7 @@ async fn dot_segment_puts(t: &Target) {
             }),
         ));
     }
-    let sdk_listed = listed_keys(t, &bucket).await;
-    // destroy_bucket deletes each key through the SDK, which cannot send a dot segment verbatim.
-    let cleared = match &sdk_listed {
-        Ok(keys) if !keys.is_empty() => Some(delete_keys(t, &bucket, keys).await),
-        _ => None,
-    };
-    t.destroy_bucket(&bucket).await;
-
-    if let Some(cleared) = cleared {
-        assert_eq!(cleared.status, StatusCode::OK, "{:?}", cleared.body);
-    }
+    let sdk_listed = listed_keys(&t, &bucket).await;
     if t.is_aws {
         for (key, signed_key, (status, rest)) in &raw {
             eprintln!(
@@ -631,6 +620,27 @@ async fn dot_segment_puts(t: &Target) {
             eprintln!("AWS-PROBE: SDK PutObject of {key:?}: {put:?}");
         }
         eprintln!("AWS-PROBE: keys listed after the SDK PutObjects: {sdk_listed:?}");
+    }
+    // The keys listed, or when the listing failed every key the PUTs could have made, deleted
+    // through DeleteObjects (keys in the XML body), then the bucket listed again.
+    let mut candidates: Vec<String> =
+        [".", "..", "../x", "./x", "a/../b", "a/./b", "x", "b", "a/b"]
+            .map(str::to_owned)
+            .to_vec();
+    if let Ok(keys) = &sdk_listed {
+        candidates.extend(keys.iter().cloned());
+    }
+    candidates.sort();
+    candidates.dedup();
+    let cleared = delete_keys(&t, &bucket, &candidates).await;
+    let after = listed_keys(&t, &bucket).await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(cleared.status, StatusCode::OK, "{:?}", cleared.body);
+    let cleared_body = String::from_utf8_lossy(&cleared.body);
+    assert!(!cleared_body.contains("<Error>"), "{cleared_body}");
+    assert_eq!(after, Ok(Vec::new()), "keys left after DeleteObjects");
+    if t.is_aws {
         return;
     }
     // Mucket signs over the decoded key re-encoded, in which %2E is "."; it removes no dot segment.
@@ -655,19 +665,28 @@ async fn dot_segment_puts(t: &Target) {
     assert_eq!(sdk_listed, Ok(keys));
 }
 
-/// DeleteObjects of `keys`, which carries each key in its XML body.
+/// DeleteObjects of `keys` (not quiet: each key is answered `Deleted` or `Error`), which carries
+/// each key, XML-escaped, in its body.
 async fn delete_keys(t: &Target, bucket: &str, keys: &[String]) -> RawResponse {
     let objects: String = keys
         .iter()
-        .map(|key| format!("<Object><Key>{key}</Key></Object>"))
+        .map(|key| format!("<Object><Key>{}</Key></Object>", xml_escape(key)))
         .collect();
-    let body = format!("<Delete><Quiet>true</Quiet>{objects}</Delete>");
+    let body = format!("<Delete>{objects}</Delete>");
     t.raw()
         .request(Method::POST, &format!("/{bucket}?delete"))
         .header("content-md5", &BASE64.encode(Md5::digest(body.as_bytes())))
         .body(body)
         .send()
         .await
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 async fn listed_keys(t: &Target, bucket: &str) -> Result<Vec<String>, String> {

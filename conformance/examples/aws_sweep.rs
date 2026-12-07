@@ -13,6 +13,7 @@
 
 use std::error::Error;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use conformance::Target;
@@ -185,19 +186,46 @@ async fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    // Each deletion runs as a task of its own, so that one that fails (a panic in the harness's
+    // destroy_*) is reported and the others still run.
+    let t = Arc::new(t);
+    let mut failed = Vec::new();
     for kind in [Kind::Bucket, Kind::Role, Kind::User] {
         for f in stale.iter().filter(|f| f.kind == kind) {
-            match kind {
-                Kind::Bucket => {
-                    let region = f.region.as_deref().unwrap_or(&t.region);
-                    t.destroy_bucket_in(&f.name, region).await;
+            let task = {
+                let t = Arc::clone(&t);
+                let (name, region) = (f.name.clone(), f.region.clone());
+                tokio::spawn(async move {
+                    match kind {
+                        Kind::Bucket => {
+                            let region = region.as_deref().unwrap_or(&t.region);
+                            t.destroy_bucket_in(&name, region).await;
+                        }
+                        Kind::Role => t.destroy_role(&name).await,
+                        Kind::User => t.destroy_user(&name).await,
+                    }
+                })
+            };
+            match task.await {
+                Ok(()) => println!("deleted {:?} {}", f.kind, f.name),
+                Err(e) => {
+                    eprintln!("aws_sweep: not deleted: {:?} {}: {e}", f.kind, f.name);
+                    failed.push(describe(f));
                 }
-                Kind::Role => t.destroy_role(&f.name).await,
-                Kind::User => t.destroy_user(&f.name).await,
             }
-            println!("deleted {:?} {}", f.kind, f.name);
         }
     }
-    println!("deleted {} resources", stale.len());
-    ExitCode::SUCCESS
+    println!(
+        "deleted {} resources; {} not deleted",
+        stale.len() - failed.len(),
+        failed.len()
+    );
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        for f in &failed {
+            println!("not deleted: {f}");
+        }
+        ExitCode::FAILURE
+    }
 }

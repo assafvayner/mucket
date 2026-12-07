@@ -1362,7 +1362,7 @@ async fn presigned_sts_request_current_behavior() {
     assert!(as_s3.query_error().is_none(), "{:?}", as_s3.body);
 }
 
-// unverified: AWS's answer to an STS GetCallerIdentity and an IAM GetUser signed over a Date header with no x-amz-date (the Date value verbatim on the timestamp line, as S3 accepts it), and to each with neither header (AWS-PROBE lines; Mucket's answers asserted on Mucket only)
+// unverified: AWS's answer to an STS GetCallerIdentity, an IAM GetUser of the runner (no UserName) and an IAM ListUsers signed over a Date header with no x-amz-date (the Date value verbatim on the timestamp line, as S3 accepts it), and to GetCallerIdentity and GetUser with neither header (AWS-PROBE lines, next to GetCallerIdentity and ListUsers signed over x-amz-date as controls; a SignatureDoesNotMatch is sent once more and both answers printed); the runner's GetUser is AccessDenied under the runbook's section 3 policy, which grants iam:GetUser on mucket-u-* only, so ListUsers shows whether IAM takes the Date; Mucket's answers asserted on Mucket only
 #[tokio::test]
 async fn date_header_times_sts_and_iam_requests() {
     let t = case("date_header_times_sts_and_iam_requests").await;
@@ -1374,55 +1374,79 @@ async fn date_header_times_sts_and_iam_requests() {
         .unwrap()
         .replace(['-', ':'], "");
     let sts_form = [("Action", "GetCallerIdentity"), ("Version", STS_VERSION)];
-    let iam_form = [("Action", "GetUser"), ("Version", "2010-05-08")];
+    let get_user_form = [("Action", "GetUser"), ("Version", "2010-05-08")];
+    let list_users_form = [
+        ("Action", "ListUsers"),
+        ("MaxItems", "1"),
+        ("Version", "2010-05-08"),
+    ];
     let sts = || {
         t.raw_sts()
             .request(Method::POST, "/")
             .form(&sts_form)
             .sign_at(now)
     };
-    let iam = || {
+    let iam = |form: &[(&str, &str)]| {
         t.raw_iam()
             .request(Method::POST, "/")
-            .form(&iam_form)
+            .form(form)
             .sign_at(now)
     };
-    let answers = [
+    // The x-amz-date rows are controls: an answer they share with the Date rows is not about Date.
+    let requests = [
+        (
+            "STS GetCallerIdentity signed over x-amz-date (control)",
+            sts(),
+        ),
         (
             "STS GetCallerIdentity signed over Date",
-            sts().sign_with_date_header(&date).send().await,
+            sts().sign_with_date_header(&date),
         ),
         (
             "STS GetCallerIdentity with neither Date nor x-amz-date",
-            sts().hand_signed().timestamp_line(&amz_date).send().await,
+            sts().hand_signed().timestamp_line(&amz_date),
         ),
         (
             "IAM GetUser signed over Date",
-            iam().sign_with_date_header(&date).send().await,
+            iam(&get_user_form).sign_with_date_header(&date),
         ),
         (
             "IAM GetUser with neither Date nor x-amz-date",
-            iam().hand_signed().timestamp_line(&amz_date).send().await,
+            iam(&get_user_form).hand_signed().timestamp_line(&amz_date),
+        ),
+        (
+            "IAM ListUsers MaxItems 1 signed over x-amz-date (control)",
+            iam(&list_users_form),
         ),
         (
             "IAM ListUsers MaxItems 1 signed over Date",
-            t.raw_iam()
-                .request(Method::POST, "/")
-                .form(&[
-                    ("Action", "ListUsers"),
-                    ("MaxItems", "1"),
-                    ("Version", "2010-05-08"),
-                ])
-                .sign_at(now)
-                .sign_with_date_header(&date)
-                .send()
-                .await,
+            iam(&list_users_form).sign_with_date_header(&date),
         ),
     ];
+    let mut answers = Vec::new();
+    for (what, req) in requests {
+        let first = req.clone().send().await;
+        // AWS IAM answers SignatureDoesNotMatch now and then to a correct signature (AWS-FLAKE in
+        // iam.rs): such an answer is sent once more, and both are kept.
+        let again =
+            if t.is_aws && query_or_s3_code(&first).as_deref() == Some("SignatureDoesNotMatch") {
+                Some(req.send().await)
+            } else {
+                None
+            };
+        answers.push((what, first, again));
+    }
 
     if t.is_aws {
-        for (what, resp) in &answers {
-            eprintln!("AWS-PROBE: {what}: {}", resp.probe());
+        for (what, first, again) in &answers {
+            match again {
+                Some(again) => eprintln!(
+                    "AWS-PROBE: {what}: {}; sent again: {}",
+                    first.probe(),
+                    again.probe()
+                ),
+                None => eprintln!("AWS-PROBE: {what}: {}", first.probe()),
+            }
         }
         return;
     }
@@ -1430,17 +1454,22 @@ async fn date_header_times_sts_and_iam_requests() {
     // authentication.
     let expected = [
         (StatusCode::OK, None),
+        (StatusCode::OK, None),
         (StatusCode::FORBIDDEN, Some("AccessDenied")),
         (StatusCode::BAD_REQUEST, Some("ValidationError")),
         (StatusCode::FORBIDDEN, Some("AccessDenied")),
         (StatusCode::OK, None),
+        (StatusCode::OK, None),
     ];
-    for ((what, resp), (status, code)) in answers.iter().zip(expected) {
+    for ((what, resp, _), (status, code)) in answers.iter().zip(expected) {
         assert_eq!(resp.status, status, "{what}: {}", resp.probe());
-        let got = resp
-            .query_error()
-            .map(|(code, _)| code)
-            .or_else(|| resp.error_code());
-        assert_eq!(got.as_deref(), code, "{what}");
+        assert_eq!(query_or_s3_code(resp).as_deref(), code, "{what}");
     }
+}
+
+/// The error code of a query-protocol or an S3 error answer.
+fn query_or_s3_code(resp: &RawResponse) -> Option<String> {
+    resp.query_error()
+        .map(|(code, _)| code)
+        .or_else(|| resp.error_code())
 }

@@ -181,7 +181,7 @@ A run cut by the box says `INCOMPLETE`. A second run continues with `-- --exact 
 
 An estimate, with its arithmetic:
 
-- Requests: 504 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 15,120 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.07 USD.
+- Requests: 505 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 15,150 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.07 USD.
 - Storage: the largest case writes tens of MiB for minutes: < 0.01 USD.
 - Transfer out: < 1 GiB: < 0.10 USD.
 - IAM and STS: free.
@@ -197,7 +197,7 @@ CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo run -p conformance --example a
 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo run -p conformance --example aws_sweep -- --delete
 ```
 
-It touches only names of the exact shapes `mucket-` + 20 lowercase hex digits (optionally followed by `-` and one digit 1–9: `list_buckets_prefix_and_pagination` shares one random name as the prefix of three buckets), `mucket-u-` + 12 and `mucket-r-` + 12 (optionally followed by exactly 43 `x`: the 64-character role of `iam::create_role_limits`) that are older than one hour (`--min-age`, default `1h`), so a running suite is never swept. A dry run also lists the younger ones as `young (skipped): …` and ends with `dry run: <n> resources would be deleted; <m> younger than --min-age skipped`. `scripts/aws-verify.sh` ends with a dry run with `--min-age 0s`: the run is over by then, so everything it lists leaked. Deleting goes through the harness's own `destroy_bucket`, `destroy_role` and `destroy_user` (objects, versions and uploads first; policies and access keys first).
+It touches only names of the exact shapes `mucket-` + 20 lowercase hex digits (optionally followed by `-` and one digit 1–9: `list_buckets_prefix_and_pagination` shares one random name as the prefix of three buckets), `mucket-u-` + 12 and `mucket-r-` + 12 (optionally followed by exactly 43 `x`: the 64-character role of `iam::create_role_limits`) that are older than one hour (`--min-age`, default `1h`), so a running suite is never swept. A dry run also lists the younger ones as `young (skipped): …` and ends with `dry run: <n> resources would be deleted; <m> younger than --min-age skipped`. `scripts/aws-verify.sh` ends with a dry run with `--min-age 0s`: the run is over by then, so everything it lists leaked. Deleting goes through the harness's own `destroy_bucket`, `destroy_role` and `destroy_user` (uploads, then objects and versions through DeleteObjects, whose XML body carries a key with a dot segment such as `../x` that no DeleteObject path can name; policies and access keys first). Each deletion runs on its own: one that fails is printed as `not deleted: …`, the others still run, and the sweep ends with `deleted <n> resources; <m> not deleted` and a nonzero exit when `<m>` is not 0.
 
 The sweeper lists buckets in every region (ListBuckets is global; each bucket's region comes from `BucketRegion`, or from GetBucketLocation) and deletes each through a client of its own region, so a bucket created elsewhere (`wrong_location_constraint` on us-east-1 creates one in eu-west-1) is found as well. Users and roles are global.
 

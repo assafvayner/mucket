@@ -504,11 +504,14 @@ async fn unsigned_chunked_put(t: &Target, path: &str, body: Chunked) -> RawRespo
 }
 
 /// Object bytes (or `None` when absent) and part sizes after an anonymous aws-chunked PutObject
-/// and UploadPart into a bucket whose policy lets anyone write.
+/// and UploadPart into a bucket whose policy lets anyone write. With `probe`, on AWS, each answer
+/// is also an `AWS-PROBE:` line, printed as soon as it is known.
 async fn streaming_upload(
     t: &Target,
     body: Chunked,
+    probe: Option<&str>,
 ) -> (RawResponse, Option<Vec<u8>>, RawResponse, Vec<i64>) {
+    let probe = probe.filter(|_| t.is_aws);
     let bucket = t.fresh_bucket().await;
     t.allow_public_policies(&bucket).await;
     put_policy(
@@ -527,6 +530,13 @@ async fn streaming_upload(
         Ok(out) => out.body.collect().await.ok().map(|b| b.to_vec()),
         Err(_) => None,
     };
+    if let Some(what) = probe {
+        eprintln!(
+            "AWS-PROBE: anonymous aws-chunked PutObject, {what}: {}; stored {:?}",
+            put.probe(),
+            stored.as_deref().map(String::from_utf8_lossy)
+        );
+    }
     let multipart = async {
         let created = t
             .client
@@ -567,36 +577,23 @@ async fn streaming_upload(
     }
     .await;
     t.destroy_bucket(&bucket).await;
+    if let Some(what) = probe {
+        match &multipart {
+            Ok((part, sizes)) => eprintln!(
+                "AWS-PROBE: anonymous aws-chunked UploadPart, {what}: {}; part sizes {sizes:?}",
+                part.probe()
+            ),
+            Err(e) => eprintln!("AWS-PROBE: anonymous aws-chunked UploadPart, {what}: {e}"),
+        }
+    }
     let (part, sizes) = multipart.unwrap();
     (put, stored, part, sizes)
-}
-
-/// On AWS, `AWS-PROBE:` lines of a `streaming_upload`'s answers, before any assertion.
-fn probe_streaming_upload(
-    t: &Target,
-    what: &str,
-    put: &RawResponse,
-    stored: &Option<Vec<u8>>,
-    part: &RawResponse,
-    sizes: &[i64],
-) {
-    if t.is_aws {
-        eprintln!(
-            "AWS-PROBE: anonymous aws-chunked PutObject, {what}: {}; stored {:?}",
-            put.probe(),
-            stored.as_deref().map(String::from_utf8_lossy)
-        );
-        eprintln!(
-            "AWS-PROBE: anonymous aws-chunked UploadPart, {what}: {}; part sizes {sizes:?}",
-            part.probe()
-        );
-    }
 }
 
 #[tokio::test]
 async fn anonymous_streaming_upload() {
     let t = case("anonymous_streaming_upload").await;
-    let (put, stored, part, sizes) = streaming_upload(&t, Chunked::Unsigned).await;
+    let (put, stored, part, sizes) = streaming_upload(&t, Chunked::Unsigned, None).await;
     assert_status(&put, StatusCode::OK, "PutObject");
     assert_eq!(stored.as_deref(), Some(&b"hello"[..]));
     assert_status(&part, StatusCode::OK, "UploadPart");
@@ -607,8 +604,8 @@ async fn anonymous_streaming_upload() {
 #[tokio::test]
 async fn anonymous_streaming_upload_wrong_trailer_checksum() {
     let t = case("anonymous_streaming_upload_wrong_trailer_checksum").await;
-    let (put, stored, part, sizes) = streaming_upload(&t, Chunked::WrongTrailer).await;
-    probe_streaming_upload(&t, "wrong trailing CRC32", &put, &stored, &part, &sizes);
+    let (put, stored, part, sizes) =
+        streaming_upload(&t, Chunked::WrongTrailer, Some("wrong trailing CRC32")).await;
     for (name, resp) in [("PutObject", &put), ("UploadPart", &part)] {
         assert_status(resp, StatusCode::BAD_REQUEST, name);
         assert_eq!(resp.error_code().as_deref(), Some("BadDigest"), "{name}");
@@ -621,8 +618,8 @@ async fn anonymous_streaming_upload_wrong_trailer_checksum() {
 #[tokio::test]
 async fn anonymous_signed_chunk_upload_current_behavior() {
     let t = case("anonymous_signed_chunk_upload_current_behavior").await;
-    let (put, stored, part, sizes) = streaming_upload(&t, Chunked::SignedChunks).await;
-    probe_streaming_upload(&t, "zero chunk signatures", &put, &stored, &part, &sizes);
+    let (put, stored, part, sizes) =
+        streaming_upload(&t, Chunked::SignedChunks, Some("zero chunk signatures")).await;
     if t.is_aws {
         return;
     }
