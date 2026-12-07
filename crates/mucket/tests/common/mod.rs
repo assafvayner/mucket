@@ -225,11 +225,31 @@ impl Mucket {
     /// Adds `MUCKET_WEBSITE_ADDR=127.0.0.1:0` unless `vars` or the config file they name set the
     /// website address, so two servers never compete for the default port. The API listens on
     /// `MUCKET_API_ADDR` from `vars`, else on a free loopback port.
-    pub fn spawn(logs: &Path, name: &str, mut vars: Vec<(&'static str, String)>) -> Mucket {
-        let addr = vars
-            .iter()
-            .find(|(var, _)| *var == "MUCKET_API_ADDR")
-            .map_or_else(free_addr, |(_, addr)| addr.parse().unwrap());
+    pub fn spawn(logs: &Path, name: &str, vars: Vec<(&'static str, String)>) -> Mucket {
+        Mucket::spawn_with_args(logs, name, vars, &[])
+    }
+
+    /// Like [`Mucket::spawn`] with command-line `args`. `MUCKET_API_ADDR`, `MUCKET_WEBSITE_ADDR`
+    /// and `MUCKET_CONFIG` are left unset when `args` carry the matching flag.
+    pub fn spawn_with_args(
+        logs: &Path,
+        name: &str,
+        mut vars: Vec<(&'static str, String)>,
+        args: &[&str],
+    ) -> Mucket {
+        let flag = |name: &str| {
+            args.iter()
+                .position(|a| *a == name)
+                .and_then(|i| args.get(i + 1))
+        };
+        let addr = flag("--api-addr")
+            .map(|addr| addr.parse().unwrap())
+            .or_else(|| {
+                vars.iter()
+                    .find(|(var, _)| *var == "MUCKET_API_ADDR")
+                    .map(|(_, addr)| addr.parse().unwrap())
+            })
+            .unwrap_or_else(free_addr);
         let stdout = logs.join(format!("{name}.stdout"));
         let stderr = logs.join(format!("{name}.stderr"));
         let file_sets_website_addr = vars
@@ -240,14 +260,22 @@ impl Mucket {
                 text.lines()
                     .any(|line| line.trim_start().starts_with("website_addr"))
             });
-        if !file_sets_website_addr && !vars.iter().any(|(var, _)| *var == "MUCKET_WEBSITE_ADDR") {
+        if !file_sets_website_addr
+            && flag("--website-addr").is_none()
+            && !vars.iter().any(|(var, _)| *var == "MUCKET_WEBSITE_ADDR")
+        {
             vars.push(("MUCKET_WEBSITE_ADDR", "127.0.0.1:0".to_owned()));
         }
-        let child = Command::new(env!("CARGO_BIN_EXE_mucket"))
-            .env_clear()
-            .env("MUCKET_CONFIG", empty_config(logs))
-            .envs(vars)
-            .env("MUCKET_API_ADDR", addr.to_string())
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mucket"));
+        command.env_clear().args(args);
+        if flag("--config").is_none() {
+            command.env("MUCKET_CONFIG", empty_config(logs));
+        }
+        command.envs(vars);
+        if flag("--api-addr").is_none() {
+            command.env("MUCKET_API_ADDR", addr.to_string());
+        }
+        let child = command
             .stdout(File::create(&stdout).unwrap())
             .stderr(File::create(&stderr).unwrap())
             .spawn()

@@ -1,14 +1,16 @@
 use std::io::IsTerminal as _;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
+use clap::Parser as _;
 use mucket::bootstrap::{self, BootstrapError, Settings};
-use mucket::cli::SettingArgs;
+use mucket::cli::{Cli, Command, SettingArgs};
 use mucket::{
-    Config, ConfigError, Loaded, LogFormat, Server, healthcheck, probe_addr, purge_aborted_uploads,
-    purge_expired_sessions,
+    Config, ConfigError, LogFormat, Server, healthcheck, probe_addr, purge_aborted_uploads,
+    purge_expired_sessions, resolve_api_addr,
 };
 use mucket_store::Store;
 use tokio::signal::unix::{SignalKind, signal};
@@ -22,31 +24,22 @@ use tracing_subscriber::{EnvFilter, fmt};
 const DEFAULT_LOG_FILTER: &str = "warn,mucket=info,mucket_s3=info,mucket_store=info,s3s=off";
 const GC_INTERVAL: Duration = Duration::from_secs(3600);
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(3);
-const USAGE: &str = "usage: mucket [healthcheck]";
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    match (args.next(), args.next()) {
-        (None, _) => serve_main(),
-        (Some(command), None) if command == "healthcheck" => healthcheck_main(),
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
-        }
+    let cli = Cli::parse();
+    match cli.command {
+        None => serve_main(&cli.settings),
+        Some(Command::Healthcheck) => healthcheck_main(&cli.settings),
     }
 }
 
-fn load_config() -> Result<Loaded, ConfigError> {
-    Config::load(
-        &SettingArgs::default(),
+fn serve_main(args: &SettingArgs) -> ExitCode {
+    let loaded = match Config::load(
+        args,
         |k| std::env::var(k).ok(),
         |p| std::fs::read_to_string(p),
         Path::exists,
-    )
-}
-
-fn serve_main() -> ExitCode {
-    let loaded = match load_config() {
+    ) {
         Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("mucket: {error}");
@@ -75,8 +68,15 @@ fn exit_code(error: &anyhow::Error) -> u8 {
     if invalid_file { 2 } else { 1 }
 }
 
-fn healthcheck_main() -> ExitCode {
-    match check_health() {
+fn healthcheck_main(args: &SettingArgs) -> ExitCode {
+    let addr = match healthcheck_addr(args) {
+        Ok(addr) => addr,
+        Err(error) => {
+            eprintln!("mucket healthcheck: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    match check_health(probe_addr(addr)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("mucket healthcheck: {error:#}");
@@ -85,9 +85,16 @@ fn healthcheck_main() -> ExitCode {
     }
 }
 
-fn check_health() -> anyhow::Result<()> {
-    let config = load_config()?.config;
-    let addr = probe_addr(config.api_addr);
+fn healthcheck_addr(args: &SettingArgs) -> Result<SocketAddr, ConfigError> {
+    resolve_api_addr(
+        args,
+        |k| std::env::var(k).ok(),
+        |p| std::fs::read_to_string(p),
+        Path::exists,
+    )
+}
+
+fn check_health(addr: SocketAddr) -> anyhow::Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
