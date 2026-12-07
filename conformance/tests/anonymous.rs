@@ -576,7 +576,6 @@ async fn streaming_upload(
         Ok::<_, String>((part, sizes))
     }
     .await;
-    t.destroy_bucket(&bucket).await;
     if let Some(what) = probe {
         match &multipart {
             Ok((part, sizes)) => eprintln!(
@@ -586,6 +585,7 @@ async fn streaming_upload(
             Err(e) => eprintln!("AWS-PROBE: anonymous aws-chunked UploadPart, {what}: {e}"),
         }
     }
+    t.destroy_bucket(&bucket).await;
     let (part, sizes) = multipart.unwrap();
     (put, stored, part, sizes)
 }

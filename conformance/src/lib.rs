@@ -1061,35 +1061,7 @@ impl Target {
                 })
                 .collect();
             for batch in entries.chunks(1000) {
-                let delete = Delete::builder()
-                    .set_objects(Some(batch.to_vec()))
-                    .quiet(true)
-                    .build()
-                    .expect("delete request");
-                let out = client
-                    .delete_objects()
-                    .bucket(name)
-                    .delete(delete)
-                    .send()
-                    .await
-                    .unwrap_or_else(|e| panic!("deleting the objects of {name}: {e:?}"));
-                let failed: Vec<String> = out
-                    .errors()
-                    .iter()
-                    .map(|e| {
-                        format!(
-                            "{:?} {:?}: {:?} {:?}",
-                            e.key(),
-                            e.version_id(),
-                            e.code(),
-                            e.message()
-                        )
-                    })
-                    .collect();
-                assert!(
-                    failed.is_empty(),
-                    "deleting the objects of {name}: {failed:?}"
-                );
+                delete_versions(client, name, batch.to_vec()).await;
             }
             if page.is_truncated() != Some(true) {
                 break;
@@ -1324,6 +1296,76 @@ impl Drop for Target {
                 eprintln!("conformance cleanup: failed; left behind: {what}");
             }
         }
+    }
+}
+
+/// DeleteObjects of `entries` (at most 1000) in bucket `name`; entries refused with a transient
+/// error (InternalError, SlowDown, ServiceUnavailable) are sent again, up to 3 times with a short
+/// backoff (a plain sleep: this runs in cleanup, past the run deadline too). Panics on any other
+/// per-key error, or on a transient one that outlasts the retries.
+async fn delete_versions(
+    client: &aws_sdk_s3::Client,
+    name: &str,
+    mut entries: Vec<ObjectIdentifier>,
+) {
+    const TRANSIENT: [&str; 3] = ["InternalError", "SlowDown", "ServiceUnavailable"];
+    let mut delay = Duration::from_millis(200);
+    for attempt in 0..=3 {
+        let delete = Delete::builder()
+            .set_objects(Some(entries.clone()))
+            .quiet(true)
+            .build()
+            .expect("delete request");
+        let out = client
+            .delete_objects()
+            .bucket(name)
+            .delete(delete)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("deleting the objects of {name}: {e:?}"));
+        let (transient, failed): (Vec<_>, Vec<_>) = out
+            .errors()
+            .iter()
+            .partition(|e| e.code().is_some_and(|code| TRANSIENT.contains(&code)));
+        let describe = |errors: &[&aws_sdk_s3::types::Error]| -> Vec<String> {
+            errors
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{:?} {:?}: {:?} {:?}",
+                        e.key(),
+                        e.version_id(),
+                        e.code(),
+                        e.message()
+                    )
+                })
+                .collect()
+        };
+        assert!(
+            failed.is_empty(),
+            "deleting the objects of {name}: {:?}",
+            describe(&failed)
+        );
+        if transient.is_empty() {
+            return;
+        }
+        assert!(
+            attempt < 3,
+            "deleting the objects of {name}, after 3 retries: {:?}",
+            describe(&transient)
+        );
+        entries = transient
+            .iter()
+            .map(|e| {
+                ObjectIdentifier::builder()
+                    .set_key(e.key().map(str::to_owned))
+                    .set_version_id(e.version_id().map(str::to_owned))
+                    .build()
+                    .expect("object identifier")
+            })
+            .collect();
+        tokio::time::sleep(delay).await;
+        delay *= 2;
     }
 }
 
