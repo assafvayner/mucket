@@ -46,7 +46,11 @@ struct AwsRun {
 }
 
 /// Test functions renamed since a recorded run; each maps to its current name.
-const RENAMED_TESTS: [(&str, &str); 2] = [
+const RENAMED_TESTS: [(&str, &str); 3] = [
+    (
+        "date_header_times_sts_and_iam_requests",
+        "date_header_is_an_incomplete_signature_on_sts_and_iam",
+    ),
     (
         "dot_segment_keys_probe",
         "dot_segment_keys_are_stored_as_sent",

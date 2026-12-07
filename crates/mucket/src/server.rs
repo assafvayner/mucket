@@ -925,7 +925,9 @@ async fn buffer_query_body(
         let error = QueryError::new(status, code, message);
         query_error_response(service, &error, &request_id)
     };
-    if let Err(error) = reject_presigned(parts.uri.query()) {
+    if let Err(error) =
+        reject_presigned(parts.uri.query()).and_then(|()| check_query_signing_date(&parts.headers))
+    {
         return Err(query_error_response(service, &error, &request_id));
     }
     if !is_form_post(&parts.method, &parts.headers) {
@@ -1069,6 +1071,46 @@ fn set_payload_hash(headers: &mut HeaderMap, body: &[u8]) {
             hex
         });
     headers.insert(X_AMZ_CONTENT_SHA256, header_value(hex));
+}
+
+/// IAM and STS take the signing time from `x-amz-date`, or from a `Date` in ISO 8601 basic format;
+/// any other `Date`, and neither header, is 400 IncompleteSignature (observed on AWS), where S3
+/// accepts an HTTP date.
+fn check_query_signing_date(headers: &HeaderMap) -> Result<(), QueryError> {
+    if headers.contains_key("x-amz-date") {
+        return Ok(());
+    }
+    let message = match headers.get(http::header::DATE) {
+        Some(date) if is_iso8601_basic(date.as_bytes()) => return Ok(()),
+        Some(date) => format!(
+            "Date must be in ISO-8601 'basic format'. Got '{}'. See http://en.wikipedia.org/wiki/ISO_8601",
+            String::from_utf8_lossy(date.as_bytes())
+        ),
+        None => {
+            let authorization = headers
+                .get(http::header::AUTHORIZATION)
+                .map_or(&b""[..], HeaderValue::as_bytes);
+            format!(
+                "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header. (Hashed with SHA-256 and encoded with Base64) Authorization={}",
+                BASE64.encode(Sha256::checksum(authorization))
+            )
+        }
+    };
+    Err(QueryError::new(
+        StatusCode::BAD_REQUEST,
+        "IncompleteSignature",
+        message,
+    ))
+}
+
+/// `YYYYMMDDTHHMMSSZ`.
+fn is_iso8601_basic(value: &[u8]) -> bool {
+    value.len() == 16
+        && value.iter().enumerate().all(|(i, b)| match i {
+            8 => *b == b'T',
+            15 => *b == b'Z',
+            _ => b.is_ascii_digit(),
+        })
 }
 
 fn query_error_response(
@@ -1241,6 +1283,42 @@ mod tests {
         assert!(fold(&[]).is_empty());
         assert_eq!(fold(&["1"]), ["1"]);
         assert_eq!(fold(&["1", " 2 ", ""]), ["1,2,"]);
+    }
+
+    #[test]
+    fn query_signing_date() {
+        let check = |pairs: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(*name, HeaderValue::from_static(value));
+            }
+            check_query_signing_date(&headers).map_err(|e| (e.code, e.message))
+        };
+        assert!(check(&[("x-amz-date", "20261207T054420Z")]).is_ok());
+        assert!(
+            check(&[
+                ("x-amz-date", "20261207T054420Z"),
+                ("date", "Mon, 07 Dec 2026 05:44:20 GMT")
+            ])
+            .is_ok()
+        );
+        assert!(check(&[("date", "20261207T054420Z")]).is_ok());
+        assert_eq!(
+            check(&[("date", "Mon, 07 Dec 2026 05:44:20 GMT")]),
+            Err((
+                "IncompleteSignature",
+                "Date must be in ISO-8601 'basic format'. Got 'Mon, 07 Dec 2026 05:44:20 GMT'. See http://en.wikipedia.org/wiki/ISO_8601".into()
+            ))
+        );
+        let (code, message) = check(&[("authorization", "AWS4-HMAC-SHA256 x")]).unwrap_err();
+        assert_eq!(code, "IncompleteSignature");
+        assert_eq!(
+            message,
+            format!(
+                "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header. (Hashed with SHA-256 and encoded with Base64) Authorization={}",
+                BASE64.encode(Sha256::checksum(b"AWS4-HMAC-SHA256 x"))
+            )
+        );
     }
 
     #[test]

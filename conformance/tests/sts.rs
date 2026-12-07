@@ -1362,10 +1362,10 @@ async fn presigned_sts_request_current_behavior() {
     assert!(as_s3.query_error().is_none(), "{:?}", as_s3.body);
 }
 
-// unverified: AWS's answer to an STS GetCallerIdentity, an IAM GetUser of the runner (no UserName) and an IAM ListUsers signed over a Date header with no x-amz-date (the Date value verbatim on the timestamp line, as S3 accepts it), and to GetCallerIdentity and GetUser with neither header (AWS-PROBE lines, next to GetCallerIdentity and ListUsers signed over x-amz-date as controls; a SignatureDoesNotMatch is sent once more and both answers printed); the runner's GetUser is AccessDenied under the runbook's section 3 policy, which grants iam:GetUser on mucket-u-* only, so ListUsers shows whether IAM takes the Date; Mucket's answers asserted on Mucket only
+// source: observed on AWS 2026-12-07 (run 11): STS GetCallerIdentity, IAM GetUser and IAM ListUsers signed over a Date header (HTTP date, verbatim on the timestamp line) and no x-amz-date are each 400 IncompleteSignature "Date must be in ISO-8601 'basic format'. Got '<Date>'. See http://en.wikipedia.org/wiki/ISO_8601"; GetCallerIdentity and GetUser with neither header are 400 IncompleteSignature "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header. (Hashed with SHA-256 and encoded with Base64) Authorization=<44 characters>"; the x-amz-date controls (GetCallerIdentity, ListUsers MaxItems 1) are 200
 #[tokio::test]
-async fn date_header_times_sts_and_iam_requests() {
-    let t = case("date_header_times_sts_and_iam_requests").await;
+async fn date_header_is_an_incomplete_signature_on_sts_and_iam() {
+    let t = case("date_header_is_an_incomplete_signature_on_sts_and_iam").await;
     let now = SystemTime::now();
     let at = DateTime::from_secs(now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64);
     let date = at.fmt(DateTimeFormat::HttpDate).unwrap();
@@ -1437,33 +1437,41 @@ async fn date_header_times_sts_and_iam_requests() {
         answers.push((what, first, again));
     }
 
-    if t.is_aws {
-        for (what, first, again) in &answers {
-            match again {
-                Some(again) => eprintln!(
-                    "AWS-PROBE: {what}: {}; sent again: {}",
-                    first.probe(),
-                    again.probe()
-                ),
-                None => eprintln!("AWS-PROBE: {what}: {}", first.probe()),
-            }
-        }
-        return;
-    }
-    // GetUser without UserName is outside Mucket's IAM subset, which answers it after
-    // authentication.
+    let date_message = format!(
+        "Date must be in ISO-8601 'basic format'. Got '{date}'. See http://en.wikipedia.org/wiki/ISO_8601"
+    );
+    let neither = "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header. (Hashed with SHA-256 and encoded with Base64) Authorization=";
     let expected = [
-        (StatusCode::OK, None),
-        (StatusCode::OK, None),
-        (StatusCode::FORBIDDEN, Some("AccessDenied")),
-        (StatusCode::BAD_REQUEST, Some("ValidationError")),
-        (StatusCode::FORBIDDEN, Some("AccessDenied")),
-        (StatusCode::OK, None),
-        (StatusCode::OK, None),
+        None,
+        Some(date_message.as_str()),
+        Some(neither),
+        Some(date_message.as_str()),
+        Some(neither),
+        None,
+        Some(date_message.as_str()),
     ];
-    for ((what, resp, _), (status, code)) in answers.iter().zip(expected) {
-        assert_eq!(resp.status, status, "{what}: {}", resp.probe());
-        assert_eq!(query_or_s3_code(resp).as_deref(), code, "{what}");
+    for ((what, first, again), expected) in answers.iter().zip(expected) {
+        let resp = again.as_ref().unwrap_or(first);
+        let Some(message) = expected else {
+            assert_eq!(resp.status, StatusCode::OK, "{what}: {}", resp.probe());
+            continue;
+        };
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_REQUEST,
+            "{what}: {}",
+            resp.probe()
+        );
+        let (code, text) = resp.query_error().expect("a query-protocol error");
+        assert_eq!(code, "IncompleteSignature", "{what}");
+        if message == neither {
+            let hash = text
+                .strip_prefix(neither)
+                .unwrap_or_else(|| panic!("{what}: {text}"));
+            assert_eq!(hash.len(), 44, "{what}: {text}");
+        } else {
+            assert_eq!(text, message, "{what}");
+        }
     }
 }
 

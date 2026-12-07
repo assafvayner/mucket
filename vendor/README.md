@@ -78,9 +78,11 @@ Presigned URLs, POST policies and SigV2 are unchanged.
   of this form without `x-amz-trailer` is `400 InvalidRequest` and one without
   `x-amz-decoded-content-length` is `411 MissingContentLength`, ahead of any `403`.
 
-unverified: the same header-auth path serves Mucket's IAM and STS query endpoints, so they now accept
-SigV4 timed by `Date`, and answer a request with no usable date 403 `AccessDenied` (in the query
-error envelope; before the patch, 400 `InvalidRequest`). STS and IAM were not probed on AWS.
+The same header-auth path serves Mucket's IAM and STS query endpoints, which AWS does not time by an
+HTTP `Date` (observed in run 11: 400 `IncompleteSignature` "Date must be in ISO-8601 'basic
+format'…", and for neither header "Authorization header requires existence of either a
+'X-Amz-Date' or a 'Date' header…"). Mucket gives those answers before s3s
+(`check_query_signing_date`, `crates/mucket/src/server.rs`).
 
 Running the vendored tests (CI job `vendored-s3s` does this): copy `vendor/` elsewhere (the
 packaged `Cargo.lock` is rewritten) and run
