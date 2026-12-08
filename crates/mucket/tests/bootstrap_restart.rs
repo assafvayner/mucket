@@ -30,7 +30,7 @@ const REGION: &str = "us-east-1";
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 const WEBSITE_DOMAIN: &str = "s3-website.localhost";
 
-/// The README's bootstrap example, byte for byte.
+/// The bootstrap example of docs/bootstrap.md, byte for byte.
 const EXAMPLE: &str = r#"[[user]]
 name = "app"                                         # 1–64 of [A-Za-z0-9_+=,.@-]
 access_keys = [{ access_key = "EXAMPLEAPPKEY0000001", secret_key = "change-me-app-secret" }]   # 0–2; no AWS key shape is required
@@ -1062,7 +1062,7 @@ async fn a_locked_volume_is_not_bootstrapped_twice() {
 }
 
 #[test]
-fn readme_carries_the_example() {
-    let readme = include_str!("../../../README.md");
-    assert!(readme.contains(&format!("```toml\n{EXAMPLE}```")));
+fn bootstrap_doc_carries_the_example() {
+    let doc = include_str!("../../../docs/bootstrap.md");
+    assert!(doc.contains(&format!("```toml\n{EXAMPLE}```")));
 }

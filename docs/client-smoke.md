@@ -1,6 +1,6 @@
 # Client and third-party suite runs
 
-The client smoke scripts (`scripts/boto3-smoke.sh`, `scripts/rclone-smoke.sh`, `scripts/aws-cli-smoke.sh`) are described in the README under *Testing*; the expected output of `aws-cli-smoke.sh` is in its header.
+The client smoke scripts (`scripts/boto3-smoke.sh`, `scripts/rclone-smoke.sh`, `scripts/aws-cli-smoke.sh`) are described in [testing.md](testing.md#client-smoke-scripts); the expected output of `aws-cli-smoke.sh` is in its header.
 
 ## Ceph s3-tests
 
