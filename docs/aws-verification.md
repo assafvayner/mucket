@@ -175,7 +175,11 @@ The script also counts the `AWS-FLAKE:` lines: a test that retried an AWS transi
 
 At the end the script also prints every `AWS-PROBE:` line of the log: an answer a test records on stderr without asserting it (for instance whether a `s3:VersionId`-conditioned Deny applies to a copy source), to be settled in the next triage.
 
-A run cut by the box says `INCOMPLETE`. A second run continues with `-- --exact --skip <case>` of everything that passed; the script prints that command (the skip list is written next to the log, and it also carries the `--skip`s the run was started with, so a third run skips what passed in the first two). The expiry cases run in their own invocation with `CONFORMANCE_SLOW=1`, for example `CONFORMANCE_SLOW=1 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance --test sts --test post_object -- --exact expired_session_is_refused_everywhere presigned_url_dies_with_session post_with_temporary_credentials`.
+Arguments after `--i-accept-the-cost` are passed to libtest. Use `--exact <case>` to target cases. The verifier requires plain pretty output with capture; `-q` / `--quiet`, non-pretty `--format`, `--color always`, `--report-time`, and `--no-capture` / `--nocapture` are rejected before AWS preflight. Leave `RUST_TEST_NOCAPTURE` unset or set it to `0`.
+
+A run cut by the box says `INCOMPLETE`. For a full run or a run with only `--exact --skip <case>` filtering, the script prints a continuation command with the skip list beside the log. It carries forward prior exact exclusions and adds passes only from binaries with validated logs and exit statuses. Logs from rejected, timed-out, or logging-error binaries remain available for diagnosis, but their results do not count. Targeted runs and substring exclusions do not get a continuation command; rerun with the original filters to avoid widening the billed run.
+
+The expiry cases run in their own invocation with `CONFORMANCE_SLOW=1`, for example `CONFORMANCE_SLOW=1 CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 cargo test -p conformance --test sts --test post_object -- --exact expired_session_is_refused_everywhere presigned_url_dies_with_session post_with_temporary_credentials`.
 
 ## 6. Cost
 

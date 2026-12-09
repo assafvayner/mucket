@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime};
 
 use md5::{Digest, Md5};
 use rusqlite::{Connection, ErrorCode, Transaction, params, params_from_iter};
-use tokio::task::JoinHandle;
 
 use crate::error::StoreError;
 use crate::open::Store;
@@ -112,48 +111,37 @@ impl Drop for TmpFile {
 }
 
 pub struct BlobWriter {
-    state: WriteState,
+    file: Option<WriteFile>,
     id: String,
     md5: Md5,
     size: u64,
     fsync: bool,
 }
 
-enum WriteState {
-    Ready(WriteFile),
-    Writing(JoinHandle<io::Result<WriteFile>>),
-    Failed,
-}
-
 impl BlobWriter {
-    async fn take_file(&mut self) -> Result<WriteFile, StoreError> {
-        // Do not detach the join handle if waiting is cancelled but the writer is kept.
-        if let WriteState::Writing(write) = &mut self.state {
-            let res = write.await;
-            self.state = WriteState::Failed;
-            return Ok(res.map_err(io::Error::other)??);
-        }
-        match std::mem::replace(&mut self.state, WriteState::Failed) {
-            WriteState::Ready(file) => Ok(file),
-            _ => Err(io::Error::other("blob writer failed").into()),
-        }
+    fn take_file(&mut self) -> Result<WriteFile, StoreError> {
+        self.file
+            .take()
+            .ok_or_else(|| io::Error::other("blob writer failed or was cancelled").into())
     }
 
+    /// Writes a chunk. If cancelled after starting, discard this writer and start a new one.
     pub async fn write(&mut self, chunk: &[u8]) -> Result<(), StoreError> {
-        // Reuse one bounded buffer and wait for every byte before returning to the caller.
+        let mut file = self.take_file()?;
         for chunk in chunk.chunks(2 * 1024 * 1024) {
-            let mut file = self.take_file().await?;
             file.buf.extend_from_slice(chunk);
+            file = tokio::task::spawn_blocking(move || file.write())
+                .await
+                .map_err(io::Error::other)??;
             self.md5.update(chunk);
             self.size += chunk.len() as u64;
-            self.state = WriteState::Writing(tokio::task::spawn_blocking(move || file.write()));
-            self.state = WriteState::Ready(self.take_file().await?);
         }
+        self.file = Some(file);
         Ok(())
     }
 
     pub async fn finish(mut self) -> Result<PendingBlob, StoreError> {
-        let file = self.take_file().await?;
+        let file = self.take_file()?;
         let tmp = if self.fsync {
             tokio::task::spawn_blocking(move || file.finish(true))
                 .await
@@ -496,7 +484,7 @@ impl Store {
             })
             .await?;
         Ok(BlobWriter {
-            state: WriteState::Ready(file),
+            file: Some(file),
             id,
             md5: Md5::new(),
             size: 0,
@@ -633,9 +621,7 @@ mod tests {
         )
         .unwrap();
         let mut writer = store.begin_blob().await.unwrap();
-        let WriteState::Ready(file) = &writer.state else {
-            unreachable!()
-        };
+        let file = writer.file.as_ref().unwrap();
         let tmp_path = file.tmp.path.clone();
         let stray = d.path().join("tmp/stray");
         fs::write(&stray, b"stray").unwrap();
@@ -694,9 +680,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let mut writer = store.begin_blob().await.unwrap();
-            let WriteState::Ready(file) = &writer.state else {
-                unreachable!()
-            };
+            let file = writer.file.as_ref().unwrap();
             let tmp = file.tmp.path.clone();
             let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -723,6 +707,42 @@ mod tests {
         drop(runtime);
         assert_eq!(fs::read_dir(d.path().join("tmp")).unwrap().count(), 0);
         Store::open(d.path(), StoreOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn cancelled_blob_write_cannot_retry_or_finish() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for retry in [false, true] {
+                let mut writer = store.begin_blob().await.unwrap();
+                let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _ = resume_rx.recv();
+                });
+                {
+                    let mut write = std::pin::pin!(writer.write(b"body"));
+                    std::future::poll_fn(|cx| {
+                        assert!(std::future::Future::poll(write.as_mut(), cx).is_pending());
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                }
+                drop(resume_tx);
+                blocker.await.unwrap();
+                if retry {
+                    assert!(writer.write(b"body").await.is_err());
+                }
+                assert!(writer.finish().await.is_err());
+            }
+        });
+        drop(runtime);
+        assert_eq!(fs::read_dir(d.path().join("tmp")).unwrap().count(), 0);
     }
 
     #[tokio::test]

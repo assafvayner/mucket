@@ -6,8 +6,8 @@
 # Usage:
 #   CONFORMANCE_TARGET=aws AWS_REGION=us-east-1 scripts/aws-verify.sh --i-accept-the-cost [ARGS...]
 #
-# ARGS are passed to every test binary after `--` (the continuation command printed at the end
-# uses them for `--exact --skip <case>`).
+# ARGS are passed to every test binary after `--`. Output must stay plain pretty with capture.
+# The continuation command is only printed for full runs and exact `--skip <case>` runs.
 #
 # Environment:
 #   CONFORMANCE_TARGET   must be aws
@@ -81,6 +81,63 @@ threads() {
 [[ "${1:-}" == "--i-accept-the-cost" ]] || die "refusing to start: the first argument must be --i-accept-the-cost (this run is billed to your AWS account)"
 shift
 ARGS=("$@")
+# Only exact exclusions can be round-tripped by the generated --exact --skip list.
+continuable=1
+exact=0
+prior_skips=""
+format_seen=0
+while (($#)); do
+    case "$1" in
+        --exact) exact=1 ;;
+        --skip|--skip=*)
+            if [[ "$1" == --skip ]]; then
+                shift
+                (($#)) || die "--skip requires a filter"
+                skip="$1"
+            else
+                skip="${1#--skip=}"
+            fi
+            if [[ "${skip}" =~ ^[a-zA-Z0-9_:]+$ ]]; then
+                prior_skips+="${skip}"$'\n'
+            else
+                continuable=0
+            fi
+            ;;
+        --format|--format=*|--color|--color=*)
+            option="${1%%=*}"
+            if [[ "$1" == *=* ]]; then
+                value="${1#*=}"
+            else
+                shift
+                (($#)) || die "${option} requires a value"
+                value="$1"
+            fi
+            case "${option}=${value}" in
+                --format=pretty)
+                    ((format_seen == 0)) || die "--format may only be specified once"
+                    format_seen=1
+                    ;;
+                --color=auto|--color=never) ;;
+                *) die "${option} ${value} is incompatible with the verifier's plain pretty output" ;;
+            esac
+            ;;
+        --quiet|--quiet=*|--report-time|--report-time=*|--no-capture|--no-capture=*|--nocapture|--nocapture=*|-[!-]*q*|-q*)
+            die "$1 is incompatible with the verifier's plain pretty output"
+            ;;
+        --logfile|--shuffle-seed|--test-threads|-Z)
+            continuable=0
+            option="$1"
+            shift
+            (($#)) || die "${option} requires a value"
+            ;;
+        --logfile=*|--shuffle-seed=*|--test-threads=*|-Z*) continuable=0 ;;
+        --) continuable=0; break ;;
+        *) continuable=0 ;;
+    esac
+    shift
+done
+if [[ -n "${prior_skips}" && "${exact}" == 0 ]]; then continuable=0; fi
+[[ "${RUST_TEST_NOCAPTURE-0}" == 0 ]] || die "RUST_TEST_NOCAPTURE is incompatible with captured test output"
 [[ "${CONFORMANCE_TARGET:-}" == "aws" ]] || die "refusing to start: CONFORMANCE_TARGET must be aws"
 [[ -n "${AWS_REGION:-}" ]] || die "refusing to start: AWS_REGION must be set"
 for tool in aws cargo timeout tee; do
@@ -222,12 +279,17 @@ logging_errors="$(sed -n 's/^logging //p' "${LOG%.log}.main.state")"
 runner_errors=""
 filtered=""
 executed=0
+trusted_logs=()
+declare -A rejected_logs=()
 while read -r kind name status; do
+    if [[ "${kind}" == logging ]]; then
+        rejected_logs["${name}"]=1
+    fi
     [[ "${kind}" == exit ]] || continue
-    binlog="${LOG%.log}.${name}.log"
-    if [[ "${status}" == 124 ]]; then
+    if [[ "${status}" == 124 || -n "${rejected_logs[${name}]:-}" ]]; then
         continue
     fi
+    binlog="${LOG%.log}.${name}.log"
     # Cargo's exit alone does not prove libtest ran. Match its summary to the result lines,
     # including names outside the case registry. List-only and runner failures have no summary.
     if summary="$(awk -v status="${status}" '
@@ -236,16 +298,20 @@ while read -r kind name status; do
         /^test [^ ]+ \.\.\. ignored(,.*)?$/ { ignored++ }
         /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; 0 measured; [0-9]+ filtered out/ {
             summaries++
-            valid = $4 == passed + 0 && $6 == failed + 0 && $8 == ignored + 0 &&
-                ((status == 0 && $3 == "ok." && failed == 0) ||
-                 (status == 101 && $3 == "FAILED." && failed > 0))
+            valid = ((status == 0 && $3 == "ok." && $6 == 0) ||
+                     (status == 101 && $3 == "FAILED." && $6 > 0))
+            n_passed = $4
+            n_failed = $6
+            n_ignored = $8
             filtered = $12
         }
         END {
-            if (summaries != 1 || !valid) exit 1
+            if (summaries != 1 || !valid || n_passed != passed + 0 ||
+                n_failed != failed + 0 || n_ignored != ignored + 0) exit 1
             print passed + failed, filtered
         }
     ' "${binlog}")"; then
+        trusted_logs+=("${binlog}")
         read -r ran n_filtered <<<"${summary}"
         executed=$((executed + ran))
         if ((n_filtered > 0)); then
@@ -258,22 +324,23 @@ done < <(cat "${LOG%.log}.main.state" "${LOG%.log}.B.state")
 filtered="${filtered%$'\n'}"
 runner_errors="${runner_errors%$'\n'}"
 
+# The combined log is diagnostic only. Summarize only binaries with validated output.
 cases="$(sed -n 's/^\[\([a-z0-9_]*\)\]$/\1/p' conformance/cases.toml | sort -u)"
-passed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. ok$/\1/p' "${LOG}" | sort -u | comm -12 - <(echo "${cases}"))"
+passed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. ok$/\1/p' "${trusted_logs[@]}" </dev/null | sort -u | comm -12 - <(echo "${cases}"))"
 # A deadline panic means the test did not run to the end, even if libtest reported FAILED.
-all_failed="$(sed -n 's/^test \([^ ]*\) \.\.\. FAILED$/\1/p' "${LOG}" | sort -u)"
+all_failed="$(sed -n 's/^test \([^ ]*\) \.\.\. FAILED$/\1/p' "${trusted_logs[@]}" </dev/null | sort -u)"
 all_deadline_hit="$(awk '
+    FNR == 1 || /^test result:/ { name = "" }
     /^---- [^ ]+ stdout ----$/ { name = $2 }
-    /^test result:/ || /^=== / { name = "" }
     /AWS run deadline reached/ && name != "" { print name }
-' "${LOG}" | sort -u | comm -12 - <(echo "${all_failed}"))"
+' "${trusted_logs[@]}" </dev/null | sort -u | comm -12 - <(echo "${all_failed}"))"
 deadline_hit="$(comm -12 <(echo "${all_deadline_hit}") <(echo "${cases}") | sed '/^$/d')"
 actual_failed="$(comm -23 <(echo "${all_failed}") <(echo "${all_deadline_hit}"))"
 failed="$(comm -12 <(echo "${actual_failed}") <(echo "${cases}"))"
 untracked_failed="$(comm -23 <(echo "${actual_failed}") <(echo "${cases}") | sed '/^$/d')"
 not_run="$(comm -23 <(echo "${cases}") <(printf '%s\n%s\n%s\n' "${passed}" "${failed}" "${deadline_hit}" | sort -u) | sed '/^$/d')"
 missing=""
-if ((${#ARGS[@]} == 0)); then
+if ((continuable)) && [[ -z "${prior_skips}" ]]; then
     # The registry's op-table case represents two Mucket-only test functions, not a libtest name.
     missing="$(sed '/^operation_table_matches_the_server$/d' <<<"${not_run}")"
 fi
@@ -326,16 +393,12 @@ section "review by hand before marking verified (the test or a helper it calls m
 
 # The skip list carries the cases this invocation was told to skip (earlier runs' passes) plus
 # this run's passes, so each continuation run skips everything that has passed so far.
-skipped=""
-prev=""
-for arg in ${ARGS[@]+"${ARGS[@]}"}; do
-    [[ "${prev}" != "--skip" ]] || skipped+="${arg}"$'\n'
-    prev="${arg}"
-done
-skip_file="dist/aws-verify/${stamp}.skip"
-printf '%s\n%s\n' "${skipped}" "${passed}" | sed '/^$/d' | sort -u | sed 's/^/--skip /' | tr '\n' ' ' >"${skip_file}"
-echo "continue with what did not pass:"
-echo "  CONFORMANCE_TARGET=aws AWS_REGION=${AWS_REGION} scripts/aws-verify.sh --i-accept-the-cost --exact \$(cat ${skip_file})"
+if ((continuable)); then
+    skip_file="dist/aws-verify/${stamp}.skip"
+    printf '%s\n%s\n' "${prior_skips}" "${passed}" | sed '/^$/d' | sort -u | sed 's/^/--skip /' | tr '\n' ' ' >"${skip_file}"
+    echo "continue with what did not pass:"
+    printf '  CONFORMANCE_TARGET=aws AWS_REGION=%q scripts/aws-verify.sh --i-accept-the-cost --exact $(cat %s)\n' "${AWS_REGION}" "${skip_file}"
+fi
 
 echo
 echo "aws_sweep dry run (--min-age 0s: the run is over, so whatever is listed leaked):"

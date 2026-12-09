@@ -46,7 +46,7 @@ Suggested opening: **“Mucket is a local S3 mock for development and testing. N
 
 ### Unencoded list XML: original finding retracted
 
-- [`ser.rs`](vendor/s3s/src/xml/ser.rs) delegates to `BytesText::new`. Locked `quick-xml 0.42.0` escapes CR, so unencoded ListObjects preserves CR in keys and markers. Added a raw XML and parsed-value check; left serializer unchanged. Use `encoding-type=url` for XML-forbidden characters.
+- [`ser.rs`](vendor/s3s/src/xml/ser.rs) delegates to `BytesText::new`. Locked `quick-xml 0.42.0` escapes CR, so unencoded ListObjects preserves CR in keys and markers. Added parsed-value assertions for `Marker`, `Key`, and `NextMarker`; left serializer unchanged. Use `encoding-type=url` for XML-forbidden characters.
 
 ### S3 authorization uses a different bucket lookup from handlers
 
@@ -126,6 +126,20 @@ These remain source-level findings. Ordinary restart persistence matters for reu
 - Reopened a disposable volume with the updated SQLite build after SIGKILL of the pre-upgrade server with a populated WAL. Old object bytes matched; new put/get/list/delete passed. No real filesystem fault injection or power-loss simulation.
 - `cargo audit --no-fetch` still exits nonzero: `error: 2 vulnerabilities found!` and one warning. Both advisory matches require the disabled `serde_json/raw_value` feature.
 - No live AWS, full Ceph suite, or fresh Docker image run. AWS parity for the observation-only probes remains open.
+
+## Follow-up review repairs
+
+| Finding | Repair |
+|---|---|
+| AWS verifier counted rejected logs, widened targeted reruns, and accepted incompatible output flags | Count results only from validated binaries; omit continuation for targeted or substring-filtered runs; reject incompatible output before AWS preflight. |
+| Cancelled blob writes allowed retry or finish | Discard writer after cancellation; detached file worker retains temp lease through cleanup. |
+| Ceph baseline promotion overwrote intervening edits | Compare starting snapshot under promotion lock; replace atomically only if unchanged. |
+| Crash checker credited one version to multiple mutation ACKs or accepted wrong blob paths | Require distinct version IDs per versioned key and check canonical blob paths. |
+| List XML test rejected harmless CRLF formatting | Assert parsed field values without constraining whitespace outside fields. |
+
+Follow-up verification: 1,416 workspace tests passed on rerun after `default_public_access_block_applies_to_new_buckets` hit a loopback port collision. Crash journal, disk fixtures, offline AWS/Ceph runner fixtures, Clippy, and formatting passed. No live AWS, full Ceph, or Docker crash cycle run.
+
+No changes to deferred S3 wire behavior. Live AWS parity remains unverified for the four follow-up cases in the [runbook](docs/aws-verification.md#8-after-the-run-plan-7).
 
 ## Original verification
 

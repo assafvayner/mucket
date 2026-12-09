@@ -14,9 +14,9 @@
 # Mucket answers 501 (no object lock); the pytest plugin scripts/s3-tests/mucket_cleanup.py drops
 # that header from the cleanup helper only, so tests that send it still see the 501.
 #
-# Needs: docker, git, timeout, sha256sum. The suite is fetched from GitHub and its Python
-# dependencies from PyPI inside a python:3.12-slim-bookworm container. Every container, network and
-# volume is named s3-tests-<8 hex>-* and removed on exit; nothing else is touched.
+# Needs: docker, git, timeout, sha256sum (also flock for UPDATE=1). The suite is fetched from
+# GitHub and its Python dependencies from PyPI inside a python:3.12-slim-bookworm container.
+# Every container, network and volume is named s3-tests-<8 hex>-* and removed on exit.
 # Output: dist/s3-tests/<UTC>/ with junit.xml, collected.txt, pytest.log, pip-freeze.txt, server.log,
 # s3tests.conf, summary.txt. The last line is `PASS: …` (`UPDATED: …` with UPDATE=1; exit 0),
 # `FAIL: …` (exit 1) or `INCOMPLETE: …` (exit 2, including an interrupted or invalid pytest run).
@@ -41,6 +41,8 @@ RUNNER="${PREFIX}-runner"
 NETWORK="${PREFIX}-net"
 VOLUME="${PREFIX}-data"
 CONTAINERS=()
+PROMOTION_LOCK=""
+PROMOTION_TMP=""
 RESULT=""
 RESULT_CODE=1
 
@@ -68,6 +70,10 @@ budget_s() {
 cleanup() {
     local status=$?
     trap - EXIT
+    if [[ -n "${PROMOTION_LOCK}" ]]; then
+        exec {PROMOTION_LOCK}<&-
+    fi
+    [[ -z "${PROMOTION_TMP}" ]] || rm -f -- "${PROMOTION_TMP}" || true
     if docker inspect "${SERVER}" >/dev/null 2>&1; then
         docker logs "${SERVER}" >"${OUT}/server.log" 2>&1 || true
     fi
@@ -88,7 +94,9 @@ cleanup() {
     exit "${RESULT_CODE}"
 }
 
-for tool in docker git timeout sha256sum; do
+tools=(docker git timeout sha256sum)
+[[ "${UPDATE}" != 1 ]] || tools+=(flock)
+for tool in "${tools[@]}"; do
     command -v "${tool}" >/dev/null || { echo "FAIL: ${tool} not found in PATH"; exit 1; }
 done
 [[ "${S3TESTS_REF}" =~ ^[0-9a-f]{40}$ ]] || { echo "FAIL: S3TESTS_REF must be a 40-hex commit"; exit 1; }
@@ -96,6 +104,13 @@ mkdir -p "${OUT%/*}"
 mkdir "${OUT}" || { echo "FAIL: cannot create fresh run directory ${OUT}"; exit 1; }
 trap cleanup EXIT
 log "output in ${OUT}"
+
+if [[ "${UPDATE}" == 1 ]]; then
+    cp "${EXPECTED}" "${OUT}/expected-failures.initial.txt"
+    cp "${OUT}/expected-failures.initial.txt" "${OUT}/expected-failures.txt"
+else
+    cp "${EXPECTED}" "${OUT}/expected-failures.txt"
+fi
 
 docker image inspect "${TAG}" >/dev/null 2>&1 || fail "image ${TAG} not found (run scripts/docker-build.sh)"
 
@@ -172,7 +187,6 @@ access_keys = [{ access_key = "S3TESTSTENANT0000001", secret_key = "s3tests-tena
 all = '''{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'''
 TOML
 chmod 0644 "${OUT}/bootstrap.toml"
-cp "${EXPECTED}" "${OUT}/expected-failures.txt"
 
 docker network create "${NETWORK}" >/dev/null
 docker volume create "${VOLUME}" >/dev/null
@@ -257,14 +271,27 @@ listed() { sed -n "s/^$1: \([0-9]*\)$/\1/p" "${OUT}/compare.txt" | tail -n 1; }
     || fail "$(listed 'unexpected failures') unexpected failures, $(listed 'unexpected passes') unexpected passes, $(listed 'not run') not run"
 verdict=PASS
 if [[ "${UPDATE}" == 1 ]]; then
-    {
-        IFS= read -r baseline_ref
-        IFS= read -r baseline_markers
-    } <"${EXPECTED}"
-    if [[ "${baseline_ref}" != "# s3-tests ${S3TESTS_REF}" || "${baseline_markers}" != "# markers: ${MARKERS}" ]]; then
+    # Lock the directory, not the inode that promotion replaces.
+    exec {PROMOTION_LOCK}<"${EXPECTED%/*}"
+    budget_s
+    flock -w "${BUDGET}" "${PROMOTION_LOCK}" \
+        || finish "INCOMPLETE: could not lock baseline for promotion" 2
+    budget_s
+    if ! {
+        IFS= read -r baseline_ref && IFS= read -r baseline_markers
+    } <"${EXPECTED}" || [[ "${baseline_ref}" != "# s3-tests ${S3TESTS_REF}" ||
+                           "${baseline_markers}" != "# markers: ${MARKERS}" ]]; then
         finish "INCOMPLETE: baseline ref or markers differ from this run" 2
     fi
-    cp "${OUT}/expected-failures.txt" "${EXPECTED}"
+    PROMOTION_TMP="$(mktemp "${EXPECTED}.XXXXXX")"
+    cp "${OUT}/expected-failures.txt" "${PROMOTION_TMP}"
+    chmod --reference="${EXPECTED}" "${PROMOTION_TMP}"
+    cmp -s "${OUT}/expected-failures.initial.txt" "${EXPECTED}" \
+        || finish "INCOMPLETE: baseline changed during this run; rerun UPDATE=1" 2
+    mv -fT -- "${PROMOTION_TMP}" "${EXPECTED}"
+    PROMOTION_TMP=""
+    exec {PROMOTION_LOCK}<&-
+    PROMOTION_LOCK=""
     log "rewrote ${EXPECTED}"
     verdict=UPDATED
 fi

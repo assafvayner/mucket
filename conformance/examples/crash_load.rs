@@ -594,6 +594,7 @@ struct KeyHistory {
     baseline: Option<Baseline>,
     pending: Vec<(String, State)>,
     started: HashSet<(String, u64)>,
+    acked_versions: HashMap<String, String>,
     known_versions: Vec<KnownVersion>,
 }
 
@@ -730,6 +731,16 @@ fn parse_journal(text: &str) -> Result<Model> {
                         return Err(format!(
                             "journal line {at}: {op} ack {} without an ETag",
                             rec.id
+                        )
+                        .into());
+                    }
+                    if let Some(first) = hist
+                        .acked_versions
+                        .insert(version_id.clone(), rec.id.clone())
+                    {
+                        return Err(format!(
+                            "journal line {at}: {}/{}: version ID {version_id} ACKed by both {first} and {}",
+                            slot.0, slot.1, rec.id
                         )
                         .into());
                     }
@@ -1668,6 +1679,45 @@ mod tests {
     }
 
     #[test]
+    fn versioned_mutation_acks_cannot_reuse_version_ids_for_a_key() {
+        for (op, hash, etag) in [
+            ("put", Some((A, 10)), Some("e-v1")),
+            ("copy", Some((A, 10)), Some("e-v1")),
+            ("mpu", Some((A, 10)), Some("e-v1")),
+            ("delete", None, None),
+        ] {
+            let journal = start("first", op, VERSIONED, "k", hash)
+                + &ack("first", etag, Some("v1"))
+                + &start("second", op, VERSIONED, "k", hash)
+                + &ack("second", etag, Some("v1"));
+            let err = parse_journal(&journal)
+                .err()
+                .unwrap_or_else(|| panic!("{op}: two ACKs credited to v1"))
+                .to_string();
+            for detail in ["crash-versioned/k", "v1", "first", "second"] {
+                assert!(err.contains(detail), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn version_id_uniqueness_only_applies_to_mutations_of_one_versioned_key() {
+        let journal = start("first", "put", VERSIONED, "k", Some((A, 10)))
+            + &ack("first", Some("e"), Some("v1"))
+            + &start("second", "put", VERSIONED, "other", Some((A, 10)))
+            + &ack("second", Some("e"), Some("v1"))
+            + &start("third", "put", VERSIONED, "k", Some((A, 10)))
+            + &ack("third", Some("e"), Some("v2"));
+        assert_eq!(parse_journal(&journal).unwrap().acked, 3);
+
+        let plain = start("first", "delete", PLAIN, "k", None)
+            + &ack("first", None, None)
+            + &start("second", "delete", PLAIN, "k", None)
+            + &ack("second", None, None);
+        assert_eq!(parse_journal(&plain).unwrap().acked, 2);
+    }
+
+    #[test]
     fn versioned_object_acks_require_etags() {
         for op in ["put", "copy", "mpu"] {
             for etag in [None, Some("")] {
@@ -1722,7 +1772,10 @@ mod tests {
             .into_iter()
             .map(line)
             .collect();
-        let model = parse_journal(&(journal + &observed)).unwrap();
+        let model = parse_journal(&(journal + &observed + &observed)).unwrap();
+        let hist = &model.keys[&(VERSIONED.to_owned(), "k".to_owned())];
+        assert_eq!(hist.known_versions.len(), 2);
+        assert_eq!(model.acked, 1);
         let mut obs = obs;
         obs.fetched.insert(
             Job::Get("k".into(), Some("v1".into())),

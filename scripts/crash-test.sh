@@ -7,8 +7,9 @@
 # journal of every cycle so far. After the last cycle it restarts once more (startup recovery and
 # GC), stops the server and inspects the volume from a throwaway container: SQLite
 # `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, attached multipart manifests, an empty
-# tmp/, no row referencing a missing blob file, and the count of orphan blob files (GC keeps
-# unreferenced blobs younger than its 1 h grace, so orphans are reported, not failed).
+# tmp/, every blob reference at its canonical path, no misplaced blobs, and the count of orphan
+# blob files (GC keeps unreferenced blobs younger than its 1 h grace, so orphans are reported,
+# not failed).
 # Every container and volume it creates is named mucket-crash-<random>-... and removed on exit;
 # it creates no networks and prunes nothing.
 # Environment: CYCLES (default 10), MAX_MINUTES (default 20, at most 30; hard time box of the
@@ -213,35 +214,46 @@ print("orphan version parts:", len(orphan_parts), orphan_parts[:10])
 tmp = sorted(os.listdir(os.path.join(data, "tmp")))
 print("tmp entries:", len(tmp), tmp[:10])
 files = {}
+misplaced = []
 blobs = os.path.join(data, "blobs")
 for bucket in os.listdir(blobs):
     for prefix in os.listdir(os.path.join(blobs, bucket)):
-        for blob in os.listdir(os.path.join(blobs, bucket, prefix)):
-            files[(bucket, blob)] = os.path.getsize(os.path.join(blobs, bucket, prefix, blob))
-refs = set(db.execute(
-    "SELECT b.uuid, v.blob_id FROM versions v JOIN buckets b ON b.id = v.bucket_id "
-    "WHERE v.blob_id IS NOT NULL "
-    "UNION SELECT b.uuid, vp.blob_id FROM version_parts vp JOIN versions v ON v.seq = vp.seq "
-    "JOIN buckets b ON b.id = v.bucket_id "
-    "UNION SELECT b.uuid, p.blob_id FROM parts p JOIN uploads u ON u.upload_id = p.upload_id "
-    "JOIN buckets b ON b.id = u.bucket_id"
-))
-dangling = sorted(refs - files.keys())
-sized = db.execute(
+        for blob in os.scandir(os.path.join(blobs, bucket, prefix)):
+            path = (bucket, prefix, blob.name)
+            if prefix != blob.name[:2] or not blob.is_file(follow_symlinks=False):
+                misplaced.append(path)
+            else:
+                files[path] = blob.stat().st_size
+
+# Match mucket-store's blob_path: blobs/<bucket UUID>/<first two ID characters>/<ID>.
+refs = set()
+wrong_size = []
+for bucket, blob, expected in db.execute(
     "SELECT b.uuid, v.blob_id, v.size FROM versions v JOIN buckets b ON b.id = v.bucket_id "
     "WHERE v.blob_id IS NOT NULL "
     "UNION ALL SELECT b.uuid, vp.blob_id, vp.size FROM version_parts vp "
     "JOIN versions v ON v.seq = vp.seq JOIN buckets b ON b.id = v.bucket_id "
     "UNION ALL SELECT b.uuid, p.blob_id, p.size FROM parts p "
     "JOIN uploads u ON u.upload_id = p.upload_id JOIN buckets b ON b.id = u.bucket_id"
-).fetchall()
-wrong_size = [(u, b, s, files[(u, b)]) for u, b, s in sized if (u, b) in files and files[(u, b)] != s]
-orphans = files.keys() - refs
+):
+    path = (bucket, blob[:2], blob)
+    refs.add(path)
+    if path in files and files[path] != expected:
+        wrong_size.append((path, expected, files[path]))
+dangling = sorted(refs - files.keys())
+referenced_ids = {blob for _, _, blob in refs}
+orphans = set()
+for path in files.keys() - refs:
+    if path[2] in referenced_ids:
+        misplaced.append(path)
+    else:
+        orphans.add(path)
 print("blob files:", len(files), "referenced:", len(refs))
 print("dangling references:", len(dangling), dangling[:10])
+print("misplaced blob entries:", len(misplaced), sorted(misplaced)[:10])
 print("rows whose blob size differs:", len(wrong_size), wrong_size[:10])
 print("orphan blob files:", len(orphans), "bytes:", sum(files[o] for o in orphans))
-ok = integrity == ["ok"] and not any((foreign_keys, orphan_parts, tmp, dangling, wrong_size))
+ok = integrity == ["ok"] and not any((foreign_keys, orphan_parts, tmp, dangling, wrong_size, misplaced))
 sys.exit(0 if ok else 1)
 PY
 chmod 0644 "${TMP}/check.py"

@@ -13,6 +13,8 @@ class PromotionTests(unittest.TestCase):
         script = Path(__file__).resolve().parents[1] / "s3-tests.sh"
         header = (script.parent.parent / "conformance/s3-tests-expected-failures.txt").read_text().splitlines()[:2]
         tracked = "\n".join(header) + "\n"
+        candidate = tracked + "s3tests/functional/test_s3.py::test_candidate  # TODO\n"
+        edit = "s3tests/functional/test_s3.py::test_intervening  # acl\n"
         ref = header[0].split()[-1]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -41,7 +43,10 @@ case "$*" in
         [[ -z "$PYTEST_EXIT" ]] || printf '%s\n' "$PYTEST_EXIT" >"$out/pytest.exit"
         printf '%s\n' "$COMPARE_EXIT" >"$out/compare.exit"
         printf 'counts: total=1 passed=0 failed=1 expected_failed=1 skipped=0 listed=1\n' >"$out/compare.txt"
-        printf '# candidate\n' >"$out/expected-failures.txt"
+        printf '%s' "$CANDIDATE" >"$out/expected-failures.txt"
+        if [[ -n "$BASELINE_EDIT" ]]; then
+            printf '%s' "$BASELINE_EDIT" >>conformance/s3-tests-expected-failures.txt
+        fi
         ;;
     *) exit 98 ;;
 esac
@@ -58,7 +63,8 @@ esac
                 ("incomplete inventory", "1", "2", 2),
                 ("malformed comparison status", "1", "invalid", 2),
                 ("comparison failed", "1", "1", 1),
-                ("complete comparison", "1", "0", 0),
+                ("unchanged baseline", "1", "0", 0),
+                ("intervening same-header edit", "1", "0", 2),
                 ("different checkout", "1", "0", 2),
                 ("different marker expression", "1", "0", 2),
             ):
@@ -66,12 +72,18 @@ esac
                     original = tracked if label != "different marker expression" else header[0] + "\n# markers: other\n"
                     baseline.write_text(original)
                     shutil.rmtree(root / "dist", ignore_errors=True)
+                    baseline_edit = edit if label == "intervening same-header edit" else ""
                     env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", MAX_MINUTES="30", UPDATE="1",
-                               S3TESTS_REF="0" * 40 if label == "different checkout" else ref, PYTEST_EXIT=pytest_exit, COMPARE_EXIT=compare_exit)
-                    run = subprocess.run(["bash", "scripts/s3-tests.sh"], cwd=root, env=env, text=True,
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
-                    self.assertEqual(run.returncode, status, run.stdout)
-                    self.assertEqual(baseline.read_text(), original if status else "# candidate\n")
+                               S3TESTS_REF="0" * 40 if label == "different checkout" else ref,
+                               PYTEST_EXIT=pytest_exit, COMPARE_EXIT=compare_exit,
+                               CANDIDATE=candidate, BASELINE_EDIT=baseline_edit)
+                    with baseline.open() as before:
+                        run = subprocess.run(["bash", "scripts/s3-tests.sh"], cwd=root, env=env, text=True,
+                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+                        self.assertEqual(baseline.read_text(), original + baseline_edit if status else candidate)
+                        self.assertEqual(run.returncode, status, run.stdout)
+                        if not status:
+                            self.assertEqual(before.read(), original)
 
             date = bin_dir / "date"
             date.write_text("#!/bin/sh\nif [ \"$1\" = +%s ]; then printf '1000\\n'; else printf 'fixture\\n'; fi\n")

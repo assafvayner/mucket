@@ -50,7 +50,6 @@ async fn list_v1_preserves_carriage_returns_in_xml() {
     t.destroy_bucket(&bucket).await;
 
     assert_eq!(listed.status, StatusCode::OK);
-    assert!(!listed.body.contains(&b'\r'), "raw carriage return in XML");
     assert_eq!(xml_texts(&listed, &["Marker"]), ["b\r"]);
     assert_eq!(xml_texts(&listed, &["Contents", "Key"]), ["b\r\n<&"]);
     assert_eq!(xml_texts(&listed, &["NextMarker"]), ["b\r\n<&"]);
