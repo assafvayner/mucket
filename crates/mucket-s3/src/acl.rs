@@ -5,10 +5,9 @@ use s3s::dto::{
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
-use crate::access::{Authz, authz};
+use crate::access::{Authz, authz, request_bucket};
 use crate::actions::{bucket_arn, object_arn};
 use crate::checksum::{body_digest, verify_body_digest};
-use crate::error::to_s3_error;
 use crate::http_error::with_elements;
 use crate::unsupported::check_put_object_acl;
 use crate::versions::selector;
@@ -196,7 +195,7 @@ fn public_acl(canned: Option<&str>, grants: &[&str], policy: Option<&AccessContr
 async fn check_block_public_acls(
     s3: &MucketS3,
     authz: &Authz,
-    bucket: &str,
+    extensions: &http::Extensions,
     public: bool,
     action: &str,
     resource: &str,
@@ -204,7 +203,7 @@ async fn check_block_public_acls(
     if !public {
         return Ok(());
     }
-    let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, extensions).await?;
     if bucket
         .public_access_block
         .is_some_and(|b| b.block_public_acls)
@@ -295,7 +294,7 @@ pub(crate) async fn put_bucket_acl(
     check_block_public_acls(
         s3,
         authz(&req)?,
-        &input.bucket,
+        &req.extensions,
         public_acl(
             input.acl.as_ref().map(BucketCannedACL::as_str),
             &grants,
@@ -344,7 +343,7 @@ pub(crate) async fn put_object_acl(
     check_block_public_acls(
         s3,
         authz(&req)?,
-        &input.bucket,
+        &req.extensions,
         public_acl(
             input.acl.as_ref().map(ObjectCannedACL::as_str),
             &grants,

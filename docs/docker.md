@@ -27,35 +27,35 @@ root_access_key must be set: pass --root-access-key, set MUCKET_ROOT_ACCESS_KEY 
 Credentials from the environment, data in a named volume:
 
 ```bash
-docker run -d --name mucket --stop-timeout 35 -p 9000:9000 -p 9001:9001 -v mucket-data:/data \
+docker run -d --name mucket --stop-timeout 35 -p 127.0.0.1:9000:9000 -v mucket-data:/data \
   -e MUCKET_ROOT_ACCESS_KEY=admin -e MUCKET_ROOT_SECRET_KEY=change-me mucket:dev
 ```
 
 Flags only, which win over the environment and the file. The image's `HEALTHCHECK` finds the changed port from the server's flags, so the container still reports `healthy`:
 
 ```bash
-docker run -d --name mucket --stop-timeout 35 --read-only -p 9100:9100 -v mucket-data:/data mucket:dev \
+docker run -d --name mucket --stop-timeout 35 --read-only -p 127.0.0.1:9100:9100 -v mucket-data:/data mucket:dev \
   --root-access-key admin --root-secret-key change-me --api-addr 0.0.0.0:9100
 ```
 
 A config file mounted over the shipped one (it replaces it, so repeat the keys you need; it must be readable by uid 10001), or mounted elsewhere and named by `MUCKET_CONFIG` or `--config`. Flags and environment variables still override it:
 
 ```bash
-docker run -d --name mucket --stop-timeout 35 -p 9000:9000 -p 9001:9001 -v mucket-data:/data \
+docker run -d --name mucket --stop-timeout 35 -p 127.0.0.1:9000:9000 -v mucket-data:/data \
   -v "$PWD/mucket.toml:/etc/mucket/mucket.toml:ro" mucket:dev
 ```
 
 A [bootstrap file](bootstrap.md) (readable by uid 10001) to create users and buckets at startup:
 
 ```bash
-docker run -d --name mucket --stop-timeout 35 -p 9000:9000 -p 9001:9001 -v mucket-data:/data \
+docker run -d --name mucket --stop-timeout 35 -p 127.0.0.1:9000:9000 -v mucket-data:/data \
   -e MUCKET_ROOT_ACCESS_KEY=admin -e MUCKET_ROOT_SECRET_KEY=change-me \
   -v "$PWD/bootstrap.toml:/etc/mucket/bootstrap.toml:ro" -e MUCKET_BOOTSTRAP=/etc/mucket/bootstrap.toml mucket:dev
 ```
 
 Notes:
 
-- Publish port 9001 only to serve static websites.
+- Add `-p 127.0.0.1:9001:9001` only to serve static websites from the host. For Compose tests with no host clients, use the project network without publishing either port.
 - A fresh named volume inherits `/data`'s ownership by uid 10001; a bind-mounted host directory must be writable by uid 10001.
 - The image's `HEALTHCHECK` runs `mucket healthcheck`; `docker inspect --format '{{.State.Health.Status}}' mucket` reports `healthy` once the server answers. Its `--start-interval` (1-second probes while starting) needs Docker Engine 25 or newer.
 - The server drains in-flight requests for up to 30 seconds on SIGTERM, longer than Docker's default 10-second stop timeout, so give it `--stop-timeout 35` on `docker run` (or `docker stop --time 35`), or in Compose:
@@ -86,4 +86,4 @@ It removes every container and volume it creates, and stops within `MAX_MINUTES`
 - listings, HEAD and GET agree (sizes, ETags, version ids), and every acknowledged version is listed;
 - no upload whose completion or abort was acknowledged is listed again, and the remaining in-progress multipart uploads abort cleanly.
 
-What one verify saw becomes the baseline the next must still show. After the last cycle it restarts the server once more and checks the volume: SQLite `PRAGMA integrity_check` (run with Python in a throwaway `CHECK_IMAGE` container, default `python:3.12-slim-bookworm`, pulled if missing), an empty `tmp/`, no row referencing a missing or wrongly sized blob, and the orphan blob count (reported only, since GC keeps unreferenced blobs for an hour). It removes every container and volume it creates and stops within `MAX_MINUTES` (default 20, at most 30); a run the time box cuts short passes with the cycles it completed. `cargo test -p conformance --example crash_load` runs the unit tests of its journal checks.
+What one verify saw becomes the baseline the next must still show. After the last cycle it restarts the server once more and checks the volume: SQLite `PRAGMA integrity_check` and `PRAGMA foreign_key_check` (run with Python in a throwaway `CHECK_IMAGE` container, default `python:3.12-slim-bookworm`, pulled if missing), no orphan multipart manifests, an empty `tmp/`, no row referencing a missing or wrongly sized blob, and the orphan blob count (reported only, since GC keeps unreferenced blobs for an hour). It removes every container and volume it creates and stops within `MAX_MINUTES` (default 20, at most 30); a run the time box cuts short passes with the cycles it completed. `cargo test -p conformance --example crash_load` runs the unit tests of its journal checks.

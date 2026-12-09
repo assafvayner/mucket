@@ -60,6 +60,39 @@ async fn put_if_match() {
     assert_eq!(after_failures, b"second");
 }
 
+// Observation only: do not infer quoted wildcard semantics from ordinary ETags.
+#[tokio::test]
+async fn quoted_star_etag_probe() {
+    let t = case("quoted_star_etag_probe").await;
+    if !t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let initial = put_raw(&t, &bucket, "source", &[], "original").await;
+    let path = format!("/{bucket}/copy");
+    let source = format!("/{bucket}/source");
+    for value in ["*", "\"*\""] {
+        let copy = t
+            .raw()
+            .request(Method::PUT, &path)
+            .header("x-amz-copy-source", &source)
+            .header("x-amz-copy-source-if-match", value)
+            .send()
+            .await;
+        let complete =
+            complete_with(&t, &bucket, "source", b"completed", ("if-match", value)).await;
+        let write = put_raw(&t, &bucket, "source", &[("if-match", value)], "updated").await;
+        eprintln!(
+            "AWS-PROBE: If-Match {value:?}: PutObject {}; CompleteMultipartUpload {}; CopyObject source {}",
+            write.probe(),
+            complete.probe(),
+            copy.probe()
+        );
+    }
+    t.destroy_bucket(&bucket).await;
+    assert_eq!(initial.status, StatusCode::OK);
+}
+
 struct ConditionalPuts {
     answers: Vec<(String, RawResponse)>,
     /// HEAD k after the PUTs.

@@ -1,30 +1,110 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use md5::{Digest, Md5};
-use rusqlite::{Connection, params, params_from_iter};
-use tokio::io::AsyncWriteExt;
+use rusqlite::{Connection, ErrorCode, Transaction, params, params_from_iter};
+use tokio::task::JoinHandle;
 
 use crate::error::StoreError;
 use crate::open::Store;
 
+pub(crate) struct PendingWrites {
+    store_lock: Arc<File>,
+    tmp: Mutex<HashSet<String>>,
+    blobs: Mutex<HashSet<String>>,
+    buckets: Mutex<HashSet<String>>,
+}
+
+#[derive(Clone, Copy)]
+enum WriteKind {
+    Temp,
+    Blob,
+    Bucket,
+}
+
+impl PendingWrites {
+    pub(crate) fn new(store_lock: Arc<File>) -> Self {
+        Self {
+            store_lock,
+            tmp: Mutex::default(),
+            blobs: Mutex::default(),
+            buckets: Mutex::default(),
+        }
+    }
+
+    fn entries(&self, kind: WriteKind) -> MutexGuard<'_, HashSet<String>> {
+        let entries = match kind {
+            WriteKind::Temp => &self.tmp,
+            WriteKind::Blob => &self.blobs,
+            WriteKind::Bucket => &self.buckets,
+        };
+        entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lease(self: &Arc<Self>, kind: WriteKind, id: &str) -> Result<WriteLease, StoreError> {
+        if !self.entries(kind).insert(id.to_owned()) {
+            return Err(io::Error::new(ErrorKind::AlreadyExists, "write already pending").into());
+        }
+        Ok(WriteLease {
+            pending: self.clone(),
+            kind,
+            id: id.to_owned(),
+            preserved: false,
+        })
+    }
+
+    pub(crate) fn bucket(self: &Arc<Self>, uuid: &str) -> Result<WriteLease, StoreError> {
+        self.lease(WriteKind::Bucket, uuid)
+    }
+}
+
+pub(crate) struct WriteLease {
+    pending: Arc<PendingWrites>,
+    kind: WriteKind,
+    id: String,
+    preserved: bool,
+}
+
+impl WriteLease {
+    pub(crate) fn commit(mut self, tx: Transaction<'_>) -> rusqlite::Result<()> {
+        // Unlike definite rejections, an indeterminate COMMIT can become visible on recovery.
+        // Do not let GC delete its files from under the next open.
+        self.preserved = true;
+        let result = tx.commit();
+        self.preserved = result.as_ref().is_err_and(|error| {
+            !matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::ConstraintViolation | ErrorCode::DatabaseBusy)
+            )
+        });
+        result
+    }
+}
+
+impl Drop for WriteLease {
+    fn drop(&mut self) {
+        if !self.preserved {
+            self.pending.entries(self.kind).remove(&self.id);
+        }
+    }
+}
+
 struct TmpFile {
     path: PathBuf,
     armed: bool,
+    _lease: WriteLease,
 }
 
 const REFERENCE_QUERY_BATCH: usize = 500;
 
 impl Drop for TmpFile {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if let Err(e) = fs::remove_file(&self.path)
-            && e.kind() != ErrorKind::NotFound
+        if self.armed
+            && let Err(e) = remove_if_exists(&self.path)
         {
             tracing::warn!(path = %self.path.display(), error = %e, "failed to remove tmp blob");
         }
@@ -32,42 +112,84 @@ impl Drop for TmpFile {
 }
 
 pub struct BlobWriter {
-    file: tokio::fs::File,
-    tmp: TmpFile,
+    state: WriteState,
     id: String,
     md5: Md5,
     size: u64,
     fsync: bool,
 }
 
+enum WriteState {
+    Ready(WriteFile),
+    Writing(JoinHandle<io::Result<WriteFile>>),
+    Failed,
+}
+
 impl BlobWriter {
+    async fn take_file(&mut self) -> Result<WriteFile, StoreError> {
+        // Do not detach the join handle if waiting is cancelled but the writer is kept.
+        if let WriteState::Writing(write) = &mut self.state {
+            let res = write.await;
+            self.state = WriteState::Failed;
+            return Ok(res.map_err(io::Error::other)??);
+        }
+        match std::mem::replace(&mut self.state, WriteState::Failed) {
+            WriteState::Ready(file) => Ok(file),
+            _ => Err(io::Error::other("blob writer failed").into()),
+        }
+    }
+
     pub async fn write(&mut self, chunk: &[u8]) -> Result<(), StoreError> {
-        self.file.write_all(chunk).await?;
-        self.md5.update(chunk);
-        self.size += chunk.len() as u64;
+        // Reuse one bounded buffer and wait for every byte before returning to the caller.
+        for chunk in chunk.chunks(2 * 1024 * 1024) {
+            let mut file = self.take_file().await?;
+            file.buf.extend_from_slice(chunk);
+            self.md5.update(chunk);
+            self.size += chunk.len() as u64;
+            self.state = WriteState::Writing(tokio::task::spawn_blocking(move || file.write()));
+            self.state = WriteState::Ready(self.take_file().await?);
+        }
         Ok(())
     }
 
-    pub async fn finish(self) -> Result<PendingBlob, StoreError> {
-        let BlobWriter {
-            mut file,
-            tmp,
-            id,
-            md5,
-            size,
-            fsync,
-        } = self;
-        file.flush().await?;
-        if fsync {
-            file.sync_all().await?;
-        }
-        drop(file);
+    pub async fn finish(mut self) -> Result<PendingBlob, StoreError> {
+        let file = self.take_file().await?;
+        let tmp = if self.fsync {
+            tokio::task::spawn_blocking(move || file.finish(true))
+                .await
+                .map_err(io::Error::other)??
+        } else {
+            file.finish(false)?
+        };
         Ok(PendingBlob {
-            size,
-            md5: md5.finalize().into(),
-            id,
+            size: self.size,
+            md5: self.md5.finalize().into(),
+            id: self.id,
             tmp,
         })
+    }
+}
+
+// Field order keeps the temp lease alive through close, including detached writes and fsync.
+struct WriteFile {
+    file: File,
+    tmp: TmpFile,
+    buf: Vec<u8>,
+}
+
+impl WriteFile {
+    fn write(mut self) -> io::Result<Self> {
+        self.file.write_all(&self.buf)?;
+        self.buf.clear();
+        Ok(self)
+    }
+
+    fn finish(self, fsync: bool) -> io::Result<TmpFile> {
+        if fsync {
+            self.file.sync_all()?;
+        }
+        drop(self.file);
+        Ok(self.tmp)
     }
 }
 
@@ -90,7 +212,24 @@ impl PendingBlob {
     }
 
     /// Moves the tmp file into its (pre-created) prefix dir and makes the rename durable.
-    pub(crate) fn install(
+    pub(crate) async fn install(
+        self,
+        store: &Store,
+        bucket_uuid: &str,
+    ) -> Result<WriteLease, StoreError> {
+        let bucket_dir = store.inner.data_dir.join("blobs").join(bucket_uuid);
+        let dest = blob_path(&store.inner.data_dir, bucket_uuid, &self.id);
+        let fsync = store.inner.opts.fsync;
+        let lease = store.inner.pending.lease(WriteKind::Blob, &self.id)?;
+        store
+            .blocking(move || {
+                self.install_file(&bucket_dir, &dest, fsync)?;
+                Ok(lease)
+            })
+            .await
+    }
+
+    fn install_file(
         mut self,
         bucket_dir: &Path,
         dest: &Path,
@@ -144,12 +283,19 @@ pub(crate) fn remove_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
-) -> Result<T, StoreError> {
-    tokio::task::spawn_blocking(f)
+impl Store {
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let lock = self.inner.pending.store_lock.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            f()
+        })
         .await
         .map_err(io::Error::other)?
+    }
 }
 
 fn older_than(meta: &fs::Metadata, grace: Duration) -> bool {
@@ -166,9 +312,14 @@ fn read_dir_if_exists(dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
     }
 }
 
-fn sweep_tmp(tmp: &Path, grace: Duration) -> io::Result<u64> {
+fn sweep_tmp(tmp: &Path, grace: Duration, pending: &PendingWrites) -> io::Result<u64> {
     let mut removed = 0;
     for entry in read_dir_if_exists(tmp)? {
+        if let Some(id) = entry.file_name().to_str()
+            && pending.entries(WriteKind::Temp).contains(id)
+        {
+            continue;
+        }
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -193,9 +344,20 @@ fn sweep_tmp(tmp: &Path, grace: Duration) -> io::Result<u64> {
     Ok(removed)
 }
 
-fn old_bucket_dirs(blobs: &Path, grace: Duration) -> io::Result<Vec<(String, PathBuf)>> {
+fn old_bucket_dirs(
+    blobs: &Path,
+    grace: Duration,
+    pending: &PendingWrites,
+) -> io::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     for entry in read_dir_if_exists(blobs)? {
+        let name = entry.file_name();
+        let Some(uuid) = name.to_str() else {
+            continue;
+        };
+        if pending.entries(WriteKind::Bucket).contains(uuid) {
+            continue;
+        }
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -204,9 +366,7 @@ fn old_bucket_dirs(blobs: &Path, grace: Duration) -> io::Result<Vec<(String, Pat
         if !meta.is_dir() || !older_than(&meta, grace) {
             continue;
         }
-        if let Some(uuid) = entry.file_name().to_str() {
-            out.push((uuid.to_owned(), entry.path()));
-        }
+        out.push((uuid.to_owned(), entry.path()));
     }
     Ok(out)
 }
@@ -216,22 +376,24 @@ struct Candidate {
     path: PathBuf,
 }
 
-fn prefix_dirs(blobs: &Path) -> io::Result<Vec<PathBuf>> {
+fn subdirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    for bucket in read_dir_if_exists(blobs)? {
-        if !bucket.file_type()?.is_dir() {
-            continue;
-        }
-        for prefix in read_dir_if_exists(&bucket.path())? {
-            if prefix.file_type()?.is_dir() {
-                out.push(prefix.path());
-            }
+    for entry in read_dir_if_exists(dir)? {
+        match entry.file_type() {
+            Ok(ty) if ty.is_dir() => out.push(entry.path()),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(out)
 }
 
-fn old_blobs_in(prefix: &Path, grace: Duration) -> io::Result<Vec<Candidate>> {
+fn old_blobs_in(
+    prefix: &Path,
+    grace: Duration,
+    pending: &PendingWrites,
+) -> io::Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for blob in read_dir_if_exists(prefix)? {
         let meta = match blob.metadata() {
@@ -245,6 +407,9 @@ fn old_blobs_in(prefix: &Path, grace: Duration) -> io::Result<Vec<Candidate>> {
         let Some(id) = blob.file_name().to_str().map(str::to_owned) else {
             continue;
         };
+        if pending.entries(WriteKind::Blob).contains(&id) {
+            continue;
+        }
         out.push(Candidate {
             id,
             path: blob.path(),
@@ -315,14 +480,23 @@ impl Store {
     pub async fn begin_blob(&self) -> Result<BlobWriter, StoreError> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let path = self.inner.data_dir.join("tmp").join(&id);
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let lease = self.inner.pending.lease(WriteKind::Temp, &id)?;
+        let file = self
+            .blocking(move || {
+                let file = File::options().write(true).create_new(true).open(&path)?;
+                Ok(WriteFile {
+                    file,
+                    tmp: TmpFile {
+                        path,
+                        armed: true,
+                        _lease: lease,
+                    },
+                    buf: Vec::new(),
+                })
+            })
             .await?;
         Ok(BlobWriter {
-            file,
-            tmp: TmpFile { path, armed: true },
+            state: WriteState::Ready(file),
             id,
             md5: Md5::new(),
             size: 0,
@@ -333,7 +507,9 @@ impl Store {
     /// Removes a blob that is no longer referenced; failures are left for `gc`.
     pub(crate) async fn unlink_blob(&self, bucket_uuid: &str, blob_id: &str) {
         let path = blob_path(&self.inner.data_dir, bucket_uuid, blob_id);
-        let res = blocking(move || remove_if_exists(&path).map_err(StoreError::from)).await;
+        let res = self
+            .blocking(move || remove_if_exists(&path).map_err(StoreError::from))
+            .await;
         if let Err(e) = res {
             tracing::warn!(bucket_uuid, blob_id, error = %e, "failed to unlink blob; left for gc");
         }
@@ -343,15 +519,19 @@ impl Store {
         let data_dir = self.inner.data_dir.clone();
         let grace = self.inner.opts.gc_grace;
         let blobs = data_dir.join("blobs");
-        let (tmp_removed, bucket_dirs) = blocking({
-            let blobs = blobs.clone();
-            move || {
-                let tmp_removed = sweep_tmp(&data_dir.join("tmp"), grace)?;
-                Ok((tmp_removed, old_bucket_dirs(&blobs, grace)?))
-            }
-        })
-        .await?;
+        let (tmp_removed, bucket_dirs) = self
+            .blocking({
+                let blobs = blobs.clone();
+                let pending = self.inner.pending.clone();
+                move || {
+                    let tmp_removed = sweep_tmp(&data_dir.join("tmp"), grace, &pending)?;
+                    Ok((tmp_removed, old_bucket_dirs(&blobs, grace, &pending)?))
+                }
+            })
+            .await?;
 
+        // Creation leases precede mkdir and last through commit. A candidate with no lease
+        // cannot be published after this query; inspect reader pins only after it finishes.
         let live: HashSet<String> = self
             .inner
             .db
@@ -364,15 +544,27 @@ impl Store {
             })
             .await?;
         let pinned = self.inner.pins.pinned_buckets();
-        let prefixes = blocking(move || {
-            remove_orphan_bucket_dirs(&bucket_dirs, &live, &pinned);
-            Ok(prefix_dirs(&blobs)?)
-        })
-        .await?;
+        let pending = self.inner.pending.clone();
+        let buckets = self
+            .blocking(move || {
+                remove_orphan_bucket_dirs(&bucket_dirs, &live, &pinned);
+                let mut buckets = subdirs(&blobs)?;
+                let creating = pending.entries(WriteKind::Bucket);
+                buckets.retain(|path| {
+                    !path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|uuid| creating.contains(uuid))
+                });
+                Ok(buckets)
+            })
+            .await?;
 
         let mut blobs_removed = 0;
-        for prefix in prefixes {
-            blobs_removed += self.gc_prefix_dir(prefix, grace).await?;
+        for bucket in buckets {
+            for prefix in self.blocking(move || Ok(subdirs(&bucket)?)).await? {
+                blobs_removed += self.gc_prefix_dir(prefix, grace).await?;
+            }
         }
 
         let report = GcReport {
@@ -387,12 +579,15 @@ impl Store {
         Ok(report)
     }
 
-    /// Candidates are listed from disk before the database is asked about
-    /// them, so a blob installed after the listing is never considered. Read pins are taken after
-    /// the reference query: a reader pins before re-checking that its version still exists, so
-    /// either this sees the pin or the reader sees the version gone and does not read.
+    /// List candidates and exclude pending installs before querying references. A lease starts
+    /// before rename and lasts through COMMIT, so a listed, unleased file is either committed
+    /// before the query or will never be published. Read pins must be checked after the query:
+    /// a reader pins before re-checking that its version still exists.
     async fn gc_prefix_dir(&self, dir: PathBuf, grace: Duration) -> Result<u64, StoreError> {
-        let candidates = blocking(move || Ok(old_blobs_in(&dir, grace)?)).await?;
+        let pending = self.inner.pending.clone();
+        let candidates = self
+            .blocking(move || Ok(old_blobs_in(&dir, grace, &pending)?))
+            .await?;
         if candidates.is_empty() {
             return Ok(0);
         }
@@ -415,14 +610,207 @@ impl Store {
         if unreferenced.is_empty() {
             return Ok(0);
         }
-        blocking(move || Ok(remove_blobs(&unreferenced))).await
+        self.blocking(move || Ok(remove_blobs(&unreferenced))).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::open::StoreOptions;
     use crate::schema::SCHEMA;
+
+    #[tokio::test]
+    async fn gc_keeps_active_temp_and_pending_blobs() {
+        let d = tempfile::tempdir().unwrap();
+        let grace = Duration::from_secs(3600);
+        let store = Store::open(
+            d.path(),
+            StoreOptions {
+                gc_grace: grace,
+                ..StoreOptions::default()
+            },
+        )
+        .unwrap();
+        let mut writer = store.begin_blob().await.unwrap();
+        let WriteState::Ready(file) = &writer.state else {
+            unreachable!()
+        };
+        let tmp_path = file.tmp.path.clone();
+        let stray = d.path().join("tmp/stray");
+        fs::write(&stray, b"stray").unwrap();
+        for path in [&tmp_path, &stray] {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - 2 * grace)
+                .unwrap();
+        }
+        assert_eq!(store.gc().await.unwrap().tmp_removed, 1);
+        assert!(!stray.exists());
+        assert!(tmp_path.exists());
+        writer.write(b"body").await.unwrap();
+        let pending = writer.finish().await.unwrap();
+        File::options()
+            .write(true)
+            .open(&tmp_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - 2 * grace)
+            .unwrap();
+        assert_eq!(store.gc().await.unwrap().tmp_removed, 0);
+        assert_eq!(fs::read(pending.tmp_path()).unwrap(), b"body");
+    }
+
+    #[tokio::test]
+    async fn writer_and_pending_blob_keep_store_locked() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+        let mut writer = store.begin_blob().await.unwrap();
+        drop(store);
+        assert!(matches!(
+            Store::open(d.path(), StoreOptions::default()),
+            Err(StoreError::Locked)
+        ));
+        writer.write(b"body").await.unwrap();
+        let pending = writer.finish().await.unwrap();
+        assert!(matches!(
+            Store::open(d.path(), StoreOptions::default()),
+            Err(StoreError::Locked)
+        ));
+        assert_eq!(fs::read(pending.tmp_path()).unwrap(), b"body");
+        drop(pending);
+        Store::open(d.path(), StoreOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn detached_temp_write_keeps_store_locked() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut writer = store.begin_blob().await.unwrap();
+            let WriteState::Ready(file) = &writer.state else {
+                unreachable!()
+            };
+            let tmp = file.tmp.path.clone();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = resume_rx.recv();
+            });
+            {
+                let mut write = std::pin::pin!(writer.write(b"body"));
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(write.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            }
+            drop(writer);
+            drop(store);
+            assert!(matches!(
+                Store::open(d.path(), StoreOptions::default()),
+                Err(StoreError::Locked)
+            ));
+            assert!(tmp.exists());
+            drop(resume_tx);
+            blocker.await.unwrap();
+        });
+        drop(runtime);
+        assert_eq!(fs::read_dir(d.path().join("tmp")).unwrap().count(), 0);
+        Store::open(d.path(), StoreOptions::default()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_prepared_bucket_until_creation_lease_drops() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            d.path(),
+            StoreOptions {
+                gc_grace: Duration::ZERO,
+                ..StoreOptions::default()
+            },
+        )
+        .unwrap();
+        let lease = store.inner.pending.bucket("pending").unwrap();
+        let pending = d.path().join("blobs/pending");
+        let abandoned = d.path().join("blobs/abandoned");
+        fs::create_dir_all(pending.join("ab")).unwrap();
+        fs::create_dir_all(abandoned.join("ab")).unwrap();
+        store.gc().await.unwrap();
+        assert!(pending.join("ab").is_dir());
+        assert!(!abandoned.exists());
+        drop(lease);
+        store.gc().await.unwrap();
+        assert!(!pending.exists());
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_blob_while_put_waits_to_publish() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            d.path(),
+            StoreOptions {
+                gc_grace: Duration::ZERO,
+                ..StoreOptions::default()
+            },
+        )
+        .unwrap();
+        let bucket = store.create_bucket("bucket").await.unwrap();
+        let mut writer = store.begin_blob().await.unwrap();
+        writer.write(b"body").await.unwrap();
+        let pending = writer.finish().await.unwrap();
+        let dest = blob_path(d.path(), &bucket.uuid, pending.id());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let blocked = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .inner
+                    .db
+                    .write(move |_| {
+                        started_tx.send(()).unwrap();
+                        let _ = resume_rx.recv();
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while started_rx.try_recv().is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let put = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .put_object(&bucket, "key", pending, crate::ObjectMeta::default())
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dest.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let report = store.gc().await.unwrap();
+        drop(resume_tx);
+        blocked.await.unwrap();
+        put.await.unwrap().unwrap();
+        assert_eq!(report.blobs_removed, 0);
+        assert_eq!(fs::read(dest).unwrap(), b"body");
+    }
 
     #[test]
     fn referenced_blob_ids_spans_batches() {

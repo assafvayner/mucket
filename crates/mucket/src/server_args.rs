@@ -34,8 +34,11 @@ pub fn server_settings(proc_root: &Path, self_pid: u32) -> Option<SettingArgs> {
         return None;
     }
     let mut settings = parse_cli(&dir)?.settings;
-    if let Some(config) = &settings.config {
-        settings.config = Some(fs::read_link(dir.join("cwd")).ok()?.join(config));
+    settings.config = settings.config.filter(|path| !path.as_os_str().is_empty());
+    if let Some(config) = &mut settings.config
+        && config.is_relative()
+    {
+        *config = fs::read_link(dir.join("cwd")).ok()?.join(&*config);
     }
     Some(settings)
 }
@@ -193,7 +196,15 @@ mod tests {
     }
 
     #[test]
-    fn absolute_config_is_kept() {
+    fn empty_config_is_unset_without_server_cwd() {
+        let proc = FakeProc::new();
+        proc.process(7, "/opt/mucket", "/srv", &["mucket", "--config="]);
+        fs::remove_file(proc.dir.path().join("7/cwd")).unwrap();
+        assert_eq!(proc.find(99).unwrap().config, None);
+    }
+
+    #[test]
+    fn absolute_config_is_kept_without_server_cwd() {
         let proc = FakeProc::new();
         proc.process(
             7,
@@ -201,6 +212,7 @@ mod tests {
             "/srv",
             &["mucket", "--config", "/etc/m.toml"],
         );
+        fs::remove_file(proc.dir.path().join("7/cwd")).unwrap();
         let found = proc.find(99).unwrap();
         assert_eq!(found.config, Some(PathBuf::from("/etc/m.toml")));
     }

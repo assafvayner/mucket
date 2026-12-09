@@ -40,9 +40,9 @@
 #   SPECS          "MiB:cpus ..." for C and custom (default "256:0.5 512:1 128:0.25 128:0.5 512:2 1024:4")
 #   LADDER_OPS     subset of "put get mixed" for C (default "put get"); LADDER_LARGE 1 adds 1 GB
 #   FSYNC, SIZES, CONCURRENCIES, OPS   for custom; OPS is a subset of "put get cold mixed":
-#                  get = cache-warm reads; cold = container stopped, the volume's files evicted from
-#                  the page cache, restarted, then every key read once; mixed = READ_RATIO GETs, the
-#                  rest overwriting PUTs
+#                  get = reads after population (not guaranteed resident); cold = restart then read
+#                  each key once, with optional eviction advice; mixed = READ_RATIO GETs, the rest
+#                  overwriting PUTs
 #   DURATION, WARMUP   measured time and the warm-up before it (default 20s and 3s)
 #   MIX_DURATION   length of each M run (default 60s); SIZE_MIX its weights by request count (default
 #                  5000:70,5000000:25,64000000:4,1000000000:1); MIX_KEYS distinct keys (default 200);
@@ -112,8 +112,12 @@ GROUPS_LOG="${OUT}/groups.jsonl"
 RUN_TIMEOUT=1800
 EVICT_PY='
 import os, sys
+
+def raise_walk_error(error):
+    raise error
+
 n = 0
-for root, _, files in os.walk(sys.argv[1]):
+for root, _, files in os.walk(sys.argv[1], onerror=raise_walk_error):
     for f in files:
         fd = os.open(os.path.join(root, f), os.O_RDONLY)
         try:
@@ -131,7 +135,7 @@ require_tools docker jq curl awk /usr/bin/time
 
 RUN_N=0
 LARGE_OBJECTS=4
-G_NAME="" G_VOL="" G_FAILED=0 G_SKIP=0 CG="" COLD_EVICTED=""
+G_NAME="" G_VOL="" G_FAILED=0 G_SKIP=0 CG="" COLD_CACHE=not-run COLD_EVICTED=""
 MIB_PER_S_ESTIMATE=100
 
 size_bytes() {
@@ -272,22 +276,37 @@ group_end() {
     docker volume rm "${G_VOL}" >/dev/null 2>&1 || true
 }
 
-# cold_restart : stop, evict the volume's files from the page cache, start again.
+# cold_restart EST_SECONDS : restart with enough time for the read; record eviction advice outcome.
 cold_restart() {
-    local code mp evicted=0
-    ((!G_SKIP)) && fits 30 || return 0
-    docker stop --time 35 "${G_NAME}" >/dev/null 2>&1 || true
-    code="$(docker inspect --format '{{.State.ExitCode}}' "${G_NAME}")"
+    local code mp
+    COLD_CACHE=not-run COLD_EVICTED=""
+    ((!G_FAILED && !G_SKIP)) && fits "$((30 + $1))" || return 0
+    if ! docker stop --time 35 "${G_NAME}" >/dev/null 2>&1; then
+        G_FAILED=1 G_NOTE="${G_NOTE:+${G_NOTE}; }could not stop before cold read"
+        return 1
+    fi
+    code="$(docker inspect --format '{{.State.ExitCode}}' "${G_NAME}")" || code=unknown
     if [[ "${code}" != 0 ]]; then
         G_FAILED=1 G_NOTE="${G_NOTE:+${G_NOTE}; }exit ${code} on stop before cold read"
+        return 1
     fi
+    COLD_CACHE=restart-only
     if ((EVICT)); then
-        mp="$(docker volume inspect --format '{{.Mountpoint}}' "${G_VOL}")"
-        evicted="$(sudo -n python3 -I -c "${EVICT_PY}" "${mp}")" || evicted=-1
+        if mp="$(docker volume inspect --format '{{.Mountpoint}}' "${G_VOL}")" \
+            && [[ -n "${mp}" ]] \
+            && COLD_EVICTED="$(sudo -n python3 -I -c "${EVICT_PY}" "${mp}")" \
+            && [[ "${COLD_EVICTED}" =~ ^[0-9]+$ ]]; then
+            if [[ "${COLD_EVICTED}" == 0 ]]; then
+                COLD_CACHE=eviction-no-files
+            else
+                COLD_CACHE=eviction-advised
+            fi
+        else
+            COLD_CACHE=eviction-failed COLD_EVICTED=""
+        fi
     fi
-    COLD_EVICTED="${evicted}"
-    docker start "${G_NAME}" >/dev/null
-    container_up || { G_FAILED=1 G_NOTE="${G_NOTE:+${G_NOTE}; }not healthy after restart"; return 1; }
+    docker start "${G_NAME}" >/dev/null \
+        && container_up || { G_FAILED=1 G_NOTE="${G_NOTE:+${G_NOTE}; }not healthy after restart"; return 1; }
 }
 
 # run OP CACHE CONCURRENCY KEYS EST_SECONDS BENCH_ARGS... : one measured mucket-bench invocation,
@@ -301,7 +320,7 @@ run() {
     base="${OUT}/runs/$(printf '%04d' "${RUN_N}")-${PHASE}-r${REP}-${G_MEM}m-${G_CPUS}c-fsync_${G_FSYNC}-${SIZE}-${op}-${cache}-c${conc}"
     local rc=0 cpu0=0 cpu1=0 io0="0 0" io1="0 0" t0 wall_ms alive=true status=ok
     : >"${base}.samples"
-    if ((G_SKIP)) || ! fits "${est}"; then
+    if ((G_SKIP)) || ! fits "${est}" || [[ "${cache}" == not-run && "${G_FAILED}" == 0 ]]; then
         status=skipped_deadline
         echo '{}' >"${base}.json"
         echo "0 0 0" >"${base}.time"
@@ -374,7 +393,7 @@ run() {
            threads_peak: ([$s[][4]] | max // 0),
            memory_peak_mib: (($mempeak | tonumber) / 1048576),
            disk_read_mib: ($rbytes / 1048576), disk_write_mib: ($wbytes / 1048576),
-           cold_evicted_files: (if $cache == "cold" then ($evicted | tonumber? // null) else null end)}' \
+           cold_evicted_files: (if $cache == "eviction-advised" or $cache == "eviction-no-files" then ($evicted | tonumber) else null end)}' \
         >>"${RESULTS}"
     RUN_OK="$(jq -r '.ok' <<<"$(tail -n 1 "${RESULTS}")")"
     log "  ${op}/${cache} ${SIZE} c${conc}: $(jq -r '"\(.status) \(.req_per_s * 10 | floor / 10) req/s \(.mib_per_s * 10 | floor / 10) MiB/s p50 \(.latency_ms.p50 // 0) p99 \(.latency_ms.p99 // 0) ms, srv cpu \(.server_cpu_util * 100 | floor)%, client \(.client_cores * 100 | floor)% core, anon \(.anon_peak_mib | floor) MiB, disk r/w \(.disk_read_mib | floor)/\(.disk_write_mib | floor) MiB"' <<<"$(tail -n 1 "${RESULTS}")")"
@@ -392,7 +411,7 @@ amount() {
 # matrix PHASE MEM CPUS FSYNC REP "SIZES" "CONCURRENCIES" "OPS" ["MIXED_CONCURRENCIES"]
 matrix() {
     PHASE="$1" REP="$5"
-    local mem="$2" cpus="$3" fsync="$4" sizes="$6" concs="$7" ops=" $8 " mixed_concs="${9:-$7}" c n keys tag
+    local mem="$2" cpus="$3" fsync="$4" sizes="$6" concs="$7" ops=" $8 " mixed_concs="${9:-$7}" c n keys tag est cache=populated
     for SIZE in ${sizes}; do
         # shellcheck disable=SC2086
         keys="$(keys_for "${SIZE}" "$(max_of ${concs})")"
@@ -413,24 +432,27 @@ matrix() {
         group_begin "${tag}-read" "${mem}" "${cpus}" "${fsync}"
         c=$((keys < 32 ? keys : 32))
         run populate - "${c}" "${keys}" "$(est_populate "${SIZE}" "${keys}")" --prefix obj/ put --size "${SIZE}" --count "${keys}" -c "${c}"
+        cache=populated
         if [[ "${ops}" == *" get "* ]]; then
             for c in ${concs}; do
                 # shellcheck disable=SC2046
-                run get warm "${c}" "${keys}" "$(est_load "${SIZE}" "${keys}")" --prefix obj/ get --size "${SIZE}" --keys "${keys}" -c "${c}" \
+                run get "${cache}" "${c}" "${keys}" "$(est_load "${SIZE}" "${keys}")" --prefix obj/ get --size "${SIZE}" --keys "${keys}" -c "${c}" \
                     $(amount "${SIZE}" "${keys}")
             done
         fi
         if [[ "${ops}" == *" cold "* ]]; then
+            est="$(est_populate "${SIZE}" "${keys}")"
             for c in ${concs}; do
-                ((G_FAILED)) || cold_restart || true
-                run get cold "${c}" "${keys}" "$(est_populate "${SIZE}" "${keys}")" --prefix obj/ get --size "${SIZE}" --keys "${keys}" -c "${c}" \
+                cold_restart "${est}" || true
+                run get "${COLD_CACHE}" "${c}" "${keys}" "${est}" --prefix obj/ get --size "${SIZE}" --keys "${keys}" -c "${c}" \
                     --count "${keys}"
+                if [[ "${COLD_CACHE}" != not-run ]]; then cache=post-restart; fi
             done
         fi
         if [[ "${ops}" == *" mixed "* ]]; then
             for c in ${mixed_concs}; do
                 # shellcheck disable=SC2046
-                run mixed warm "${c}" "${keys}" "$(est_load "${SIZE}" "$((2 * keys))")" --prefix obj/ mixed --size "${SIZE}" --keys "${keys}" \
+                run mixed "${cache}" "${c}" "${keys}" "$(est_load "${SIZE}" "$((2 * keys))")" --prefix obj/ mixed --size "${SIZE}" --keys "${keys}" \
                     --read-ratio "${READ_RATIO}" -c "${c}" $(amount "${SIZE}" "$((2 * keys))")
             done
         fi
@@ -472,7 +494,7 @@ size_mix() {
             run populate - 16 "${keys}" "${est}" --prefix mix/ put --size-mix "${SIZE_MIX}" -c 16 \
                 --count "$((keys - RUN_OK))" --offset "${RUN_OK}"
         fi
-        run mixed warm 16 "${keys}" "${est}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" mixed \
+        run mixed populated 16 "${keys}" "${est}" --prefix mix/ --interval "${SUSTAIN_INTERVAL}" mixed \
             --size-mix "${SIZE_MIX}" --keys "${keys}" --read-ratio "${READ_RATIO}" -c 16 \
             --duration "${duration}"
     fi
@@ -490,7 +512,7 @@ multipart() {
             --count 1 --multipart --part-size "${MULTIPART_PART_SIZE}" --part-concurrency "${pc}"
         if [[ -z "${first}" ]]; then
             first="${pc}"
-            ((RUN_OK < 1)) || run get-multipart warm 1 1 "$(est_bytes 1000000000)" --prefix "mp${first}/" get \
+            ((RUN_OK < 1)) || run get-multipart populated 1 1 "$(est_bytes 1000000000)" --prefix "mp${first}/" get \
                 --size "${SIZE}" --keys 1 --count 1 --verify-every 1
         fi
     done
@@ -582,7 +604,7 @@ ensure_image_and_bench
 {
     environment_info
     echo "vm.dirty_ratio $(cat /proc/sys/vm/dirty_ratio), vm.dirty_background_ratio $(cat /proc/sys/vm/dirty_background_ratio)"
-    echo "cold-read eviction: $( ((EVICT)) && echo "posix_fadvise DONTNEED via sudo" || echo "restart only")"
+    echo "cold-read setup requested: $( ((EVICT)) && echo "posix_fadvise DONTNEED via sudo" || echo "restart only")"
     echo "time box: ${MAX_MINUTES} minutes"
     echo "socket buffer: ${SOCKET_BUFFER:-image default}"
     echo "phases: ${PHASES}; duration ${DURATION} after ${WARMUP} warm-up; sustained ${SUSTAIN}; working set ${WORKING_SET} bytes; repeats ${REPEATS}"

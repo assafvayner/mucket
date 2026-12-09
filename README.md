@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/assafvayner/mucket/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/assafvayner/mucket/actions/workflows/ci.yml)
 
-Mucket is a small S3-compatible object store for local development and testing.
+Mucket is an S3 mock for local development and testing, not for production workloads. Use synthetic data and throwaway Mucket credentials, never real AWS credentials.
 It runs as a single Rust binary and keeps its data on the local filesystem.
 
 Its goal is to behave like AWS S3 on everything it implements.
@@ -18,7 +18,7 @@ Every known difference is listed in [DEVIATIONS.md](DEVIATIONS.md).
 - Bucket policies with conditions, and Block Public Access
 - CORS, browser form uploads (POST Object) and static website hosting
 - A bootstrap file that creates users, roles and buckets at startup
-- Crash-safe writes: an acknowledged write survives SIGKILL, and power loss with `fsync` on
+- Acknowledged writes survive process crashes with `fsync` on ([durability details](docs/configuration.md#shutdown-durability-and-exit-codes))
 
 Not supported: ACLs (buckets are `BucketOwnerEnforced`), TLS, HTTP/2, object lock and lifecycle rules.
 
@@ -27,23 +27,25 @@ Not supported: ACLs (buckets are `BucketOwnerEnforced`), TLS, HTTP/2, object loc
 With Docker:
 
 ```bash
-docker run -d --name mucket --stop-timeout 35 -p 9000:9000 -p 9001:9001 -v mucket-data:/data \
+docker run -d --name mucket --stop-timeout 35 -p 127.0.0.1:9000:9000 -v mucket-data:/data \
   -e MUCKET_ROOT_ACCESS_KEY=admin -e MUCKET_ROOT_SECRET_KEY=change-me \
   cr.hf.co/assafvayner/mucket:dev-f387c94
 ```
 
-To build the image yourself instead, run `scripts/docker-build.sh` (it tags `mucket:dev`).
+To build locally, run `scripts/docker-build.sh`, then use `mucket:dev` as the image in the command above.
 
 From source:
 
 ```bash
 MUCKET_ROOT_ACCESS_KEY=admin MUCKET_ROOT_SECRET_KEY=change-me MUCKET_DATA_DIR=./data \
+  MUCKET_API_ADDR=127.0.0.1:9000 MUCKET_WEBSITE_ADDR=127.0.0.1:9001 \
   cargo run --release -p mucket
 ```
 
 Then use any S3 client:
 
 ```bash
+unset AWS_SESSION_TOKEN
 export AWS_ACCESS_KEY_ID=admin AWS_SECRET_ACCESS_KEY=change-me AWS_DEFAULT_REGION=us-east-1
 aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://demo
 aws --endpoint-url http://127.0.0.1:9000 s3 cp README.md s3://demo/readme
@@ -119,11 +121,11 @@ Details on every setting: [docs/configuration.md](docs/configuration.md).
 | Measured minimum | 128 MiB | 0.25 |
 | Recommended | 256 MiB | 1 |
 
-Do not deploy below 256 MiB.
+Start with 256 MiB for local containers; the measured minimum leaves little headroom.
 Keep `/data` on a volume.
 Metadata costs about 280 bytes per object.
 
-Throughput at 256 MiB and 1 CPU, with fsync on:
+Historical throughput baseline at 256 MiB and 1 CPU, with fsync on:
 
 | Workload | Throughput | Limited by |
 |---|---|---|
@@ -134,7 +136,7 @@ Throughput at 256 MiB and 1 CPU, with fsync on:
 | 1 GB PUT / GET | 128 / 125 MiB/s | disk |
 
 These ran with 32 requests in flight (1 GB one at a time), on an AWS EBS volume.
-Local NVMe will move the disk-bound numbers.
+Local NVMe will move the disk-bound numbers. Later comparable cached 5 MB GET runs measured 1,083–1,104 MiB/s.
 Full results and later reruns: [docs/benchmarks.md](docs/benchmarks.md) and [docs/sizing.md](docs/sizing.md).
 
 ## Security

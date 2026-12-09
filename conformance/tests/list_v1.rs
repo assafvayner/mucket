@@ -36,6 +36,27 @@ fn xml_texts(resp: &RawResponse, path: &[&str]) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn list_v1_preserves_carriage_returns_in_xml() {
+    let t = case("list_v1_preserves_carriage_returns_in_xml").await;
+    let bucket = fixture_bucket(&t, &["a", "b\r\n<&", "c"]).await;
+    let listed = t
+        .raw()
+        .request(
+            Method::GET,
+            &format!("/{bucket}?marker=b%0D&delimiter=%2F&max-keys=1"),
+        )
+        .send()
+        .await;
+    t.destroy_bucket(&bucket).await;
+
+    assert_eq!(listed.status, StatusCode::OK);
+    assert!(!listed.body.contains(&b'\r'), "raw carriage return in XML");
+    assert_eq!(xml_texts(&listed, &["Marker"]), ["b\r"]);
+    assert_eq!(xml_texts(&listed, &["Contents", "Key"]), ["b\r\n<&"]);
+    assert_eq!(xml_texts(&listed, &["NextMarker"]), ["b\r\n<&"]);
+}
+
+#[tokio::test]
 async fn list_v1_response_shape() {
     let t = case("list_v1_response_shape").await;
     let bucket = fixture_bucket(&t, &FIXTURE).await;

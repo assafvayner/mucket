@@ -372,9 +372,9 @@ pub async fn health_ok(addr: SocketAddr) -> bool {
     let Ok(mut stream) = TcpStream::connect(addr).await else {
         return false;
     };
-    let request = b"GET /-/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let request = format!("GET /-/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     let mut response = Vec::new();
-    stream.write_all(request).await.is_ok()
+    stream.write_all(request.as_bytes()).await.is_ok()
         && stream.read_to_end(&mut response).await.is_ok()
         && response.starts_with(b"HTTP/1.1 200")
 }

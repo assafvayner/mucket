@@ -649,7 +649,7 @@ async fn run(cli: Cli) -> Result<Report, BoxError> {
             verify_every,
         } => {
             let ctx = object_ctx(&cli, client, object, *verify_every);
-            let keys = (*keys).max(1);
+            let keys = *keys;
             let (tally, elapsed) = drive(
                 ctx.clone(),
                 load.stop(),
@@ -668,7 +668,7 @@ async fn run(cli: Cli) -> Result<Report, BoxError> {
             verify_every,
         } => {
             let ctx = object_ctx(&cli, client, object, *verify_every);
-            let (keys, ratio) = ((*keys).max(1), *read_ratio);
+            let (keys, ratio) = (*keys, *read_ratio);
             let (tally, elapsed) = drive(
                 ctx.clone(),
                 load.stop(),

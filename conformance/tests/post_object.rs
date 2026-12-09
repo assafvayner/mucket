@@ -784,6 +784,47 @@ async fn post_into_versioned_bucket() {
     assert!(versions.iter().any(|v| v.version_id == v1 && !v.is_latest));
 }
 
+// Observation only: the documented checksum-value precedence does not cover this form.
+#[tokio::test]
+async fn post_checksum_selector_only_probe() {
+    let t = case("post_checksum_selector_only_probe").await;
+    if !t.is_aws {
+        return;
+    }
+    let bucket = t.fresh_bucket().await;
+    let control = covered(
+        &t,
+        &bucket,
+        "with-value",
+        &[
+            ("x-amz-checksum-algorithm", "CRC32"),
+            ("x-amz-checksum-crc32", HELLO_CRC32),
+        ],
+    )
+    .send()
+    .await;
+    let reply = covered(
+        &t,
+        &bucket,
+        "selector-only",
+        &[("x-amz-checksum-algorithm", "CRC32")],
+    )
+    .send()
+    .await;
+    let written = exists(&t, &bucket, "selector-only").await;
+    t.destroy_bucket(&bucket).await;
+    assert_eq!(
+        control.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        control.probe()
+    );
+    eprintln!(
+        "AWS-PROBE: selector-only POST: {}; stored={written}",
+        reply.probe()
+    );
+}
+
 // source: observed on AWS 2026-11-30 run 2 (204: x-amz-checksum-algorithm SHA256 with a correct x-amz-checksum-crc32)
 // unverified: the supplied CRC32 is still verified, stored and returned, and no SHA-256 is
 #[tokio::test]

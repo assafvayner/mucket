@@ -8,7 +8,7 @@ A bucket is Unversioned until `PutBucketVersioning` sets it to Enabled or Suspen
 
 - Version ids are 32 URL-safe characters (`[A-Za-z0-9._]`): random bytes plus the row's sequence number masked with a per-data-dir key, so they reveal nothing about write counts.
 - Objects written while the bucket is Unversioned or Suspended have the version id `null`, and a Suspended write replaces the existing `null` version.
-- A `DeleteObject` without a `versionId` in an Enabled or Suspended bucket adds a delete marker that hides the object; deleting the marker by its `versionId` brings the previous version back, and deleting any version by `versionId` removes it permanently.
+- A `DeleteObject` without a `versionId` in an Enabled or Suspended bucket adds a delete marker that hides the object; deleting the marker by its `versionId` promotes the next version, restoring the object only if that version contains data, and deleting any version by `versionId` removes it permanently.
 - `ListObjectVersions` lists every version and delete marker, and `versionId` selects a version on GET, HEAD, DELETE, DeleteObjects, copy sources, tagging and GetObjectAttributes.
 
 MFA delete, lifecycle expiration of noncurrent versions and object lock are not implemented, so noncurrent versions are kept until deleted by `versionId`, and emptying a versioned bucket for `DeleteBucket` means deleting every version and delete marker.
@@ -47,7 +47,7 @@ Every request is decided by the caller's identity policies, its session policy a
 - A bucket-policy `Allow` naming a user, an assumed-role session or `*` grants on its own; one naming a role grants to the role's sessions within their session policy; one naming the account grants nothing by itself, the caller's identity policies must also allow.
 - A `Deny` with `NotPrincipal` exempts only root (listed by the account ARN) and, through `*`, everyone: it never exempts an IAM user or an assumed-role session, even one it lists by its own ARN (AWS S3 denies an IAM user listed by its ARN, with or without the account ARN, and a role session listed by its session ARN with its role and account ARNs).
 - DeleteObjects decides each entry on its own key (`s3:DeleteObject`, `s3:DeleteObjectVersion` with a `VersionId`) and reports denied entries as `AccessDenied` errors.
-- A copy needs `s3:GetObject` (`s3:GetObjectVersion`) on the source under the source bucket's policy, plus `s3:GetObjectTagging` on the source and `s3:PutObjectTagging` on the destination when it copies a tagged source's tags (`s3:PutObjectTagging` also when it sets tags with `x-amz-tagging`).
+- A copy needs `s3:GetObject` (`s3:GetObjectVersion`) on the source under the source bucket's policy, plus `s3:GetObjectTagging` on the source (`s3:GetObjectVersionTagging` for an explicit source version) and `s3:PutObjectTagging` on the destination when it copies a tagged source's tags (`s3:PutObjectTagging` also when it sets tags with `x-amz-tagging`).
 - A missing key is answered `404 NoSuchKey` only to a caller allowed `s3:ListBucket` on the bucket, `403 AccessDenied` otherwise.
 - A denial of an IAM user or role session names the caller's ARN, the action, the resource and the kind of policy that decided (`User: <arn> is not authorized to perform: <action> on resource: "<arn>" because no identity-based policy allows the <action> action`); other callers get `Access Denied`.
 - `aws:SourceIp` is the TCP peer address and `X-Forwarded-For` is never trusted, so behind a reverse proxy every request has the proxy's address; `aws:SecureTransport` is `true` only with `trust_forwarded_proto` on and an `X-Forwarded-Proto: https` header.
@@ -59,7 +59,7 @@ An unsigned request reaches a bucket only through a bucket-policy `Allow` naming
 - cannot get, put or delete the bucket policy (`405 MethodNotAllowed`, as for any caller outside the bucket owner's account);
 - cannot use the `response-*` overrides of GetObject and HeadObject (`400 InvalidRequest`);
 - cannot start a multipart upload or call GetObjectAttributes (`403 AccessDenied`);
-- needs a `Content-Length` for PutObject (`501 NotImplemented` for a `Transfer-Encoding: chunked` body) and UploadPart (`411 MissingContentLength`).
+- needs a `Content-Length` for PutObject and UploadPart (`501 NotImplemented` for an ordinary `Transfer-Encoding: chunked` body on either operation).
 
 An unsigned DeleteObjects is answered `200` with each entry decided on its own.
 
@@ -78,7 +78,7 @@ XML and JSON request bodies are capped per operation before they are read (`400 
 | PutBucketCors, PutBucketEncryption | 65,536 |
 | PutBucketWebsite | 131,072 |
 
-These operations need a `Content-Length` (`411 MissingContentLength` without one). CompleteMultipartUpload is bounded at 20 MiB. An authorized PutBucketAcl or PutObjectAcl gets `400 AccessControlListNotSupported` whatever its size, as every ACL write does. An IAM or STS request body is read before authentication, at most 40 KiB within 10 seconds; an anonymous DeleteObjects body is read before its entries are decided, at most 2,048,000 bytes within 10 seconds and 16 MiB across all of them at once (`503 SlowDown` beyond, unread).
+For these operations, HTTP/1.1 without `Content-Length` or `Transfer-Encoding` counts as an empty body. Unknown-length bodies, such as transfer-chunked bodies, are refused with `411 MissingContentLength`. CompleteMultipartUpload is bounded at 20 MiB. An authorized PutBucketAcl or PutObjectAcl gets `400 AccessControlListNotSupported` whatever its size, as every ACL write does. An IAM or STS request body is read before authentication, at most 40 KiB within 10 seconds; an anonymous DeleteObjects body is read before its entries are decided, at most 2,048,000 bytes within 10 seconds and 16 MiB across all of them at once (`503 SlowDown` beyond, unread).
 
 Aborting a multipart upload a second time answers `204`, as on AWS, for 7 days after the first abort (Mucket keeps the aborted upload id that long, purged hourly, or until the bucket is deleted); later, or for an id that was never issued, it answers `404 NoSuchUpload`.
 
@@ -129,7 +129,7 @@ A bucket becomes a website with `aws s3api put-bucket-website` and a bucket poli
 ### Requests
 
 - The bucket is the `Host` without the `.<website_domain>` suffix and port; any other `Host` is taken as the bucket name itself, and a `Host` that is not a host name (or more than one) gets `400 InvalidURI`.
-- Every request is anonymous and authorized as `s3:GetObject` through the bucket policy, Block Public Access (`RestrictPublicBuckets`) and `Deny` statements included; credentials sent with it are ignored.
+- Credentials sent to the website listener are ignored. Object lookups are authorized as anonymous `s3:GetObject` through the bucket policy, including Block Public Access (`RestrictPublicBuckets`) and `Deny` statements. Redirect-all and prefix-only redirects can run before that check; error rules can redirect lookup failures.
 - A missing key is `404 NoSuchKey` to a caller the bucket policy allows anonymous `s3:GetObject` on that key (no `s3:ListBucket` needed, unlike the S3 API), and `403 AccessDenied` otherwise.
 - Only `GET`, `HEAD` and CORS `OPTIONS` are served (`405` otherwise), a request body is never read, and the query string is ignored. Keys longer than 1,024 bytes are refused with `400`.
 - Nothing else is reachable there: no S3 API, no IAM or STS, no POST uploads, and no health endpoint (`/-/health` is an ordinary key). There is no TLS; the website and API listeners share one connection budget, so a flood of connections on one can starve the other.
@@ -160,4 +160,4 @@ A `HEAD` that ends in the error document or the HTML error page (steps 6 and 7) 
 
 **Logs.** The s3s library's `debug` lines print request and response details, among them the expected signature of a request whose signature does not match (which lets a log reader confirm a guessed signature for that request); Mucket keeps them out of the log unless `log_s3s_debug` is on, and then the log must be protected like the data directory. IAM and STS response bodies (which carry new secret keys and session tokens) are not printed even then.
 
-**Unauthenticated listeners.** The website listener and CORS preflight answer without authentication by design: publish port 9001 only when websites are wanted. The website listener is always on, so where it is not published (the bare binary on a shared host, for example) bind `website_addr` to a loopback address such as `127.0.0.1:9001`. Website access is granted only by a bucket policy naming `*`, and `RestrictPublicBuckets` closes it. `success_action_redirect` and stored redirect locations send browsers wherever their author says, as on S3.
+**Unauthenticated listeners.** The website listener and CORS preflight answer without authentication by design: publish port 9001 only when websites are wanted. The website listener is always on, so where it is not published (the bare binary on a shared host, for example) bind `website_addr` to a loopback address such as `127.0.0.1:9001`. Website object reads need a bucket policy naming `*`; `RestrictPublicBuckets` blocks anonymous grants from a public policy. Configured redirects can still answer without an object grant. `success_action_redirect` and stored redirect locations send browsers wherever their author says, as on S3.

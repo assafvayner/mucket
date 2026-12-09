@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 
+use crate::blob::PendingWrites;
 use crate::db::Db;
 use crate::error::StoreError;
 use crate::reader::ReadPins;
@@ -48,31 +49,35 @@ pub(crate) struct Inner {
     pub(crate) list_rows_fetched: AtomicU64,
     pub(crate) pins: Arc<ReadPins>,
     pub(crate) version_ids: VersionIdKey,
-    _lock: File,
+    pub(crate) pending: Arc<PendingWrites>,
 }
 
 impl Store {
+    /// Finish active object readers before reopening this path. Reader pins do not hold the lock.
     pub fn open(data_dir: &Path, opts: StoreOptions) -> Result<Store, StoreError> {
-        let tmp = data_dir.join("tmp");
-        prepare_dirs(data_dir, &tmp).map_err(|e| not_writable(data_dir, e))?;
+        prepare_data_dir(data_dir).map_err(|e| not_writable(data_dir, e))?;
 
         let lock = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(data_dir.join("LOCK"))?;
+            .open(data_dir.join("LOCK"))
+            .map_err(|e| not_writable(data_dir, e))?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(StoreError::Locked),
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
 
+        let lock = Arc::new(lock);
+        let tmp = data_dir.join("tmp");
+        prepare_subdirs(data_dir, &tmp).map_err(|e| not_writable(data_dir, e))?;
         let db_path = data_dir.join(DB_FILE);
         private_db_files(data_dir, &db_path).map_err(|e| not_writable(data_dir, e))?;
         let conn = Connection::open(&db_path)?;
         let version_ids = init_db(&conn, &opts, data_dir)?;
-        let db = Db::new(conn, &db_path)?;
+        let db = Db::new(conn, &db_path, lock.clone())?;
 
         empty_dir(&tmp)?;
 
@@ -89,18 +94,15 @@ impl Store {
                 list_rows_fetched: AtomicU64::new(0),
                 pins: Arc::new(ReadPins::new(data_dir.to_path_buf())),
                 version_ids,
-                _lock: lock,
+                pending: Arc::new(PendingWrites::new(lock)),
             }),
         })
     }
 }
 
-/// `blobs/` and `tmp/` are made private (0700), also when they exist; the data directory itself
-/// only when this call creates it (its missing parents get default modes), since an existing one
-/// may be a mount point managed elsewhere.
-fn prepare_dirs(data_dir: &Path, tmp: &Path) -> std::io::Result<()> {
-    let mut private = DirBuilder::new();
-    private.mode(PRIVATE_DIR);
+/// The data directory itself is made private (0700) only when this call creates it (its missing
+/// parents get default modes), since an existing one may be a mount point managed elsewhere.
+fn prepare_data_dir(data_dir: &Path) -> std::io::Result<()> {
     if data_dir.exists() {
         let mode = fs::metadata(data_dir)?.mode() & 0o777;
         if mode & 0o077 != 0 {
@@ -114,8 +116,17 @@ fn prepare_dirs(data_dir: &Path, tmp: &Path) -> std::io::Result<()> {
         if let Some(parent) = data_dir.parent() {
             fs::create_dir_all(parent)?;
         }
+        let mut private = DirBuilder::new();
+        private.mode(PRIVATE_DIR);
         create_dir(&private, data_dir)?;
     }
+    Ok(())
+}
+
+/// `blobs/` and `tmp/` are made private (0700), also when they exist.
+fn prepare_subdirs(data_dir: &Path, tmp: &Path) -> std::io::Result<()> {
+    let mut private = DirBuilder::new();
+    private.mode(PRIVATE_DIR);
     for dir in [&data_dir.join("blobs"), tmp] {
         create_dir(&private, dir)?;
         tighten(dir, PRIVATE_DIR);

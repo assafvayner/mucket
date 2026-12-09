@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::blob::{PendingBlob, blob_path, blocking};
+use crate::blob::{PendingBlob, blob_path};
 use crate::bucket::{Bucket, Versioning, bucket_state, ensure_bucket, now_ms};
 use crate::error::StoreError;
 use crate::open::Store;
@@ -625,14 +625,10 @@ impl Store {
         meta: ObjectMeta,
         cond: WriteCondition,
     ) -> Result<Written, StoreError> {
-        let data_dir = &self.inner.data_dir;
-        let fsync = self.inner.opts.fsync;
         let blob_id = blob.id().to_owned();
         let size = blob.size;
         let etag = hex(&blob.md5);
-        let dest = blob_path(data_dir, &bucket.uuid, &blob_id);
-        let bucket_dir = data_dir.join("blobs").join(&bucket.uuid);
-        blocking(move || blob.install(&bucket_dir, &dest, fsync)).await?;
+        let lease = blob.install(self, &bucket.uuid).await?;
 
         let last_modified_ms = now_ms();
         let bucket_id = bucket.id;
@@ -646,6 +642,7 @@ impl Store {
             .inner
             .db
             .write(move |conn| {
+                let lease = lease;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let state = bucket_state(&tx, bucket_id, &bucket_uuid)?;
                 check_condition(&tx, bucket_id, &key_bytes, &cond)?;
@@ -668,7 +665,7 @@ impl Store {
                         is_delete_marker: false,
                     },
                 )?;
-                Ok(tx.commit().map(|()| pushed))
+                Ok(lease.commit(tx).map(|()| pushed))
             })
             .await;
 

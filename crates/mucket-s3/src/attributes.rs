@@ -7,7 +7,7 @@ use s3s::dto::{
 use s3s::{S3Error, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
-use crate::access::authz;
+use crate::access::{authz, request_bucket};
 use crate::checksum::{Algo, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::multipart_ops::{MAX_PARTS, non_negative};
@@ -96,11 +96,7 @@ pub(crate) async fn get_object_attributes(
         .min(MAX_PARTS);
     let marker = non_negative(input.part_number_marker, 0, "x-amz-part-number-marker")?;
     let sel = selector(&s3.store, input.version_id.as_deref())?;
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let (version, parts, truncated) = if wanted.object_parts {
         s3.store
             .object_parts(&bucket, &input.key, &sel, marker as u32, max_parts as u32)

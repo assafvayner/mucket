@@ -1524,7 +1524,7 @@ fn v4_header_auth_date_reads_the_probed_rfc850_form_at_an_injected_time() {
     let headers = headers_from_slice(&[("date", "Thursday, 03-Dec-26 02:17:37 GMT")]);
     for (now, year) in [(1_796_264_257, "2026"), (3_376_684_800, "2126")] {
         let now = jiff::Timestamp::from_second(now).unwrap();
-        let amz_date = extract_sig_v4_header_auth_date(&headers, now).unwrap();
+        let amz_date = extract_sig_v4_header_auth_date(&headers, now, "s3").unwrap();
         assert_eq!(amz_date.fmt_date().as_str(), format!("{year}1203"));
         let mut line = String::new();
         amz_date.write_timestamp_line(&mut line).unwrap();

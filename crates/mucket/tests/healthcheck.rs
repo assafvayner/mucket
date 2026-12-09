@@ -4,6 +4,8 @@ use std::net::SocketAddr;
 use std::process::{Command, Output};
 
 use common::Mucket;
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::TcpStream;
 
 fn healthcheck(args: &[&str], api_addr: &str) -> Output {
     let tmp = tempfile::tempdir().unwrap();
@@ -31,6 +33,44 @@ fn start(tmp: &tempfile::TempDir) -> Mucket {
             ("MUCKET_ROOT_SECRET_KEY", "healthsecret".to_owned()),
         ],
     )
+}
+
+#[tokio::test]
+async fn virtual_host_can_read_an_object_named_like_the_health_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = common::config(tmp.path(), "healthkey", "healthsecret");
+    config.domain = Some("localhost".to_owned());
+    config.default_public_access_block = false;
+    let addr = common::spawn(mucket::Server::bind(config).await.unwrap());
+    let client = common::client(addr, "us-east-1", "healthkey", "healthsecret");
+    client.create_bucket().bucket("demo").send().await.unwrap();
+    client
+        .put_bucket_policy()
+        .bucket("demo")
+        .policy(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::demo/*"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    client
+        .put_object()
+        .bucket("demo")
+        .key("-/health")
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(
+            b"stored object",
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(common::health_ok(addr).await);
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /-/health HTTP/1.1\r\nHost: demo.localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let response = common::read_response(&mut stream, std::time::Duration::from_secs(3)).await;
+    assert_eq!(response.status_line, "HTTP/1.1 200 OK");
+    assert_eq!(response.body, b"stored object");
 }
 
 #[tokio::test]

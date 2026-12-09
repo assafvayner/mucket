@@ -687,6 +687,36 @@ async fn website_head_matches_get() {
     assert_eq!(names(docs_head), names(docs), "/docs header names");
 }
 
+// Observation only: API endpoint conditional behavior does not establish website behavior.
+#[tokio::test]
+async fn website_if_range_probe() {
+    let t = case("website_if_range_probe").await;
+    if !t.is_aws {
+        return;
+    }
+    let bucket = site(&t).await;
+    let w = t.website(&bucket);
+    let full = until(&t, || w.get("/a.txt"), status(StatusCode::OK)).await;
+    let etag = full.header("etag").unwrap_or_default();
+    for (kind, value) in [("matching", etag), ("stale", "\"not-current\"")] {
+        let resp = w
+            .request(Method::GET, "/a.txt")
+            .header("range", "bytes=1-3")
+            .header("if-range", value)
+            .send()
+            .await;
+        eprintln!(
+            "AWS-PROBE: website If-Range {kind}: {}; content-range={:?}; body={:?}",
+            resp.probe(),
+            resp.header("content-range"),
+            resp.body
+        );
+    }
+    t.destroy_bucket(&bucket).await;
+    assert_eq!(full.status, StatusCode::OK);
+    assert!(!etag.is_empty());
+}
+
 // unverified: the website endpoint honours If-None-Match (304 with ETag) and Range (206)
 #[tokio::test]
 async fn website_conditionals_and_range() {

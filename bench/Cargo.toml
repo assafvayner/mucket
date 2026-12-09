@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "http-1x", "sigv4a"] }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"

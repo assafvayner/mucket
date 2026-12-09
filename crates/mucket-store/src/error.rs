@@ -19,6 +19,8 @@ pub enum StoreError {
     BucketAlreadyExists,
     #[error("bucket not empty")]
     BucketNotEmpty,
+    #[error("public policy blocked by bucket configuration")]
+    BlockPublicPolicy,
     #[error("no such key")]
     NoSuchKey,
     #[error("invalid version id")]

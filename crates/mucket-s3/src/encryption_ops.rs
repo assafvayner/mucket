@@ -5,6 +5,7 @@ use s3s::dto::{
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
+use crate::access::request_bucket;
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::encryption::EncryptionConfig;
 use crate::error::to_s3_error;
@@ -14,11 +15,7 @@ pub(crate) async fn put_bucket_encryption(
     s3: &MucketS3,
     req: S3Request<PutBucketEncryptionInput>,
 ) -> S3Result<S3Response<PutBucketEncryptionOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
     let config = EncryptionConfig::from_dto(&req.input.server_side_encryption_configuration)?;
     s3.store
@@ -32,11 +29,7 @@ pub(crate) async fn get_bucket_encryption(
     s3: &MucketS3,
     req: S3Request<GetBucketEncryptionInput>,
 ) -> S3Result<S3Response<GetBucketEncryptionOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let config = match s3
         .store
         .bucket_encryption(&bucket)
@@ -58,11 +51,7 @@ pub(crate) async fn delete_bucket_encryption(
     s3: &MucketS3,
     req: S3Request<DeleteBucketEncryptionInput>,
 ) -> S3Result<S3Response<DeleteBucketEncryptionOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     s3.store
         .set_bucket_encryption(&bucket, None)
         .await
@@ -103,7 +92,11 @@ mod tests {
             method: Method::GET,
             uri: Uri::from_static("/b?encryption"),
             headers: HeaderMap::new(),
-            extensions: Extensions::new(),
+            extensions: {
+                let mut extensions = Extensions::new();
+                extensions.insert(bucket.clone());
+                extensions
+            },
             credentials: None,
             region: None,
             service: None,

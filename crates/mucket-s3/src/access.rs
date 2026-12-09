@@ -385,6 +385,9 @@ impl Access {
                 return Err(s3_error!(MissingContentLength));
             }
         }
+        if let Some(bucket) = bucket {
+            extensions.insert(bucket);
+        }
         extensions.insert(authz);
         Ok(())
     }
@@ -649,6 +652,20 @@ pub(crate) fn reveals_missing_keys(
     decide: impl FnOnce(&str, Option<&str>, &[(ConditionKey, String)]) -> Decision,
 ) -> bool {
     decide("s3:ListBucket", None, &[]) == Decision::Allow
+}
+
+pub(crate) fn authorized_bucket(extensions: &Extensions) -> S3Result<&Bucket> {
+    extensions.get::<Bucket>().ok_or_else(|| {
+        tracing::error!("bucket handler reached without an authorized bucket");
+        s3_error!(InternalError)
+    })
+}
+
+pub(crate) async fn request_bucket(store: &Store, extensions: &Extensions) -> S3Result<Bucket> {
+    store
+        .refresh_bucket(authorized_bucket(extensions)?)
+        .await
+        .map_err(to_s3_error)
 }
 
 pub(crate) fn authz<T>(req: &S3Request<T>) -> S3Result<&Authz> {
@@ -1158,6 +1175,99 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ext.get::<Authz>().unwrap().caller(), &Caller::Root);
+    }
+
+    #[tokio::test]
+    async fn delete_bucket_does_not_delete_replacement_generation() {
+        let f = fixture().await;
+        let s3 = crate::MucketS3::new(
+            f.store.clone(),
+            crate::S3Settings {
+                region: "us-east-1".to_owned(),
+                account_id: ACCOUNT.to_owned(),
+                default_public_access_block: false,
+            },
+        );
+        let mut extensions = peer([127, 0, 0, 1], false);
+        f.run(
+            "DeleteBucket",
+            &path("b", None),
+            Some(&root()),
+            "/b",
+            &HeaderMap::new(),
+            &mut extensions,
+        )
+        .await
+        .unwrap();
+        f.store.delete_bucket("b").await.unwrap();
+        let replacement = f.store.create_bucket("b").await.unwrap();
+        let req = S3Request {
+            input: s3s::dto::DeleteBucketInput::builder()
+                .bucket("b".to_owned())
+                .build()
+                .unwrap(),
+            method: Method::DELETE,
+            uri: Uri::from_static("/b"),
+            headers: HeaderMap::new(),
+            extensions,
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        };
+        let result = crate::bucket_ops::delete_bucket(&s3, req).await;
+        assert_eq!(result.unwrap_err().code(), &S3ErrorCode::NoSuchBucket);
+        assert_eq!(
+            f.store.get_bucket("b").await.unwrap().uuid,
+            replacement.uuid
+        );
+    }
+
+    #[tokio::test]
+    async fn put_public_policy_checks_current_block_even_with_an_earlier_snapshot() {
+        let f = fixture().await;
+        let s3 = crate::MucketS3::new(
+            f.store.clone(),
+            crate::S3Settings {
+                region: "us-east-1".to_owned(),
+                account_id: ACCOUNT.to_owned(),
+                default_public_access_block: false,
+            },
+        );
+        let mut extensions = peer([127, 0, 0, 1], false);
+        f.run(
+            "PutBucketPolicy",
+            &path("b", None),
+            Some(&root()),
+            "/b?policy",
+            &HeaderMap::new(),
+            &mut extensions,
+        )
+        .await
+        .unwrap();
+        let bucket = f.store.get_bucket("b").await.unwrap();
+        f.store
+            .set_public_access_block(&bucket, Some(PublicAccessBlock::ALL))
+            .await
+            .unwrap();
+        let req = S3Request {
+            input: s3s::dto::PutBucketPolicyInput::builder()
+                .bucket("b".to_owned())
+                .policy(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}"#.to_owned())
+                .build()
+                .unwrap(),
+            method: Method::PUT,
+            uri: Uri::from_static("/b?policy"),
+            headers: HeaderMap::new(),
+            extensions,
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        };
+        let result = crate::policy_ops::put_bucket_policy(&s3, req).await;
+        assert_eq!(result.unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        assert!(f.store.get_bucket("b").await.unwrap().policy.is_none());
     }
 
     #[tokio::test]

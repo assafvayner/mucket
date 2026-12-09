@@ -1365,6 +1365,31 @@ async fn presigned_sts_request_current_behavior() {
     assert!(as_s3.query_error().is_none(), "{:?}", as_s3.body);
 }
 
+// AWS SigV4 date handling documents ISO-8601 basic timestamps in either date header.
+#[tokio::test]
+async fn basic_date_works_for_sts_and_iam() {
+    let t = case("basic_date_works_for_sts_and_iam").await;
+    let now = SystemTime::now();
+    let at = DateTime::from_secs(now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64);
+    let date = at
+        .fmt(DateTimeFormat::DateTime)
+        .unwrap()
+        .replace(['-', ':'], "");
+    for req in [
+        t.raw_sts()
+            .request(Method::POST, "/")
+            .form(&[("Action", "GetCallerIdentity"), ("Version", STS_VERSION)]),
+        t.raw_iam().request(Method::POST, "/").form(&[
+            ("Action", "ListUsers"),
+            ("MaxItems", "1"),
+            ("Version", "2010-05-08"),
+        ]),
+    ] {
+        let resp = req.sign_at(now).sign_with_date_header(&date).send().await;
+        assert_eq!(resp.status, StatusCode::OK, "{}", resp.probe());
+    }
+}
+
 // source: observed on AWS 2026-12-07 (run 11): STS GetCallerIdentity, IAM GetUser and IAM ListUsers signed over a Date header (HTTP date, verbatim on the timestamp line) and no x-amz-date are each 400 IncompleteSignature "Date must be in ISO-8601 'basic format'. Got '<Date>'. See http://en.wikipedia.org/wiki/ISO_8601"; GetCallerIdentity and GetUser with neither header are 400 IncompleteSignature "Authorization header requires existence of either a 'X-Amz-Date' or a 'Date' header. (Hashed with SHA-256 and encoded with Base64) Authorization=<44 characters>"; the x-amz-date controls (GetCallerIdentity, ListUsers MaxItems 1) are 200
 // source: observed on AWS 2026-12-07 (run 12): the "Authorization=" suffix of the neither-header message is the base64 SHA-256 of the whole Authorization header value sent (STS GetCallerIdentity and IAM GetUser)
 // unverified: a Date in ISO 8601 basic format without x-amz-date is passed on to the signature check (unobserved)

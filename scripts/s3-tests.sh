@@ -17,9 +17,9 @@
 # Needs: docker, git, timeout, sha256sum. The suite is fetched from GitHub and its Python
 # dependencies from PyPI inside a python:3.12-slim-bookworm container. Every container, network and
 # volume is named s3-tests-<8 hex>-* and removed on exit; nothing else is touched.
-# Output: dist/s3-tests/<UTC>/ with junit.xml, pytest.log, pip-freeze.txt, server.log,
-# s3tests.conf, summary.txt. The last line is `PASS: …` (`UPDATED: …` with UPDATE=1; exit 0), `FAIL: …` (exit 1) or
-# `INCOMPLETE: …` (exit 2, also when the deadline cuts the fetch or the runner container).
+# Output: dist/s3-tests/<UTC>/ with junit.xml, collected.txt, pytest.log, pip-freeze.txt, server.log,
+# s3tests.conf, summary.txt. The last line is `PASS: …` (`UPDATED: …` with UPDATE=1; exit 0),
+# `FAIL: …` (exit 1) or `INCOMPLETE: …` (exit 2, including an interrupted or invalid pytest run).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -92,7 +92,8 @@ for tool in docker git timeout sha256sum; do
     command -v "${tool}" >/dev/null || { echo "FAIL: ${tool} not found in PATH"; exit 1; }
 done
 [[ "${S3TESTS_REF}" =~ ^[0-9a-f]{40}$ ]] || { echo "FAIL: S3TESTS_REF must be a 40-hex commit"; exit 1; }
-mkdir -p "${OUT}"
+mkdir -p "${OUT%/*}"
+mkdir "${OUT}" || { echo "FAIL: cannot create fresh run directory ${OUT}"; exit 1; }
 trap cleanup EXIT
 log "output in ${OUT}"
 
@@ -215,18 +216,17 @@ timeout --signal=KILL "${BUDGET}" docker run --name "${RUNNER}" --network "${NET
         python -I /tools/compare.py --self-test >/out/compare-self-test.txt
         budget=$((DEADLINE_S - 60 - $(date +%s)))
         ((budget > 0)) || { echo 124 >/out/pytest.exit; exit 0; }
-        set +e
-        PYTHONPATH=/tools timeout --signal=INT "${budget}" /tmp/venv/bin/python -m pytest -p mucket_cleanup \
+        pytest_status=0
+        MUCKET_S3TESTS_COLLECTED=/out/collected.txt PYTHONPATH=/tools \
+            timeout --signal=INT "${budget}" /tmp/venv/bin/python -m pytest -p mucket_cleanup \
             s3tests/functional/test_s3.py s3tests/functional/test_headers.py -m "${MARKERS}" \
-            -p no:cacheprovider -o junit_family=xunit2 --junitxml=/out/junit.xml -rA >/out/pytest.log 2>&1
-        echo $? >/out/pytest.exit
-        set -e
-        [[ -f /out/junit.xml ]] || exit 0
-        interrupted=""
-        [[ "$(cat /out/pytest.exit)" == 124 ]] && interrupted="--interrupted"
-        set +e
-        python -I /tools/compare.py /out/junit.xml /out/expected-failures.txt ${interrupted} ${COMPARE_FLAGS} >/out/compare.txt
-        echo $? >/out/compare.exit
+            -p no:cacheprovider -o junit_family=xunit2 --junitxml=/out/junit.xml -rA \
+            >/out/pytest.log 2>&1 || pytest_status=$?
+        echo "${pytest_status}" >/out/pytest.exit
+        compare_status=0
+        python -I /tools/compare.py /out/junit.xml /out/expected-failures.txt /out/collected.txt \
+            "${pytest_status}" ${COMPARE_FLAGS} >/out/compare.txt 2>&1 || compare_status=$?
+        echo "${compare_status}" >/out/compare.exit
     ' >"${OUT}/runner.log" 2>&1
 runner_status=$?
 set -e
@@ -236,27 +236,36 @@ fi
 [[ "${runner_status}" == 0 ]] || { tail -n 20 "${OUT}/runner.log" >&2; fail "runner container exited ${runner_status} (see ${OUT}/runner.log)"; }
 
 cat "${OUT}/compare.txt" >"${OUT}/summary.txt" 2>/dev/null || true
-pytest_exit="$(cat "${OUT}/pytest.exit")"
-if [[ "${pytest_exit}" == 124 && ! -f "${OUT}/compare.exit" ]]; then
-    incomplete
-fi
-[[ -f "${OUT}/compare.exit" ]] || fail "pytest exited ${pytest_exit} without writing junit.xml (see ${OUT}/pytest.log)"
-cat "${OUT}/compare.txt"
-if [[ "${UPDATE}" == 1 ]]; then
-    cp "${OUT}/expected-failures.txt" "${EXPECTED}"
-    log "rewrote ${EXPECTED}"
-fi
+pytest_exit="$(cat "${OUT}/pytest.exit" 2>/dev/null || true)"
+[[ ! -f "${OUT}/compare.txt" ]] || cat "${OUT}/compare.txt"
+case "${pytest_exit}" in
+    124) incomplete ;;
+    0|1) ;;
+    *) finish "INCOMPLETE: invalid pytest status (${pytest_exit:-missing}); see ${OUT}/pytest.log" 2 ;;
+esac
 
-compare_exit="$(cat "${OUT}/compare.exit")"
-counts="$(grep '^counts:' "${OUT}/compare.txt" | tail -n 1)"
+compare_exit="$(cat "${OUT}/compare.exit" 2>/dev/null || true)"
+case "${compare_exit}" in
+    0|1) ;;
+    *) finish "INCOMPLETE: no valid comparison (exit ${compare_exit:-missing}); see ${OUT}/summary.txt" 2 ;;
+esac
+counts="$(grep '^counts:' "${OUT}/compare.txt" | tail -n 1)" \
+    || finish "INCOMPLETE: comparison did not report counts; see ${OUT}/compare.txt" 2
 count() { sed -n "s/.* $1=\([0-9]*\).*/\1/p" <<<"${counts}"; }
 listed() { sed -n "s/^$1: \([0-9]*\)$/\1/p" "${OUT}/compare.txt" | tail -n 1; }
-if [[ "${pytest_exit}" == 124 ]]; then
-    incomplete
-fi
+[[ "${compare_exit}" == 0 ]] \
+    || fail "$(listed 'unexpected failures') unexpected failures, $(listed 'unexpected passes') unexpected passes, $(listed 'not run') not run"
 verdict=PASS
-[[ "${UPDATE}" == 1 ]] && verdict=UPDATED
-case "${compare_exit}" in
-    0) finish "${verdict}: s3-tests ${S3TESTS_REF:0:7}: $(count passed) passed, $(count expected_failed) failed as expected, $(count skipped) skipped" 0 ;;
-    *) fail "$(listed 'unexpected failures') unexpected failures, $(listed 'unexpected passes') unexpected passes, $(listed 'not run') not run" ;;
-esac
+if [[ "${UPDATE}" == 1 ]]; then
+    {
+        IFS= read -r baseline_ref
+        IFS= read -r baseline_markers
+    } <"${EXPECTED}"
+    if [[ "${baseline_ref}" != "# s3-tests ${S3TESTS_REF}" || "${baseline_markers}" != "# markers: ${MARKERS}" ]]; then
+        finish "INCOMPLETE: baseline ref or markers differ from this run" 2
+    fi
+    cp "${OUT}/expected-failures.txt" "${EXPECTED}"
+    log "rewrote ${EXPECTED}"
+    verdict=UPDATED
+fi
+finish "${verdict}: s3-tests ${S3TESTS_REF:0:7}: $(count passed) passed, $(count expected_failed) failed as expected, $(count skipped) skipped" 0

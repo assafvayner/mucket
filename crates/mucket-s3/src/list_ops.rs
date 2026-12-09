@@ -7,6 +7,7 @@ use s3s::dto::{
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
+use crate::access::request_bucket;
 use crate::error::to_s3_error;
 use crate::http_error::with_elements;
 use crate::object_headers::last_modified;
@@ -93,11 +94,7 @@ pub(crate) async fn list_objects_v2(
     check_list_objects_v2(&input)?;
     let encode = parse_encoding(input.encoding_type.as_ref())?;
     let max_keys = parse_max_keys(input.max_keys)?;
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
 
     let prefix = input.prefix.unwrap_or_default();
     let delimiter = input.delimiter.filter(|d| !d.is_empty());
@@ -166,11 +163,7 @@ pub(crate) async fn list_objects(
     check_list_objects(&input)?;
     let encode = parse_encoding(input.encoding_type.as_ref())?;
     let max_keys = parse_max_keys(input.max_keys)?;
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
 
     let prefix = input.prefix.unwrap_or_default();
     let delimiter = input.delimiter.filter(|d| !d.is_empty());
@@ -279,11 +272,7 @@ pub(crate) async fn list_object_versions(
     let encode = parse_encoding(input.encoding_type.as_ref())?;
     let key_marker = input.key_marker.filter(|m| !m.is_empty());
     let version_id_marker = input.version_id_marker.filter(|m| !m.is_empty());
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     check_version_id_marker(
         &s3.store,
         key_marker.as_deref(),

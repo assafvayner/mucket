@@ -601,6 +601,7 @@ impl hyper::service::Service<Request<Incoming>> for HttpService {
     fn call(&self, mut req: Request<Incoming>) -> Self::Future {
         if req.uri().path() == HEALTH_PATH
             && (req.method() == Method::GET || req.method() == Method::HEAD)
+            && virtual_host_bucket(self.host.as_deref(), req.headers()).is_none()
         {
             return Box::pin(std::future::ready(Ok(health())));
         }

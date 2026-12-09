@@ -36,9 +36,9 @@ libc = "0.2"
 mucket-store = { path = "../mucket-store", features = ["test-hooks"] }
 aws-credential-types = "1"
 aws-sigv4 = "1"
-aws-sdk-iam = { version = "1", features = ["behavior-version-latest"] }
-aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
-aws-sdk-sts = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-iam = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "http-1x", "sigv4a"] }
+aws-sdk-sts = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "sigv4a"] }
 aws-smithy-checksums = "0.65"
 futures-util = { version = "0.3", default-features = false }
 http-body-util = "0.1"

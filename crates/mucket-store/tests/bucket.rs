@@ -9,6 +9,31 @@ fn open(dir: &std::path::Path) -> Store {
 }
 
 #[tokio::test]
+async fn bucket_page_uses_exclusive_cursor_and_stops_at_prefix_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    for name in ["aa", "p-00", "p-01", "p-02", "p-03", "q-00"] {
+        store.create_bucket(name).await.unwrap();
+    }
+    for (after, limit, expected) in [
+        (Some("a"), Some(2), &["p-00", "p-01"][..]),
+        (Some("p-01"), None, &["p-02", "p-03"][..]),
+        (Some("q-00"), Some(2), &[][..]),
+    ] {
+        let page = store
+            .list_bucket_page("p-".to_owned(), after.map(str::to_owned), limit)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn create_then_get() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path());

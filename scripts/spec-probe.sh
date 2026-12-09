@@ -290,7 +290,7 @@ w_restart() {
     step list --prefix list/ list --max-keys 1000 --expect 100000
 }
 
-# probe WORKLOAD MEM CPUS PHASE : one run; returns 0 if it passed (or was skipped).
+# probe WORKLOAD MEM CPUS PHASE : one run; returns 0 for pass, 1 for fail, 2 for skip.
 probe() {
     local workload="$1" status
     if ! fits "${WORKLOAD_EST_S[${workload}]}"; then
@@ -302,7 +302,7 @@ probe() {
         STATUS=skip REASON="MAX_MINUTES deadline" PEAK=0 CPU_USEC=0 OOM_EVENTS=0 EXTRA='{}' STEPS=()
         log "${PHASE} ${workload} at ${MEM} MiB, ${RUN_CPUS} CPU: skipped, deadline"
         record "${workload}" false 0 0 0
-        return 0
+        return 2
     fi
     if run_begin "$@"; then
         "w_${workload}" || true
@@ -315,10 +315,14 @@ probe() {
         : >"${SAMPLES}"
         w_restart || true
         finish
-        [[ "${STATUS}" == pass ]] || status=fail
+        status="${STATUS}"
     fi
     cleanup_run
-    [[ "${status}" != fail ]]
+    case "${status}" in
+        pass) return 0 ;;
+        fail) return 1 ;;
+        skip) return 2 ;;
+    esac
 }
 
 # --- main ----------------------------------------------------------------------------------
@@ -342,10 +346,13 @@ if [[ " ${PHASES} " == *" memory "* ]]; then
                 continue
             fi
             any=true
-            if ! probe "${w}" "${mem}" "${CPUS}" memory; then
-                all=false
-                [[ -n "${STOP_AT[${w}]:-}" ]] || STOP_AT[${w}]=$((i + 2))
-            fi
+            rc=0
+            probe "${w}" "${mem}" "${CPUS}" memory || rc=$?
+            case "${rc}" in
+                0) ;;
+                1) all=false; [[ -n "${STOP_AT[${w}]:-}" ]] || STOP_AT[${w}]=$((i + 2)) ;;
+                2) all=false ;;
+            esac
         done
         ${all} && PASSED_ALL+=("${mem}")
         ${any} || break

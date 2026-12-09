@@ -13,7 +13,7 @@ use s3s::dto::{
 };
 use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 
-use crate::access::too_big;
+use crate::access::{authorized_bucket, request_bucket, too_big};
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
 use crate::http_error::with_elements;
@@ -27,11 +27,7 @@ pub(crate) async fn put_bucket_policy(
     req: S3Request<PutBucketPolicyInput>,
 ) -> S3Result<S3Response<PutBucketPolicyOutput>> {
     check_put_bucket_policy(&req.input)?;
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = authorized_bucket(&req.extensions)?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
     let policy = Policy::parse(
         &req.input.policy,
@@ -51,15 +47,12 @@ pub(crate) async fn put_bucket_policy(
         return Err(too_big(MAX_BUCKET_POLICY_BYTES as u64));
     }
     check_principals_exist(&s3.store, &policy).await?;
-    if bucket
-        .public_access_block
-        .is_some_and(|b| b.block_public_policy)
-        && is_public(&policy)
-    {
-        return Err(s3_error!(AccessDenied));
-    }
     s3.store
-        .set_bucket_policy(&bucket, Some(policy.to_json(ACCOUNT_PLACEHOLDER)))
+        .put_bucket_policy(
+            bucket,
+            policy.to_json(ACCOUNT_PLACEHOLDER),
+            is_public(&policy),
+        )
         .await
         .map_err(to_s3_error)?;
     let mut resp = S3Response::new(PutBucketPolicyOutput::default());
@@ -72,11 +65,7 @@ pub(crate) async fn get_bucket_policy(
     s3: &MucketS3,
     req: S3Request<GetBucketPolicyInput>,
 ) -> S3Result<S3Response<GetBucketPolicyOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let policy = stored_bucket_policy(&bucket)?.ok_or_else(no_such_bucket_policy)?;
     Ok(S3Response::new(GetBucketPolicyOutput {
         policy: Some(policy.to_json(&s3.account_id)),
@@ -87,11 +76,7 @@ pub(crate) async fn delete_bucket_policy(
     s3: &MucketS3,
     req: S3Request<DeleteBucketPolicyInput>,
 ) -> S3Result<S3Response<DeleteBucketPolicyOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     s3.store
         .set_bucket_policy(&bucket, None)
         .await
@@ -103,11 +88,7 @@ pub(crate) async fn get_bucket_policy_status(
     s3: &MucketS3,
     req: S3Request<GetBucketPolicyStatusInput>,
 ) -> S3Result<S3Response<GetBucketPolicyStatusOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let policy = stored_bucket_policy(&bucket)?.ok_or_else(no_such_bucket_policy)?;
     Ok(S3Response::new(GetBucketPolicyStatusOutput {
         policy_status: Some(PolicyStatus {
@@ -146,11 +127,7 @@ pub(crate) async fn put_public_access_block(
     s3: &MucketS3,
     req: S3Request<PutPublicAccessBlockInput>,
 ) -> S3Result<S3Response<PutPublicAccessBlockOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
     let config = &req.input.public_access_block_configuration;
     let flags = PublicAccessBlock {
@@ -170,11 +147,7 @@ pub(crate) async fn get_public_access_block(
     s3: &MucketS3,
     req: S3Request<GetPublicAccessBlockInput>,
 ) -> S3Result<S3Response<GetPublicAccessBlockOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let flags = bucket.public_access_block.ok_or_else(|| {
         let mut err = S3Error::with_message(
             S3ErrorCode::Custom("NoSuchPublicAccessBlockConfiguration".into()),
@@ -197,11 +170,7 @@ pub(crate) async fn delete_public_access_block(
     s3: &MucketS3,
     req: S3Request<DeletePublicAccessBlockInput>,
 ) -> S3Result<S3Response<DeletePublicAccessBlockOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     s3.store
         .set_public_access_block(&bucket, None)
         .await

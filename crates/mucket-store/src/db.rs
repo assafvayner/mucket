@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,13 +11,30 @@ use crate::open::Store;
 const READERS: usize = 4;
 
 pub(crate) struct Db {
-    writer: Arc<Mutex<Connection>>,
-    readers: Vec<Arc<Mutex<Connection>>>,
+    writer: Arc<LockedConnection>,
+    readers: Vec<Arc<LockedConnection>>,
     next_reader: AtomicUsize,
 }
 
-fn lock(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
-    conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+// Keep the lock until SQLite's connection (including any last-close work) is gone.
+struct LockedConnection {
+    conn: Mutex<Connection>,
+    _store_lock: Arc<File>,
+}
+
+impl LockedConnection {
+    fn new(conn: Connection, store_lock: Arc<File>) -> Arc<Self> {
+        Arc::new(Self {
+            conn: Mutex::new(conn),
+            _store_lock: store_lock,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 fn join<T>(res: Result<Result<T, StoreError>, tokio::task::JoinError>) -> Result<T, StoreError> {
@@ -30,7 +48,11 @@ fn keep_temp_in_memory(conn: &Connection) -> Result<(), StoreError> {
 }
 
 impl Db {
-    pub(crate) fn new(writer: Connection, path: &Path) -> Result<Self, StoreError> {
+    pub(crate) fn new(
+        writer: Connection,
+        path: &Path,
+        store_lock: Arc<File>,
+    ) -> Result<Self, StoreError> {
         keep_temp_in_memory(&writer)?;
         let mut readers = Vec::with_capacity(READERS);
         for _ in 0..READERS {
@@ -39,10 +61,10 @@ impl Db {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             keep_temp_in_memory(&conn)?;
-            readers.push(Arc::new(Mutex::new(conn)));
+            readers.push(LockedConnection::new(conn, store_lock.clone()));
         }
         Ok(Self {
-            writer: Arc::new(Mutex::new(writer)),
+            writer: LockedConnection::new(writer, store_lock),
             readers,
             next_reader: AtomicUsize::new(0),
         })
@@ -56,7 +78,7 @@ impl Db {
         T: Send + 'static,
     {
         let conn = self.writer.clone();
-        join(tokio::task::spawn_blocking(move || f(&mut lock(&conn))).await)
+        join(tokio::task::spawn_blocking(move || f(&mut conn.lock())).await)
     }
 
     pub(crate) async fn read<T>(
@@ -68,7 +90,7 @@ impl Db {
     {
         let i = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
         let conn = self.readers[i].clone();
-        join(tokio::task::spawn_blocking(move || f(&mut lock(&conn))).await)
+        join(tokio::task::spawn_blocking(move || f(&mut conn.lock())).await)
     }
 
     pub(crate) async fn checkpoint(&self) -> Result<(), StoreError> {
@@ -136,6 +158,48 @@ mod tests {
                 assert_eq!(db.read(|c| temp_store(c)).await.unwrap(), MEMORY);
             }
         });
+    }
+
+    #[test]
+    fn detached_db_write_keeps_store_locked() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        runtime().block_on(async {
+            let mut write = Box::pin(store.inner.db.write(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute("INSERT INTO secrets VALUES ('detached', x'01')", [])?;
+                started_tx.send(()).unwrap();
+                let _ = resume_rx.recv();
+                tx.commit()?;
+                Ok(())
+            }));
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(write.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            drop(write);
+            drop(store);
+            let reopen = Store::open(d.path(), StoreOptions::default());
+            resume_tx.send(()).unwrap();
+            assert!(matches!(reopen, Err(StoreError::Locked)));
+        });
+        let store = Store::open(d.path(), StoreOptions::default()).unwrap();
+        let value: Vec<u8> = runtime()
+            .block_on(store.inner.db.read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT value FROM secrets WHERE name = 'detached'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            }))
+            .unwrap();
+        assert_eq!(value, [1]);
     }
 
     #[test]

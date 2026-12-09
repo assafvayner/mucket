@@ -48,6 +48,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate offline conformance tooling
+        run: |
+          python3 -I scripts/test-aws-verifier.py
+          python3 -I scripts/s3-tests/compare.py --self-test
+          python3 -I scripts/s3-tests/test_promotion.py
       - name: Install toolchain
         run: |
           rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt --component clippy
@@ -63,6 +68,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/gen-ops.sh --check
       - name: Install toolchain
         run: |
           rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal

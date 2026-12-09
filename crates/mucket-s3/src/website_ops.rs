@@ -5,6 +5,7 @@ use s3s::dto::{
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
+use crate::access::request_bucket;
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
 use crate::http_error::with_elements;
@@ -14,11 +15,7 @@ pub(crate) async fn put_bucket_website(
     s3: &MucketS3,
     req: S3Request<PutBucketWebsiteInput>,
 ) -> S3Result<S3Response<PutBucketWebsiteOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
     let config = WebsiteConfig::from_dto(&req.input.website_configuration)?;
     s3.store
@@ -32,11 +29,7 @@ pub(crate) async fn get_bucket_website(
     s3: &MucketS3,
     req: S3Request<GetBucketWebsiteInput>,
 ) -> S3Result<S3Response<GetBucketWebsiteOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let text = s3
         .store
         .bucket_website(&bucket)
@@ -62,11 +55,7 @@ pub(crate) async fn delete_bucket_website(
     s3: &MucketS3,
     req: S3Request<DeleteBucketWebsiteInput>,
 ) -> S3Result<S3Response<DeleteBucketWebsiteOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     s3.store
         .set_bucket_website(&bucket, None)
         .await
@@ -104,7 +93,11 @@ mod tests {
             method: Method::GET,
             uri: Uri::from_static("/b?website"),
             headers: HeaderMap::new(),
-            extensions: Extensions::new(),
+            extensions: {
+                let mut extensions = Extensions::new();
+                extensions.insert(bucket.clone());
+                extensions
+            },
             credentials: None,
             region: None,
             service: None,

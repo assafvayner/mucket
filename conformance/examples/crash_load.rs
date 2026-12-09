@@ -582,12 +582,19 @@ struct Baseline {
     etag: Option<String>,
 }
 
+struct KnownVersion {
+    id: String,
+    version_id: String,
+    state: State,
+    etag: Option<String>,
+}
+
 #[derive(Default)]
 struct KeyHistory {
     baseline: Option<Baseline>,
     pending: Vec<(String, State)>,
     started: HashSet<(String, u64)>,
-    known_versions: Vec<(String, String, State)>,
+    known_versions: Vec<KnownVersion>,
 }
 
 impl KeyHistory {
@@ -689,9 +696,11 @@ fn parse_journal(text: &str) -> Result<Model> {
                 let start = starts
                     .get(&rec.id)
                     .ok_or_else(|| format!("journal line {at}: ack of unknown op {}", rec.id))?;
-                let op = start.op.clone().unwrap_or_default();
-                if let ("mpu" | "mpu_abort", Some(upload_id)) = (op.as_str(), &start.src) {
-                    model.finished_uploads.insert(upload_id.clone(), op.clone());
+                let op = start.op.as_deref().unwrap_or_default();
+                if let ("mpu" | "mpu_abort", Some(upload_id)) = (op, &start.src) {
+                    model
+                        .finished_uploads
+                        .insert(upload_id.clone(), op.to_owned());
                 }
                 if op == "mpu_abort" {
                     continue;
@@ -705,11 +714,31 @@ fn parse_journal(text: &str) -> Result<Model> {
                     .map(|(_, s)| s.clone())
                     .ok_or_else(|| format!("journal line {at}: ack of op {} twice", rec.id))?;
                 hist.pending.clear();
-                if let Some(vid) = &rec.version_id
-                    && slot.0 == VERSIONED
-                {
-                    hist.known_versions
-                        .push((rec.id.clone(), vid.clone(), state.clone()));
+                if slot.0 == VERSIONED {
+                    let version_id = rec
+                        .version_id
+                        .filter(|vid| !vid.is_empty() && vid != "null")
+                        .ok_or_else(|| {
+                            format!(
+                                "journal line {at}: {op} ack {} without a version ID",
+                                rec.id
+                            )
+                        })?;
+                    if matches!(state, State::Object { .. })
+                        && rec.etag.as_deref().is_none_or(str::is_empty)
+                    {
+                        return Err(format!(
+                            "journal line {at}: {op} ack {} without an ETag",
+                            rec.id
+                        )
+                        .into());
+                    }
+                    hist.known_versions.push(KnownVersion {
+                        id: rec.id.clone(),
+                        version_id,
+                        state: state.clone(),
+                        etag: rec.etag.clone(),
+                    });
                 }
                 hist.baseline = Some(Baseline {
                     id: rec.id.clone(),
@@ -745,12 +774,13 @@ fn parse_journal(text: &str) -> Result<Model> {
                     .version_id
                     .clone()
                     .ok_or_else(|| format!("journal line {at}: observed_version without id"))?;
-                if !hist.known_versions.iter().any(|(_, v, _)| *v == vid) {
-                    hist.known_versions.push((
-                        format!("observed (line {at})"),
-                        vid,
-                        state_of(&rec),
-                    ));
+                if !hist.known_versions.iter().any(|v| v.version_id == vid) {
+                    hist.known_versions.push(KnownVersion {
+                        id: format!("observed (line {at})"),
+                        version_id: vid,
+                        state: state_of(&rec),
+                        etag: rec.etag,
+                    });
                 }
             }
             other => return Err(format!("journal line {at}: unknown event {other}").into()),
@@ -1131,6 +1161,12 @@ fn check_bucket(bucket: &str, model: &Model, obs: &Observation) -> Vec<String> {
                 "{bucket}/{key}?versionId={vid}: listed version but GET is 404"
             )),
             Ok(Some(f)) => {
+                if f.version_id.as_deref() != Some(vid.as_str()) {
+                    v.push(format!(
+                        "{bucket}/{key}?versionId={vid}: GET returned VersionId {:?}",
+                        f.version_id
+                    ));
+                }
                 let hash = f.sha256.clone().unwrap_or_default();
                 if f.size != lv.size {
                     v.push(format!(
@@ -1148,7 +1184,13 @@ fn check_bucket(bucket: &str, model: &Model, obs: &Observation) -> Vec<String> {
         }
     }
     for ((_, key), hist) in model.keys.iter().filter(|((b, _), _)| b == bucket) {
-        for (id, vid, state) in &hist.known_versions {
+        for KnownVersion {
+            id,
+            version_id: vid,
+            state,
+            etag,
+        } in &hist.known_versions
+        {
             match state {
                 State::Gone => {
                     if !listing.markers.iter().any(|m| &m.0 == key && &m.1 == vid) {
@@ -1166,13 +1208,21 @@ fn check_bucket(bucket: &str, model: &Model, obs: &Observation) -> Vec<String> {
                         v.push(format!("{bucket}/{key}: version {vid} ({id}) not listed"));
                         continue;
                     }
-                    if let Ok(Some(f)) = lookup(obs, &Job::Get(key.clone(), Some(vid.clone())))
-                        && fetched_state(Some(f)) != *state
-                    {
-                        v.push(format!(
-                            "{bucket}/{key}?versionId={vid}: {id} recorded {state}, GET returned {}",
-                            fetched_state(Some(f))
-                        ));
+                    if let Ok(Some(f)) = lookup(obs, &Job::Get(key.clone(), Some(vid.clone()))) {
+                        let got = fetched_state(Some(f));
+                        if got != *state {
+                            v.push(format!(
+                                "{bucket}/{key}?versionId={vid}: {id} recorded {state}, GET returned {got}"
+                            ));
+                        }
+                        if let Some(etag) = etag
+                            && f.etag.as_ref() != Some(etag)
+                        {
+                            v.push(format!(
+                                "{bucket}/{key}?versionId={vid}: {id} recorded ETag {etag}, GET returned {:?}",
+                                f.etag
+                            ));
+                        }
                     }
                 }
             }
@@ -1240,6 +1290,7 @@ fn observations(bucket: &str, model: &Model, obs: &Observation) -> Vec<Rec> {
                 sha256: f.sha256.clone(),
                 size: Some(f.size),
                 version_id: Some(lv.version_id.clone()),
+                etag: f.etag.clone(),
                 ..base("observed_version", &lv.key, "object")
             });
         }
@@ -1600,6 +1651,85 @@ mod tests {
     fn acked_etag_must_match() {
         let v = check_plain(&two_puts(), Some(obj(B, 20, "other", Some("null"))));
         assert!(has(&v, "recorded eb"), "{v:?}");
+    }
+
+    #[test]
+    fn versioned_mutation_acks_require_version_ids() {
+        for op in ["put", "copy", "mpu", "delete"] {
+            for vid in [None, Some(""), Some("null")] {
+                let journal =
+                    start("op", op, VERSIONED, "k", Some((A, 10))) + &ack("op", Some("e-v1"), vid);
+                let err = parse_journal(&journal).err().expect("missing version id");
+                assert!(err.to_string().contains("without a version ID"), "{err}");
+            }
+        }
+        let abort = start("op", "mpu_abort", VERSIONED, "k", None) + &ack("op", None, None);
+        assert!(parse_journal(&abort).is_ok());
+    }
+
+    #[test]
+    fn versioned_object_acks_require_etags() {
+        for op in ["put", "copy", "mpu"] {
+            for etag in [None, Some("")] {
+                let journal =
+                    start("op", op, VERSIONED, "k", Some((A, 10))) + &ack("op", etag, Some("v1"));
+                let err = parse_journal(&journal).err().expect("missing ETag");
+                assert!(err.to_string().contains("without an ETag"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn historical_get_metadata_must_match_ack() {
+        let journal = start("p1", "put", VERSIONED, "k", Some((A, 10)))
+            + &ack("p1", Some("e-v1"), Some("v1"))
+            + &start("p2", "put", VERSIONED, "k", Some((B, 20)))
+            + &ack("p2", Some("e-v2"), Some("v2"));
+        let model = parse_journal(&journal).unwrap();
+        for (vid, etag, expected) in [
+            (None, Some("e-v1"), "GET returned VersionId None"),
+            (
+                Some("v2"),
+                Some("e-v1"),
+                "GET returned VersionId Some(\"v2\")",
+            ),
+            (Some("v1"), None, "p1 recorded ETag e-v1, GET returned None"),
+            (
+                Some("v1"),
+                Some("wrong"),
+                "p1 recorded ETag e-v1, GET returned Some(\"wrong\")",
+            ),
+        ] {
+            let mut obs = versioned_obs(&[("v1", A, 10), ("v2", B, 20)]);
+            let f = Fetched {
+                etag: etag.map(str::to_owned),
+                ..obj(A, 10, "unused", vid)
+            };
+            obs.fetched
+                .insert(Job::Get("k".into(), Some("v1".into())), Ok(Some(f)));
+            let v = check_bucket(VERSIONED, &model, &obs);
+            assert!(has(&v, expected), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn historical_etag_observation_survives_journal_replay() {
+        let journal = start("p1", "put", VERSIONED, "k", Some((A, 10)))
+            + &start("p2", "put", VERSIONED, "k", Some((B, 20)))
+            + &ack("p2", Some("e-v2"), Some("v2"));
+        let obs = versioned_obs(&[("v1", A, 10), ("v2", B, 20)]);
+        let observed: String = observations(VERSIONED, &parse_journal(&journal).unwrap(), &obs)
+            .into_iter()
+            .map(line)
+            .collect();
+        let model = parse_journal(&(journal + &observed)).unwrap();
+        let mut obs = obs;
+        obs.fetched.insert(
+            Job::Get("k".into(), Some("v1".into())),
+            Ok(Some(obj(A, 10, "changed", Some("v1")))),
+        );
+        let v = check_bucket(VERSIONED, &model, &obs);
+        assert!(has(&v, "recorded ETag e-v1"), "{v:?}");
     }
 
     #[test]

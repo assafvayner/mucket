@@ -40,7 +40,7 @@ pub enum Command {
         #[command(flatten)]
         load: Load,
         /// Wrap key indexes at this many distinct keys (default: one key per request)
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         keys: Option<u64>,
         /// Index of the first key written
         #[arg(long, default_value_t = 0)]
@@ -54,7 +54,7 @@ pub enum Command {
         object: ObjectArgs,
         #[command(flatten)]
         load: Load,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         keys: u64,
         /// Verify a CRC32 of every Nth GET body (length is always verified)
         #[arg(long, default_value_t = 16)]
@@ -66,7 +66,7 @@ pub enum Command {
         object: ObjectArgs,
         #[command(flatten)]
         load: Load,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         keys: u64,
         /// Fraction of requests that are GETs, 0.0..=1.0
         #[arg(long, default_value_t = 0.9, value_parser = parse_ratio)]
@@ -76,7 +76,7 @@ pub enum Command {
     },
     /// Page through every key under the prefix
     List {
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(i32).range(1..))]
         max_keys: i32,
         #[arg(long)]
         delimiter: Option<String>,
@@ -86,9 +86,9 @@ pub enum Command {
     },
     /// DELETE keys 0..keys
     Delete {
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         keys: u64,
-        #[arg(long, short = 'c', default_value_t = 1)]
+        #[arg(long, short = 'c', default_value_t = 1, value_parser = parse_concurrency)]
         concurrency: usize,
     },
 }
@@ -131,10 +131,10 @@ pub struct MultipartArgs {
 #[group(required = true, multiple = false, id = "amount")]
 pub struct Amount {
     /// Number of requests
-    #[arg(long, group = "amount")]
+    #[arg(long, group = "amount", value_parser = clap::value_parser!(u64).range(1..))]
     pub count: Option<u64>,
     /// Run for this long, e.g. 30s, 2m, 500ms
-    #[arg(long, group = "amount", value_parser = parse_duration)]
+    #[arg(long, group = "amount", value_parser = parse_positive_duration)]
     pub duration: Option<Duration>,
 }
 
@@ -414,6 +414,18 @@ mod tests {
             .is_err()
         );
         assert!(parse(&["get", "--size", "1", "--count", "1"]).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_work() {
+        for op in ["put", "get", "mixed"] {
+            assert!(parse(&[op, "--size", "1", "--count", "1", "--keys", "0"]).is_err());
+            assert!(parse(&[op, "--size", "1", "--count", "0", "--keys", "1"]).is_err());
+            assert!(parse(&[op, "--size", "1", "--duration", "0s", "--keys", "1"]).is_err());
+        }
+        assert!(parse(&["delete", "--keys", "0"]).is_err());
+        assert!(parse(&["delete", "--keys", "1", "-c", "0"]).is_err());
+        assert!(parse(&["list", "--max-keys", "0"]).is_err());
     }
 
     #[test]

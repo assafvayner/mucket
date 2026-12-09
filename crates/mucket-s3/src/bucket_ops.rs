@@ -12,6 +12,7 @@ use s3s::dto::{
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
+use crate::access::{authorized_bucket, request_bucket};
 use crate::acl::check_create_bucket_acl;
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::error::to_s3_error;
@@ -122,10 +123,7 @@ pub(crate) async fn head_bucket(
     s3: &MucketS3,
     req: S3Request<HeadBucketInput>,
 ) -> S3Result<S3Response<HeadBucketOutput>> {
-    s3.store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    request_bucket(&s3.store, &req.extensions).await?;
     Ok(S3Response::new(HeadBucketOutput {
         bucket_region: Some(s3.region.clone()),
         ..Default::default()
@@ -137,7 +135,7 @@ pub(crate) async fn delete_bucket(
     req: S3Request<DeleteBucketInput>,
 ) -> S3Result<S3Response<DeleteBucketOutput>> {
     s3.store
-        .delete_bucket(&req.input.bucket)
+        .delete_bucket_generation(authorized_bucket(&req.extensions)?)
         .await
         .map_err(to_s3_error)?;
     Ok(S3Response::new(DeleteBucketOutput {}))
@@ -186,22 +184,27 @@ pub(crate) async fn list_buckets(
     }
     let prefix = input.prefix.as_deref().unwrap_or("");
 
-    let mut matching = s3.store.list_buckets().await.map_err(to_s3_error)?;
-    matching.retain(|b| {
-        b.name.starts_with(prefix) && after.as_ref().is_none_or(|a| b.name.as_str() > a.as_str())
-    });
+    let mut matching = s3
+        .store
+        .list_bucket_page(
+            prefix.to_owned(),
+            after,
+            input.max_buckets.map(|n| i64::from(n) + 1),
+        )
+        .await
+        .map_err(to_s3_error)?;
     let truncated = matching.len() > limit;
     matching.truncate(limit);
     let continuation_token = truncated
         .then(|| matching.last())
         .flatten()
-        .map(|b| URL_SAFE_NO_PAD.encode(b.name.as_bytes()));
+        .map(|(name, _)| URL_SAFE_NO_PAD.encode(name.as_bytes()));
 
     let buckets: Buckets = matching
         .into_iter()
-        .map(|b| Bucket {
-            name: Some(b.name),
-            creation_date: Some(Timestamp::from(b.created)),
+        .map(|(name, created)| Bucket {
+            name: Some(name),
+            creation_date: Some(Timestamp::from(created)),
             ..Default::default()
         })
         .collect();
@@ -217,10 +220,7 @@ pub(crate) async fn get_bucket_location(
     s3: &MucketS3,
     req: S3Request<GetBucketLocationInput>,
 ) -> S3Result<S3Response<GetBucketLocationOutput>> {
-    s3.store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    request_bucket(&s3.store, &req.extensions).await?;
     let location_constraint = (s3.region != DEFAULT_REGION).then(|| s3.region.clone().into());
     Ok(S3Response::new(GetBucketLocationOutput {
         location_constraint,
@@ -231,11 +231,7 @@ pub(crate) async fn get_bucket_tagging(
     s3: &MucketS3,
     req: S3Request<GetBucketTaggingInput>,
 ) -> S3Result<S3Response<GetBucketTaggingOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let tags = s3
         .store
         .bucket_tags(&bucket)
@@ -252,11 +248,7 @@ pub(crate) async fn put_bucket_tagging(
     s3: &MucketS3,
     req: S3Request<PutBucketTaggingInput>,
 ) -> S3Result<S3Response<PutBucketTaggingOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
     let pairs = pairs(req.input.tagging.tag_set)?;
     let tags = validate_tags(pairs, TagSource::BucketBody)?;
@@ -274,11 +266,7 @@ pub(crate) async fn delete_bucket_tagging(
     s3: &MucketS3,
     req: S3Request<DeleteBucketTaggingInput>,
 ) -> S3Result<S3Response<DeleteBucketTaggingOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     s3.store
         .set_bucket_tags(&bucket, None)
         .await
@@ -291,11 +279,7 @@ pub(crate) async fn put_bucket_versioning(
     req: S3Request<PutBucketVersioningInput>,
 ) -> S3Result<S3Response<PutBucketVersioningOutput>> {
     check_put_bucket_versioning(&req.input)?;
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
     let status = req
         .input
@@ -325,11 +309,7 @@ pub(crate) async fn get_bucket_versioning(
     s3: &MucketS3,
     req: S3Request<GetBucketVersioningInput>,
 ) -> S3Result<S3Response<GetBucketVersioningOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let status = match bucket.versioning {
         Versioning::Unversioned => None,
         Versioning::Enabled => Some(BucketVersioningStatus::ENABLED),

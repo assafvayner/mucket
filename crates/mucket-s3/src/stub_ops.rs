@@ -55,7 +55,7 @@ pub(crate) async fn get_object_acl(
     lookup_for_head(
         s3,
         authz(&req)?,
-        &req.input.bucket,
+        &req.extensions,
         &req.input.key,
         req.input.version_id.as_deref(),
     )

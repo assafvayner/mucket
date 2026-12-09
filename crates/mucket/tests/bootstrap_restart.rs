@@ -58,7 +58,7 @@ expose_headers = ["ETag"]                             # optional
 max_age_seconds = 600                                 # optional
 id = "app"                                            # optional
 [bucket.website]
-index_document = "index.html"                         # or redirect_all_requests_to = { host_name = "example.com", protocol = "https" }
+index_document = "index.html"
 error_document = "404.html"                           # optional
 "#;
 

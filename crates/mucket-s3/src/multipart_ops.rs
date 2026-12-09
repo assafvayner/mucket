@@ -18,7 +18,7 @@ use s3s::dto::{
 };
 use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 
-use crate::access::authz;
+use crate::access::{authz, request_bucket};
 use crate::checksum::{self, Algo, HeaderChecksums, set_output_checksum};
 use crate::error::to_s3_error;
 use crate::list_ops::{bucket_owner, parse_encoding, url_encode};
@@ -67,11 +67,7 @@ pub(crate) async fn create_multipart_upload(
             .map(ChecksumAlgorithm::as_str),
         input.checksum_type.as_ref().map(ChecksumType::as_str),
     )?;
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     if input.key.len() > MAX_KEY_LEN {
         return Err(s3_error!(KeyTooLongError));
     }
@@ -158,11 +154,7 @@ pub(crate) async fn upload_part(
     check_upload_part(&input)?;
     check_content_md5_not_empty(&req.headers)?;
     let part_number = valid_part_number(input.part_number)?;
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let requested = checksum::requested(&HeaderChecksums::from(&input), &req.headers)?;
     let (upload, _, _) = s3
         .store
@@ -223,11 +215,7 @@ pub(crate) async fn abort_multipart_upload(
 ) -> S3Result<S3Response<AbortMultipartUploadOutput>> {
     let input = req.input;
     check_abort_multipart_upload(&input)?;
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     s3.store
         .abort_upload(&bucket, &input.key, &input.upload_id)
         .await
@@ -275,11 +263,7 @@ pub(crate) async fn list_parts(
 ) -> S3Result<S3Response<ListPartsOutput>> {
     let authz = authz(&req)?.clone();
     let input = req.input;
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     if let Some(denial) = authz.unless_initiator() {
         // A missing upload is NoSuchUpload before the denial (observed): upload ids are
         // unguessable, so this tells nothing about another caller's uploads.
@@ -379,11 +363,7 @@ pub(crate) async fn list_multipart_uploads(
     check_list_multipart_uploads(&input)?;
     let encode = parse_encoding(input.encoding_type.as_ref())?;
     let max_uploads = non_negative(input.max_uploads, MAX_UPLOADS, "max-uploads")?.min(MAX_UPLOADS);
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let prefix = input.prefix.unwrap_or_default();
     let delimiter = input.delimiter.filter(|d| !d.is_empty());
     let key_marker = input.key_marker.filter(|m| !m.is_empty());
@@ -779,11 +759,7 @@ pub(crate) async fn complete_multipart_upload(
     let listed = listed_parts(&input)?;
     let claims = CompleteClaims::new(&input)?;
     let cond = write_condition(input.if_match.as_ref(), input.if_none_match.as_ref())?;
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let location = location(
         req.headers.get(HOST).and_then(|h| h.to_str().ok()),
         &input.bucket,
@@ -794,17 +770,17 @@ pub(crate) async fn complete_multipart_upload(
 
     let (upload, stored) = match s3
         .store
-        .list_parts(&bucket, key, id, 0, MAX_PART_NUMBER)
+        .completion_parts(&bucket, key, id, MAX_PART_NUMBER)
         .await
     {
-        Ok((upload, parts, _)) => (upload, parts),
+        Ok(snapshot) => snapshot,
         Err(StoreError::NoSuchUpload) => {
             let output = retried(s3, &bucket, key, id, &listed, location).await?;
             return Ok(S3Response::new(output));
         }
         Err(e) => return Err(to_s3_error(e)),
     };
-    let parts = resolve_parts(&listed, &stored)?;
+    let (parts, blob_ids) = resolve_parts(&listed, &stored)?;
     let total: u64 = parts.iter().map(|p| p.size).sum();
     if total > MAX_OBJECT_SIZE {
         return Err(s3_error!(EntityTooLarge));
@@ -828,7 +804,11 @@ pub(crate) async fn complete_multipart_upload(
         cond,
         min_part_size: MIN_PART_SIZE,
     };
-    let output = match s3.store.complete_upload(&bucket, key, id, completion).await {
+    let output = match s3
+        .store
+        .complete_upload_from_snapshot(&bucket, key, id, completion, blob_ids)
+        .await
+    {
         Ok(written) => completed_output(&bucket, written, location, true)?,
         Err(StoreError::NoSuchUpload) => {
             retried(s3, &bucket, key, id, &retry_parts, location).await?
@@ -843,23 +823,25 @@ pub(crate) async fn complete_multipart_upload(
 /// `EntityTooSmall`, whichever comes first.
 fn resolve_parts<'a>(
     listed: &[(u32, String)],
-    stored: &'a [PartInfo],
-) -> S3Result<Vec<&'a PartInfo>> {
-    let by_number: HashMap<u32, &PartInfo> = stored.iter().map(|p| (p.part_number, p)).collect();
+    stored: &'a [(PartInfo, String)],
+) -> S3Result<(Vec<&'a PartInfo>, Vec<String>)> {
+    let by_number: HashMap<_, _> = stored.iter().map(|p| (p.0.part_number, p)).collect();
     let last = listed.len().saturating_sub(1);
     let mut parts = Vec::with_capacity(listed.len());
+    let mut blob_ids = Vec::with_capacity(listed.len());
     for (i, (n, etag)) in listed.iter().enumerate() {
-        let part = by_number
+        let (part, blob_id) = by_number
             .get(n)
             .copied()
-            .filter(|p| p.etag == *etag)
+            .filter(|(p, _)| p.etag == *etag)
             .ok_or_else(|| s3_error!(InvalidPart))?;
         if i < last && part.size < MIN_PART_SIZE {
             return Err(s3_error!(EntityTooSmall));
         }
         parts.push(part);
+        blob_ids.push(blob_id.clone());
     }
-    Ok(parts)
+    Ok((parts, blob_ids))
 }
 
 #[cfg(test)]

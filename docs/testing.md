@@ -14,11 +14,11 @@ Running the suite against real AWS S3, IAM and STS (`CONFORMANCE_TARGET=aws`) ne
 
 ## Client smoke scripts
 
-Three scripts start a release build on free loopback ports with a temporary data directory and throwaway root credentials (no Docker), and remove both on exit. They are run by hand; none is in CI.
+By default, three scripts start a release build on free loopback ports with a temporary data directory and throwaway root credentials (no Docker), and remove both on exit. They are run by hand; none is in CI.
 
 - `scripts/boto3-smoke.sh`: boto3 1.44.13, covering CRC32-trailer uploads, multipart, list V1/V2, copy, presigned GET, versioning, stubbed reads, IAM and STS.
 - `scripts/rclone-smoke.sh`: rclone 1.76.0 with ListObjects V2 and V1, plus a presigned link, a versioning toggle and a website + CORS check.
-- `scripts/aws-cli-smoke.sh [ENDPOINT]`: `aws` CLI v2; expected output in its header.
+- `scripts/aws-cli-smoke.sh [ENDPOINT]`: `aws` CLI v2; expected output in its header. With `ENDPOINT`, it uses that server’s root credentials and writes test resources there; cleanup is best-effort. Use only a disposable Mucket instance.
 
 `scripts/s3-tests.sh` runs Ceph s3-tests (`test_s3.py`, `test_headers.py`) against the image and compares the result with a tracked expected-failures list, every entry tagged with its reason ([client-smoke.md](client-smoke.md)); it runs in CI only on `workflow_dispatch`.
 

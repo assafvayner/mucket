@@ -32,9 +32,11 @@ expose_headers = ["ETag"]                             # optional
 max_age_seconds = 600                                 # optional
 id = "app"                                            # optional
 [bucket.website]
-index_document = "index.html"                         # or redirect_all_requests_to = { host_name = "example.com", protocol = "https" }
+index_document = "index.html"
 error_document = "404.html"                           # optional
 ```
+
+For a redirect-only website, replace both document settings with `redirect_all_requests_to = { host_name = "example.com", protocol = "https" }`.
 
 ## Create if absent
 
@@ -50,7 +52,7 @@ error_document = "404.html"                           # optional
 - Policies go through the same parser as PutBucketPolicy and PutUserPolicy (and PutRolePolicy and the trust policy of CreateRole), CORS rules and website settings through the validators of PutBucketCors and PutBucketWebsite. A website has no routing rules.
 - A declared user or role whose name already exists with another spelling, and a public bucket policy on a bucket with Block Public Access on, are errors (exit 2).
 - An unreadable, unparseable or invalid file stops the server with exit code 2 and a message naming the file and the entry (`mucket: … bootstrap file <path>: bucket "media" policy: <message>`, or the line and column of a syntax error); a TOML error never quotes the file's text.
-- The whole file, including every principal a policy names, is validated before anything is written: an invalid file writes nothing. Each user, role and bucket is then created in one transaction with everything declared for it, so a crash or `SIGKILL` during bootstrap leaves every entity either complete or absent, and the next start with the same file finishes the job without duplicates. A store failure while applying exits 1.
+- The whole file, including every principal a policy names, is validated before anything is written: this includes declarations that would otherwise be skipped because the entity already exists. An invalid file writes nothing. Each user, role and bucket is then created in one transaction with everything declared for it, so a crash or `SIGKILL` during bootstrap leaves every entity either complete or absent, and the next start with the same file finishes the job without duplicates. A store failure while applying exits 1.
 
 ## Security
 

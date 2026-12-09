@@ -40,7 +40,7 @@ Kernel TCP buffers are charged to the container's memory limit and cannot be rec
 
 `socket_buffer` is set on both listening sockets, so every API and website connection inherits it and autotuning is off for them; Linux doubles the value for bookkeeping and caps it at `net.core.rmem_max` / `wmem_max`. Worst case is about connections × 2 × `socket_buffer` for receive plus the same for send.
 
-The connection budget (`max_connections`, both listeners together) bounds the receive side: by default it is half the container's memory limit (cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`) divided by the receive buffer the kernel applied, within 32 to 1024, so connections × applied receive buffer stays at or below half the limit (256 connections at 256 MiB with the default); send buffers are not counted. Without a readable limit (bare metal, or `max`), or with `socket_buffer = 0` (autotuning: no bound is possible, and a warning is logged when a limit exists), the budget is 1024.
+The connection budget (`max_connections`, both listeners together) bounds the receive side: by default it is half the container's memory limit (cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`) divided by the receive buffer the kernel applied, within 32 to 1024, targeting half the limit except when the 32-slot minimum forces a higher budget. The auto calculation uses the process’s controller limit, not every inherited ceiling. Set `max_connections` explicitly for stricter nested limits. Send buffers are not counted. Without a readable limit (bare metal, or `max`), or with `socket_buffer = 0` (autotuning: no bound is possible, and a warning is logged when a limit exists), the budget is 1024.
 
 Trade-off: one connection's throughput is capped at roughly buffer / round-trip time, about 5 MiB/s for the 256 KiB default at 50 ms; the benchmarks ran over loopback, where that cap does not show. For clients on high-latency (WAN) links, raise the value or set `0` to give the memory budget back to autotuning. At startup the `listening` log line reports the requested value and the `so_rcvbuf` / `so_sndbuf` the kernel applied. Size it against the memory limit: at 256 MiB, 1 MiB did not survive 128 concurrent uploads (see [sizing](sizing.md)).
 
@@ -67,7 +67,7 @@ Every limit on a slow or silent client is an idle or a pre-authentication bound,
 
 ## Health check
 
-`GET /-/health` answers `200 ok` (and `HEAD /-/health` a bodiless `200`) without authentication.
+`GET /-/health` answers `200 ok` (and `HEAD /-/health` a bodiless `200`) without authentication on the service endpoint. On a virtual-hosted bucket, `-/health` remains an object key.
 
 `mucket healthcheck` sends `GET /-/health` to the server's API port (on loopback when the listen address is `0.0.0.0` or `::`) and exits 0 on a `200` within 3 seconds, 1 otherwise, 2 on invalid configuration. It resolves only `api_addr`, so it needs no root keys, in this order:
 
@@ -75,13 +75,15 @@ Every limit on a slow or silent client is an idle or a pre-authentication bound,
 2. the `--api-addr` of the running server, found through `/proc` (exactly one other `mucket` process that is not a healthcheck; a relative `--config` of that server is resolved against its working directory);
 3. `MUCKET_API_ADDR`, the config file (its own `--config`, else the server's) and the default.
 
-A flag the server was started with therefore needs no repeating on the healthcheck.
+A flag the server was started with therefore needs no repeating on the healthcheck unless the API uses port `0`. In that case pass the actual bound address from the API `listening` log using `mucket healthcheck --api-addr <address>`.
 
 ## Shutdown, durability and exit codes
 
 SIGTERM or SIGINT stops accepting connections on both listeners, drains in-flight requests (at most 30 seconds), checkpoints the metadata database and exits 0.
 
-A request is answered only after its write is committed, so after a clean stop, a SIGKILL or a crash (and, with `fsync` on, a power loss) a restarted server has every acknowledged object version, delete marker and versioning state, with the same version ids, and an interrupted write left either nothing or the complete new version. The same holds for users, access keys, inline policies, roles, bucket policies, Block Public Access settings, bucket CORS and website configurations and STS sessions (same names, ids, documents, tokens and expiries). The root credentials are never written to the data directory, and a data directory started under another `MUCKET_ACCOUNT_ID` keeps every entity and grant, with every ARN rendered under the new account id.
+A request is answered only after its write is committed, so with `fsync` on, after a clean stop, a SIGKILL or a process crash a restarted server has every acknowledged object version, delete marker and versioning state, with the same version ids, and an interrupted write left either nothing or the complete new version. The same holds for users, access keys, inline policies, roles, bucket policies, Block Public Access settings, bucket CORS and website configurations and STS sessions (same names, ids, documents, tokens and expiries). The root credentials are never written to the data directory, and a data directory started under another `MUCKET_ACCOUNT_ID` keeps every entity and grant, with every ARN rendered under the new account id.
+
+Power-loss recovery depends on filesystem and device sync guarantees and a durably provisioned data directory. Newly created data-path ancestors are not synced by Mucket; process-crash tests do not establish power-loss guarantees. When embedding the store, finish active readers before closing it and reopening the same path.
 
 | Exit code | Meaning |
 |---|---|

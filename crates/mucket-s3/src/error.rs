@@ -34,6 +34,7 @@ pub fn to_s3_error(e: StoreError) -> S3Error {
         StoreError::InvalidPartOrder => s3_error!(InvalidPartOrder),
         StoreError::EntityTooSmall => s3_error!(EntityTooSmall),
         StoreError::BucketNotEmpty => s3_error!(BucketNotEmpty),
+        StoreError::BlockPublicPolicy => s3_error!(AccessDenied),
         StoreError::BucketAlreadyExists => s3_error!(BucketAlreadyOwnedByYou),
         StoreError::InvalidContinuationToken => {
             s3_error!(

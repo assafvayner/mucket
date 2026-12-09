@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::blob::{PendingBlob, blob_path, blocking};
+use crate::blob::PendingBlob;
 use crate::bucket::{Bucket, bucket_state, ensure_bucket, now_ms};
 use crate::error::StoreError;
 use crate::iam::to_ms;
@@ -254,12 +254,16 @@ fn check_listed_parts(
     listed: &[(u32, String)],
     stored: &HashMap<u32, StoredPart>,
     min_part_size: u64,
+    blob_ids: Option<&[String]>,
 ) -> Result<(), StoreError> {
     let last = listed.len().checked_sub(1).ok_or(StoreError::InvalidPart)?;
+    if blob_ids.is_some_and(|ids| ids.len() != listed.len()) {
+        return Err(StoreError::InvalidPart);
+    }
     for (i, (number, etag)) in listed.iter().enumerate() {
         let part = stored
             .get(number)
-            .filter(|p| p.etag == *etag)
+            .filter(|p| p.etag == *etag && blob_ids.is_none_or(|ids| p.blob_id == ids[i]))
             .ok_or(StoreError::InvalidPart)?;
         if i < last && part.size < min_part_size {
             return Err(StoreError::EntityTooSmall);
@@ -390,14 +394,10 @@ impl Store {
             checksum,
             crc64nvme,
         } = part;
-        let data_dir = &self.inner.data_dir;
-        let fsync = self.inner.opts.fsync;
         let blob_id = blob.id().to_owned();
         let size = blob.size;
         let etag = hex(&blob.md5);
-        let dest = blob_path(data_dir, &bucket.uuid, &blob_id);
-        let bucket_dir = data_dir.join("blobs").join(&bucket.uuid);
-        blocking(move || blob.install(&bucket_dir, &dest, fsync)).await?;
+        let lease = blob.install(self, &bucket.uuid).await?;
 
         let last_modified_ms = now_ms();
         let info = PartInfo {
@@ -418,6 +418,7 @@ impl Store {
             .inner
             .db
             .write(move |conn| {
+                let lease = lease;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 ensure_bucket(&tx, bucket_id, &uuid)?;
                 find_upload(&tx, bucket_id, &key_owned, &id)?;
@@ -444,7 +445,7 @@ impl Store {
                         row.crc64nvme,
                     ],
                 )?;
-                Ok(tx.commit().map(|()| old))
+                Ok(lease.commit(tx).map(|()| old))
             })
             .await;
 
@@ -711,6 +712,36 @@ impl Store {
             .await
     }
 
+    /// Reads upload metadata and part metadata with their blob identities in one snapshot.
+    pub async fn completion_parts(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        upload_id: &str,
+        max: u32,
+    ) -> Result<(Upload, Vec<(PartInfo, String)>), StoreError> {
+        let bucket_id = bucket.id;
+        let uuid = bucket.uuid.clone();
+        let key = key.to_owned();
+        let id = upload_id.to_owned();
+        self.inner
+            .db
+            .read(move |conn| {
+                let tx = conn.transaction()?;
+                ensure_bucket(&tx, bucket_id, &uuid)?;
+                let upload = find_upload(&tx, bucket_id, &key, &id)?;
+                let parts = tx
+                    .prepare_cached(&format!(
+                        "SELECT {PART_COLUMNS}, blob_id FROM parts WHERE upload_id = ?1 \
+                         AND part_number > 0 ORDER BY part_number LIMIT ?2"
+                    ))?
+                    .query_map(params![id, max], |r| Ok((part_from_row(r)?, r.get(6)?)))?
+                    .collect::<Result<_, _>>()?;
+                Ok((upload, parts))
+            })
+            .await
+    }
+
     /// The version `sel` names and where its part `part_number` lies; `None` if it has no such
     /// part. A single-blob object has one part, the whole object.
     pub async fn head_part(
@@ -804,13 +835,40 @@ impl Store {
     /// Turns the upload into the latest version of its key in one transaction: the listed parts
     /// are checked against the stored ones, the write condition is applied, the version and its
     /// part manifest are inserted and the upload is deleted. No bytes are copied. Unlisted part
-    /// blobs and the replaced version's blobs are freed after the commit.
+    /// blobs and the replaced version's blobs are freed after the commit. Call
+    /// [`Self::complete_upload_from_snapshot`] when completion metadata depends on a prior read.
     pub async fn complete_upload(
         &self,
         bucket: &Bucket,
         key: &str,
         upload_id: &str,
         completion: Completion,
+    ) -> Result<Written, StoreError> {
+        self.complete_upload_inner(bucket, key, upload_id, completion, None)
+            .await
+    }
+
+    /// Completes only if each listed part still refers to the blob used to validate it.
+    /// `blob_ids` must follow the order of `completion.parts`.
+    pub async fn complete_upload_from_snapshot(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        upload_id: &str,
+        completion: Completion,
+        blob_ids: Vec<String>,
+    ) -> Result<Written, StoreError> {
+        self.complete_upload_inner(bucket, key, upload_id, completion, Some(blob_ids))
+            .await
+    }
+
+    async fn complete_upload_inner(
+        &self,
+        bucket: &Bucket,
+        key: &str,
+        upload_id: &str,
+        completion: Completion,
+        blob_ids: Option<Vec<String>>,
     ) -> Result<Written, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
@@ -829,7 +887,12 @@ impl Store {
                 if listed.windows(2).any(|w| w[0].0 >= w[1].0) {
                     return Err(StoreError::InvalidPartOrder);
                 }
-                check_listed_parts(listed, &stored, completion.min_part_size)?;
+                check_listed_parts(
+                    listed,
+                    &stored,
+                    completion.min_part_size,
+                    blob_ids.as_deref(),
+                )?;
                 let key_bytes = key_owned.as_bytes();
                 check_condition(&tx, bucket_id, key_bytes, &completion.cond)?;
                 if completion.cond == WriteCondition::IfAbsent && key_deleted(&tx, &id)? {
@@ -979,5 +1042,82 @@ impl Store {
                 Ok(Some((version, parts)))
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::open::StoreOptions;
+
+    #[tokio::test]
+    async fn completion_rejects_a_replaced_part_from_an_old_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let bucket = store.create_bucket("bucket").await.unwrap();
+        let id = store
+            .create_upload(&bucket, "key", ObjectMeta::default(), None, "root".into())
+            .await
+            .unwrap()
+            .upload_id;
+        let upload = || async {
+            let mut writer = store.begin_blob().await.unwrap();
+            writer.write(b"ordinary part data").await.unwrap();
+            store
+                .upload_part(
+                    &bucket,
+                    "key",
+                    &id,
+                    1,
+                    NewPart {
+                        blob: writer.finish().await.unwrap(),
+                        checksum: None,
+                        crc64nvme: "same-checksum".into(),
+                    },
+                )
+                .await
+                .unwrap()
+        };
+        upload().await;
+        let (_, parts) = store
+            .completion_parts(&bucket, "key", &id, 1)
+            .await
+            .unwrap();
+        let (part, blob_id) = &parts[0];
+        let replacement = upload().await;
+        assert_eq!(replacement.etag, part.etag);
+        let completion = Completion {
+            parts: vec![(part.part_number, part.etag.clone())],
+            etag: "object-etag".into(),
+            checksum: None,
+            cond: WriteCondition::Always,
+            min_part_size: 0,
+        };
+        let result = store
+            .complete_upload_from_snapshot(
+                &bucket,
+                "key",
+                &id,
+                completion.clone(),
+                vec![blob_id.clone()],
+            )
+            .await;
+        assert!(matches!(result, Err(StoreError::InvalidPart)), "{result:?}");
+
+        let (_, parts) = store
+            .completion_parts(&bucket, "key", &id, 1)
+            .await
+            .unwrap();
+        let (_, current_blob_id) = &parts[0];
+        store
+            .complete_upload_from_snapshot(
+                &bucket,
+                "key",
+                &id,
+                completion,
+                vec![current_blob_id.clone()],
+            )
+            .await
+            .unwrap();
     }
 }

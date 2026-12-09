@@ -3,8 +3,12 @@
 The autouse fixture of s3-tests empties buckets with DeleteObjects(BypassGovernanceRetention=True).
 Mucket has no object lock and answers that header 501 (deviation delete-objects-unsupported-inputs),
 so every test would error in its setup. Only the cleanup helper `nuke_bucket` is changed; a test
-that sends the header itself still gets the 501.
+that sends the header itself still gets the 501. Also records selected pytest node IDs for JUnit
+completeness checks.
 """
+
+import os
+from pathlib import Path
 
 
 class _NoBypass:
@@ -28,3 +32,9 @@ def pytest_configure(config):
         return original(_NoBypass(client), bucket)
 
     functional.nuke_bucket = nuke_bucket
+
+
+def pytest_collection_finish(session):
+    path = os.environ.get("MUCKET_S3TESTS_COLLECTED")
+    if path:
+        Path(path).write_text("".join(f"{item.nodeid}\n" for item in session.items), encoding="utf-8")

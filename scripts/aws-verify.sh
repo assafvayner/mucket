@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the conformance suite against real AWS S3, IAM and STS. OWNER-RUN: agents and CI never
-# execute this script (it spends money in an AWS account). Verified by agents with `bash -n` only.
+# execute it against AWS (it spends money in an AWS account). Test locally with offline stubs only.
 # Runbook (account, permissions, cost, cleanup): docs/aws-verification.md.
 #
 # Usage:
@@ -146,10 +146,11 @@ cargo test -p conformance --no-run "${tests[@]}" >>"${LOG}" 2>&1 \
     || die "building the test binaries failed; the compiler output is in ${LOG}"
 
 # Runs the binaries of one lane in order, each into ${LOG%.log}.<name>.log (the main lane also
-# to the terminal; lane B prints only its start and end lines). Records "skipped <name>" and
-# "incomplete <name>" (the box ended in it, or before it started) in ${LOG%.log}.<lane>.state.
+# to the terminal; lane B prints only its start and end lines). Records each command's exit status
+# and any time-box skips in ${LOG%.log}.<lane>.state.
 run_lane() {
     local lane="$1" name left status binlog
+    local -a pipeline_status
     shift
     local state="${LOG%.log}.${lane}.state"
     : >"${state}"
@@ -171,13 +172,20 @@ run_lane() {
         if [[ "${lane}" == "main" ]]; then
             timeout "${left}" cargo test -p conformance --no-fail-fast --test "${name}" -- \
                 --show-output --test-threads "$(threads "${name}")" ${ARGS[@]+"${ARGS[@]}"} \
-                2>&1 | tee -a "${binlog}" || status=$?
+                2>&1 | tee -a "${binlog}" || {
+                pipeline_status=("${PIPESTATUS[@]}")
+                status=${pipeline_status[0]}
+                if ((pipeline_status[1] != 0)); then
+                    echo "logging ${name} (tee exit ${pipeline_status[1]})" >>"${state}"
+                fi
+            }
         else
             timeout "${left}" cargo test -p conformance --no-fail-fast --test "${name}" -- \
                 --show-output --test-threads "$(threads "${name}")" ${ARGS[@]+"${ARGS[@]}"} \
                 >>"${binlog}" 2>&1 || status=$?
             echo "=== ${name} ended ($(date -u +%H:%M:%SZ), lane ${lane}, exit ${status}): $(grep '^test result' "${binlog}" | tail -1 || true)"
         fi
+        echo "exit ${name} ${status}" >>"${state}"
         if ((status == 124)); then
             echo "incomplete ${name}" >>"${state}"
             break
@@ -209,17 +217,66 @@ done
 incomplete="$(sed -n 's/^incomplete //p' "${LOG%.log}.main.state" "${LOG%.log}.B.state")"
 skipped_binaries="$(sed -n 's/^skipped //p' "${LOG%.log}.main.state" "${LOG%.log}.B.state")"
 lane_died="$(sed -n 's/^died //p' "${LOG%.log}.B.state")"
+logging_errors="$(sed -n 's/^logging //p' "${LOG%.log}.main.state")"
+
+runner_errors=""
+filtered=""
+executed=0
+while read -r kind name status; do
+    [[ "${kind}" == exit ]] || continue
+    binlog="${LOG%.log}.${name}.log"
+    if [[ "${status}" == 124 ]]; then
+        continue
+    fi
+    # Cargo's exit alone does not prove libtest ran. Match its summary to the result lines,
+    # including names outside the case registry. List-only and runner failures have no summary.
+    if summary="$(awk -v status="${status}" '
+        /^test [^ ]+ \.\.\. ok$/ { passed++ }
+        /^test [^ ]+ \.\.\. FAILED$/ { failed++ }
+        /^test [^ ]+ \.\.\. ignored(,.*)?$/ { ignored++ }
+        /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; 0 measured; [0-9]+ filtered out/ {
+            summaries++
+            valid = $4 == passed + 0 && $6 == failed + 0 && $8 == ignored + 0 &&
+                ((status == 0 && $3 == "ok." && failed == 0) ||
+                 (status == 101 && $3 == "FAILED." && failed > 0))
+            filtered = $12
+        }
+        END {
+            if (summaries != 1 || !valid) exit 1
+            print passed + failed, filtered
+        }
+    ' "${binlog}")"; then
+        read -r ran n_filtered <<<"${summary}"
+        executed=$((executed + ran))
+        if ((n_filtered > 0)); then
+            filtered+="${name}: ${n_filtered}"$'\n'
+        fi
+    else
+        runner_errors+="${name} (exit ${status})"$'\n'
+    fi
+done < <(cat "${LOG%.log}.main.state" "${LOG%.log}.B.state")
+filtered="${filtered%$'\n'}"
+runner_errors="${runner_errors%$'\n'}"
 
 cases="$(sed -n 's/^\[\([a-z0-9_]*\)\]$/\1/p' conformance/cases.toml | sort -u)"
 passed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. ok$/\1/p' "${LOG}" | sort -u | comm -12 - <(echo "${cases}"))"
-# A test that panicked with "AWS run deadline reached" (in a wait, at its start or before a
-# creation) did not run to the end: it is listed as not run, not as failed.
-deadline_hit="$(awk '
-    /^---- [a-z0-9_]+ stdout ----$/ { name = $2 }
+# A deadline panic means the test did not run to the end, even if libtest reported FAILED.
+all_failed="$(sed -n 's/^test \([^ ]*\) \.\.\. FAILED$/\1/p' "${LOG}" | sort -u)"
+all_deadline_hit="$(awk '
+    /^---- [^ ]+ stdout ----$/ { name = $2 }
+    /^test result:/ || /^=== / { name = "" }
     /AWS run deadline reached/ && name != "" { print name }
-' "${LOG}" | sort -u | comm -12 - <(echo "${cases}"))"
-failed="$(sed -n 's/^test \([a-z0-9_]*\) \.\.\. FAILED$/\1/p' "${LOG}" | sort -u | comm -12 - <(echo "${cases}") | comm -23 - <(echo "${deadline_hit}"))"
+' "${LOG}" | sort -u | comm -12 - <(echo "${all_failed}"))"
+deadline_hit="$(comm -12 <(echo "${all_deadline_hit}") <(echo "${cases}") | sed '/^$/d')"
+actual_failed="$(comm -23 <(echo "${all_failed}") <(echo "${all_deadline_hit}"))"
+failed="$(comm -12 <(echo "${actual_failed}") <(echo "${cases}"))"
+untracked_failed="$(comm -23 <(echo "${actual_failed}") <(echo "${cases}") | sed '/^$/d')"
 not_run="$(comm -23 <(echo "${cases}") <(printf '%s\n%s\n%s\n' "${passed}" "${failed}" "${deadline_hit}" | sort -u) | sed '/^$/d')"
+missing=""
+if ((${#ARGS[@]} == 0)); then
+    # The registry's op-table case represents two Mucket-only test functions, not a libtest name.
+    missing="$(sed '/^operation_table_matches_the_server$/d' <<<"${not_run}")"
+fi
 # A case is a review candidate when its function, or a helper of the same file it calls
 # (transitively), mentions is_aws or expire_session: such a pass may be an early return on AWS.
 review="$(awk '
@@ -258,8 +315,12 @@ section() {
 }
 section "passed" "${passed}"
 section "failed" "${failed}"
+section "failed outside conformance/cases.toml" "${untracked_failed}"
 section "not run" "${not_run}"
-section "not run (AWS run deadline reached)" "${deadline_hit}"
+section "not run (AWS run deadline reached)" "${all_deadline_hit}"
+section "filtered out by libtest (counts by binary, not failures)" "${filtered}"
+section "runner errors" "${runner_errors}"
+section "logging errors" "${logging_errors}"
 section "binaries not started (less than their minimum time was left)" "${skipped_binaries}"
 section "review by hand before marking verified (the test or a helper it calls mentions is_aws or expire_session)" "${review}"
 
@@ -296,7 +357,17 @@ fi
 if [[ -n "${skipped_binaries}" ]]; then
     echo "INCOMPLETE: binaries not started for lack of time: $(sed '/^$/d' <<<"${skipped_binaries}" | tr '\n' ' ')"
 fi
-if [[ -n "${deadline_hit}" ]]; then
-    echo "INCOMPLETE: $(count "${deadline_hit}") tests stopped at the AWS run deadline"
+if [[ -n "${all_deadline_hit}" ]]; then
+    echo "INCOMPLETE: $(count "${all_deadline_hit}") tests stopped at the AWS run deadline"
 fi
-[[ -z "${failed}" && -z "${incomplete}" && -z "${skipped_binaries}" && -z "${deadline_hit}" && -z "${lane_died}" ]]
+if [[ -n "${runner_errors}" || -n "${logging_errors}" ]]; then
+    echo "INCOMPLETE: runner or logging errors (see sections above)"
+fi
+if [[ -n "${missing}" ]]; then
+    echo "INCOMPLETE: $(count "${missing}") registered cases did not run without a test filter"
+fi
+if ((executed == 0)); then
+    echo "INCOMPLETE: no tests ran"
+    exit 1
+fi
+[[ -z "${failed}${untracked_failed}${incomplete}${skipped_binaries}${all_deadline_hit}${lane_died}${runner_errors}${logging_errors}${missing}" ]]

@@ -26,7 +26,7 @@ use s3s::{
 };
 
 use crate::MucketS3;
-use crate::access::{Authz, authz};
+use crate::access::{Authz, authz, request_bucket};
 use crate::actions::{object_arn, request_actions, rule};
 use crate::checksum::{
     self, Algo, Hasher, HeaderChecksums, body_digest, set_output_checksum, verify_body_digest,
@@ -256,11 +256,7 @@ pub(crate) async fn put_object(
     let condition = write_condition(input.if_match.as_ref(), input.if_none_match.as_ref())?;
     let storage_class = stored_storage_class(input.storage_class.as_ref())?;
     let tags = header_tags(input.tagging.as_deref())?;
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     if input.key.len() > MAX_KEY_LEN {
         return Err(s3_error!(KeyTooLongError));
     }
@@ -383,11 +379,7 @@ pub(crate) async fn get_object(
     let authz = authz(&req)?.clone();
     let overrides = ResponseOverrides::take_from_get(&mut req.input);
     check_anonymous_overrides(&authz, &overrides)?;
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let (version, reader) = s3
         .store
         .get_object(&bucket, &req.input.key, &sel)
@@ -461,12 +453,12 @@ pub(crate) fn may_read_tags(
 pub(crate) async fn lookup_for_head(
     s3: &MucketS3,
     authz: &Authz,
-    bucket: &str,
+    extensions: &http::Extensions,
     key: &str,
     version_id: Option<&str>,
 ) -> S3Result<ObjectVersion> {
     let sel = selector(&s3.store, version_id)?;
-    let bucket = s3.store.get_bucket(bucket).await.map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, extensions).await?;
     head_version(s3, authz, &bucket, key, &sel).await
 }
 
@@ -493,11 +485,7 @@ pub(crate) async fn head_object(
     let authz = authz(&req)?.clone();
     let overrides = ResponseOverrides::take_from_head(&mut req.input);
     check_anonymous_overrides(&authz, &overrides)?;
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let (version, location) = match part {
         Some(number) => {
             let (version, location) = s3
@@ -558,11 +546,7 @@ pub(crate) async fn delete_object(
 ) -> S3Result<S3Response<DeleteObjectOutput>> {
     check_delete_object(&req.input)?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let deletion = s3
         .store
         .delete_object(&bucket, &req.input.key, &sel)
@@ -594,11 +578,7 @@ pub(crate) async fn delete_objects(
 ) -> S3Result<S3Response<DeleteObjectsOutput>> {
     check_delete_objects(&req.input)?;
     let authz = authz(&req)?.clone();
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
     let delete = req.input.delete;
     if delete.objects.is_empty() || delete.objects.len() > MAX_DELETE_KEYS {
@@ -771,11 +751,7 @@ pub(crate) async fn get_object_tagging(
     check_get_object_tagging(&req.input)?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let authz = authz(&req)?;
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let version = s3
         .store
         .head_object(&bucket, &req.input.key, &sel)
@@ -795,11 +771,7 @@ pub(crate) async fn put_object_tagging(
     check_put_object_tagging(&req.input)?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let authz = authz(&req)?.clone();
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), false)?;
     let tags = validate_tags(
         crate::tagging::pairs(req.input.tagging.tag_set)?,
@@ -823,11 +795,7 @@ pub(crate) async fn delete_object_tagging(
     check_delete_object_tagging(&req.headers)?;
     let sel = selector(&s3.store, req.input.version_id.as_deref())?;
     let authz = authz(&req)?;
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let version = s3
         .store
         .set_object_tags(&bucket, &req.input.key, &sel, BTreeMap::new())

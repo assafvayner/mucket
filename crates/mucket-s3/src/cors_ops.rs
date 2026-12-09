@@ -5,6 +5,7 @@ use s3s::dto::{
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
+use crate::access::{authorized_bucket, request_bucket};
 use crate::checksum::{body_digest, verify_body_digest};
 use crate::cors::CorsConfig;
 use crate::error::to_s3_error;
@@ -14,11 +15,7 @@ pub(crate) async fn put_bucket_cors(
     s3: &MucketS3,
     req: S3Request<PutBucketCorsInput>,
 ) -> S3Result<S3Response<PutBucketCorsOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     verify_body_digest(&req.headers, body_digest(&req.extensions), true)?;
     let config = CorsConfig::from_dto(&req.input.cors_configuration)?;
     s3.store
@@ -34,7 +31,7 @@ pub(crate) async fn get_bucket_cors(
 ) -> S3Result<S3Response<GetBucketCorsOutput>> {
     let text = s3
         .store
-        .bucket_cors(&req.input.bucket)
+        .bucket_cors_for(authorized_bucket(&req.extensions)?)
         .await
         .map_err(to_s3_error)?
         .ok_or_else(|| {
@@ -59,11 +56,7 @@ pub(crate) async fn delete_bucket_cors(
     s3: &MucketS3,
     req: S3Request<DeleteBucketCorsInput>,
 ) -> S3Result<S3Response<DeleteBucketCorsOutput>> {
-    let bucket = s3
-        .store
-        .get_bucket(&req.input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     s3.store
         .set_bucket_cors(&bucket, None)
         .await

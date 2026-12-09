@@ -181,7 +181,7 @@ A run cut by the box says `INCOMPLETE`. A second run continues with `-- --exact 
 
 An estimate, with its arithmetic:
 
-- Requests: 507 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 15,210 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.07 USD.
+- Requests: 512 cases (`DEVIATIONS.md`, "Conformance cases") × about 30 requests ≈ 15,360 ≈ 1.5 × 10⁴ requests; at 0.005 USD per 1,000 PUT-class requests (the expensive class, so an upper bound) ≈ 0.08 USD.
 - Storage: the largest case writes tens of MiB for minutes: < 0.01 USD.
 - Transfer out: < 1 GiB: < 0.10 USD.
 - IAM and STS: free.
@@ -202,6 +202,8 @@ It touches only names of the exact shapes `mucket-` + 20 lowercase hex digits (o
 The sweeper lists buckets in every region (ListBuckets is global; each bucket's region comes from `BucketRegion`, or from GetBucketLocation) and deletes each through a client of its own region, so a bucket created elsewhere (`wrong_location_constraint` on us-east-1 creates one in eu-west-1) is found as well. Users and roles are global.
 
 ## 8. After the run (Plan 7)
+
+Review follow-ups: use `--exact` with `quoted_star_etag_probe`, `post_checksum_selector_only_probe`, `website_if_range_probe`, and `basic_date_works_for_sts_and_iam` after the command in section 5. The first three print `AWS-PROBE` observations; a passing probe is not a verified behavior assertion. The basic-date case asserts the behavior documented in the AWS SigV4 reference and still needs service-specific confirmation.
 
 - A case flips to `verified = true` only when it ran its assertions on AWS and passed: not a Mucket-only case (`if t.is_aws { return; }`), not a case that returned early on AWS (an `expire_session` case without `CONFORMANCE_SLOW=1`). The script lists the candidates to check by hand.
 - A failing case is a wrong expectation or a wrong server: fix both, in that order — first the expectation from what AWS answered, then the server behind it.

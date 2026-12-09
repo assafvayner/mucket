@@ -6,9 +6,9 @@
 # s, kills the container with SIGKILL, restarts it and runs `crash_load verify` against the
 # journal of every cycle so far. After the last cycle it restarts once more (startup recovery and
 # GC), stops the server and inspects the volume from a throwaway container: SQLite
-# `PRAGMA integrity_check`, an empty tmp/, no row referencing a missing blob file, and the count
-# of orphan blob files (GC keeps unreferenced blobs younger than its 1 h grace, so orphans are
-# reported, not failed).
+# `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, attached multipart manifests, an empty
+# tmp/, no row referencing a missing blob file, and the count of orphan blob files (GC keeps
+# unreferenced blobs younger than its 1 h grace, so orphans are reported, not failed).
 # Every container and volume it creates is named mucket-crash-<random>-... and removed on exit;
 # it creates no networks and prunes nothing.
 # Environment: CYCLES (default 10), MAX_MINUTES (default 20, at most 30; hard time box of the
@@ -202,6 +202,14 @@ data = "/data"
 db = sqlite3.connect(os.path.join(data, "meta.sqlite"))
 integrity = [r[0] for r in db.execute("PRAGMA integrity_check")]
 print("integrity_check:", ", ".join(integrity))
+foreign_keys = db.execute("PRAGMA foreign_key_check").fetchall()
+print("foreign key violations:", len(foreign_keys), foreign_keys[:10])
+# version_parts.seq has no declared foreign key; the blob joins would hide orphan rows.
+orphan_parts = db.execute(
+    "SELECT vp.seq, vp.part_number FROM version_parts vp "
+    "WHERE vp.seq NOT IN (SELECT seq FROM versions)"
+).fetchall()
+print("orphan version parts:", len(orphan_parts), orphan_parts[:10])
 tmp = sorted(os.listdir(os.path.join(data, "tmp")))
 print("tmp entries:", len(tmp), tmp[:10])
 files = {}
@@ -233,7 +241,7 @@ print("blob files:", len(files), "referenced:", len(refs))
 print("dangling references:", len(dangling), dangling[:10])
 print("rows whose blob size differs:", len(wrong_size), wrong_size[:10])
 print("orphan blob files:", len(orphans), "bytes:", sum(files[o] for o in orphans))
-ok = integrity == ["ok"] and not tmp and not dangling and not wrong_size
+ok = integrity == ["ok"] and not any((foreign_keys, orphan_parts, tmp, dangling, wrong_size))
 sys.exit(0 if ok else 1)
 PY
 chmod 0644 "${TMP}/check.py"

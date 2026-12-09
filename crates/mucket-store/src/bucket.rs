@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::types::Type;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::blob::blocking;
 use crate::error::StoreError;
 use crate::object::to_json;
 use crate::open::Store;
@@ -188,9 +187,8 @@ impl Store {
         .await
     }
 
-    /// One transaction: the row with its configuration columns, the blob directory and its 256
-    /// prefix directories (fsynced), then the commit; the directory is removed when anything
-    /// fails. `BucketAlreadyExists` when the name is taken.
+    /// Prepare and sync the blob directories before committing the row. Once COMMIT starts,
+    /// leave cleanup to GC so a recovered row cannot lose its directories.
     pub(crate) async fn insert_bucket(
         &self,
         name: &str,
@@ -206,12 +204,14 @@ impl Store {
             ..
         } = columns;
         let uuid = uuid::Uuid::new_v4().to_string();
+        let lease = self.inner.pending.bucket(&uuid)?;
         let blobs = self.inner.data_dir.join("blobs");
         let fsync = self.inner.opts.fsync;
         let bucket = self
             .inner
             .db
             .write(move |conn| {
+                let lease = lease;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let inserted = tx.execute(
                     "INSERT INTO buckets (uuid, name, created_ms, public_access_block, \
@@ -242,7 +242,7 @@ impl Store {
                 )?;
                 let dir = blobs.join(&bucket.uuid);
                 fs::create_dir(&dir)?;
-                let finished = (|| -> Result<(), StoreError> {
+                let prepared = (|| -> std::io::Result<()> {
                     for prefix in 0..=u8::MAX {
                         fs::create_dir(dir.join(format!("{prefix:02x}")))?;
                     }
@@ -250,15 +250,15 @@ impl Store {
                         File::open(&dir)?.sync_all()?;
                         File::open(&blobs)?.sync_all()?;
                     }
-                    tx.commit()?;
                     Ok(())
                 })();
-                if let Err(e) = finished {
+                if let Err(e) = prepared {
                     if let Err(rm) = fs::remove_dir_all(&dir) {
                         tracing::warn!(uuid = %bucket.uuid, error = %rm, "failed to remove blob dir of uncreated bucket");
                     }
-                    return Err(e);
+                    return Err(e.into());
                 }
+                lease.commit(tx)?;
                 Ok(bucket)
             })
             .await?;
@@ -345,13 +345,47 @@ impl Store {
         bucket: &Bucket,
         policy: Option<String>,
     ) -> Result<(), StoreError> {
+        self.write_bucket_policy(bucket, policy, false).await
+    }
+
+    pub async fn put_bucket_policy(
+        &self,
+        bucket: &Bucket,
+        policy: String,
+        is_public: bool,
+    ) -> Result<(), StoreError> {
+        self.write_bucket_policy(bucket, Some(policy), is_public)
+            .await
+    }
+
+    async fn write_bucket_policy(
+        &self,
+        bucket: &Bucket,
+        policy: Option<String>,
+        is_public: bool,
+    ) -> Result<(), StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         let present = policy.is_some();
+        let block_public_policy_bit = PublicAccessBlock {
+            block_public_policy: true,
+            ..PublicAccessBlock::default()
+        }
+        .to_bits();
         self.inner
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if is_public {
+                    let blocked: bool = tx.query_row(
+                        "SELECT (coalesce(public_access_block, 0) & ?3) != 0 FROM buckets WHERE id = ?1 AND uuid = ?2",
+                        params![bucket_id, uuid, block_public_policy_bit],
+                        |row| row.get(0),
+                    ).optional()?.ok_or(StoreError::NoSuchBucket)?;
+                    if blocked {
+                        return Err(StoreError::BlockPublicPolicy);
+                    }
+                }
                 let updated = tx.execute(
                     "UPDATE buckets SET policy = ?3 WHERE id = ?1 AND uuid = ?2",
                     params![bucket_id, uuid, policy],
@@ -419,17 +453,28 @@ impl Store {
         Ok(())
     }
 
+    pub async fn bucket_cors_for(&self, bucket: &Bucket) -> Result<Option<String>, StoreError> {
+        self.bucket_config(bucket, "cors").await
+    }
+
     pub async fn bucket_website(&self, bucket: &Bucket) -> Result<Option<String>, StoreError> {
+        self.bucket_config(bucket, "website").await
+    }
+
+    async fn bucket_config(
+        &self,
+        bucket: &Bucket,
+        column: &'static str,
+    ) -> Result<Option<String>, StoreError> {
         let bucket_id = bucket.id;
         let uuid = bucket.uuid.clone();
         self.inner
             .db
             .read(move |conn| {
-                conn.query_row(
-                    "SELECT website FROM buckets WHERE id = ?1 AND uuid = ?2",
-                    params![bucket_id, uuid],
-                    |r| r.get(0),
-                )
+                conn.prepare_cached(&format!(
+                    "SELECT {column} FROM buckets WHERE id = ?1 AND uuid = ?2"
+                ))?
+                .query_row(params![bucket_id, uuid], |r| r.get(0))
                 .optional()?
                 .ok_or(StoreError::NoSuchBucket)
             })
@@ -542,21 +587,67 @@ impl Store {
             .await
     }
 
+    pub async fn list_bucket_page(
+        &self,
+        prefix: String,
+        after: Option<String>,
+        limit: Option<i64>,
+    ) -> Result<Vec<(String, SystemTime)>, StoreError> {
+        self.inner
+            .db
+            .read(move |conn| {
+                let start = after.as_deref().unwrap_or_default().max(prefix.as_str());
+                let mut stmt = conn.prepare_cached(
+                    "SELECT name, created_ms FROM buckets
+                     WHERE name >= ?1 AND (?2 IS NULL OR name > ?2)
+                     ORDER BY name LIMIT ?3",
+                )?;
+                let mut rows = stmt.query(params![start, after, limit.unwrap_or(-1)])?;
+                let mut buckets = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(0)?;
+                    if !name.starts_with(&prefix) {
+                        break;
+                    }
+                    let created_ms: i64 = row.get(1)?;
+                    buckets.push((
+                        name,
+                        UNIX_EPOCH + Duration::from_millis(created_ms.max(0) as u64),
+                    ));
+                }
+                Ok(buckets)
+            })
+            .await
+    }
+
+    pub async fn refresh_bucket(&self, bucket: &Bucket) -> Result<Bucket, StoreError> {
+        let (id, uuid) = (bucket.id, bucket.uuid.clone());
+        self.inner
+            .db
+            .read(move |conn| {
+                conn.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM buckets WHERE id = ?1 AND uuid = ?2"
+                ))?
+                .query_row(params![id, uuid], from_row)
+                .optional()?
+                .ok_or(StoreError::NoSuchBucket)
+            })
+            .await
+    }
+
     pub async fn delete_bucket(&self, name: &str) -> Result<(), StoreError> {
-        let name = name.to_owned();
+        let bucket = self.get_bucket(name).await?;
+        self.delete_bucket_generation(&bucket).await
+    }
+
+    pub async fn delete_bucket_generation(&self, bucket: &Bucket) -> Result<(), StoreError> {
+        let bucket = bucket.clone();
         let bucket = self
             .inner
             .db
             .write(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let bucket = tx
-                    .query_row(
-                        &format!("SELECT {COLUMNS} FROM buckets WHERE name = ?1"),
-                        [&name],
-                        from_row,
-                    )
-                    .optional()?
-                    .ok_or(StoreError::NoSuchBucket)?;
+                ensure_bucket(&tx, bucket.id, &bucket.uuid)?;
                 let has_versions: bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM versions WHERE bucket_id = ?1)",
                     [bucket.id],
@@ -587,15 +678,68 @@ impl Store {
             return Ok(());
         }
         let dir = self.inner.data_dir.join("blobs").join(&bucket.uuid);
-        let removed = blocking(move || match fs::remove_dir_all(dir) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        })
-        .await;
+        let removed = self
+            .blocking(move || match fs::remove_dir_all(dir) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            })
+            .await;
         if let Err(e) = removed {
             tracing::warn!(bucket = %bucket.name, uuid = %bucket.uuid, error = %e, "failed to remove bucket blob dir; left for gc");
         }
         tracing::info!(bucket = %bucket.name, uuid = %bucket.uuid, "bucket deleted");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod creation_tests {
+    use super::*;
+    use crate::open::StoreOptions;
+
+    #[tokio::test]
+    async fn failed_bucket_commit_leaves_dirs_for_gc() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            d.path(),
+            StoreOptions {
+                gc_grace: Duration::ZERO,
+                ..StoreOptions::default()
+            },
+        )
+        .unwrap();
+        store
+            .inner
+            .db
+            .write(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE fault_parent (id INTEGER PRIMARY KEY);
+                     CREATE TABLE fault_child (parent INTEGER
+                       REFERENCES fault_parent(id) DEFERRABLE INITIALLY DEFERRED);
+                     CREATE TRIGGER inject_fault AFTER INSERT ON buckets
+                     BEGIN INSERT INTO fault_child VALUES (1); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let err = store.create_bucket("pending").await.unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Db(error) if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation)
+        ));
+        assert!(matches!(
+            store.get_bucket("pending").await,
+            Err(StoreError::NoSuchBucket)
+        ));
+        let blobs = d.path().join("blobs");
+        let dirs: Vec<_> = fs::read_dir(&blobs)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(fs::read_dir(dirs[0].path()).unwrap().count(), 256);
+        store.gc().await.unwrap();
+        assert_eq!(fs::read_dir(blobs).unwrap().count(), 0);
     }
 }

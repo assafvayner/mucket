@@ -16,7 +16,7 @@ use s3s::dto::{
 use s3s::{S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 
 use crate::MucketS3;
-use crate::access::{Authz, authz, check_owner};
+use crate::access::{Authz, authz, check_owner, request_bucket};
 use crate::actions::copy_source_action;
 use crate::checksum::{Algo, requested_algorithm, set_output_checksum};
 use crate::error::to_s3_error;
@@ -307,11 +307,7 @@ pub(crate) async fn upload_part_copy(
     check_copy_source(&input.copy_source)?;
     let location = SourceLocation::of(&req.headers, &input.copy_source)?;
     let part_number = valid_part_number(input.part_number)?;
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     let (upload, _, _) = s3
         .store
         .list_parts(&bucket, &input.key, &input.upload_id, 0, 0)
@@ -428,11 +424,7 @@ pub(crate) async fn copy_object(
         Directive::Replace => Some(header_tags(input.tagging.as_deref())?),
         Directive::Copy => None,
     };
-    let bucket = s3
-        .store
-        .get_bucket(&input.bucket)
-        .await
-        .map_err(to_s3_error)?;
+    let bucket = request_bucket(&s3.store, &req.extensions).await?;
     if input.key.len() > MAX_KEY_LEN {
         return Err(s3_error!(KeyTooLongError));
     }
